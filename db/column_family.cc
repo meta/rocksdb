@@ -61,6 +61,7 @@
 #include "util/autovector.h"
 #include "util/cast_util.h"
 #include "util/compression.h"
+#include "util/mutexlock.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -1577,9 +1578,20 @@ SuperVersion* ColumnFamilyData::GetThreadLocalSuperVersion(DBImpl* db) {
   SuperVersion* sv = static_cast<SuperVersion*>(ptr);
   if (sv == SuperVersion::kSVObsolete) {
     RecordTick(ioptions_.stats, NUMBER_SUPERVERSION_ACQUIRES);
-    db->mutex()->Lock();
-    sv = super_version_->Ref();
-    db->mutex()->Unlock();
+    if (tail_publish_mutex_ != nullptr) {
+      // Tail reader: every SuperVersion store holds this mutex, so a read
+      // does not wait for the DB mutex, which the catch-up holds during I/O.
+      TEST_SYNC_POINT(
+          "ColumnFamilyData::GetThreadLocalSuperVersion:TailRefill");
+      MutexLock l(tail_publish_mutex_);
+      // Debug check that the reference is taken under the publish mutex.
+      tail_publish_mutex_->AssertHeld();
+      sv = super_version_->Ref();
+    } else {
+      db->mutex()->Lock();
+      sv = super_version_->Ref();
+      db->mutex()->Unlock();
+    }
   }
   assert(sv != nullptr);
   return sv;
@@ -1610,7 +1622,22 @@ void ColumnFamilyData::InstallSuperVersion(
     std::optional<std::shared_ptr<SeqnoToTimeMapping>>
         new_seqno_to_time_mapping) {
   db_mutex->AssertHeld();
+  SuperVersion* new_superversion =
+      PrepareSuperVersion(sv_context, std::move(new_seqno_to_time_mapping));
+  SuperVersion* old_superversion;
+  if (tail_publish_mutex_ != nullptr) {
+    MutexLock l(tail_publish_mutex_);
+    old_superversion = PublishSuperVersion(new_superversion);
+  } else {
+    old_superversion = PublishSuperVersion(new_superversion);
+  }
+  FinishSuperVersionInstall(sv_context, old_superversion, new_superversion);
+}
 
+SuperVersion* ColumnFamilyData::PrepareSuperVersion(
+    SuperVersionContext* sv_context,
+    std::optional<std::shared_ptr<SeqnoToTimeMapping>>
+        new_seqno_to_time_mapping) {
   SuperVersion* new_superversion = sv_context->new_superversion.release();
   new_superversion->mutable_cf_options = GetLatestMutableCFOptions();
   // A replacement memtable can be constructed with an older options copy.
@@ -1624,44 +1651,64 @@ void ColumnFamilyData::InstallSuperVersion(
                              ? super_version_->ShareSeqnoToTimeMapping()
                              : nullptr);
   SuperVersion* old_superversion = super_version_;
-  super_version_ = new_superversion;
   if (old_superversion == nullptr || old_superversion->current != current() ||
       old_superversion->mem != mem_ ||
       old_superversion->imm != imm_.current()) {
     // Should not recalculate slow down condition if nothing has changed, since
     // currently RecalculateWriteStallConditions() treats it as further slowing
     // down is needed.
-    super_version_->write_stall_condition =
+    new_superversion->write_stall_condition =
         RecalculateWriteStallConditions(new_superversion->mutable_cf_options);
   } else {
-    super_version_->write_stall_condition =
+    new_superversion->write_stall_condition =
         old_superversion->write_stall_condition;
   }
+  return new_superversion;
+}
+
+SuperVersion* ColumnFamilyData::PublishSuperVersion(SuperVersion* new_sv) {
+  SuperVersion* old_superversion = super_version_;
+  super_version_ = new_sv;
   if (old_superversion != nullptr) {
     // Reset SuperVersions cached in thread local storage.
     // This should be done before old_superversion->Unref(). That's to ensure
     // that local_sv_ never holds the last reference to SuperVersion, since
     // it has no means to safely do SuperVersion cleanup.
+    //
+    // The scrape comes before the number change: an iterator Refresh() that
+    // reads the new number and then takes its SuperVersion from its slot must
+    // not find the replaced SuperVersion there. In the tail reader the scrape
+    // also stays under tail_publish_mutex_: a refill after the store and
+    // before the scrape would cache a SuperVersion that the scrape then
+    // drops, and a refill after the unlock gets the new SuperVersion.
     ResetThreadLocalSuperVersions();
-
-    if (old_superversion->mutable_cf_options.write_buffer_size !=
-        new_superversion->mutable_cf_options.write_buffer_size) {
-      mem_->UpdateWriteBufferSize(
-          new_superversion->mutable_cf_options.write_buffer_size);
-    }
-    if (old_superversion->write_stall_condition !=
-        new_superversion->write_stall_condition) {
-      sv_context->PushWriteStallNotification(
-          old_superversion->write_stall_condition,
-          new_superversion->write_stall_condition, GetName(), &ioptions());
-    }
-    if (old_superversion->Unref()) {
-      old_superversion->Cleanup();
-      sv_context->superversions_to_free.push_back(old_superversion);
-    }
   }
   ++super_version_number_;
-  super_version_->version_number = super_version_number_;
+  new_sv->version_number = super_version_number_;
+  return old_superversion;
+}
+
+void ColumnFamilyData::FinishSuperVersionInstall(
+    SuperVersionContext* sv_context, SuperVersion* old_superversion,
+    SuperVersion* new_superversion) {
+  if (old_superversion == nullptr) {
+    return;
+  }
+  if (old_superversion->mutable_cf_options.write_buffer_size !=
+      new_superversion->mutable_cf_options.write_buffer_size) {
+    mem_->UpdateWriteBufferSize(
+        new_superversion->mutable_cf_options.write_buffer_size);
+  }
+  if (old_superversion->write_stall_condition !=
+      new_superversion->write_stall_condition) {
+    sv_context->PushWriteStallNotification(
+        old_superversion->write_stall_condition,
+        new_superversion->write_stall_condition, GetName(), &ioptions());
+  }
+  if (old_superversion->Unref()) {
+    old_superversion->Cleanup();
+    sv_context->superversions_to_free.push_back(old_superversion);
+  }
 }
 
 void ColumnFamilyData::ResetThreadLocalSuperVersions() {
@@ -1693,6 +1740,16 @@ Status ColumnFamilyData::ValidateOptions(
       cf_options.max_successive_merges != 0) {
     s = Status::InvalidArgument(
         "max_successive_merges > 0 is incompatible with unordered_write");
+  }
+  // Fence mode does not support blob files: a process that follows this DB's
+  // MANIFEST and links only its table files would not keep a blob file alive
+  // when a writer purge deletes it (a follower does not protect blob files
+  // either). Checked here so that SetOptions() and CreateColumnFamily()
+  // cannot turn them on later.
+  if (s.ok() && db_options.fence_mode && cf_options.enable_blob_files) {
+    s = Status::NotSupported(
+        "fence_mode is incompatible with enable_blob_files: a process that "
+        "follows this DB's MANIFEST would not keep blob files alive");
   }
   if (s.ok()) {
     s = CheckCFPathsSupported(db_options, cf_options);

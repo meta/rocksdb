@@ -263,6 +263,29 @@ _INDEX_MODE = random.choice([0, 1, 2, 2, 3, 3, 4]) if _USE_TRIE_INDEX == 1 else 
 
 default_params = {
     "acquire_snapshot_one_in": lambda: random.choice([100, 10000]),
+    # Writer fence mode (DBOptions::fence_mode) in about one series of ten. It
+    # is chosen once per crash test series, hence no lambda: fence mode is
+    # one-way (a DB with a fence token opens read-write only in fence mode).
+    # resolve_fence_mode() keeps it off for a series with an explicit
+    # conflicting flag, and finalize_and_sanitize() turns off what fence mode
+    # rejects in every run.
+    "fence_mode": random.choice([0] * 9 + [1]),
+    # Operations per seal and thread: a short and a long fence interval. Flushes
+    # without a token (flushes of data after the newest fence) are one of the
+    # cases that fence runs test. With many threads, both values seal long
+    # before a memtable fills, so those flushes come from db_stress's flush,
+    # compaction, checkpoint and backup operations, from error recovery and from
+    # shutdown, not from a full memtable. A seal flushes every column family,
+    # and fence mode runs one flush job at a time, so a short interval keeps
+    # writes stopped for much of the run. The crash test draws only intervals
+    # long enough for the flushes to keep up.
+    "fence_one_in": lambda: random.choice([10000, 100000]),
+    # A tail reader in the same process, in about half of the fence-mode runs.
+    "tail_reader": lambda: random.randint(0, 1),
+    # The draws go from a heavy check (a reader read every 2 operations) to a
+    # light one (every 100 operations). Each check also reads the writer, so a
+    # small value slows the other operations (coverage choices, not measured).
+    "tail_reader_read_one_in": lambda: random.choice([2, 10, 100]),
     "allow_concurrent_memtable_write": lambda: random.randint(0, 1),
     # Runs with disable_wal=1 get atomic flush from finalize_and_sanitize(),
     # except some best-efforts recovery runs; this draw adds it to runs with
@@ -1551,6 +1574,120 @@ def resolve_inplace_update_support(params, args, unknown_params):
         params["inplace_update_support"] = 0
 
 
+# Flags that keep a drawn writer fence mode off for the series when the command
+# line turns them on. With an explicit --fence_mode=1, such a flag is an error
+# (see resolve_fence_mode()).
+#
+# Rule: a flag belongs here when it asks for a feature that a fence run cannot
+# test, so the series would pass without testing it. There are three reasons:
+# - The fence block in finalize_and_sanitize() turns the feature off (most of
+#   the flags below).
+# - db_stress rejects the flag in fence mode (read_only, use_blob_db).
+# - inplace_update_support needs the WAL (its rule in finalize_and_sanitize()
+#   sets disable_wal to 0), and fence mode needs the WAL off.
+#
+# Other flags that fence mode cannot use only tune a run. They are not listed
+# here. Every fence run overrides them, and the series keeps fence mode:
+# - The fence block overrides --write_fault_one_in, --atomic_flush=0,
+#   --compaction_style=2, --min_write_buffer_number_to_merge=2,
+#   --experimental_mempurge_threshold (set to 0; this script never draws
+#   MemPurge, so only an unparsed argument can ask for it, and the
+#   unparsed-argument rule in resolve_fence_mode() keeps a drawn fence mode
+#   off),
+#   --ingest_external_file_atomic_replace_one_in,
+#   --ingest_external_file_with_embedded_blobs,
+#   --ingest_external_file_one_in (a value above 0 becomes 100000), --max_key
+#   (capped at 100000 when ingestion stays on),
+#   --allow_setting_blob_options_dynamically,
+#   --persist_user_defined_timestamps, and, with universal compaction and
+#   num_levels = 1, --test_ingest_standalone_range_deletion_one_in and
+#   --mark_for_compaction_one_file_in (both set to 0).
+# - The rules for runs without the WAL override --reopen,
+#   --enable_compaction_filter and --test_batches_snapshots.
+_FENCE_MODE_INCOMPATIBLE_RUN_PARAMS = (
+    "use_txn",
+    "use_optimistic_txn",
+    "test_multi_ops_txns",
+    "enable_blob_files",
+    "enable_blob_direct_write",
+    "user_timestamp_size",
+    "best_efforts_recovery",
+    "unordered_write",
+    "two_write_queues",
+    "enable_pipelined_write",
+    "clear_column_family_one_in",
+    "file_scope_wal_write_faults",
+    "metadata_write_fault_one_in",
+    "inplace_update_support",
+    "use_blob_db",
+    "read_only",
+)
+
+
+def resolve_fence_mode(params, args, unknown_params):
+    # Called once per crash test series, after presets and command line
+    # arguments are merged into `params`, so that every run uses the same
+    # fence_mode.
+    if params.get("fence_mode", 0) != 1:
+        return
+    explicit = getattr(args, "fence_mode", None) is not None
+    conflicts = [
+        name
+        for name in _FENCE_MODE_INCOMPATIBLE_RUN_PARAMS
+        if getattr(args, name, None) not in (None, 0)
+    ]
+    if getattr(args, "disable_wal", None) == 0:
+        conflicts.append("disable_wal=0")
+    if params.get("inplace_update_support", 0) == 1:
+        if explicit and getattr(args, "inplace_update_support", None) is None:
+            # The series drew it; an explicit --fence_mode=1 wins.
+            params["inplace_update_support"] = 0
+        else:
+            conflicts.append("inplace_update_support")
+    # Profiles that fix one of these flags on (an explicit flag is already a
+    # conflict above).
+    for flag in ("use_txn", "use_optimistic_txn", "test_multi_ops_txns"):
+        if (
+            flag not in conflicts
+            and not callable(params.get(flag))
+            and params.get(flag, 0) not in (0, None)
+        ):
+            conflicts.append(flag + " profile")
+    # Dedicated profiles, and series-wide draws, whose feature fence mode turns
+    # off. With fence mode on, the series would pass without testing them.
+    for flag in ("cf_lifecycle", "test_best_efforts_recovery", "enable_ts"):
+        if getattr(args, flag, False):
+            conflicts.append("--" + flag + " profile")
+    blob_files = params.get("enable_blob_files", 0)
+    if (
+        callable(blob_files)
+        or blob_files == 1
+        or params.get("enable_blob_direct_write", 0) == 1
+    ):
+        conflicts.append("blob profile")
+    if params.get("file_scope_wal_write_faults", 0) == 1:
+        conflicts.append("file-scope WAL write fault profile")
+    if unknown_params and not explicit:
+        conflicts.append("unparsed db_stress arguments")
+    if not conflicts:
+        # A series that draws test_batches_snapshots=1 also turns off read
+        # fault injection in all its runs: finalize_and_sanitize() sets
+        # read_fault_one_in to 0 when test_batches_snapshots is 1. The rule for
+        # runs without the WAL runs later and turns the batched test off in
+        # every fence run, so the series would lose read faults for nothing.
+        # So turn the batched test off for the series up front.
+        if getattr(args, "test_batches_snapshots", None) is None:
+            params["test_batches_snapshots"] = 0
+        return
+    message = "fence_mode is incompatible with: " + ", ".join(sorted(set(conflicts)))
+    # An explicit --fence_mode=1 wins over the random draws (gen_cmd_params()
+    # skips them), so a conflict here comes from the command line.
+    if explicit:
+        sys.exit("Error: --fence_mode=1: " + message)
+    print("fence_mode is off for all runs: " + message + "\n")
+    params["fence_mode"] = 0
+
+
 def resolve_atomic_replace_on_close(params, args, unknown_params):
     # db_stress rejects --atomic_replace_on_close together with
     # --verify_cpu_corruption_dir (see ValidateAtomicReplaceOnCloseFlags() in
@@ -1851,6 +1988,123 @@ def finalize_and_sanitize(src_params):
         or dest_params.get("user_timestamp_size", 0) > 0
     ):
         dest_params["ingest_external_file_one_in"] = 0
+    # The tail reader copies only the plain writes of the non-batched test, so
+    # it is off for the column family consistency profile, instead of changing
+    # the profile. The batched test is checked at the end: the rules for runs
+    # without the WAL turn it off in every fence run.
+    if dest_params.get("test_cf_consistency", 0) == 1:
+        dest_params["tail_reader"] = 0
+    # Remote DB runs accept I/O errors that fault injection did not make
+    # (tolerate_non_injected_io_errors_for_remote_dbs). The reader's in-run
+    # and end-of-run compares accept them too, but such an error ends the run
+    # in the reader open, a reader seal or the bulk-install check, or stops the
+    # reader's catch-up.
+    if is_remote_db:
+        dest_params["tail_reader"] = 0
+    # Fence mode is fixed for the whole series (see resolve_fence_mode()). The
+    # fence rules run before the rules for runs without the WAL, so those rules
+    # (for example the one that turns off the compaction filter) also apply to
+    # fence runs.
+    if dest_params.get("fence_mode", 0) == 1:
+        # Fence mode needs every write without the WAL and atomic flush, and
+        # rejects these options and operations (see DBOptions::fence_mode).
+        dest_params["disable_wal"] = 1
+        dest_params["atomic_flush"] = 1
+        dest_params["unordered_write"] = 0
+        dest_params["two_write_queues"] = 0
+        dest_params["enable_pipelined_write"] = 0
+        dest_params["best_efforts_recovery"] = 0
+        dest_params["min_write_buffer_number_to_merge"] = 1
+        dest_params["experimental_mempurge_threshold"] = 0
+        if dest_params.get("compaction_style", 0) == 2:
+            dest_params["compaction_style"] = 0
+        dest_params["user_timestamp_size"] = 0
+        dest_params["persist_user_defined_timestamps"] = 0
+        dest_params["use_txn"] = 0
+        dest_params["use_optimistic_txn"] = 0
+        dest_params["test_multi_ops_txns"] = 0
+        dest_params["enable_blob_files"] = 0
+        dest_params["enable_blob_direct_write"] = 0
+        dest_params["allow_setting_blob_options_dynamically"] = 0
+        # Fence-step ingestion: each one seals the DB, and db_stress saves a
+        # new expected state after it while all writes wait, which copies the
+        # expected state file (see TestIngestExternalFile() in
+        # no_batched_ops_stress.cc). So ingest rarely and keep the file small
+        # (4 bytes per key and column family). Only the non-batched test
+        # ingests in fence mode, without atomic replace or blob files. One in
+        # 100000 operations of each thread keeps the copies rare and still
+        # gives most runs a few attempts. An attempt skips its fence step when
+        # readers keep the stream lock for longer than
+        # SharedState::kStreamWriteLockTimeoutMicros in db_stress (for
+        # example, a reader held up by a base write stall). Each attempt
+        # prints one line, and the end of a run prints the counts.
+        # Earlier rules already turn ingestion off for the batched and the
+        # column family consistency tests; the check below keeps this block
+        # correct on its own.
+        if dest_params.get("ingest_external_file_one_in", 0) > 0:
+            if (
+                dest_params.get("test_cf_consistency", 0) == 1
+                or dest_params.get("test_batches_snapshots", 0) == 1
+            ):
+                dest_params["ingest_external_file_one_in"] = 0
+            else:
+                dest_params["ingest_external_file_one_in"] = 100000
+                dest_params["max_key"] = min(
+                    dest_params.get("max_key", 100000), 100000
+                )
+        dest_params["ingest_external_file_atomic_replace_one_in"] = 0
+        dest_params["ingest_external_file_with_embedded_blobs"] = 0
+        # Base bug: with universal compaction and num_levels = 1, a file that
+        # holds only a range tombstone and is marked for compaction blocks
+        # compaction (the universal picker, compaction_picker_universal.cc).
+        # Fence seals flush small memtables, which makes such files common, so
+        # fence runs turn off what marks them (see DBOptions::fence_mode).
+        if (
+            dest_params.get("compaction_style", 0) == 1
+            and dest_params.get("num_levels", 7) == 1
+        ):
+            dest_params["test_ingest_standalone_range_deletion_one_in"] = 0
+            dest_params["mark_for_compaction_one_file_in"] = 0
+        dest_params["clear_column_family_one_in"] = 0
+        # The file-scope WAL fault rule below turns the WAL back on.
+        dest_params["file_scope_wal_write_faults"] = 0
+        # A failed MANIFEST write of a fence token stops the DB until it is
+        # reopened (see DBOptions::fence_mode), unlike the retryable MANIFEST
+        # errors that db_stress accepts from this fault injection.
+        dest_params["metadata_write_fault_one_in"] = 0
+        # write_fault_one_in also injects faults into the fence-token MANIFEST
+        # writes of the flush thread.
+        dest_params["write_fault_one_in"] = 0
+        # db_stress refuses the tail reader with fence_one_in 0 (the mode in
+        # which the writer seals only at fence-step ingestions), because the
+        # reader check needs the seals that fence_one_in draws.
+        if dest_params.get("fence_one_in", 0) <= 0:
+            dest_params["tail_reader"] = 0
+        if dest_params.get("tail_reader", 0) == 1:
+            # The reader copies only the plain writes of the non-batched test.
+            dest_params["ingest_wbwi_one_in"] = 0
+            dest_params["use_timed_put_one_in"] = 0
+            dest_params["use_attribute_group"] = 0
+            # After a failed read of the writer's MANIFEST, the reader reopens
+            # it and skips to the end of the last record it applied. The
+            # sequential file of the fault-injection file system does not
+            # track Skip(), so with sync_fault_injection the unsynced bytes
+            # come from the wrong offset.
+            dest_params["sync_fault_injection"] = 0
+            # A small max_manifest_file_size with amp 0 makes the writer start
+            # a new MANIFEST at almost every MANIFEST write, and then the
+            # reader can miss most fence tokens (see DB::OpenAsTailReader()),
+            # so its in-run progress check could fail a correct reader. Keep
+            # MANIFEST switches, but not one per MANIFEST write: with amp 100,
+            # a MANIFEST grows to about twice the size of its full state
+            # before the next switch. 1 MB covers the small sizes that the
+            # crash test draws (2 to 8 KB) to force switches.
+            if dest_params.get("max_manifest_file_size", 1 << 30) < (1 << 20):
+                dest_params["max_manifest_space_amp_pct"] = max(
+                    100, dest_params.get("max_manifest_space_amp_pct", 0)
+                )
+    else:
+        dest_params["fence_one_in"] = 0
     if (
         dest_params.get("test_batches_snapshots") == 1
         or dest_params.get("use_txn") == 1
@@ -1869,7 +2123,13 @@ def finalize_and_sanitize(src_params):
         # Even if the above issue is fixed or worked around, our
         # trace-and-replay does not trace file ingestion, so in its current form
         # it would not recover the expected state to the correct point in time.
-        dest_params["ingest_external_file_one_in"] = 0
+        #
+        # Fence mode keeps it: a fence-step ingestion first flushes every
+        # memtable through its seal, and db_stress saves a new expected state
+        # after it, with a marker for a crash in between (FenceIngestMarker in
+        # expected_state.h).
+        if dest_params.get("fence_mode", 0) != 1:
+            dest_params["ingest_external_file_one_in"] = 0
         # The `DbStressCompactionFilter` can apply memtable updates to SST
         # files, which would be problematic when unsynced data can be lost in
         # crash recoveries.
@@ -1889,6 +2149,8 @@ def finalize_and_sanitize(src_params):
             dest_params["allow_concurrent_memtable_write"] = 1
         else:
             dest_params["unordered_write"] = 0
+    if dest_params.get("fence_mode", 0) != 1:
+        dest_params["tail_reader"] = 0
     if dest_params.get("disable_wal", 0) == 1:
         # Without the WAL, RocksDB guarantees that a crash recovers a prefix of
         # the writes across column families only with atomic flush.
@@ -2405,6 +2667,9 @@ def finalize_and_sanitize(src_params):
         if dest_params.get("read_index", -1) > 0:
             dest_params["read_index"] = -1
 
+    # The tail reader copies only the plain writes of the non-batched test.
+    if dest_params.get("test_batches_snapshots", 0) == 1:
+        dest_params["tail_reader"] = 0
     # `db_stress` rejects either verification knob when `skip_verifydb` is set.
     # Must stay last: sanitization above can turn a verification knob back on
     # after `skip_verifydb` was decided.
@@ -2459,6 +2724,7 @@ def gen_cmd_params(args, unknown_params=None):
         and args.test_type != "liveness"
         and not args.cf_lifecycle
         and params.get("test_secondary", 0) == 0
+        and getattr(args, "fence_mode", None) != 1
         and random.choice([0] * 9 + [1]) == 1
     ):
         blob_profiles = [blob_params]
@@ -2571,6 +2837,7 @@ def gen_cmd_params(args, unknown_params=None):
         and not args.test_tiered_storage
         and params.get("test_batches_snapshots", 0) == 0
         and params.get("enable_blob_direct_write", 0) == 0
+        and getattr(args, "fence_mode", None) != 1
         and random.choice([0] * 19 + [1]) == 1
     ):
         params["file_scope_wal_write_faults"] = 1
@@ -2578,6 +2845,7 @@ def gen_cmd_params(args, unknown_params=None):
         apply_liveness_remote_defaults(params, args)
         params.update(no_fault_injection_params)
     resolve_inplace_update_support(params, args, unknown_params)
+    resolve_fence_mode(params, args, unknown_params)
     resolve_atomic_replace_on_close(params, args, unknown_params)
 
     # DB paths must not change between the crash and recovery processes.
@@ -3051,7 +3319,7 @@ def sanitize_known_stderr(stdout, stderr, hit_timeout, finalized_params):
     return stdout, stderr
 
 
-def cleanup_after_success(finalized_params, unknown_args):
+def cleanup_after_success(finalized_params, unknown_args, tail_reader=0):
     # Delegates to db_stress --destroy_db_and_exit so cleanup uses the same
     # Env (local or remote) and DB as the workload. `finalized_params` are the
     # parameters of the last workload command, and `unknown_args` its
@@ -3067,7 +3335,16 @@ def cleanup_after_success(finalized_params, unknown_args):
         stress_cmd,
         "--db=%s" % finalized_params["db"],
         "--num_dbs=%s" % finalized_params.get("num_dbs", 1),
-    ] + stress_cmd_tail(finalized_params, unknown_args, destroy_db_and_exit=1)
+    ]
+    # db_stress deletes the tail reader directory next to the DB only with
+    # --tail_reader (see that flag), so pass it unless the series turned the
+    # reader off explicitly; the directory may also be left from an earlier
+    # run.
+    if tail_reader:
+        cleanup_cmd_parts.append("--tail_reader=1")
+    cleanup_cmd_parts += stress_cmd_tail(
+        finalized_params, unknown_args, destroy_db_and_exit=1
+    )
     print("Running DB cleanup command - %s\n" % shlex.join(cleanup_cmd_parts))
     ret = subprocess.call(cleanup_cmd_parts, env=stress_cmd_env())
     if ret != 0:
@@ -3160,13 +3437,17 @@ def liveness_main(args, unknown_args):
             print("TEST FAILED. db_stress ignored SIGTERM on wrapper timeout\n")
             sys.exit(1)
         print("db_stress reached liveness wrapper duration\n")
-        cleanup_after_success(finalized_params, unknown_args)
+        cleanup_after_success(
+            finalized_params, unknown_args, cmd_params.get("tail_reader", 0)
+        )
         return
     if retcode != 0:
         print("TEST FAILED. db_stress exited with code %d\n" % retcode)
         sys.exit(1)
 
-    cleanup_after_success(finalized_params, unknown_args)
+    cleanup_after_success(
+        finalized_params, unknown_args, cmd_params.get("tail_reader", 0)
+    )
 
 
 def cf_lifecycle_iteration_overrides(iteration):
@@ -3335,7 +3616,9 @@ def blackbox_crash_main(args, unknown_args):
         sys.exit(2)
 
     # we need to clean up after ourselves -- only do this on test success
-    cleanup_after_success(finalized_params, unknown_args)
+    cleanup_after_success(
+        finalized_params, unknown_args, cmd_params.get("tail_reader", 0)
+    )
 
 
 # This python script runs db_stress multiple times. Some runs with
@@ -3378,6 +3661,16 @@ def whitebox_crash_main(args, unknown_args):
                 "ops_per_thread": 100
                 * cmd_params["ops_per_thread"],
             }
+            if cmd_params.get("fence_mode", 0) == 1:
+                # Sometimes kill right after a fence-step ingestion commits, in
+                # the window that the ingestion marker covers. Only here, where
+                # a killed run is expected. 10 makes about one kill in ten
+                # ingestions, so a series sees the restore without ending most
+                # runs early (a coverage choice); 0 keeps half of the runs free
+                # of it.
+                additional_opts["fence_ingest_kill_after_commit_one_in"] = (
+                    random.choice([0, 10])
+                )
             # run with kill_random_test, with three modes.
             # Mode 0 covers all kill points. Mode 1 covers less kill points but
             # increases change of triggering them. Mode 2 covers even less
@@ -3524,7 +3817,9 @@ def whitebox_crash_main(args, unknown_args):
     if finalized_params is None:
         print("No db_stress command ran, so there is no DB to clean up\n")
     elif succeeded or hit_timeout:
-        cleanup_after_success(finalized_params, unknown_args)
+        cleanup_after_success(
+            finalized_params, unknown_args, cmd_params.get("tail_reader", 0)
+        )
 
 
 def main():

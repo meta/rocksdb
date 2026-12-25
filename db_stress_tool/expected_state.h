@@ -10,6 +10,8 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <vector>
 
 #include "db/dbformat.h"
 #include "db_stress_tool/expected_value.h"
@@ -110,6 +112,14 @@ class ExpectedState {
   // to prevent concurrent write or delete to the same `key`
   void SyncDeleteRange(int cf, int64_t begin_key, int64_t end_key);
 
+  // Stores the raw expected value `value` of `key` in `cf` (see
+  // FenceIngestMarker).
+  //
+  // Requires external locking covering `key` in `cf` or be in single thread.
+  void SetRawValue(int cf, int64_t key, uint32_t value) {
+    Value(cf, key).store(value);
+  }
+
  private:
   // Does not requires external locking.
   std::atomic<uint32_t>& Value(int cf, int64_t key) const {
@@ -195,6 +205,57 @@ class AnonExpectedState : public ExpectedState {
   std::unique_ptr<std::atomic<SequenceNumber>> persisted_seqno_allocation_;
 };
 
+// Fence-step ingestion marker (DBOptions::fence_mode with the WAL off): the
+// write trace that Restore() replays does not hold ingestions. So a fence-step
+// ingestion in db_stress saves a new state right after it commits (while no
+// other write can run), and before it starts it writes a marker with the
+// values that it ingests. If the process dies between the commit and the end
+// of that save, Restore() replays the trace up to the seqno before the
+// ingestion and then writes the marker's values, but only if the reopened DB
+// holds the ingestion's fence token.
+//
+// The protocol, in order (file "FENCE_INGEST.marker" in the expected values
+// directory):
+// 1. Before the seal of fence A, db_stress writes the marker through a temp
+//    file, a sync and a rename (StressTest::FenceStepBeforeIngest()). It holds
+//    the ingestion's fence B = A + 1, the DB's last sequence number S, the most
+//    sequence numbers that the ingestion can take (one per ingested file, when
+//    the files overlap), the saved sequence number O of the current expected
+//    state, and the final expected value of every ingested key.
+// 2. It seals A and ingests at B.
+// 3. On a failure it rolls back the expected values and deletes the marker. A
+//    failure after the ingestion took sequence numbers, and an error that ends
+//    the run, keep it (StressTest::FenceStepAfterFailure()).
+// 4. On success it commits the expected values, saves the new expected state,
+//    and deletes the marker (StressTest::FenceStepAfterCommit()).
+// 5. The next run reads the DB's newest token right after DB::Open(), before
+//    anything can seal the DB again. Restore() applies the marker only when
+//    that token is B: then it replays S - O write operations and writes the
+//    marker's values, and it requires that the DB's sequence number is between
+//    S and S plus the marker's maximum (Corruption otherwise). With a lower
+//    token the ingestion is not in the DB, and the restore ignores the marker.
+// 6. A marker whose O is not the current saved sequence number belongs to a
+//    finished save (or a used restore) and is deleted when the expected state
+//    opens (LoadFenceIngestMarker()).
+struct FenceIngestMarker {
+  // The fence ordinal B of the ingestion.
+  uint64_t fence_ordinal = 0;
+  // The DB's last seqno right before the ingestion (S).
+  SequenceNumber seqno_before = 0;
+  // The most seqnos that the ingestion can take: one per ingested file, when
+  // the files overlap.
+  uint64_t max_seqnos = 0;
+  // The saved seqno of the state that was current when the marker was
+  // written (O). Filled by WriteFenceIngestMarker().
+  SequenceNumber saved_seqno = 0;
+  struct Value {
+    int cf;
+    int64_t key;
+    uint32_t value;  // The raw ExpectedValue after the ingestion.
+  };
+  std::vector<Value> values;
+};
+
 // An `ExpectedStateManager` manages data about the expected state of the
 // database. It exposes operations for reading and modifying the latest
 // expected state.
@@ -232,6 +293,25 @@ class ExpectedStateManager {
   // member function. Furthermore, `db` must not be mutated while this function
   // is executing.
   virtual Status Restore(DB* db) = 0;
+
+  // Writes the fence-step ingestion marker durably (see FenceIngestMarker).
+  // Requires that no other thread writes expected values or calls
+  // SaveAtAndAfter(), Restore() or the marker functions at the same time (the
+  // fence-step ingestion holds the fence mutex and the write side of the stream
+  // lock). The flush listener's SetPersistedSeqno() may run at the same time.
+  virtual Status WriteFenceIngestMarker(const FenceIngestMarker& /*marker*/) {
+    return Status::NotSupported();
+  }
+
+  // Deletes the fence-step ingestion marker, if any.
+  virtual Status DeleteFenceIngestMarker() { return Status::NotSupported(); }
+
+  // The newest fence token of the DB right after it opened, before anything
+  // could seal it again (empty without fence mode). Restore() applies a marker
+  // only when this is the marker's fence.
+  void SetRecoveredFenceOrdinal(std::optional<uint64_t> ordinal) {
+    recovered_fence_ordinal_ = ordinal;
+  }
 
   // Requires external locking covering all keys in `cf`.
   void ClearColumnFamily(int cf) { return latest_->ClearColumnFamily(cf); }
@@ -292,6 +372,7 @@ class ExpectedStateManager {
   const size_t max_key_;
   const size_t num_column_families_;
   std::unique_ptr<ExpectedState> latest_;
+  std::optional<uint64_t> recovered_fence_ordinal_;
 };
 
 // A `FileExpectedStateManager` implements an `ExpectedStateManager` backed by
@@ -328,10 +409,21 @@ class FileExpectedStateManager : public ExpectedStateManager {
   // entries are tolerated.
   Status Restore(DB* db) override;
 
+  // Writes "FENCE_INGEST.marker" through a temp file, a sync and a rename.
+  Status WriteFenceIngestMarker(const FenceIngestMarker& marker) override;
+
+  Status DeleteFenceIngestMarker() override;
+
  private:
   // Requires external locking preventing concurrent execution with any other
   // member function.
   Status Clean();
+
+  // Reads the marker into `marker_`, if the file exists. Deletes it when it
+  // does not belong to the current saved state (its saved seqno differs):
+  // then the save after the ingestion finished, or a Restore() already used
+  // it.
+  Status LoadFenceIngestMarker();
 
   std::string GetTempPathForFilename(const std::string& filename);
   std::string GetPathForFilename(const std::string& filename);
@@ -346,6 +438,7 @@ class FileExpectedStateManager : public ExpectedStateManager {
 
   const std::string expected_state_dir_path_;
   SequenceNumber saved_seqno_ = kMaxSequenceNumber;
+  std::optional<FenceIngestMarker> marker_;
 };
 
 // An `AnonExpectedStateManager` implements an `ExpectedStateManager` backed by

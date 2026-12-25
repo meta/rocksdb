@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
+#include <deque>
 #include <initializer_list>
 #include <iomanip>
 #include <ios>
@@ -68,6 +69,7 @@
 #include "test_util/testutil.h"
 #include "util/aligned_buffer.h"
 #include "util/cast_util.h"
+#include "util/defer.h"
 #include "util/hash.h"
 #include "util/simple_mixed_compressor.h"
 #include "utilities/backup/backup_engine_impl.h"
@@ -1466,6 +1468,7 @@ void StressTest::CleanUp() {
   // Prevent any new VerifyPkSkFast entries from background threads before
   // we close and destroy the DB.
   db_aptr_.store(nullptr, std::memory_order_release);
+  CloseTailReader();
   CleanUpColumnFamilies();
   if (db_) {
     db_->Close();
@@ -1889,6 +1892,11 @@ void StressTest::FinishInitDb(SharedState* shared) {
     PreloadDbAndReopenAsReadOnly(FLAGS_max_key, shared);
   }
 
+  if (FLAGS_tail_reader_kill_before_restore && FLAGS_kill_random_test > 0) {
+    fprintf(stdout, "Killing before the expected-state restore\n");
+    fflush(stdout);
+    port::Crash(__FILE__, __LINE__);
+  }
   if (shared->HasHistory()) {
     // The way it works right now is, if there's any history, that means the
     // previous run mutating the DB had all its operations traced, in which case
@@ -1900,6 +1908,17 @@ void StressTest::FinishInitDb(SharedState* shared) {
               s.ToString().c_str());
       port::ImmediateExit(1);
     }
+  }
+  // The tail reader open seals the writer, which writes a new newest fence
+  // token. A fence-step ingestion marker applies only while the newest token
+  // is the ingestion's own (see FenceIngestMarker), so the open waits until
+  // the restore used and deleted the marker. A process killed between the two
+  // would otherwise leave a marker that the next run can no longer apply.
+  // Fence mode runs without the WAL, and db_stress does not reopen a DB
+  // without the WAL, so the reader opens once per process, right after the
+  // expected-state restore.
+  if (FLAGS_tail_reader) {
+    OpenTailReader();
   }
   if (FLAGS_use_txn && !FLAGS_use_optimistic_txn) {
     // The commits and rollbacks below cannot be lost as unsynced data. Every
@@ -2741,6 +2760,8 @@ void StressTest::OperateDb(ThreadState* thread) {
 
       if (thread->tid == 0 && FLAGS_verify_db_one_in > 0 &&
           thread->rand.OneIn(FLAGS_verify_db_one_in)) {
+        // No stream lock: ContinuouslyVerifyDb() reads only the secondary DB,
+        // which has no tracer (see SharedState::GetStreamLock()).
         ScopedThreadOperation op(thread, StressOperationType::kVerifyDb);
         //  Temporarily disable error injection for verification
         if (db_fault_injection_fs_) {
@@ -2873,6 +2894,15 @@ void StressTest::OperateDb(ThreadState* thread) {
 
       if (thread->rand.OneInOpt(FLAGS_promote_l0_one_in)) {
         TestPromoteL0(thread, column_family);
+      }
+
+      if (FLAGS_fence_mode && thread->rand.OneInOpt(FLAGS_fence_one_in)) {
+        TestSealAtFence(thread);
+      }
+
+      if (tail_reader_ &&
+          thread->rand.OneInOpt(FLAGS_tail_reader_read_one_in)) {
+        TestTailReaderRead(thread);
       }
 
       std::vector<int> rand_column_families =
@@ -3054,6 +3084,8 @@ void StressTest::OperateDb(ThreadState* thread) {
       }
       if (thread->rand.OneInOpt(FLAGS_acquire_snapshot_one_in)) {
         ScopedThreadOperation op(thread, StressOperationType::kSnapshot);
+        std::unique_ptr<StreamReadLock> stream_read =
+            MaybeStreamReadLock(thread);
         MaybeRecordOperationContext(thread, StressOperationType::kSnapshot,
                                     {rand_column_family}, {rand_key});
         TestAcquireSnapshot(thread, rand_column_family, keystr, i);
@@ -3061,6 +3093,14 @@ void StressTest::OperateDb(ThreadState* thread) {
 
       /*always*/ {
         ScopedThreadOperation op(thread, StressOperationType::kSnapshot);
+        // MaybeReleaseSnapshots() reads the DB only when a snapshot is due.
+        // Taking the read side only then keeps a waiting fence step from
+        // holding back every thread at this block.
+        std::unique_ptr<StreamReadLock> stream_read;
+        if (!thread->snapshot_queue.empty() &&
+            i >= thread->snapshot_queue.front().first) {
+          stream_read = MaybeStreamReadLock(thread);
+        }
         Status s = MaybeReleaseSnapshots(thread, i);
         ProcessStatus(shared, "Snapshot", s);
       }
@@ -3076,6 +3116,8 @@ void StressTest::OperateDb(ThreadState* thread) {
 
       if (thread->rand.OneInOpt(FLAGS_key_may_exist_one_in)) {
         ScopedThreadOperation op(thread, StressOperationType::kKeyMayExist);
+        std::unique_ptr<StreamReadLock> stream_read =
+            MaybeStreamReadLock(thread);
         MaybeRecordOperationContext(thread, StressOperationType::kKeyMayExist,
                                     rand_column_families, rand_keys);
         TestKeyMayExist(thread, read_opts, rand_column_families, rand_keys);
@@ -3094,6 +3136,8 @@ void StressTest::OperateDb(ThreadState* thread) {
         ScopedThreadOperation op(
             thread, StressOperationType::kRead,
             ScopedThreadOperation::FinishAction::kFinishSingleOp);
+        std::unique_ptr<StreamReadLock> stream_read =
+            MaybeStreamReadLock(thread);
         ThreadStatusUtil::SetEnableTracking(FLAGS_enable_thread_tracking);
         if (FLAGS_use_multi_get_entity) {
           constexpr uint64_t max_batch_size = 64;
@@ -3148,6 +3192,8 @@ void StressTest::OperateDb(ThreadState* thread) {
         ScopedThreadOperation op(
             thread, StressOperationType::kPrefixScan,
             ScopedThreadOperation::FinishAction::kFinishSingleOp);
+        std::unique_ptr<StreamReadLock> stream_read =
+            MaybeStreamReadLock(thread);
         MaybeRecordOperationContext(thread, StressOperationType::kPrefixScan,
                                     rand_column_families, rand_keys);
         // keys are 8 bytes long, prefix size is FLAGS_prefix_size. There are
@@ -3207,6 +3253,8 @@ void StressTest::OperateDb(ThreadState* thread) {
         ScopedThreadOperation op(
             thread, StressOperationType::kIterate,
             ScopedThreadOperation::FinishAction::kFinishSingleOp);
+        std::unique_ptr<StreamReadLock> stream_read =
+            MaybeStreamReadLock(thread);
         if (FLAGS_use_multiscan) {
           int num_seeks = static_cast<int>(
               std::min(static_cast<uint64_t>(thread->rand.Uniform(64)),
@@ -5323,6 +5371,1025 @@ void StressTest::TestCompactFiles(ThreadState* thread,
   }
 }
 
+// Tail reader check (--tail_reader)
+//
+// Background: a tail reader (DB::OpenAsTailReader()) applies the same input
+// stream as a fence-mode writer, keeps it only in memtables, and installs the
+// writer's SST files at each fence that both DBs sealed. This check runs a
+// tail reader of db_ in the same process and checks that the reader always
+// returns what the writer returns.
+//
+// Lifecycle:
+// 1. Open: once per process, right after the expected-state restore in
+//    FinishInitDb(). OpenTailReader() seals the writer, waits until the token
+//    is in the writer's MANIFEST, and opens the reader at that token.
+// 2. Writes: each plain write of the non-batched test goes to the writer, then
+//    to the reader (MirrorToTailReader()). The write holds the read side of
+//    the stream lock (SharedState::GetStreamLock()) for both.
+// 3. Seals: TestSealAtFence() takes the write side of the stream lock and
+//    seals the writer, then the reader, with the same fence ordinal. So every
+//    record is in the same fence interval on both DBs.
+// 4. Bulk loads: FenceStepBeforeIngest() seals the reader at A right after the
+//    writer's seal of A. After the writer commits the ingestion at B,
+//    CheckTailReaderBulkInstall() bulk seals the reader at B, waits until the
+//    reader installs B, and compares the ingested keys.
+// 5. Checks during the run: TestTailReaderRead() compares one key on both DBs
+//    and checks reader snapshots again later. CheckTailReaderProgress() runs
+//    after each seal of step 3 and checks that the reader's installed token
+//    moves.
+// 6. End of run: CheckTailReaderAtEnd() seals both DBs and waits until the
+//    reader installs the token. Then each reader column family must have no
+//    immutable memtable, and the keys must read the same on both DBs (every
+//    key when max_key is at most 199,999, else every (max_key / 100,000)-th
+//    key).
+//
+// Errors: the key compares of steps 5 and 6 skip injected retryable read
+// errors. The key compare of step 4 runs with this thread's fault injection
+// off. A writer seal that fails with an injected retryable error or a
+// shutdown is logged and skipped by TestSealAtFence(), by the writer seal of
+// A in a fence-step ingestion (FenceStepBeforeIngest(), which then skips that
+// ingestion), and by the first round of CheckTailReaderAtEnd(), which then
+// skips its check. The reader open, the slow path of
+// CheckTailReaderBulkInstall() and the later rounds of CheckTailReaderAtEnd()
+// end the run on any writer seal error. Other errors end the run.
+namespace {
+// All tail reader waits poll every 100 ms. An int, the parameter type of
+// Env::SleepForMicroseconds().
+constexpr int kTailReaderPollMicros = 100 * 1000;
+constexpr uint64_t kTailReaderPollsPerSecond =
+    1000 * 1000 / kTailReaderPollMicros;
+// One wait for a writer token (SealWriterAndWaitForToken()), and the wait of
+// a bulk install for the reader without the liveness watchdog: 3000 polls,
+// about 5 minutes, for slow sanitizer hosts and large states.
+constexpr int kTailReaderMaxPolls = 3000;
+// The reader open retries after TryAgain at most this many times. Each retry
+// seals the writer once more and waits for that token (kTailReaderMaxPolls).
+// TryAgain comes when the writer state changes during the open, for example
+// when the writer starts a new MANIFEST before the reader reads the token, so
+// a few retries are the usual case. The bound is large because a failed open
+// ends the run; it only stops an endless loop, for example after a writer file
+// is lost (a coverage choice, not measured).
+constexpr int kTailReaderMaxOpenRetries = 3000;
+// One round of the end-of-run check waits up to 600 polls (60 s) for the
+// reader to install the token of that round.
+constexpr int kTailReaderEndRoundPolls = 600;
+// A bulk install that is not done after 100 polls (10 s) takes the slow path
+// of CheckTailReaderBulkInstall(). The bulk seal starts a pass that usually
+// installs at once, so 10 s is far more than a normal install needs (a
+// coverage choice, not measured).
+constexpr int kTailReaderBulkSlowRounds = 100;
+}  // namespace
+
+Status StressTest::SealWriterAndWaitForToken(uint64_t* ordinal) {
+  FenceToken latest;
+  Status s = db_->GetLatestFence(&latest);
+  if (!s.ok() && !s.IsNotFound()) {
+    return s;
+  }
+  *ordinal = std::max(s.ok() ? latest.ordinal + 1 : 1,
+                      last_sealed_fence_ordinal_.load() + 1);
+  s = db_->SealAtFence(SealAtFenceOptions(),
+                       FenceToken{*ordinal, "s" + std::to_string(*ordinal)});
+  if (s.ok()) {
+    last_sealed_fence_ordinal_.store(*ordinal);
+  }
+  // The seal queues the flush that writes the token; wait until it is in the
+  // MANIFEST.
+  for (int attempt = 0; s.ok(); ++attempt) {
+    s = db_->GetLatestFence(&latest);
+    if (s.ok() && latest.ordinal >= *ordinal) {
+      break;
+    }
+    if (attempt >= kTailReaderMaxPolls) {
+      return Status::TimedOut("The writer did not write fence token " +
+                              std::to_string(*ordinal));
+    }
+    if (s.IsNotFound()) {
+      s = Status::OK();
+    }
+    db_->GetEnv()->SleepForMicroseconds(kTailReaderPollMicros);
+  }
+  return s;
+}
+
+void StressTest::OpenTailReader() {
+  Options options = options_;
+  // The reader keeps all its files under reader_path. Do not copy the
+  // writer's wal_dir, db_paths and cf_paths: DestroyDB(reader_path) below
+  // would delete files there, and the reader must not share wal_dir with the
+  // writer (see DB::OpenAsTailReader()).
+  options.wal_dir.clear();
+  options.db_paths.clear();
+  options.cf_paths.clear();
+  options.fence_mode = false;
+  options.create_if_missing = true;
+  options.follower_refresh_catchup_period_ms = FLAGS_tail_reader_refresh_ms;
+  // No budget and no cap: a stopped reader write would block a seal, which
+  // takes the stream lock (see SharedState::GetStreamLock()).
+  options.tail_reader_memtable_budget_bytes = 0;
+  options.tail_reader_max_immutable_memtables = std::numeric_limits<int>::max();
+  options.listeners.clear();
+  // The reader API says not to share a write buffer manager with the writer;
+  // the reader gets its own only when db_write_buffer_size > 0. The reader
+  // shares the Env (fault injection reaches reader reads on worker threads, not
+  // the catch-up thread), the block cache, the rate limiter and the
+  // SstFileManager with the writer on purpose. It has no Statistics object,
+  // because Open() clears options_.statistics after the writer opens.
+  options.write_buffer_manager.reset();
+  // A follower asserts on a background purge (DBImpl::SchedulePurge()
+  // requires opened_successfully_), which is a follower issue outside this
+  // feature, so the reader purges in the foreground.
+  options.avoid_unnecessary_blocking_io = false;
+  // As on a base follower, the reader's full-scan purge lists the writer's
+  // directory too (OnDemandFileSystem::GetChildren() merges both), so it can
+  // link a writer output that the writer still writes (FileExists() links an
+  // SST file it does not find locally), then delete that link. The shared
+  // fault-injection file system would abort on linking an open file. The flag
+  // is set for this DB's file system, so in reader runs the writer's own links
+  // (checkpoints) are not checked for open files either; runs without the
+  // reader keep the check.
+  if (db_fault_injection_fs_) {
+    db_fault_injection_fs_->SetAllowLinkOpenFile(true);
+  }
+  std::vector<ColumnFamilyDescriptor> descs;
+  for (const std::string& name : column_family_names_) {
+    descs.emplace_back(name, ColumnFamilyOptions(options));
+  }
+  // The writer's path, also with several DBs per process (GetDbPath()).
+  const std::string writer_path = GetDbPath();
+  const std::string reader_path = writer_path + "_tail_reader";
+  // The writer recovered its newest token plus the data that flushes without
+  // a token persisted (see DBOptions::fence_mode), and the reader has no
+  // stream to replay that data from. So seal the writer first and wait until
+  // its token is in the MANIFEST: the reader then opens at that token, which
+  // covers all recovered data. The open returns TryAgain when the writer
+  // starts a new MANIFEST before the reader reads the token (its full state
+  // restates the token); nothing is written yet, so seal the writer again and
+  // retry.
+  uint64_t ordinal = 0;
+  Status s = SealWriterAndWaitForToken(&ordinal);
+  // The reader keeps nothing across a restart: its memtables are dropped on
+  // close. Remove the directory of an earlier reader, whose hard links can
+  // still keep old writer SST files.
+  if (s.ok()) {
+    s = DestroyDB(reader_path, options);
+  }
+  for (int attempt = 0; s.ok(); ++attempt) {
+    s = DB::OpenAsTailReader(options, reader_path, writer_path, descs,
+                             &tail_reader_cfhs_, &tail_reader_);
+    if (!s.IsTryAgain() || attempt >= kTailReaderMaxOpenRetries) {
+      break;
+    }
+    s = SealWriterAndWaitForToken(&ordinal);
+  }
+  if (!s.ok()) {
+    fprintf(stderr, "Tail reader open error: %s\n", s.ToString().c_str());
+    port::ImmediateExit(1);
+  }
+}
+
+void StressTest::CheckTailReaderAtEnd() {
+  // End of run, no writer threads. Seal both DBs once more, at the same
+  // point of the stream, so that every writer and reader record is sealed.
+  // The reader must then install the writer's newest token, so that the
+  // compare below also reads installed writer files, and a catch-up that
+  // stopped fails the run. After a writer MANIFEST switch that loses the
+  // old MANIFEST's tail, the reader installs only at the first token after
+  // the switch, which can also be lost the same way, so seal again a few
+  // times.
+  //
+  // Outcomes of the rounds:
+  // - The writer seal of round 1 fails with an injected retryable error or a
+  //   shutdown: skip the check, because TestSealAtFence() accepts the same
+  //   errors.
+  // - Any other writer seal error in round 1, or a writer token that is not
+  //   in the MANIFEST in time: fail.
+  // - A writer seal fails in a later round: fail, because the reader did not
+  //   install the token of the round before.
+  // - A reader seal or a reader GetLatestFence() fails: fail at once.
+  // - The reader does not install the token of any of the 5 rounds: fail.
+  // - The reader installs the token of a round: go on with the checks below.
+  FenceToken reader_token;
+  uint64_t sealed = 0;
+  std::string reader_error;
+  Status ws;
+  // 5 rounds: a correct reader can miss the token of one round, for example
+  // after a writer MANIFEST switch that loses the old tail, but not of 5 in a
+  // row (a choice, not measured).
+  int round = 0;
+  for (; round < 5; ++round) {
+    uint64_t ordinal = 0;
+    ws = SealWriterAndWaitForToken(&ordinal);
+    if (!ws.ok()) {
+      break;
+    }
+    sealed = ordinal;
+    Status rs = tail_reader_->SealAtFence(
+        SealAtFenceOptions(),
+        FenceToken{ordinal, "r" + std::to_string(ordinal)});
+    if (!rs.ok()) {
+      fprintf(stderr, "Tail reader end-of-run check: reader seal failed: %s\n",
+              rs.ToString().c_str());
+      port::ImmediateExit(1);
+    }
+    // Each round can wait several minutes, so print a line that shows where a
+    // slow or stuck check is.
+    fprintf(stdout,
+            "Tail reader end-of-run check: round %d sealed both DBs at fence "
+            "%" PRIu64 "\n",
+            round + 1, ordinal);
+    fflush(stdout);
+    for (int attempt = 0; attempt < kTailReaderEndRoundPolls; ++attempt) {
+      rs = tail_reader_->GetLatestFence(&reader_token);
+      if (!rs.ok()) {
+        reader_error = rs.ToString();
+        break;
+      }
+      if (reader_token.ordinal >= ordinal) {
+        break;
+      }
+      db_->GetEnv()->SleepForMicroseconds(kTailReaderPollMicros);
+    }
+    if (!reader_error.empty() || reader_token.ordinal >= ordinal) {
+      break;
+    }
+  }
+  if (!ws.ok() && round > 0) {
+    // The reader did not install the token of an earlier round; a skip here
+    // would hide that.
+    fprintf(stderr,
+            "Tail reader did not catch up: writer fence %" PRIu64
+            ", reader fence %" PRIu64 " (then the writer seal failed: %s)\n",
+            sealed, reader_token.ordinal, ws.ToString().c_str());
+    port::ImmediateExit(1);
+  }
+  if (!ws.ok()) {
+    if (IsErrorInjectedAndRetryable(ws) || ws.IsShutdownInProgress()) {
+      fprintf(stdout,
+              "Tail reader end-of-run check skipped: the writer cannot seal "
+              "(%s)\n",
+              ws.ToString().c_str());
+      return;
+    }
+    if (ws.IsTimedOut()) {
+      fprintf(stderr,
+              "Tail reader end-of-run check: the writer did not write its "
+              "token: %s\n",
+              ws.ToString().c_str());
+    } else {
+      fprintf(stderr, "Tail reader end-of-run check: writer seal failed: %s\n",
+              ws.ToString().c_str());
+    }
+    port::ImmediateExit(1);
+  }
+  if (!reader_error.empty() || reader_token.ordinal < sealed) {
+    fprintf(stderr,
+            "Tail reader did not catch up: writer fence %" PRIu64
+            ", reader %s fence %" PRIu64 "\n",
+            sealed, reader_error.empty() ? "OK" : reader_error.c_str(),
+            reader_token.ordinal);
+    port::ImmediateExit(1);
+  }
+  // At the newest token the reader retired every sealed memtable.
+  for (size_t cf = 0; cf < tail_reader_cfhs_.size(); ++cf) {
+    uint64_t num_imm = 0;
+    if (!tail_reader_->GetIntProperty(tail_reader_cfhs_[cf],
+                                      "rocksdb.num-immutable-mem-table",
+                                      &num_imm)) {
+      fprintf(stderr,
+              "Tail reader: cannot read rocksdb.num-immutable-mem-table of cf "
+              "%zu\n",
+              cf);
+      port::ImmediateExit(1);
+    }
+    if (num_imm != 0) {
+      fprintf(stderr,
+              "Tail reader did not retire: cf %zu has %" PRIu64
+              " immutable memtables at the newest token\n",
+              cf, num_imm);
+      port::ImmediateExit(1);
+    }
+  }
+  // Then the reader returns what the writer returns for every key (sampled to
+  // at most about 200000 keys per column family: every key when max_key is at
+  // most 199999, as in most crash test runs, else every max_key / 100000-th
+  // key). GetEntity() compares all wide columns, as in TestTailReaderRead().
+  const int64_t step = std::max<int64_t>(1, FLAGS_max_key / 100000);
+  for (size_t cf = 0; cf < column_families_.size(); ++cf) {
+    for (int64_t k = 0; k < FLAGS_max_key; k += step) {
+      const std::string key = Key(k);
+      PinnableWideColumns writer_columns;
+      PinnableWideColumns reader_columns;
+      const Status writer_s = db_->GetEntity(
+          ReadOptions(), column_families_[cf], key, &writer_columns);
+      const Status reader_s = tail_reader_->GetEntity(
+          ReadOptions(), tail_reader_cfhs_[cf], key, &reader_columns);
+      const bool writer_injected = !writer_s.ok() && !writer_s.IsNotFound() &&
+                                   IsErrorInjectedAndRetryable(writer_s);
+      const bool reader_injected = !reader_s.ok() && !reader_s.IsNotFound() &&
+                                   IsErrorInjectedAndRetryable(reader_s);
+      if (writer_injected || reader_injected) {
+        continue;
+      }
+      // Any other error fails the check, also the same error on both DBs.
+      if ((!writer_s.ok() && !writer_s.IsNotFound()) ||
+          (!reader_s.ok() && !reader_s.IsNotFound()) ||
+          writer_s.code() != reader_s.code() ||
+          (writer_s.ok() &&
+           writer_columns.columns() != reader_columns.columns())) {
+        fprintf(stderr,
+                "Tail reader end-of-run mismatch, cf %zu key %s: writer %s "
+                "'%s', reader %s '%s'\n",
+                cf, StringToHex(key).c_str(), writer_s.ToString().c_str(),
+                WideColumnsToHex(writer_columns.columns()).c_str(),
+                reader_s.ToString().c_str(),
+                WideColumnsToHex(reader_columns.columns()).c_str());
+        port::ImmediateExit(1);
+      }
+    }
+  }
+}
+
+void StressTest::FinishTailReader(SharedState* shared) {
+  // After a failed verification the run fails anyway; the waits of the check
+  // would only delay the report. After a failed fence step stopped the test
+  // (StressTest::FenceStepAfterFailure()), the check is skipped too. Its end
+  // seal could take the failed ingestion's fence ordinal B, which the writer
+  // gives back. The next run would then recover B as the newest token, and
+  // Restore() would apply the kept marker of B, although that ingestion is not
+  // in the DB.
+  if (!tail_reader_ || db_ == nullptr || shared->HasVerificationFailedYet()) {
+    return;
+  }
+  if (shared->ShouldStopTest()) {
+    fprintf(stdout,
+            "Tail reader end-of-run check skipped: the test stopped after a "
+            "failed fence step\n");
+    return;
+  }
+  CheckTailReaderAtEnd();
+}
+
+void StressTest::CloseTailReader() {
+  // The driver already ran the end-of-run check (FinishTailReader()).
+  for (ColumnFamilyHandle* cfh : tail_reader_cfhs_) {
+    delete cfh;
+  }
+  tail_reader_cfhs_.clear();
+  // The destructor releases snapshots that worker threads left.
+  tail_reader_.reset();
+}
+
+namespace {
+// The keys that this thread wrote last, newest last (see MirrorToTailReader()).
+thread_local std::deque<std::pair<int, int64_t>> tail_reader_recent_keys;
+}  // namespace
+
+void StressTest::MirrorToTailReader(
+    ThreadState* thread,
+    const std::function<Status(DB*, ColumnFamilyHandle*)>& op, int cf,
+    int64_t key) {
+  if (!tail_reader_) {
+    return;
+  }
+  if (!op) {
+    fprintf(stderr, "Tail reader: this write has no reader copy\n");
+    thread->shared->SafeTerminate();
+  }
+  if (key >= 0) {
+    tail_reader_recent_keys.emplace_back(cf, key);
+    // 32 keys: enough that a read often finds a key whose record is still
+    // only in reader memtables, small enough to stay cheap (a coverage
+    // choice, not measured).
+    if (tail_reader_recent_keys.size() > 32) {
+      tail_reader_recent_keys.pop_front();
+    }
+  }
+  const Status s = op(tail_reader_.get(), tail_reader_cfhs_[cf]);
+  if (!s.ok()) {
+    fprintf(stderr, "Tail reader write failed: %s\n", s.ToString().c_str());
+    port::ImmediateExit(1);
+  }
+}
+
+void StressTest::TestTailReaderRead(ThreadState* thread) {
+  // Reader snapshots taken by this thread, with the value seen at the time.
+  struct ReaderSnapshot {
+    const Snapshot* snapshot;
+    int cf;
+    std::string key;
+    Status::Code code;
+    std::string value;
+  };
+  thread_local std::deque<ReaderSnapshot> snapshots;
+  // Half of the reads check a key that this thread wrote recently: its
+  // record is often still only in the reader's memtables, where a missed
+  // reader write or a wrong retire shows.
+  int cf = static_cast<int>(
+      thread->rand.Uniform(static_cast<int>(column_families_.size())));
+  int64_t key_num = GenerateOneKey(thread, 0);
+  if (!tail_reader_recent_keys.empty() && thread->rand.OneIn(2)) {
+    const auto& recent = tail_reader_recent_keys[thread->rand.Uniform(
+        static_cast<int>(tail_reader_recent_keys.size()))];
+    cf = recent.first;
+    key_num = recent.second;
+  }
+  const std::string key = Key(key_num);
+  // GetEntity() compares all wide columns, which PutEntity() mirrors.
+  // Get() would return only the default column.
+  PinnableWideColumns writer_columns;
+  PinnableWideColumns reader_columns;
+  std::string reader_value;
+  Status writer_s;
+  Status reader_s;
+  // The writer Get() reads the trace state, which a fence-step ingestion
+  // restarts under the write side of the stream lock (see
+  // SharedState::GetStreamLock()), so take the read side first, as every
+  // other writer read does.
+  std::unique_ptr<StreamReadLock> stream_lock = MaybeStreamReadLock(thread);
+  {
+    // While this thread holds the key lock, no write of this key runs, and the
+    // reader holds the same records as the writer, so both must return the
+    // same result.
+    MutexLock l(thread->shared->GetMutexForKey(cf, key_num));
+    writer_s = db_->GetEntity(ReadOptions(), column_families_[cf], key,
+                              &writer_columns);
+    reader_s = tail_reader_->GetEntity(ReadOptions(), tail_reader_cfhs_[cf],
+                                       key, &reader_columns);
+    // The snapshot check below reads with Get(), which returns the default
+    // column, or an empty value for an entity without one.
+    if (reader_s.ok() &&
+        WideColumnsHelper::HasDefaultColumn(reader_columns.columns())) {
+      reader_value =
+          WideColumnsHelper::GetDefaultColumn(reader_columns.columns())
+              .ToString();
+    }
+    // One read in four keeps a snapshot, so that snapshots stay cheap (a
+    // coverage choice, not measured).
+    if (thread->rand.OneIn(4) && (reader_s.ok() || reader_s.IsNotFound())) {
+      snapshots.push_back(ReaderSnapshot{tail_reader_->GetSnapshot(), cf, key,
+                                         reader_s.code(), reader_value});
+    }
+  }
+  const bool writer_injected = !writer_s.ok() && !writer_s.IsNotFound() &&
+                               IsErrorInjectedAndRetryable(writer_s);
+  const bool reader_injected = !reader_s.ok() && !reader_s.IsNotFound() &&
+                               IsErrorInjectedAndRetryable(reader_s);
+  if (writer_injected || reader_injected) {
+    return;
+  }
+  // Any other error fails the check, also the same error on both DBs.
+  if ((!writer_s.ok() && !writer_s.IsNotFound()) ||
+      (!reader_s.ok() && !reader_s.IsNotFound()) ||
+      writer_s.code() != reader_s.code() ||
+      (writer_s.ok() && writer_columns.columns() != reader_columns.columns())) {
+    fprintf(stderr,
+            "Tail reader mismatch, cf %d key %s: writer %s '%s', reader %s "
+            "'%s'\n",
+            cf, StringToHex(key).c_str(), writer_s.ToString().c_str(),
+            WideColumnsToHex(writer_columns.columns()).c_str(),
+            reader_s.ToString().c_str(),
+            WideColumnsToHex(reader_columns.columns()).c_str());
+    thread->shared->SafeTerminate();
+  }
+  // A reader snapshot keeps its view across later writes, seals and catch-up
+  // installs (see DB::OpenAsTailReader()). Keeping 4 snapshots per thread
+  // lets some writes, seals and installs run between a snapshot and its check
+  // (a coverage choice, not measured).
+  while (snapshots.size() > 4) {
+    ReaderSnapshot snap = snapshots.front();
+    snapshots.pop_front();
+    ReadOptions ro;
+    ro.snapshot = snap.snapshot;
+    // A Get() and a MultiGet() at the snapshot: the MultiGet() takes the
+    // multi-key path, which references the SuperVersions that the snapshot
+    // pinned.
+    std::string value;
+    const Status get_s =
+        tail_reader_->Get(ro, tail_reader_cfhs_[snap.cf], snap.key, &value);
+    std::vector<std::string> mget_values;
+    const std::vector<Status> mget_s = tail_reader_->MultiGet(
+        ro, {tail_reader_cfhs_[snap.cf]}, {Slice(snap.key)}, &mget_values);
+    tail_reader_->ReleaseSnapshot(snap.snapshot);
+    for (int i = 0; i < 2; ++i) {
+      const Status& s = i == 0 ? get_s : mget_s[0];
+      const std::string& v = i == 0 ? value : mget_values[0];
+      if (!s.ok() && !s.IsNotFound() && IsErrorInjectedAndRetryable(s)) {
+        continue;
+      }
+      if (s.code() != snap.code || (s.ok() && v != snap.value)) {
+        fprintf(stderr,
+                "Tail reader snapshot mismatch (%s), cf %d key %s: then code "
+                "%d '%s', now %s '%s'\n",
+                i == 0 ? "Get" : "MultiGet", snap.cf,
+                StringToHex(snap.key).c_str(), static_cast<int>(snap.code),
+                StringToHex(snap.value).c_str(), s.ToString().c_str(),
+                StringToHex(v).c_str());
+        thread->shared->SafeTerminate();
+      }
+    }
+  }
+}
+
+void StressTest::CheckTailReaderProgress(ThreadState* thread,
+                                         uint64_t reader_ordinal) {
+  // Most crash runs end with a kill, so this check and the bulk-install check
+  // (when an ingestion runs) are the only checks that see a stopped catch-up in
+  // such a run. It needs 100 writer seals, so a blackbox process (killed after
+  // 120 s by default) reaches it only with a short fence interval. A correct
+  // reader can stay behind for a while (a missing writer file, or a writer
+  // MANIFEST switch that loses the old tail), so fail only when the writer's
+  // token moved many times and a long time passed with no reader install: a
+  // correct reader would need about 100 lost MANIFEST tails in a row to trip
+  // it.
+  constexpr uint64_t kMaxWriterAdvances = 100;
+  constexpr uint64_t kMaxStuckMicros = 60 * 1000 * 1000;
+  FenceToken writer_token;
+  if (!db_->GetLatestFence(&writer_token).ok()) {
+    return;
+  }
+  SharedState::TailReaderProgress* p = thread->shared->GetTailReaderProgress();
+  // NowNanos() does not go back with a wall clock step.
+  const uint64_t now = db_->GetEnv()->NowNanos() / 1000;
+  // The reader's installed token never goes down.
+  if (p->reader_change_micros != 0 && reader_ordinal < p->reader_ordinal) {
+    fprintf(stderr,
+            "Tail reader installed token went down from %" PRIu64 " to %" PRIu64
+            "\n",
+            p->reader_ordinal, reader_ordinal);
+    thread->shared->SafeTerminate();
+  }
+  if (p->reader_change_micros == 0 || reader_ordinal != p->reader_ordinal) {
+    p->reader_ordinal = reader_ordinal;
+    p->writer_advances = 0;
+    p->reader_change_micros = now;
+  } else if (writer_token.ordinal > p->writer_ordinal) {
+    ++p->writer_advances;
+  }
+  p->writer_ordinal = writer_token.ordinal;
+  if (writer_token.ordinal > reader_ordinal &&
+      p->writer_advances >= kMaxWriterAdvances &&
+      now - p->reader_change_micros >= kMaxStuckMicros) {
+    fprintf(stderr,
+            "Tail reader catch-up is stuck at token %" PRIu64
+            " while the writer moved %" PRIu64 " times, to token %" PRIu64 "\n",
+            reader_ordinal, p->writer_advances, writer_token.ordinal);
+    thread->shared->SafeTerminate();
+  }
+}
+
+bool StressTest::UsesStreamLock() const {
+  return (FLAGS_fence_mode && FLAGS_ingest_external_file_one_in > 0) ||
+         tail_reader_ != nullptr;
+}
+
+std::unique_ptr<StreamReadLock> StressTest::MaybeStreamReadLock(
+    ThreadState* thread) const {
+  if (!UsesStreamLock()) {
+    return nullptr;
+  }
+  return std::make_unique<StreamReadLock>(thread->shared->GetStreamLock());
+}
+
+bool StressTest::LockStreamForFenceStep(ThreadState* thread,
+                                        uint64_t* wait_micros) {
+  thread->shared->GetFenceMutex()->AssertHeld();
+  // The deadline uses the clock of port::CondVar::TimedWait().
+  SystemClock* clock = SystemClock::Default().get();
+  const uint64_t start = clock->NowMicros();
+  const bool locked = thread->shared->GetStreamLock()->WriteLockUntil(
+      start + SharedState::kStreamWriteLockTimeoutMicros);
+  *wait_micros = clock->NowMicros() - start;
+  return locked;
+}
+
+void StressTest::LogFenceIngestionAttempt(FenceStep* fence,
+                                          const std::string& outcome) const {
+  fprintf(stdout,
+          "Fence-step ingestion attempt %" PRIu64
+          ": %s (stream lock wait %" PRIu64 " us)\n",
+          fence->attempt, outcome.c_str(), fence->lock_wait_micros);
+  // stdout is block-buffered when it is a pipe (as in the crash test). Flush
+  // it, so the line is not lost if the process is killed later.
+  fflush(stdout);
+  fence->logged = true;
+}
+
+uint64_t StressTest::NextFenceOrdinal(ThreadState* thread) {
+  // After a restart the next ordinal starts above the DB's newest token.
+  uint64_t ordinal = thread->shared->GetNextFenceOrdinal();
+  FenceToken latest;
+  Status s = db_->GetLatestFence(&latest);
+  if (s.ok()) {
+    ordinal = std::max(ordinal, latest.ordinal + 1);
+  } else if (!s.IsNotFound()) {
+    fprintf(stderr, "GetLatestFence() failed: %s\n", s.ToString().c_str());
+    thread->shared->SafeTerminate();
+  }
+  return ordinal;
+}
+
+void StressTest::TestSealAtFence(ThreadState* thread) {
+  // Fence ordinals must grow, so one thread at a time takes the next one and
+  // seals.
+  MutexLock l(thread->shared->GetFenceMutex());
+  // With a tail reader, a write holds the read side from its write to the
+  // writer through its copy to the reader (MirrorToTailReader()). The write
+  // side keeps every write out of the seals of both DBs, so no record lands
+  // before the fence on one DB and after it on the other.
+  // Each seal that takes the stream lock prints one line with its outcome and
+  // its stream lock wait, as a fence-step ingestion attempt does, so that
+  // crash test logs show the seal attempts, commits and skips.
+  std::unique_ptr<StreamWriteLock> stream_lock;
+  uint64_t attempt = 0;
+  uint64_t wait_micros = 0;
+  auto log_attempt = [&](const std::string& outcome) {
+    fprintf(stdout,
+            "Seal attempt %" PRIu64 ": %s (stream lock wait %" PRIu64 " us)\n",
+            attempt, outcome.c_str(), wait_micros);
+    fflush(stdout);
+  };
+  if (tail_reader_) {
+    attempt = thread->shared->FenceSealAttempts()->fetch_add(
+                  1, std::memory_order_relaxed) +
+              1;
+    if (!LockStreamForFenceStep(thread, &wait_micros)) {
+      // Nothing has changed yet: this thread took no fence ordinal and sealed
+      // neither DB, so the next seal takes the same ordinal.
+      thread->shared->FenceSealSkips()->fetch_add(1, std::memory_order_relaxed);
+      log_attempt("skipped, the stream lock wait timed out");
+      return;
+    }
+    stream_lock.reset(new StreamWriteLock(thread->shared->GetStreamLock()));
+  }
+  const uint64_t ordinal = NextFenceOrdinal(thread);
+  Status s = db_->SealAtFence(
+      SealAtFenceOptions(), FenceToken{ordinal, "s" + std::to_string(ordinal)});
+  if (s.ok()) {
+    thread->shared->SetNextFenceOrdinal(ordinal + 1);
+    last_sealed_fence_ordinal_.store(ordinal);
+    if (tail_reader_) {
+      // The reader seals at the same point of the stream, with the same
+      // ordinal. Then the writes can go on; the fence mutex still protects
+      // the progress state. The reader seals with its own token payload
+      // (FenceToken::payload, "r<ordinal>"). Only the ordinal must match the
+      // writer's token: the reader never compares the payload with the
+      // writer's. The other reader seals in this file use the same form.
+      s = tail_reader_->SealAtFence(
+          SealAtFenceOptions(),
+          FenceToken{ordinal, "r" + std::to_string(ordinal)});
+      stream_lock.reset();
+      FenceToken reader_token;
+      if (s.ok()) {
+        s = tail_reader_->GetLatestFence(&reader_token);
+      }
+      if (!s.ok()) {
+        fprintf(stderr,
+                "Tail reader seal or GetLatestFence() at fence %" PRIu64
+                " failed: %s\n",
+                ordinal, s.ToString().c_str());
+        thread->shared->SafeTerminate();
+      }
+      if (s.ok()) {
+        thread->shared->FenceSealCommits()->fetch_add(
+            1, std::memory_order_relaxed);
+        log_attempt("committed at fence " + std::to_string(ordinal));
+        CheckTailReaderProgress(thread, reader_token.ordinal);
+      }
+    }
+  } else if (!IsErrorInjectedAndRetryable(s) && !s.IsShutdownInProgress()) {
+    // Injected retryable errors are accepted as for other operations.
+    fprintf(stderr, "SealAtFence(%" PRIu64 ") failed: %s\n", ordinal,
+            s.ToString().c_str());
+    thread->shared->SafeTerminate();
+  } else if (tail_reader_) {
+    log_attempt("failed: " + s.ToString());
+  }
+}
+
+Status StressTest::FenceStepBeforeIngest(
+    ThreadState* thread, int cf, const std::vector<int64_t>& keys,
+    std::vector<PendingExpectedValue>& pending_values, size_t num_files,
+    FenceStep* fence) {
+  if (!FLAGS_fence_mode) {
+    return Status::OK();
+  }
+  SharedState* shared = thread->shared;
+  fence->seqno_before = db_->GetLatestSequenceNumber();
+  fence->cf = cf;
+  fence->keys = keys;
+  if (shared->HasHistory()) {
+    // Step 1 of the marker protocol (see FenceIngestMarker).
+    if (keys.size() != pending_values.size()) {
+      fprintf(stderr, "Fence-step ingestion: %zu keys but %zu pending values\n",
+              keys.size(), pending_values.size());
+      shared->SafeTerminate();
+    }
+    FenceIngestMarker marker;
+    marker.fence_ordinal = fence->b;
+    marker.seqno_before = fence->seqno_before;
+    marker.max_seqnos = num_files;
+    marker.values.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+      marker.values.push_back(FenceIngestMarker::Value{
+          cf, keys[i], pending_values[i].GetFinalValue()});
+    }
+    Status ms = shared->WriteFenceIngestMarker(marker);
+    if (!ms.ok()) {
+      fprintf(stderr, "Writing the fence-step ingestion marker failed: %s\n",
+              ms.ToString().c_str());
+      shared->SafeTerminate();
+    }
+    fence->marker = true;
+  }
+  Status s;
+  if (tail_reader_) {
+    // A writer MANIFEST roll before the reader reads the bulk record would
+    // otherwise let the writer delete the old MANIFEST, and that lost tail
+    // needs a reader reopen (see DB::OpenAsTailReader()). With file deletions
+    // disabled, the reader reads the old MANIFEST to its end and installs B
+    // from it, when the writer starts at most one new MANIFEST; for two, see
+    // the slow path of CheckTailReaderBulkInstall().
+    s = db_->DisableFileDeletions();
+    if (!s.ok()) {
+      fprintf(stderr, "DisableFileDeletions() failed: %s\n",
+              s.ToString().c_str());
+      shared->SafeTerminate();
+    }
+    fence->deletions_disabled = true;
+  }
+  s = db_->SealAtFence(SealAtFenceOptions(),
+                       FenceToken{fence->a, "s" + std::to_string(fence->a)});
+  if (s.ok()) {
+    fence->sealed = true;
+    last_sealed_fence_ordinal_.store(fence->a);
+    if (tail_reader_) {
+      // The reader seals A at the same point of the stream.
+      Status rs = tail_reader_->SealAtFence(
+          SealAtFenceOptions(),
+          FenceToken{fence->a, "r" + std::to_string(fence->a)});
+      if (!rs.ok()) {
+        fprintf(stderr, "Tail reader seal at fence %" PRIu64 " failed: %s\n",
+                fence->a, rs.ToString().c_str());
+        shared->SafeTerminate();
+      }
+    }
+  }
+  return s;
+}
+
+void StressTest::EnableFileDeletionsAfterFenceStep(ThreadState* thread,
+                                                   FenceStep* fence) {
+  if (!fence->deletions_disabled) {
+    return;
+  }
+  fence->deletions_disabled = false;
+  Status s = db_->EnableFileDeletions();
+  if (!s.ok()) {
+    fprintf(stderr, "EnableFileDeletions() failed: %s\n", s.ToString().c_str());
+    thread->shared->SafeTerminate();
+  }
+}
+
+void StressTest::FenceStepAfterFailure(ThreadState* thread, const Status& s,
+                                       FenceStep* fence) {
+  if (!FLAGS_fence_mode) {
+    return;
+  }
+  EnableFileDeletionsAfterFenceStep(thread, fence);
+  SharedState* shared = thread->shared;
+  LogFenceIngestionAttempt(
+      fence, s.ok() ? "dropped without a commit" : "failed: " + s.ToString());
+  if (fence->sealed) {
+    // B is free again when the ingestion failed before its MANIFEST I/O, but
+    // skipping it is always safe.
+    shared->SetNextFenceOrdinal(fence->b + 1);
+    // Seqno gap: a failed ingestion can still raise the last seqno (to the
+    // files' global seqno) in memory only. Nothing persists it until a later
+    // flush writes a file. An expected state saved at that seqno would fail
+    // Restore() if the process dies before such a flush, and the next writes
+    // would take seqnos that the trace does not count. So this stops the test
+    // and keeps the marker. Every write and ingestion checks ShouldStopTest()
+    // after it takes the stream lock and then skips its operation, so no write
+    // takes a seqno after the gap. The worker threads keep running reads until
+    // the run ends, and the next run restores the expected state at the old
+    // seqno. The thread turns off its read error injection from the
+    // preparation through the commit, so this needs a fault on another thread
+    // (expected to be rare).
+    if (db_->GetLatestSequenceNumber() != fence->seqno_before) {
+      fprintf(
+          stdout,
+          "The fence-step ingestion at fence %" PRIu64
+          " failed after it took sequence numbers (%s); no write runs for the "
+          "rest of this run\n",
+          fence->b, s.ToString().c_str());
+      // stdout is block-buffered when it is a pipe (as in the crash test).
+      fflush(stdout);
+      shared->SetShouldStopTest();
+      return;
+    }
+  }
+  // Marker: the stop above and an error that ends the run keep the marker.
+  // After a failed MANIFEST write the ingestion can still be in the DB when it
+  // is reopened, and the marker then restores its values (see
+  // FenceIngestMarker).
+  if (fence->marker && (s.ok() || IsErrorInjectedAndRetryable(s))) {
+    Status ds = shared->DeleteFenceIngestMarker();
+    if (!ds.ok()) {
+      fprintf(stderr, "Deleting the fence-step ingestion marker failed: %s\n",
+              ds.ToString().c_str());
+      shared->SafeTerminate();
+    }
+  }
+}
+
+void StressTest::FenceStepAfterCommit(ThreadState* thread, FenceStep* fence) {
+  if (!FLAGS_fence_mode) {
+    return;
+  }
+  SharedState* shared = thread->shared;
+  shared->SetNextFenceOrdinal(fence->b + 1);
+  const uint64_t count =
+      shared->FenceIngestionCommits()->fetch_add(1, std::memory_order_relaxed) +
+      1;
+  LogFenceIngestionAttempt(fence, "ingestion " + std::to_string(count) +
+                                      " committed at fence " +
+                                      std::to_string(fence->b));
+  // A crash in the window that the marker covers (see the kill flag).
+  if (FLAGS_kill_random_test > 0 &&
+      thread->rand.OneInOpt(FLAGS_fence_ingest_kill_after_commit_one_in)) {
+    fprintf(
+        stdout,
+        "Killing after the commit of the fence-step ingestion at fence %" PRIu64
+        "\n",
+        fence->b);
+    fflush(stdout);
+    port::Crash(__FILE__, __LINE__);
+  }
+  last_sealed_fence_ordinal_.store(fence->b);
+  if (fence->marker) {
+    // Step 4 of the marker protocol (see FenceIngestMarker): a new expected
+    // state at the seqno after the ingestion, then the marker is no longer
+    // needed.
+    Status s = db_->EndTrace();
+    if (s.ok()) {
+      s = shared->SaveAtAndAfter(db_);
+    }
+    if (s.ok()) {
+      s = shared->DeleteFenceIngestMarker();
+    }
+    if (!s.ok()) {
+      fprintf(stderr,
+              "Saving the expected state after a fence-step "
+              "ingestion failed: %s\n",
+              s.ToString().c_str());
+      shared->SafeTerminate();
+    }
+  }
+  if (tail_reader_) {
+    CheckTailReaderBulkInstall(thread, *fence);
+  }
+  EnableFileDeletionsAfterFenceStep(thread, fence);
+}
+
+void StressTest::CheckTailReaderBulkInstall(ThreadState* thread,
+                                            const FenceStep& fence) {
+  SharedState* shared = thread->shared;
+  SealAtFenceOptions bulk;
+  bulk.wait_for_install = true;
+  Status s = tail_reader_->SealAtFence(
+      bulk, FenceToken{fence.b, "r" + std::to_string(fence.b)});
+  // Bulk install check. The caller still holds the fence mutex, the write
+  // side of the stream lock and the key locks of the ingestion, so no write
+  // runs during this check.
+  //
+  // Normal path: the writer has already published B, so the catch-up pass
+  // that the bulk seal starts usually installs B at once.
+  //
+  // Slow path: if the writer started two new MANIFESTs during the bulk load,
+  // the reader skips the middle MANIFEST, which holds B. It then holds the
+  // full state of the newest MANIFEST until the writer publishes a later
+  // token (see the paragraph on a new writer MANIFEST in the
+  // DB::OpenAsTailReader() comment). No later token comes while this thread
+  // holds the fence mutex. So after kTailReaderBulkSlowRounds polls (10 s),
+  // this thread seals the writer and then the reader at B+1. No write lands
+  // between the two seals, because this thread holds the write side of the
+  // stream lock. The reader then installs the writer state at B+1, which
+  // includes B. For example, with A = 2 and B = 3:
+  //
+  //   writer:  seal 2 | ingest at 3 |                            | seal 4
+  //   reader:  seal 2 |             | bulk seal 3, poll for 10 s | seal 4
+  //
+  // A catch-up that still does not install B within the wait is stuck, as
+  // the in-run progress check would find.
+  //
+  // Time bound: worker writes wait on the stream lock during this check. The
+  // liveness watchdog ends the run when one write operation runs
+  // --liveness_no_progress_timeout_sec. With the watchdog on, the wait for the
+  // reader ends at half of that time, but not before
+  // 2 * kTailReaderBulkSlowRounds polls (20 s), so that the slow path has a
+  // chance. A stuck install is then usually reported here, with its fence, and
+  // not as a stuck write operation. The other half covers the rest of the
+  // ingestion operation: its stream lock wait (up to 60 s) and the ingestion.
+  // The slow path's wait for the writer token of B+1
+  // (SealWriterAndWaitForToken()) keeps its own bound of kTailReaderMaxPolls
+  // polls, so when that token is slow, the watchdog can report first. The run
+  // fails either way.
+  int max_rounds = kTailReaderMaxPolls;
+  if (thread->LivenessTrackingEnabled()) {
+    const uint64_t half_timeout_rounds =
+        FLAGS_liveness_no_progress_timeout_sec * kTailReaderPollsPerSecond / 2;
+    max_rounds = static_cast<int>(std::max<uint64_t>(
+        2 * kTailReaderBulkSlowRounds,
+        std::min<uint64_t>(kTailReaderMaxPolls, half_timeout_rounds)));
+  }
+  FenceToken token;
+  bool sealed_next = false;
+  for (int attempt = 0; s.ok(); ++attempt) {
+    s = tail_reader_->GetLatestFence(&token);
+    if (!s.ok() || token.ordinal >= fence.b) {
+      break;
+    }
+    if (!sealed_next && attempt == kTailReaderBulkSlowRounds) {
+      uint64_t next = 0;
+      s = SealWriterAndWaitForToken(&next);
+      if (s.ok()) {
+        s = tail_reader_->SealAtFence(
+            SealAtFenceOptions(), FenceToken{next, "r" + std::to_string(next)});
+      }
+      if (s.ok()) {
+        shared->SetNextFenceOrdinal(next + 1);
+        sealed_next = true;
+        fprintf(stdout,
+                "Tail reader bulk install at fence %" PRIu64
+                " is slow; sealed both DBs at fence %" PRIu64 "\n",
+                fence.b, next);
+        fflush(stdout);
+      }
+      continue;
+    }
+    if (attempt >= max_rounds) {
+      s = Status::TimedOut("The tail reader did not install bulk fence " +
+                           std::to_string(fence.b));
+      break;
+    }
+    db_->GetEnv()->SleepForMicroseconds(kTailReaderPollMicros);
+  }
+  if (!s.ok()) {
+    fprintf(stderr,
+            "Tail reader bulk seal or install at fence %" PRIu64
+            " failed: %s\n",
+            fence.b, s.ToString().c_str());
+    shared->SafeTerminate();
+  }
+  // The key locks of the ingestion are still held, so no write changed these
+  // keys since the ingestion.
+  //
+  // The compares must not see injected read errors: one would end the run
+  // although the reader is correct. The other reader compares skip such
+  // errors instead.
+  if (db_fault_injection_fs_) {
+    db_fault_injection_fs_->DisableAllThreadLocalErrorInjection();
+  }
+  Defer restore_faults([this]() {
+    if (db_fault_injection_fs_) {
+      db_fault_injection_fs_->EnableAllThreadLocalErrorInjection();
+    }
+  });
+  // GetEntity() compares all wide columns, as in TestTailReaderRead().
+  for (int64_t key : fence.keys) {
+    const std::string key_str = Key(key);
+    PinnableWideColumns writer_columns;
+    PinnableWideColumns reader_columns;
+    const Status ws = db_->GetEntity(ReadOptions(), column_families_[fence.cf],
+                                     key_str, &writer_columns);
+    const Status rs = tail_reader_->GetEntity(
+        ReadOptions(), tail_reader_cfhs_[fence.cf], key_str, &reader_columns);
+    const bool same = (ws.IsNotFound() && rs.IsNotFound()) ||
+                      (ws.ok() && rs.ok() &&
+                       writer_columns.columns() == reader_columns.columns());
+    if (!same) {
+      fprintf(stderr,
+              "Tail reader bulk install at fence %" PRIu64
+              ": key %s in column family %d reads '%s' (%s) on the reader and "
+              "'%s' (%s) on the writer\n",
+              fence.b, Slice(key_str).ToString(true).c_str(), fence.cf,
+              WideColumnsToHex(reader_columns.columns()).c_str(),
+              rs.ToString().c_str(),
+              WideColumnsToHex(writer_columns.columns()).c_str(),
+              ws.ToString().c_str());
+      shared->SafeTerminate();
+    }
+  }
+  const uint64_t count =
+      tail_reader_bulk_installs_.fetch_add(1, std::memory_order_relaxed) + 1;
+  fprintf(stdout,
+          "Tail reader bulk install %" PRIu64 " at fence %" PRIu64
+          " (%zu keys checked)\n",
+          count, fence.b, fence.keys.size());
+  fflush(stdout);
+}
+
 void StressTest::TestPromoteL0(ThreadState* thread,
                                ColumnFamilyHandle* column_family) {
   int target_level = thread->rand.Next() % options_.num_levels;
@@ -5741,6 +6808,11 @@ uint32_t StressTest::GetRangeHash(ThreadState* thread, const Snapshot* snapshot,
                                   ColumnFamilyHandle* column_family,
                                   const Slice& start_key,
                                   const Slice& end_key) {
+  // The hash check reads the DB, and DBImpl reads its tracer without a lock in
+  // iterator seeks, while a fence-step ingestion restarts the trace (see
+  // SharedState::GetStreamLock()). The caller does not hold the lock across
+  // CompactRange(), so an ingestion never waits for a whole compaction.
+  std::unique_ptr<StreamReadLock> stream_read = MaybeStreamReadLock(thread);
   // This `ReadOptions` is for validation purposes. Ignore
   // `FLAGS_rate_limit_user_ops` to avoid slowing any validation.
   ReadOptions ro;
@@ -6459,6 +7531,23 @@ void StressTest::Open(SharedState* shared, bool reopen) {
 
   if (db_stress_listener_) {
     db_stress_listener_->SetPrimaryDb(db_->GetRootDB());
+  }
+
+  if (FLAGS_fence_mode) {
+    // The token that the open recovered, read before anything can seal the DB
+    // again. Restore() uses it to tell whether a fence-step ingestion whose
+    // new expected state was not saved is in the DB (see FenceIngestMarker).
+    FenceToken token;
+    Status token_s = db_->GetLatestFence(&token);
+    if (token_s.ok()) {
+      shared->SetRecoveredFenceOrdinal(token.ordinal);
+    } else if (token_s.IsNotFound()) {
+      shared->SetRecoveredFenceOrdinal(std::nullopt);
+    } else {
+      fprintf(stderr, "GetLatestFence() after open failed: %s\n",
+              token_s.ToString().c_str());
+      port::ImmediateExit(1);
+    }
   }
 
   if (db_->GetLatestSequenceNumber() < shared->GetPersistedSeqno()) {
@@ -7460,6 +8549,14 @@ void InitializeOptionsFromFlags(
   options.compaction_options_universal.max_read_amp =
       FLAGS_universal_max_read_amp;
   options.atomic_flush = FLAGS_atomic_flush;
+  options.fence_mode = FLAGS_fence_mode;
+  if (FLAGS_tail_reader) {
+    // A tail reader opens only after the writer wrote a token. A seal writes
+    // it, also with no memtable left; the publish task is the backstop when
+    // that write could not run. 1 second, the shortest interval that keeps the
+    // task on, keeps an open that waits for a lost token write short.
+    options.fence_publish_interval_sec = 1;
+  }
   options.manual_wal_flush = FLAGS_manual_wal_flush_one_in > 0 ? true : false;
   options.avoid_unnecessary_blocking_io = FLAGS_avoid_unnecessary_blocking_io;
   options.write_dbid_to_manifest = FLAGS_write_dbid_to_manifest;

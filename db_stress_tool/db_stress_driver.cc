@@ -259,6 +259,21 @@ bool RunStressTestImpl(SharedState* shared) {
       threads[0]->stats.Merge(threads[i]->stats);
     }
     threads[0]->stats.Report((db_label + "Stress Test").c_str());
+    if (FLAGS_fence_mode) {
+      fprintf(stdout,
+              "Fence-step ingestions: %" PRIu64 " attempts, %" PRIu64
+              " committed, %" PRIu64
+              " skipped after the stream lock wait timed out; seals that take "
+              "the stream lock: %" PRIu64 " attempts, %" PRIu64
+              " committed, %" PRIu64
+              " skipped after the stream lock wait timed out\n",
+              shared->FenceIngestionAttempts()->load(),
+              shared->FenceIngestionCommits()->load(),
+              shared->FenceIngestionSkips()->load(),
+              shared->FenceSealAttempts()->load(),
+              shared->FenceSealCommits()->load(),
+              shared->FenceSealSkips()->load());
+    }
   }
 
   for (unsigned int i = 0; i < n; i++) {
@@ -276,6 +291,9 @@ bool RunStressTestImpl(SharedState* shared) {
   if (!FLAGS_verification_only) {
     stress->PrintStatistics();
   }
+
+  // Before the background threads stop (see StressTest::FinishTailReader()).
+  stress->FinishTailReader(shared);
 
   if (FLAGS_compaction_thread_pool_adjust_interval > 0 ||
       FLAGS_continuous_verification_interval > 0 || liveness_watchdog_enabled ||

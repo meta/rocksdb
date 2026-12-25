@@ -203,6 +203,13 @@ class StressTest {
   Options GetOptions(int cf_id);
   void CleanUp();
 
+  // With --tail_reader: runs the end-of-run check of the tail reader
+  // (CheckTailReaderAtEnd()). The driver calls it after the worker threads
+  // end and before it stops the background threads: the check waits for a
+  // writer flush, and an error recovery before that flush waits for running
+  // compactions, which can need the remote compaction workers.
+  void FinishTailReader(SharedState* shared);
+
  private:
   void InitializeListenersForOpen(
       SharedState* shared,
@@ -454,6 +461,161 @@ class StressTest {
 
   virtual void TestPromoteL0(ThreadState* thread,
                              ColumnFamilyHandle* column_family);
+
+  // Seals the DB at the next fence ordinal (fence_mode), and the tail reader
+  // with the same fence ordinal. With a tail reader, it skips the seal when the
+  // wait for the write side of the stream lock times out
+  // (SharedState::kStreamWriteLockTimeoutMicros).
+  void TestSealAtFence(ThreadState* thread);
+
+  // Fails the run when the tail reader's installed token goes down, or stays
+  // the same, below the writer's, while the writer's token moves 100 times and
+  // 60 s pass (kMaxWriterAdvances and kMaxStuckMicros in the .cc file).
+  // REQUIRES: fence mutex.
+  void CheckTailReaderProgress(ThreadState* thread, uint64_t reader_ordinal);
+
+  // With --tail_reader: OpenTailReader() opens the tail reader at the start of
+  // a run. CloseTailReader() closes it at the end of a run, after
+  // FinishTailReader() ran the end-of-run check.
+  void OpenTailReader();
+  void CloseTailReader();
+
+  // End-of-run check of the tail reader (see FinishTailReader()): seals both
+  // DBs, waits until the reader installs the writer's newest token, then
+  // compares the two DBs.
+  void CheckTailReaderAtEnd();
+
+  // Seals the writer at the fence after its newest token and its newest seal,
+  // returns that ordinal in `*ordinal`, and waits until the token is in the
+  // MANIFEST. It does not take the fence mutex. REQUIRES: no worker thread
+  // runs, or the caller holds the fence mutex.
+  //
+  // Which ordinal a seal uses: this function sets last_sealed_fence_ordinal_,
+  // but not SharedState::SetNextFenceOrdinal(), which needs the fence mutex. A
+  // later worker seal still takes a larger ordinal, because NextFenceOrdinal()
+  // starts above the writer's newest token, and this function returns OK only
+  // after that token reached `*ordinal`. Of its callers, only the slow path of
+  // CheckTailReaderBulkInstall() holds the fence mutex, and it also sets the
+  // next ordinal.
+  Status SealWriterAndWaitForToken(uint64_t* ordinal);
+
+  // Applies `op` to the tail reader. `key` (when not negative) is the key
+  // that the write changed; TestTailReaderRead() reads such keys back soon,
+  // while the record is still only in the reader's memtables. Ends the run
+  // when `op` is empty: that write type has no reader copy (for example, a
+  // timed put, a write batch with index ingestion or an attribute-group
+  // write), and db_crashtest.py turns such writes off in tail reader runs.
+  void MirrorToTailReader(
+      ThreadState* thread,
+      const std::function<Status(DB*, ColumnFamilyHandle*)>& op, int cf,
+      int64_t key);
+
+  // Reads one key from the writer and the reader under the key lock and
+  // compares them; sometimes keeps a reader snapshot of the read and checks
+  // it again later.
+  void TestTailReaderRead(ThreadState* thread);
+
+  // Returns the next fence ordinal: above the last one used and above the
+  // DB's newest token. REQUIRES: the fence mutex held.
+  uint64_t NextFenceOrdinal(ThreadState* thread);
+
+  // Takes the write side of the stream lock for a stream writer (a fence step,
+  // or a seal with a tail reader). Waits at most
+  // SharedState::kStreamWriteLockTimeoutMicros, and returns false when the
+  // time is up; the caller then skips its step. Sets `*wait_micros` to
+  // the time it waited. REQUIRES: the fence mutex held.
+  bool LockStreamForFenceStep(ThreadState* thread, uint64_t* wait_micros);
+
+  // A fence-step ingestion in fence mode: the seal of A, then the ingestion at
+  // B = A + 1 (see NonBatchedOpsStressTest::TestIngestExternalFile()).
+  struct FenceStep {
+    // The number of this attempt in the run (from 1).
+    uint64_t attempt = 0;
+    // The line for this attempt was printed (see LogFenceIngestionAttempt()).
+    bool logged = false;
+    // The fence ordinal A that the step seals.
+    uint64_t a = 0;
+    // The fence ordinal B = A + 1 of the ingestion's fence token.
+    uint64_t b = 0;
+    // The seal of A succeeded, so the ingestion was tried.
+    bool sealed = false;
+    // The ingestion marker was written (see FenceIngestMarker).
+    bool marker = false;
+    // The DB's last seqno right before the seal of A.
+    SequenceNumber seqno_before = 0;
+    // The time from taking the fence mutex to getting the write side of the
+    // stream lock, or to giving up, in microseconds. The per-attempt log line
+    // prints it, so that crash test logs show how long readers kept the
+    // ingestion out.
+    uint64_t lock_wait_micros = 0;
+    // The ingested column family and keys, for the tail reader check.
+    int cf = 0;
+    std::vector<int64_t> keys;
+    // Writer file deletions are disabled until the reader installs B (see
+    // FenceStepBeforeIngest()).
+    bool deletions_disabled = false;
+  };
+
+  // Prints the one line of a fence-step ingestion attempt: its number, its
+  // `outcome` and its stream lock wait. Crash test logs then show the
+  // attempts, commits and skips also of runs that are killed before the end.
+  void LogFenceIngestionAttempt(FenceStep* fence,
+                                const std::string& outcome) const;
+
+  // The caller calls it right before the DB call that adds the files:
+  // CommitFileIngestionHandles() for an ingestion through prepare and commit,
+  // and IngestExternalFiles() otherwise. It writes the ingestion marker (when
+  // the expected state keeps history), then seals A. `keys` and
+  // `pending_values` are the ingested keys of `cf` and their pending expected
+  // values, in the same order. With a tail reader, it first disables the
+  // writer's file deletions until the reader installs B, and seals the reader
+  // at A after the writer. Returns the first failed status. No-op without fence
+  // mode.
+  Status FenceStepBeforeIngest(
+      ThreadState* thread, int cf, const std::vector<int64_t>& keys,
+      std::vector<PendingExpectedValue>& pending_values, size_t num_files,
+      FenceStep* fence);
+
+  // After an ingestion that failed, or that was dropped without a commit
+  // (status OK), and whose pending values were rolled back: moves the next
+  // ordinal past B when A was sealed. If the failure took seqnos, it stops the
+  // test (SetShouldStopTest()) and keeps the marker, and writes and ingestions
+  // then skip their operations. Otherwise it deletes the marker after a drop or
+  // an injected retryable error, and keeps it after any other error. With a
+  // tail reader, it also enables the writer's file deletions again. No-op
+  // without fence mode.
+  void FenceStepAfterFailure(ThreadState* thread, const Status& s,
+                             FenceStep* fence);
+
+  // After a committed ingestion whose pending values were committed: moves the
+  // next ordinal past B, saves a new expected state and deletes the marker.
+  // With a tail reader, it then checks the reader's bulk install
+  // (CheckTailReaderBulkInstall()) and enables the writer's file deletions
+  // again. No-op without fence mode.
+  void FenceStepAfterCommit(ThreadState* thread, FenceStep* fence);
+
+  // With a tail reader, after a committed fence-step ingestion at B: bulk
+  // seals the reader at B, waits until its catch-up installs B (sealing both
+  // DBs at B+1 when the install is slow, see the .cc), and checks that the
+  // reader returns the writer's value of every ingested key. Writes still wait
+  // on the stream lock, so no write can meet the bulk write stop.
+  void CheckTailReaderBulkInstall(ThreadState* thread, const FenceStep& fence);
+
+  // Enables the writer file deletions that FenceStepBeforeIngest() disabled.
+  void EnableFileDeletionsAfterFenceStep(ThreadState* thread, FenceStep* fence);
+
+  // Whether writes and reads take the read side of
+  // SharedState::GetStreamLock(): in fence mode with fence-step ingestion (see
+  // NonBatchedOpsStressTest::TestIngestExternalFile()), or with a tail reader.
+  bool UsesStreamLock() const;
+
+  // The read side of the stream lock, or null when UsesStreamLock() is false.
+  // Writes and reads both take it (see SharedState::GetStreamLock()). With a
+  // tail reader, the reader compare of a read (TestTailReaderRead()) also needs
+  // it, so that no seal runs between its writer and reader reads. Reads then
+  // also wait for every seal, which holds the write side only briefly.
+  std::unique_ptr<StreamReadLock> MaybeStreamReadLock(
+      ThreadState* thread) const;
 
   // Calculate a hash value for all keys in range [start_key, end_key]
   // at a certain snapshot.
@@ -736,6 +898,27 @@ class StressTest {
   SystemClock* clock_;
   std::vector<ColumnFamilyHandle*> column_families_;
   std::vector<std::string> column_family_names_;
+  // With --tail_reader: a tail reader of db_ in this process, with one handle
+  // per writer column family (same order as column_families_). The "Tail
+  // reader check" comment in db_stress_test_base.cc gives the overview.
+  std::unique_ptr<DB> tail_reader_;
+  std::vector<ColumnFamilyHandle*> tail_reader_cfhs_;
+  // The newest fence ordinal that this DB sealed. The writer rejects an
+  // ordinal at or below its newest seal, also when that seal's token is not
+  // in the MANIFEST yet, so the next seal starts above this value. Set by
+  // TestSealAtFence(), FenceStepBeforeIngest() and FenceStepAfterCommit()
+  // under the fence mutex, and by SealWriterAndWaitForToken().
+  //
+  // SharedState::GetNextFenceOrdinal() is the other store: the next ordinal
+  // that a seal or fence step takes. The two differ after a failed fence step:
+  // the next ordinal is past B, while this value stays at A, because the
+  // writer gives B back. If that step took sequence numbers, it stops the test
+  // and keeps the marker of B, so FinishTailReader() skips its end seal (an
+  // end seal at this value + 1 would reuse B). After other failed steps the end
+  // seal may reuse B: the writer gave B back and the marker is deleted.
+  std::atomic<uint64_t> last_sealed_fence_ordinal_{0};
+  // The number of fence-step bulk loads that the tail reader installed.
+  std::atomic<uint64_t> tail_reader_bulk_installs_{0};
   std::atomic<int> new_column_family_name_;
   int num_times_reopened_;
   std::unordered_map<std::string, std::vector<std::string>> options_table_;
