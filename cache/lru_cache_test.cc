@@ -2756,6 +2756,40 @@ TEST_F(LRUCacheTest, InsertAfterReducingCapacity) {
   Insert("aaa", Cache::Priority::LOW, /*charge=*/3);
 }
 
+TEST_F(LRUCacheTest, SetCapacityMaintainPoolSize) {
+  // Allocate 8 entries to high-pri pool and 2 to low-pri pool.
+  NewCache(/*capacity=*/10, /*high_pri_pool_ratio=*/0.8,
+           /*low_pri_pool_ratio=*/0.2);
+
+  Insert("l0", Cache::Priority::LOW);
+  Insert("l1", Cache::Priority::LOW);
+  for (int i = 0; i < 8; i++) {
+    Insert("h" + std::to_string(i), Cache::Priority::HIGH);
+  }
+  ValidateLRUList({"l0", "l1", "h0", "h1", "h2", "h3", "h4", "h5", "h6", "h7"},
+                  8, 2, 0);
+
+  // Shrink capacity from 10 to 8 (high_pri_pool_capacity = 6,
+  // low_pri_pool_capacity = 1). EvictFromLRU evicts l0 and l1, and
+  // MaintainPoolSize must immediately overflow h0 and h1 out of the high-pri
+  // pool (h1 into low-pri, h0 into bottom-pri).
+  cache_->SetCapacity(8);
+  ValidateLRUList({"h0", "h1", "h2", "h3", "h4", "h5", "h6", "h7"}, 6, 1, 1);
+
+  // Bottom-pri insertions do not call MaintainPoolSize(), so pool bounds must
+  // already have been restored by SetCapacity().
+  Insert("b0", Cache::Priority::BOTTOM);
+  ValidateLRUList({"b0", "h1", "h2", "h3", "h4", "h5", "h6", "h7"}, 6, 1, 1);
+
+  // Shrinking to 0 and growing back should preserve all pool invariants.
+  cache_->SetCapacity(0);
+  ValidateLRUList({}, 0, 0, 0);
+  cache_->SetCapacity(10);
+  Insert("a", Cache::Priority::LOW);
+  Insert("b", Cache::Priority::HIGH);
+  ValidateLRUList({"a", "b"}, 1, 1, 0);
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {
