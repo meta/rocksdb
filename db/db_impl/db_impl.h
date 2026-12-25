@@ -1385,8 +1385,9 @@ class DBImpl : public DB
   // holds from before it publishes its sequence numbers until it installs its
   // SuperVersion, so the new SuperVersion has every ingestion whose sequence
   // numbers were published before the call. A tail reader takes tail_pub_mu_
-  // instead: its bulk install records the Version and stores the SuperVersion
-  // in one publish window. The caller must read its sequence number again after
+  // instead: its ingestion-marked install (see install_marks_ingestion_ in
+  // DBImplTailReader) records the Version and stores the SuperVersion in one
+  // publish window. The caller must read its sequence number again after
   // this call (see SuperVersionMissesIngestion()).
   SuperVersion* ReplaceSuperVersionMissingIngestion(ColumnFamilyData* cfd,
                                                     SuperVersion* sv);
@@ -4014,11 +4015,12 @@ class DBImpl : public DB
   // queues it. PublishTailSuperVersions() makes every queued SuperVersion
   // current in one publish window, then releases the replaced ones into
   // `finish_context` (freed when the caller cleans it after the DB mutex).
-  // With `ingested_cfds` (a bulk install), the window also marks the install
-  // as an ingestion: ingestion_state_counter_ is odd while it stores, and
-  // each queued column family in `ingested_cfds` records its current Version
-  // for SuperVersionMissesIngestion() (see "Reads during a bulk install" in
-  // db_impl_tail_reader.h). REQUIRES: mutex_ held.
+  // With `ingested_cfds` (an ingestion-marked install, see
+  // install_marks_ingestion_ in DBImplTailReader), the window also marks the
+  // install as an ingestion: ingestion_state_counter_ is odd while it stores,
+  // and each queued column family in `ingested_cfds` records its current
+  // Version for SuperVersionMissesIngestion() (see "Reads during a bulk
+  // install" in db_impl_tail_reader.h). REQUIRES: mutex_ held.
   void PrepareTailSuperVersion(ColumnFamilyData* cfd,
                                SuperVersionContext* sv_context);
   void PublishTailSuperVersions(
@@ -4707,8 +4709,9 @@ class DBImpl : public DB
   // (i.e. whenever a flush is done, even if it didn't make any progress)
   // * whenever there is an error in background purge, flush or compaction
   // * whenever num_running_ingest_file_ goes to 0.
-  // * whenever ingestion_state_counter_ becomes even (a tail reader's bulk
-  //   install signals nobody: no tail reader read waits for it, see
+  // * whenever ingestion_state_counter_ becomes even (a tail reader's
+  //   ingestion-marked install, of a bulk load or of a full state, signals
+  //   nobody: no tail reader read waits for it, see
   //   ingestion_state_counter_).
   // * whenever pending_purge_obsolete_files_ goes to 0.
   // * whenever disable_delete_obsolete_files_ goes to 0.
@@ -5179,7 +5182,9 @@ class DBImpl : public DB
   // DB that is not a tail reader, only the ingestion that holds the write
   // thread changes it, so at most one ingestion is installed at a time. A tail
   // reader rejects IngestExternalFile(). Its catch-up changes the counter only
-  // inside the publish window of a bulk install (see "Reads during a bulk
+  // inside the publish window of an ingestion-marked install (a bulk load, or
+  // the full state of a new writer MANIFEST that moves the reader forward; see
+  // install_marks_ingestion_ in DBImplTailReader and "Reads during a bulk
   // install" in db_impl_tail_reader.h). That install signals nobody, because
   // no tail reader read waits for the counter. MultiCFSnapshot() explains why
   // a read needs it and how it uses it.

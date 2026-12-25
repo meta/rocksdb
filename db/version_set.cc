@@ -8674,6 +8674,8 @@ Status VersionSet::WriteCurrentStateToManifest(
     }
 
     edit.SetLastSequence(descriptor_last_sequence_);
+    TEST_SYNC_POINT_CALLBACK(
+        "VersionSet::WriteCurrentStateToManifest:FileRecord", &edit);
 
     if (fence_token.has_value()) {
       // In fence mode, flushes without a token can persist data after the
@@ -8681,7 +8683,11 @@ Status VersionSet::WriteCurrentStateToManifest(
       // last sequence number then exceeds that of the tokened edit, because
       // every added file raises descriptor_last_sequence_ to its largest
       // sequence number (VersionEdit::AddFile()). A few other edits also raise
-      // it, for example the sequence number preallocation at open.
+      // it, for example the sequence number preallocation at open. A tail
+      // reader compares it with the last sequence number of the token it
+      // applied, to tell whether this state holds later data
+      // (DBImplTailReader::FullStateRestatesAppliedState()); such other edits
+      // only make the reader wait for the next token.
       edit.MarkAtomicGroup(remaining_in_group);
       edit.SetFenceToken(fence_token->ordinal, fence_token->payload);
     }
@@ -9667,11 +9673,10 @@ Status ReactiveVersionSet::ReadAndApply(
     Status* manifest_read_status,
     std::unordered_set<ColumnFamilyData*>* cfds_changed,
     std::vector<std::string>* files_to_delete, ManifestUnitGate* gate,
-    bool* manifest_switched, bool* incomplete) {
+    bool* incomplete) {
   assert(manifest_reader != nullptr);
   assert(cfds_changed != nullptr);
-  assert(gate == nullptr ||
-         (manifest_switched != nullptr && incomplete != nullptr));
+  assert((gate == nullptr) == (incomplete == nullptr));
   mu->AssertHeld();
 
   // An error from applying a MANIFEST record is final. The tailer can have
@@ -9681,21 +9686,142 @@ Status ReactiveVersionSet::ReadAndApply(
   if (!resume_after_manifest_read_error_ && !manifest_tailer_->status().ok()) {
     return manifest_tailer_->status();
   }
+  // Gated only: the new table files of the held units that a lost tail drops.
+  UnorderedSet<uint64_t> dropped_unit_files;
   Status s;
   log::Reader* reader = manifest_reader->get();
   assert(reader);
   if (gate == nullptr) {
     s = MaybeSwitchManifest(reader->GetReporter(), manifest_reader);
-  } else {
-    // A tail reader keeps reading the MANIFEST it has. It only notes that
-    // CURRENT names another one. GetCurrentManifestPath() writes the number
-    // it reads, so pass a local, not manifest_file_number_.
+  }
+  // Gated only: whether CURRENT named another MANIFEST at the start of this
+  // call, so that the old one was complete before this call read it.
+  bool other_manifest = false;
+  if (gate != nullptr) {
+    // GetCurrentManifestPath() writes the number it reads, so pass a local
+    // and set manifest_file_number_ only at the switch.
     std::string current_path;
     uint64_t current_number = 0;
     s = GetCurrentManifestPath(dbname_, fs_.get(), /*is_retry=*/false,
                                &current_path, &current_number);
-    if (s.ok()) {
-      *manifest_switched = current_path != reader->file()->file_name();
+    other_manifest = s.ok() && current_path != reader->file()->file_name();
+    // The switch to the MANIFEST that CURRENT names. It happens at the start
+    // of a call, in one of two cases:
+    // 1. Normal switch: an earlier call that started while CURRENT already
+    //    named another MANIFEST read the old one to its end without a read
+    //    error (old_manifest_drained_), and no held unit other than a full
+    //    state carries a fence token (HasHeldTokenedUnit()). A held tokened
+    //    unit first installs from the old MANIFEST, once the reader seals its
+    //    fence. A failed read after the drain does not block this switch: the
+    //    old MANIFEST has no more records, so the reader does not open it
+    //    again.
+    // 2. Lost tail: no normal switch is due, an earlier call failed to read
+    //    the old MANIFEST (resume_after_manifest_read_error_), and the old
+    //    file is gone: this call cannot open it again (NotFound or
+    //    PathNotFound), for example because the writer deleted it. This call
+    //    first tries to open the old file again at the end of its last valid
+    //    record, as when CURRENT still names it. If that works, the call keeps
+    //    reading the old file.
+    //    Any other error returns, and the next call tries again, so a
+    //    transient read error does not drop the held units.
+    // At the switch, the reader checks the DB ID of the new MANIFEST, drops
+    // every held unit, releases their file links through files_to_delete, and
+    // starts the full-state unit (StartFullStateUnit()).
+    //
+    // Example (the file names are an example): the reader reads MANIFEST-1,
+    // and the writer has started MANIFEST-2.
+    //   Normal switch:
+    //     call 1: CURRENT names MANIFEST-2 -> read MANIFEST-1 to its end, set
+    //             old_manifest_drained_
+    //     call 2: drained, no held tokened unit -> switch, read MANIFEST-2
+    //             from its start
+    //   Lost tail:
+    //     call 1: a read of MANIFEST-1 fails -> set
+    //             resume_after_manifest_read_error_
+    //     call 2: CURRENT names MANIFEST-2, and MANIFEST-1 is gone -> switch,
+    //             read MANIFEST-2 from its start
+    // After a failed read, if CURRENT still names the old MANIFEST, the resume
+    // below opens that MANIFEST again.
+    const bool normal_switch = other_manifest && old_manifest_drained_ &&
+                               !manifest_tailer_->HasHeldTokenedUnit();
+    bool lost_tail = false;
+    if (other_manifest && !normal_switch && resume_after_manifest_read_error_) {
+      s = ReopenManifestAfterReadError(manifest_reader, manifest_read_status);
+      if (s.ok()) {
+        reader = manifest_reader->get();
+        manifest_tailer_->PrepareToResumeAfterReadError();
+        resume_after_manifest_read_error_ = false;
+      } else if (s.IsNotFound() || s.IsPathNotFound()) {
+        lost_tail = true;
+        s = Status::OK();
+      } else {
+        return s;
+      }
+    }
+    if (normal_switch || lost_tail) {
+      // A writer DB created again at the same path has another DB ID. A base
+      // follower finds that at the first record; the gated path holds the
+      // full state before it applies any record, so check it here.
+      s = CheckManifestDbId(current_path);
+      if (s.IsPathNotFound()) {
+        return Status::TryAgain("The writer may have started a new MANIFEST");
+      }
+      if (!s.ok()) {
+        return s;
+      }
+      std::unique_ptr<log::FragmentBufferedReader> new_reader;
+      s = NewManifestReader(current_path, reader->GetReporter(), &new_reader);
+      if (s.IsPathNotFound()) {
+        // The writer started yet another MANIFEST; read CURRENT again later.
+        return Status::TryAgain("The writer may have started a new MANIFEST");
+      }
+      if (!s.ok()) {
+        return s;
+      }
+      if (lost_tail) {
+        // The rest of the old MANIFEST cannot be read. The full state of the
+        // new one replaces what the held units describe, so the reader
+        // retires again only when that full state applies: at its token if it
+        // restates the reader's state, otherwise at the next writer token.
+        if (manifest_tailer_->NumHeldUnits() > 0) {
+          ROCKS_LOG_WARN(db_options_->info_log,
+                         "Tail reader: the rest of MANIFEST %s cannot be "
+                         "read; dropping %" ROCKSDB_PRIszt
+                         " held units and continuing with %s\n",
+                         reader->file()->file_name().c_str(),
+                         manifest_tailer_->NumHeldUnits(),
+                         current_path.c_str());
+        }
+      }
+      if (resume_after_manifest_read_error_) {
+        // The new reader starts at the beginning of the new MANIFEST, so only
+        // the error of the failed read on the old one needs to be cleared.
+        *manifest_read_status = Status::OK();
+        manifest_tailer_->PrepareToResumeAfterReadError();
+        resume_after_manifest_read_error_ = false;
+      }
+      // A drained old MANIFEST can end with held units that carry no new
+      // token: writer flushes after its newest token, and a full state that
+      // waits for the next token. The full state of the new MANIFEST holds
+      // their data, so drop them too.
+      // The reader linked the files of the dropped units when it read them
+      // (DBImplTailReader::OnUnitRead()); release those links through
+      // files_to_delete, which keeps the ones that a Version or the catch-up
+      // still uses.
+      manifest_tailer_->AddHeldFileNumbers(&dropped_unit_files);
+      manifest_tailer_->DropHeldUnits();
+      *manifest_reader = std::move(new_reader);
+      reader = manifest_reader->get();
+      manifest_file_number_ = current_number;
+      manifest_tailer_->PrepareToReadNewManifest();
+      manifest_tailer_->StartFullStateUnit();
+      old_manifest_drained_ = false;
+      // The new MANIFEST was just opened, so this call must not mark it
+      // drained (see the update after Iterate() below).
+      other_manifest = false;
+      ROCKS_LOG_INFO(db_options_->info_log,
+                     "Tail reader switched to MANIFEST %s\n",
+                     current_path.c_str());
     }
   }
   if (!s.ok()) {
@@ -9729,6 +9855,9 @@ Status ReactiveVersionSet::ReadAndApply(
   manifest_tailer_->SetFileOpeningThreads(gate != nullptr ? 1 : 0);
   manifest_tailer_->Iterate(*(manifest_reader->get()), manifest_read_status);
   s = manifest_tailer_->status();
+  if (other_manifest && s.ok() && !manifest_reader->get()->hasReadError()) {
+    old_manifest_drained_ = true;
+  }
   if (incomplete != nullptr) {
     // A pass that appended its Versions counts as complete, also when the
     // read then reports an error: the caller must install and retire it.
@@ -9753,6 +9882,9 @@ Status ReactiveVersionSet::ReadAndApply(
   }
   if (files_to_delete) {
     *files_to_delete = manifest_tailer_->GetAndClearIntermediateFiles();
+    for (uint64_t number : dropped_unit_files) {
+      files_to_delete->push_back(MakeTableFileName(dbname_, number));
+    }
   }
 
   return s;
@@ -9763,10 +9895,6 @@ void ReactiveVersionSet::RebuildProtectedTableFiles() {
   if (manifest_tailer_) {
     manifest_tailer_->AddPendingFileNumbers(&protected_table_files_);
   }
-}
-
-size_t ReactiveVersionSet::NumHeldManifestUnits() const {
-  return manifest_tailer_ ? manifest_tailer_->NumHeldUnits() : 0;
 }
 
 Status ReactiveVersionSet::NewManifestReader(
@@ -9789,6 +9917,25 @@ Status ReactiveVersionSet::NewManifestReader(
   return Status::OK();
 }
 
+Status ReactiveVersionSet::CheckManifestDbId(const std::string& manifest_path) {
+  const VersionEditParams& params = manifest_tailer_->GetVersionEditParams();
+  if (!params.HasDbId()) {
+    return Status::OK();
+  }
+  std::string db_id;
+  Status id_status =
+      experimental::GetDbIdentityFromManifest(fs_.get(), manifest_path, &db_id);
+  if (id_status.ok() && db_id != params.GetDbId()) {
+    return Status::Corruption("MANIFEST " + manifest_path + " has DB ID " +
+                              db_id + ", but this instance opened DB ID " +
+                              params.GetDbId());
+  }
+  if (!id_status.ok() && !id_status.IsNotFound()) {
+    return id_status;
+  }
+  return Status::OK();
+}
+
 Status ReactiveVersionSet::ReopenManifestAfterReadError(
     std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
     Status* manifest_read_status) {
@@ -9797,30 +9944,18 @@ Status ReactiveVersionSet::ReopenManifestAfterReadError(
   const std::string manifest_path = old_reader->file()->file_name();
   const uint64_t resume_offset = manifest_tailer_->GetLastValidRecordEnd();
 
-  // The name of the MANIFEST can now name a file of another DB, for example
-  // after the DB was destroyed and created again at the same path. RocksDB
-  // writes the DB ID in the first record of each MANIFEST while
-  // write_dbid_to_manifest is true, so a check reads one record. There is no
-  // check when either MANIFEST has no DB ID.
-  const VersionEditParams& params = manifest_tailer_->GetVersionEditParams();
-  if (params.HasDbId()) {
-    std::string db_id;
-    Status id_status = experimental::GetDbIdentityFromManifest(
-        fs_.get(), manifest_path, &db_id);
-    if (id_status.ok() && db_id != params.GetDbId()) {
-      return Status::Corruption("MANIFEST " + manifest_path + " has DB ID " +
-                                db_id + ", but this instance opened DB ID " +
-                                params.GetDbId());
-    }
-    if (!id_status.ok() && !id_status.IsNotFound()) {
-      return id_status;
-    }
+  // The name of the MANIFEST can now name a file of another DB.
+  Status id_status = CheckManifestDbId(manifest_path);
+  if (!id_status.ok()) {
+    return id_status;
   }
 
   // The old reader read the file up to `resume_offset`. A shorter file can be
   // a short-lived view of a remote file system, so return a retryable error.
   uint64_t file_size = 0;
   Status s = fs_->GetFileSize(manifest_path, IOOptions(), &file_size, nullptr);
+  TEST_SYNC_POINT_CALLBACK(
+      "ReactiveVersionSet::ReopenManifestAfterReadError:GetFileSize", &s);
   if (!s.ok()) {
     return s;
   }
