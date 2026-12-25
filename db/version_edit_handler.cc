@@ -680,7 +680,16 @@ Status VersionEditHandler::ExtractInfoFromVersionEdit(ColumnFamilyData* cfd,
       }
       fence_ordinal_ = ordinal;
       fence_token_seen_in_file_ = true;
-      version_set_->ApplyFenceToken(edit);
+      version_set_->ApplyFenceToken(
+          edit, may_be_full_state_ && edit.IsInAtomicGroup());
+    }
+    // End the part of the file that can be the full state at the last record
+    // of the first atomic group, or at the first edit outside a group that has
+    // a last sequence number. The example at
+    // VersionSet::latest_fence_token_last_sequence() shows the layout.
+    if ((!edit.IsInAtomicGroup() && edit.HasLastSequence()) ||
+        (edit.IsInAtomicGroup() && edit.GetRemainingEntries() == 0)) {
+      may_be_full_state_ = false;
     }
     // Only the later edits of the same atomic group may repeat the ordinal.
     // An edit outside a group (for example the untokened WAL edit that follows
