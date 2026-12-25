@@ -1602,6 +1602,150 @@ class DBImpl : public DB
     return slow_mutex_logging_;
   }
 
+  // Fence groups (internal; used by tests).
+  //
+  // Background: a fence is a point in the stream of writes to the DB,
+  // identified by an ordinal that strictly grows. The seal at a fence makes
+  // the mutable memtable of each column family immutable, so that every record
+  // written before the fence and not yet flushed is in an immutable memtable,
+  // and every later record is in a newer memtable. A caller that knows that the
+  // records before a fence are stored somewhere else can then drop these
+  // memtables without a flush.
+  //
+  // A fence group records, for one fence, the newest immutable memtable of
+  // each column family right after the seal at that fence. Memtable IDs never
+  // go down within one column family, so the group covers every immutable
+  // memtable with an ID at or below the recorded one. This includes the
+  // memtables that were sealed early (memtable full) since the previous fence.
+  // MemPurge is an exception: it can move records into a later group (see the
+  // Limits part of the RetireFenceGroupsThrough() comment).
+  //
+  // To retire a fence group means to drop its memtables without a flush and to
+  // forget the group. RetireFenceGroupsThrough() does this for one group and
+  // every older group. MemTableList calls the per column family step "remove"
+  // (MemTableList::RemoveMemTablesThroughId()).
+  //
+  // Example: one column family with memtable IDs 4 to 9 (example values).
+  //
+  //   oldest                              newest
+  //   [4] [5]  |  [6] [7] [8]  |  [9] (mutable)
+  //            ^               ^
+  //         fence 10        fence 20
+  //
+  // Group 10 stores 5, and group 20 stores 8. Memtables 6 and 7 were sealed
+  // early (memtable full), so they belong to group 20. Retiring group 20 drops
+  // memtables 4 to 8 and forgets groups 10 and 20.
+  struct FenceGroup {
+    uint64_t ordinal = 0;
+    // The newest immutable memtable ID per column family: one (column family
+    // ID, memtable ID) pair per column family that existed at the seal. The
+    // memtable ID is 0 when the column family had no immutable memtable.
+    std::vector<std::pair<uint32_t, uint64_t>> last_memtable_ids;
+  };
+
+  // Seals every column family at the fence `fence_ordinal`: switches each
+  // non-empty mutable memtable to an immutable one, then records a fence
+  // group. It does not schedule a flush. RetireFenceGroupsThrough() drops the
+  // memtables of a group without a flush.
+  //
+  // Errors. Returns Aborted if the calling thread holds LockWAL(), because the
+  // seal waits until every LockWAL() is released. Returns InvalidArgument if
+  // `fence_ordinal` is not larger than the ordinal of the previous successful
+  // call, and the background error if the DB is stopped. If a memtable switch
+  // fails, no group is recorded. The memtables that were already switched stay
+  // immutable and belong to no group until the next successful seal; error
+  // recovery may flush them.
+  //
+  // The next three parts describe side effects in other code paths.
+  //
+  // Flushes that still run. A memtable that fills up still queues a normal
+  // flush, which also writes the sealed memtables of its column family (with
+  // atomic_flush, of every column family). With atomic_flush, a write buffer
+  // manager flush writes the sealed memtables of every column family. Without
+  // atomic_flush, a write buffer manager flush skips a column family while
+  // its sealed memtables count as a pending flush (with
+  // min_write_buffer_number_to_merge = 1, any sealed memtable is enough),
+  // until the next flush or retire of that column family.
+  //
+  // Write stall. Until the sealed memtables are retired or flushed, they count
+  // toward max_write_buffer_number of their column family, so writes to the
+  // whole DB can slow down and then stop. Once a writer waits in that stop, it
+  // holds the write queue, and every blocking call that joins the write queue
+  // waits too. Examples are the next seal and Flush() with wait = true, even
+  // with FlushOptions::allow_write_stall = true. Flush() with wait = false
+  // returns TryAgain. A call that does not join the write queue, such as a
+  // retire from another thread, can end the stop.
+  //
+  // Flush() and Close() can wait forever. Flush() with
+  // FlushOptions::allow_write_stall = false (the default) waits until a flush
+  // would not slow down or stop writes. The flush in Close() does the same when
+  // Close() flushes. This check counts the immutable memtables, plus the
+  // mutable memtable if it is not empty, so the sealed memtables count too.
+  // Nothing queues a flush of the sealed memtables. So only a retire or a flush
+  // from another thread ends the wait. Without such a thread, the call never
+  // returns. For example, with max_write_buffer_number = 2, one seal and one
+  // more write are enough. When the flush does not wait, it writes the sealed
+  // memtables to SST files.
+  //
+  // REQUIRES: mutex_ is not held.
+  Status SealAtFenceImpl(uint64_t fence_ordinal);
+
+  // Retires the fence group with ordinal `fence_ordinal` and every older fence
+  // group (see FenceGroup for what "retire" means).
+  //
+  // What it drops. In each column family that the group with ordinal
+  // `fence_ordinal` records, it drops the immutable memtables with an ID at or
+  // below the recorded ID. It does not flush them. The memtables of the older
+  // groups go too (the function body explains why). Then it removes all these
+  // groups. The mutable memtable is never dropped. It installs a new
+  // SuperVersion only for the column families that drop a memtable. If at
+  // least one column family drops a memtable, the retire wakes the writers
+  // that wait in DelayWrite(). Writers that the write buffer manager stalls
+  // continue only when the dropped memtables are freed.
+  //
+  // Errors. Returns NotFound if no fence group has exactly this ordinal, and
+  // Busy if a flush is running on a column family that has a memtable to drop
+  // (see MemTableList::IsFlushRunning()). Nothing changes on an error.
+  //
+  // Caller and memory. The caller should add one entry with a new SuperVersion
+  // per column family to `job_context->superversion_contexts` before it takes
+  // the mutex. Then the retire allocates no SuperVersion under the mutex. If
+  // there are too few entries, the retire allocates the rest. The caller must
+  // call `job_context->Clean()` after it releases the DB mutex. Clean() frees
+  // the replaced SuperVersions and, with them, the dropped memtables, unless a
+  // reader still holds a replaced SuperVersion. With
+  // max_write_buffer_size_to_maintain > 0, the dropped memtables go to the
+  // memtable history instead. The JobContext destructor frees the unused
+  // entries.
+  //
+  // What readers see. Readers that still hold an older SuperVersion keep the
+  // dropped memtables alive until they release it. A snapshot does not keep
+  // memtables, so a read at a snapshot taken before the retire finds the
+  // dropped records before the retire and does not find them after it. The
+  // dropped memtables also take their point and range tombstones with them, so
+  // an older value in an SST file can become visible again, unless a scan with
+  // min_tombstones_for_range_conversion > 0 already copied them into a newer
+  // memtable as a range tombstone. A read of several column families that
+  // does not hold the DB mutex can see one column family before the retire
+  // and another one after it.
+  //
+  // Limits:
+  // - A memtable that a queued flush request covers is dropped too. A Flush()
+  //   that waits for a dropped memtable returns OK, although the dropped
+  //   memtables were never written to an SST file.
+  // - On a DB with a WAL, the dropped data can come back on reopen while the
+  //   WAL that holds it is still live.
+  // - Fence groups and the last fence ordinal live only in memory, so a reopen
+  //   starts with none.
+  // - MemPurge gives its output memtable the ID of the newest immutable
+  //   memtable, which can belong to a later fence group. The purged records
+  //   then move to that later group. Callers must not use MemPurge together
+  //   with fence groups. This function does not check it.
+  //
+  // REQUIRES: mutex_ is held.
+  Status RetireFenceGroupsThrough(uint64_t fence_ordinal,
+                                  JobContext* job_context);
+
   // Initialize a brand new DB. The DB directory is expected to be empty before
   // calling it. Push new manifest file name into `new_filenames`.
   Status NewDB(std::vector<std::string>* new_filenames);
@@ -1651,6 +1795,15 @@ class DBImpl : public DB
   }
 
   Status TEST_SwitchMemtable(ColumnFamilyData* cfd = nullptr);
+
+  // Calls RetireFenceGroupsThrough() under the DB mutex, then frees the
+  // dropped memtables (see its comment for the memtable history and the
+  // WAL).
+  Status TEST_RetireFenceGroupsThrough(uint64_t fence_ordinal);
+
+  // Returns a copy of the fence groups that are not retired yet, oldest
+  // first.
+  std::vector<FenceGroup> TEST_GetFenceGroups();
 
   size_t TEST_GetWBMFlushableMemUsage();
   bool TEST_IsWBMFlushInitiatorFlushable() const;
@@ -4814,6 +4967,15 @@ class DBImpl : public DB
   // owning thread must call UnlockWAL() the same number of times before writes
   // can resume.
   std::unordered_map<uint64_t, uint32_t> lock_wal_owner_thread_id_counts_;
+
+  // Fence groups that are not retired yet, oldest first, and the ordinal of
+  // the newest successful SealAtFenceImpl() call (empty before the first
+  // one). See FenceGroup. Protected by mutex_. Each successful seal adds one
+  // group, and only RetireFenceGroupsThrough() removes groups, so a DB that
+  // seals but never retires keeps every group. A group uses about 32 bytes
+  // plus 16 bytes per column family (estimate from the struct layout).
+  std::deque<FenceGroup> fence_groups_;
+  std::optional<uint64_t> last_fence_ordinal_;
 };
 
 class GetWithTimestampReadCallback : public ReadCallback {
