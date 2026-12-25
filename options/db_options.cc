@@ -677,6 +677,9 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct ImmutableDBOptions, follower_catchup_retry_wait_ms),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
+        {"fence_mode",
+         {offsetof(struct ImmutableDBOptions, fence_mode), OptionType::kBoolean,
+          OptionVerificationType::kNormal, OptionTypeFlags::kNone}},
         {"metadata_write_temperature",
          {offsetof(struct ImmutableDBOptions, metadata_write_temperature),
           OptionType::kTemperature, OptionVerificationType::kNormal,
@@ -898,6 +901,7 @@ ImmutableDBOptions::ImmutableDBOptions(const DBOptions& options)
           options.follower_refresh_catchup_period_ms),
       follower_catchup_retry_count(options.follower_catchup_retry_count),
       follower_catchup_retry_wait_ms(options.follower_catchup_retry_wait_ms),
+      fence_mode(options.fence_mode),
       metadata_write_temperature(options.metadata_write_temperature),
       wal_write_temperature(options.wal_write_temperature),
       calculate_sst_write_lifetime_hint_set(
@@ -1097,6 +1101,8 @@ void ImmutableDBOptions::Dump(Logger* log) const {
       use_session_tmp_dir_for_remote_compaction ? "true" : "false");
   ROCKS_LOG_HEADER(log, "            Options.enforce_single_del_contracts: %s",
                    enforce_single_del_contracts ? "true" : "false");
+  ROCKS_LOG_HEADER(log, "                              Options.fence_mode: %s",
+                   fence_mode ? "true" : "false");
   ROCKS_LOG_HEADER(log, "            Options.metadata_write_temperature: %s",
                    temperature_to_string[metadata_write_temperature].c_str());
   ROCKS_LOG_HEADER(log, "            Options.wal_write_temperature: %s",

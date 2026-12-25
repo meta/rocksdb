@@ -964,7 +964,8 @@ Status InstallMemtableAtomicFlushResults(
     const autovector<std::list<std::unique_ptr<FlushJobInfo>>*>&
         committed_flush_jobs_info,
     autovector<ReadOnlyMemTable*>* to_delete, FSDirectory* db_directory,
-    LogBuffer* log_buffer) {
+    LogBuffer* log_buffer,
+    const std::function<void(const Status&)>& manifest_write_callback) {
   AutoThreadOperationStageUpdater stage_updater(
       ThreadStatus::STAGE_MEMTABLE_INSTALL_FLUSH_RESULTS);
   mu->AssertHeld();
@@ -1078,6 +1079,16 @@ Status InstallMemtableAtomicFlushResults(
         remove_committed(i);
       }
     });
+  }
+
+  // Fence mode: the fence callback goes with the last column family's writer,
+  // after the removal above.
+  if (manifest_write_callback) {
+    manifest_wcbs.back() = [remove_last = manifest_wcbs.back(),
+                            &manifest_write_callback](const Status& status) {
+      remove_last(status);
+      manifest_write_callback(status);
+    };
   }
 
   // this can release and reacquire the mutex.
