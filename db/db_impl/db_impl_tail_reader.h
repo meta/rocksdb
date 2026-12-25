@@ -13,7 +13,9 @@
 #include <vector>
 
 #include "db/db_impl/db_impl_follower.h"
+#include "db/snapshot_impl.h"
 #include "db/version_edit_handler.h"
+#include "util/hash_containers.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -107,6 +109,9 @@ namespace ROCKSDB_NAMESPACE {
 //   (DBImplSecondary::SecondaryReadView), which is published only at open and
 //   at catch-up. So in reader mode, NewIterators() takes the current
 //   SuperVersions (DBImplSecondary::NewIteratorsImpl()).
+// - Snapshots. GetSnapshot() pins the current SuperVersion of every column
+//   family and the reader sequence number, so reads at the snapshot see one
+//   point of the stream across catch-ups (see GetSnapshot()).
 //
 // Catch-up terms. Fence, seal and fence group are defined in the overview
 // above DBImpl::FenceGroup (db/db_impl/db_impl.h). The list below gives the
@@ -175,6 +180,7 @@ class DBImplTailReader : public DBImplFollower, private ManifestUnitGate {
     if (open_finished_) {
       LogCatchUpStats();
     }
+    ReleaseLeftoverSnapshots();
     // A failed open can end right after a gate hold, before anything reads
     // the gate status.
     if (last_gate_status_.has_value()) {
@@ -284,14 +290,38 @@ class DBImplTailReader : public DBImplFollower, private ManifestUnitGate {
         "the writer");
   }
 
-  // Snapshots are not supported on a tail reader.
-  const Snapshot* GetSnapshot() override { return nullptr; }
+  // A sequence number alone is not a point in time on a tail reader, because
+  // every writer sequence number is below every reader sequence number and a
+  // catch-up installs writer files. So a tail reader snapshot pins, in one hold
+  // of tail_pub_mu_ (see DBImpl::tail_pub_mu_), the current SuperVersion of
+  // every column family (the writer Version and the reader memtables) and the
+  // reader sequence number. Reads and iterators that name it use the pinned
+  // view. Until ReleaseSnapshot() and until the iterators and results created
+  // with the snapshot are destroyed, the pinned memtables stay in memory and
+  // count toward the budget, and the links to the files of the pinned Versions
+  // stay. See DB::OpenAsTailReader() for the read calls that support it.
+  const Snapshot* GetSnapshot() override;
+  void ReleaseSnapshot(const Snapshot* snapshot) override;
+
+  // Returns Aborted while a snapshot is unreleased, as DB::Close() documents,
+  // before any state changes; the application releases the snapshots and
+  // calls Close() again. The destructor releases the snapshots that are left.
+  Status Close() override {
+    {
+      MutexLock l(&snapshots_mu_);
+      if (!live_snapshots_.empty()) {
+        return Status::Aborted("Cannot close DB with unreleased snapshot.");
+      }
+    }
+    return DBImplFollower::Close();
+  }
 
   // Runs one catch-up step now, as the refresh thread does.
   Status TEST_CatchUp() { return CatchUp(); }
 
   // See DBImplSecondary::EnableSuperVersionCleanupDeferral().
   using DBImplSecondary::TEST_PendingSuperVersionCleanups;
+  using DBImplSecondary::TEST_WaitForSuperVersionCleanups;
 
   // Stops the refresh thread, so that only TEST_CatchUp() catches up.
   void TEST_StopCatchUpThread() { StopCatchUpThread(); }
@@ -322,6 +352,9 @@ class DBImplTailReader : public DBImplFollower, private ManifestUnitGate {
   Status FinishOpen();
 
  protected:
+  Status ResolveSnapshotForRead(const ReadOptions& read_options,
+                                ColumnFamilyData* cfd, SuperVersion** pinned_sv,
+                                SequenceNumber* snapshot_seq) override;
   Status SwitchMemtableForSeal(ColumnFamilyData* cfd,
                                WriteContext* write_context,
                                bool finish_now) override;
@@ -382,6 +415,11 @@ class DBImplTailReader : public DBImplFollower, private ManifestUnitGate {
       const std::unordered_set<ColumnFamilyData*>& cfds_changed,
       JobContext* job_context);
 
+  // Releases the snapshots that the application did not release, so that
+  // their SuperVersion references go before the column families. Only the
+  // destructor calls it.
+  void ReleaseLeftoverSnapshots();
+
   // Writes the catch-up statistics (catch_up_passes_) to the info log.
   void LogCatchUpStats() const;
 
@@ -390,6 +428,20 @@ class DBImplTailReader : public DBImplFollower, private ManifestUnitGate {
   // Protected by mutex_.
   std::optional<FenceToken> installed_token_;
   std::optional<FenceToken> applied_token_;
+  // A snapshot of this reader (see GetSnapshot()): the reader sequence
+  // number in number_, and one referenced SuperVersion per column family. It
+  // is not in DBImpl::snapshots_, because the reader never flushes or
+  // compacts, so nothing needs the oldest snapshot. So the snapshot properties
+  // do not count it, and GetUnixTime() and GetTimestamp() return 0.
+  struct TailReaderSnapshot : public SnapshotImpl {
+    UnorderedMap<uint32_t, SuperVersion*> super_versions;
+  };
+  // The snapshots that this reader created and has not released, so that a
+  // read can reject a snapshot of another DB. Protected by snapshots_mu_,
+  // which reads take instead of the DB mutex.
+  port::Mutex snapshots_mu_;
+  UnorderedSet<const Snapshot*> live_snapshots_;
+
   // Catch-up statistics for sizing and benchmarks: the number of passes, and
   // the total and the longest time of the DB mutex hold in which one pass
   // reads and applies the writer MANIFEST, installs, and deletes the file

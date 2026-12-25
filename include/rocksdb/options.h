@@ -2320,18 +2320,18 @@ struct DBOptions {
   uint64_t reader_seqno_base = uint64_t{1} << 55;
 
   // EXPERIMENTAL: the memtable memory budget of a tail reader, in bytes. It
-  // counts every memtable of the reader until no read uses it, also a memtable
-  // that a catch-up dropped. When the memtables use this much or more, writes
-  // to the reader stop. See "Write stops" in DB::OpenAsTailReader() for how the
-  // stop works and when it ends. The stop is checked at each seal and at the
-  // end of each catch-up pass. So before writes stop, the memtables can pass
-  // the budget by up to about one full memtable (write_buffer_size) per column
-  // family, plus the rest of the write group that filled the last memtable. The
-  // budget uses the same measure as rocksdb.size-all-mem-tables. An immutable
-  // memtable counts its used bytes, so the allocated memory can be larger by up
-  // to about one arena block per memtable, plus unused per-core arena space
-  // when memtables are written concurrently. 0 means no budget. Other DBs
-  // ignore it.
+  // counts every memtable of the reader until no read, iterator or snapshot
+  // uses it, also a memtable that a catch-up dropped. When the memtables use
+  // this much or more, writes to the reader stop. See "Write stops" in
+  // DB::OpenAsTailReader() for how the stop works and when it ends. The stop is
+  // checked at each seal and at the end of each catch-up pass. So before writes
+  // stop, the memtables can pass the budget by up to about one full memtable
+  // (write_buffer_size) per column family, plus the rest of the write group
+  // that filled the last memtable. The budget uses the same measure as
+  // rocksdb.size-all-mem-tables. An immutable memtable counts its used bytes,
+  // so the allocated memory can be larger by up to about one arena block per
+  // memtable, plus unused per-core arena space when memtables are written
+  // concurrently. 0 means no budget. Other DBs ignore it.
   //
   // Default: 0
   uint64_t tail_reader_memtable_budget_bytes = 0;
