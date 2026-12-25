@@ -1210,6 +1210,9 @@ void DBImpl::MaybeRegisterFlushInitiator() {
 }
 
 Status DBImpl::CloseHelper() {
+  // Every tail reader step publishes what it prepared before it releases the
+  // DB mutex (see tail_pub_mu_).
+  assert(pending_tail_svs_.empty());
   // End a live tune cycle first: it reverts a change being watched through
   // SetOptions(), which needs the DB fully working.
   // The tuner also holds a column family handle, released here.
@@ -3583,6 +3586,12 @@ InternalIterator* DBImpl::NewInternalIterator(
 
 void DBImpl::CleanupIteratorSuperVersion(SuperVersion* super_version,
                                          bool background_purge) {
+  if (tail_reader_mode_) {
+    // Deferred like a read's release (see
+    // DBImplSecondary::EnableSuperVersionCleanupDeferral()).
+    CleanupSuperVersion(super_version);
+    return;
+  }
   background_purge =
       background_purge || immutable_db_options_.avoid_unnecessary_blocking_io;
   if (super_version->Unref()) {
@@ -4591,7 +4600,19 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
         // steps can replace the only version at or below it. The read then
         // misses the key, or returns a value that was overwritten or deleted
         // before the read started.
-        mutex_.Lock();
+        if (tail_reader_mode_) {
+          // A tail reader read never takes the DB mutex (see tail_pub_mu_).
+          // Every SuperVersion store of a tail reader holds tail_pub_mu_, so
+          // it keeps every column family on its current SuperVersion just as
+          // well. The ingestion wait below is not needed: a tail reader never
+          // changes ingestion_state_counter_ (it does not ingest, and the
+          // catch-up holds writer bulk loads).
+          tail_pub_mu_.Lock();
+          assert(ingestion_state_counter_.load(std::memory_order_acquire) % 2 ==
+                 0);
+        } else {
+          mutex_.Lock();
+        }
         // An ingestion that is being installed may already have installed the
         // SuperVersions of some of its column families and not the others
         // (see ingestion_state_counter_). The DB mutex does not keep the read
@@ -4608,7 +4629,7 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
         // kPersistedTier read holds the DB mutex on its first try, so it can
         // wait there. The wait does not check ReadOptions::deadline; a batched
         // MultiGet() checks it only later, before each batch of keys.
-        if (read_options.snapshot == nullptr &&
+        if (!tail_reader_mode_ && read_options.snapshot == nullptr &&
             ingestion_state_counter_.load(std::memory_order_acquire) % 2 != 0) {
           TEST_SYNC_POINT("DBImpl::MultiCFSnapshot:WaitForIngestion");
           while (ingestion_state_counter_.load(std::memory_order_acquire) % 2 !=
@@ -4645,6 +4666,11 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
             node->super_version = GetAndRefSuperVersion(node->cfd);
           }
         } else {
+          // A tail reader must hold tail_pub_mu_ here, so that no seal or
+          // install publishes between the column families (debug check).
+          if (tail_reader_mode_) {
+            tail_pub_mu_.AssertHeld();
+          }
           node->super_version = node->cfd->GetSuperVersion()->Ref();
         }
         TEST_SYNC_POINT("DBImpl::MultiCFSnapshot::AfterRefSV");
@@ -4713,7 +4739,11 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
       }
       if (!retry) {
         if (acquire_mutex) {
-          mutex_.Unlock();
+          if (tail_reader_mode_) {
+            tail_pub_mu_.Unlock();
+          } else {
+            mutex_.Unlock();
+          }
           TEST_SYNC_POINT("DBImpl::MultiCFSnapshot::AfterLastTryRefSV");
         }
         break;
@@ -7373,6 +7403,12 @@ SuperVersion* DBImpl::ReplaceSuperVersionMissingIngestion(ColumnFamilyData* cfd,
 void DBImpl::CleanupSuperVersion(SuperVersion* sv) {
   // Release SuperVersion
   if (sv->Unref()) {
+    // A tail reader's read must not wait for the DB mutex (see tail_pub_mu_).
+    if (tail_reader_mode_ && DeferSuperVersionCleanup(sv)) {
+      TEST_SYNC_POINT("DBImpl::CleanupSuperVersion:Deferred");
+      RecordTick(stats_, NUMBER_SUPERVERSION_RELEASES);
+      return;
+    }
     bool defer_purge = immutable_db_options().avoid_unnecessary_blocking_io;
     {
       InstrumentedMutexLock l(&mutex_);

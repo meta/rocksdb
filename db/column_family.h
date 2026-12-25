@@ -720,6 +720,35 @@ class ColumnFamilyData {
                            std::optional<std::shared_ptr<SeqnoToTimeMapping>>
                                new_seqno_to_time_mapping = {});
 
+  // The three steps of InstallSuperVersion(), which calls them in this order.
+  // The tail reader (DBImplTailReader) calls them separately: its reads take
+  // no DB mutex, so it publishes the SuperVersions of several column families
+  // at once under DBImpl::tail_pub_mu_ (see
+  // DBImpl::PublishTailSuperVersions()). All three require the DB mutex.
+  //
+  // PrepareSuperVersion() builds the new SuperVersion from the current
+  // memtables and Version. It does not make it visible.
+  SuperVersion* PrepareSuperVersion(
+      SuperVersionContext* sv_context,
+      std::optional<std::shared_ptr<SeqnoToTimeMapping>>
+          new_seqno_to_time_mapping);
+
+  // PublishSuperVersion() makes new_sv current and returns the replaced one.
+  // In the tail reader, the caller also holds tail_publish_mutex_.
+  SuperVersion* PublishSuperVersion(SuperVersion* new_sv);
+
+  // FinishSuperVersionInstall() releases the replaced SuperVersion
+  // (old_sv, may be null) and queues the write stall notification.
+  void FinishSuperVersionInstall(SuperVersionContext* sv_context,
+                                 SuperVersion* old_sv, SuperVersion* new_sv);
+
+  // Set by the tail reader for every column family before its first
+  // SuperVersion install, and never changed later (a tail reader cannot
+  // create or drop column families). When set, every SuperVersion store holds
+  // this mutex, and a thread-local slot refill takes it instead of the DB
+  // mutex, so that reads never wait for the DB mutex.
+  void SetTailPublishMutex(port::Mutex* mu) { tail_publish_mutex_ = mu; }
+
   void ResetThreadLocalSuperVersions();
 
   // Protected by DB mutex
@@ -957,6 +986,9 @@ class ColumnFamilyData {
   // Thread's local copy of SuperVersion pointer
   // This needs to be destructed before mutex_
   std::unique_ptr<ThreadLocalPtr> local_sv_;
+
+  // See SetTailPublishMutex().
+  port::Mutex* tail_publish_mutex_ = nullptr;
 
   // pointers for a circular linked list. we use it to support iterations over
   // all column families that are alive (note: dropped column families can also

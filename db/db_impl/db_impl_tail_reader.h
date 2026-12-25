@@ -6,10 +6,12 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "db/db_impl/db_impl_follower.h"
+#include "db/version_edit_handler.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -19,7 +21,8 @@ namespace ROCKSDB_NAMESPACE {
 // Background: the application applies one input stream to two DBs. The
 // writer flushes it to SST files. The reader keeps it only in memtables and
 // serves reads from its memtables together with the writer's SST files,
-// which it reads from the writer's MANIFEST at open, through hard links.
+// which it reads from the writer's MANIFEST at open and in each catch-up pass,
+// through hard links.
 //
 // What this class adds to the follower:
 // - Writes. A write goes through DBImpl::WriteImpl() with the WAL forced off
@@ -35,21 +38,85 @@ namespace ROCKSDB_NAMESPACE {
 //   has tail_reader_max_immutable_memtables immutable memtables (the open sets
 //   max_write_buffer_number from it). See "Write stops" in
 //   DB::OpenAsTailReader() for the full rule.
+// - Catch-up (CatchUp(), on the follower's refresh thread). Each pass reads
+//   the new writer MANIFEST records and installs the writer state up to the
+//   reader position. The terms and an example follow below.
+// - Reads never take the DB mutex, which a catch-up pass holds during its I/O.
+//   Seals and installs publish their SuperVersions under a second mutex
+//   (DBImpl::tail_pub_mu_), and a read that drops the last reference to a
+//   SuperVersion leaves its cleanup to a background thread
+//   (DBImplSecondary::EnableSuperVersionCleanupDeferral()). Get(), MultiGet()
+//   and NewIterator() of a secondary already read the current SuperVersion at
+//   LastSequence(), so they see reader writes without a change. On a
+//   secondary or follower, only NewIterators() uses the published read view
+//   (DBImplSecondary::SecondaryReadView), which is published only at open and
+//   at catch-up. So in reader mode, NewIterators() takes the current
+//   SuperVersions (DBImplSecondary::NewIteratorsImpl()).
 //
-// Reads. The reader takes the writer's state once, at open, and no catch-up
-// runs after it. So every read sees the open-time Version plus the reader's
-// memtables, read at the latest reader sequence number. Get(), MultiGet() and
-// NewIterator() of a secondary already read the current SuperVersion at
-// LastSequence(), so they see reader writes without a change. On a secondary
-// or follower, only NewIterators() uses the published read view
-// (DBImplSecondary::SecondaryReadView), which is published only at open and at
-// catch-up. So in reader mode, NewIterators() takes the current SuperVersions
-// under the DB mutex (DBImplSecondary::NewIteratorsImpl()).
-class DBImplTailReader : public DBImplFollower {
+// Catch-up terms. Fence, seal and fence group are defined in the overview
+// above DBImpl::FenceGroup (db/db_impl/db_impl.h). The list below gives the
+// terms of the catch-up, and "retire" in its reader sense.
+// - Unit: one writer MANIFEST edit outside an atomic group, or one complete
+//   atomic group (see ManifestUnitGate).
+// - Pass: one CatchUp() call. It reads the new units and asks the gate
+//   (CheckUnit()) about each one, in order.
+// - Reader position: the newest fence that the reader has sealed
+//   (last_fence_ordinal_). Before the first seal after the open, it is the
+//   installed token. A unit with fence token T waits until T is at or below
+//   the reader position, so the reader never shows writer data that its own
+//   position has not reached.
+// - Apply: add a unit to the catch-up Version builders. Reads do not see it
+//   yet. The check of a tokened unit moves applied_token_.
+// - Hold: keep a unit in memory, in order, instead of applying it. Every
+//   later unit is held behind it. A hold with Status::Incomplete can end:
+//   the writer is ahead of the reader position, or the unit waits for its
+//   token. Then the unit applies later in the same pass, when a later unit
+//   ends its run, or in a later pass. Any other status is a permanent hold
+//   that lasts until a reopen. It is logged, the reader serves its last
+//   installed state, and its writes stop once memory fills.
+// - Run: a writer flush without a token holds data after the newest fence,
+//   so it waits for the next unit with a token. The run is every held unit
+//   up to and including the first held unit with a token, so it can include
+//   compactions that wait behind the flush. The units of a run apply in one
+//   go, and only when every one of them passes the gate.
+// - Install: at the end of a complete pass (see
+//   VersionEditHandlerPointInTime::SetRequireAllColumnFamiliesComplete()),
+//   the built Versions become current, and new SuperVersions show them.
+//   installed_token_ moves to applied_token_.
+// - Retire: in the same DB mutex hold as the install, drop the reader's
+//   fence groups through installed_token_. Their records are now in the
+//   writer's SST files.
+//
+// The open uses the same gate. It applies the writer's MANIFEST up to its
+// newest token and holds the units after it for the first pass.
+//
+// Example (the fence numbers are an example). The reader installed fence 10
+// and then sealed fence 20, so its position is 20. A pass reads four new
+// writer units:
+//
+//   writer unit:  U1 flush    U2 compaction  U3 flush    U4 flush
+//   its token:    none        none           20          30
+//   gate answer:  hold, waits hold, behind   ends the    hold, writer
+//                 for a token U1             run U1-U3   is ahead
+//
+// U1 to U3 apply together when U3 passes the gate, and applied_token_
+// becomes 20. If the pass is complete, it installs the writer state at fence
+// 20 and retires reader fence group 20. U4 stays held, because 30 is above
+// the reader position. When the reader seals fence 30, the next pass applies
+// U4 and installs at fence 30.
+class DBImplTailReader : public DBImplFollower, private ManifestUnitGate {
  public:
   DBImplTailReader(const DBOptions& db_options, std::unique_ptr<Env>&& env,
                    const std::string& dbname, std::string src_path);
-  ~DBImplTailReader() override = default;
+  // Stops the refresh thread before the members it uses are destroyed.
+  ~DBImplTailReader() override {
+    StopCatchUpThread();
+    // A failed open can end right after a gate hold, before anything reads
+    // the gate status.
+    if (last_gate_status_.has_value()) {
+      last_gate_status_->PermitUncheckedError();
+    }
+  }
 
   // The follower rejects writes; a tail reader takes them. DBImpl's
   // functions build a WriteBatch and call Write().
@@ -116,7 +183,11 @@ class DBImplTailReader : public DBImplFollower {
   Status SealAtFence(const SealAtFenceOptions& options,
                      const FenceToken& token) override;
 
-  // The writer state comes only from the open.
+  // The token of the writer state that the reader installed last. The
+  // application resumes the stream at it after a reopen.
+  Status GetLatestFence(FenceToken* token) override;
+
+  // The catch-up runs only on the refresh thread, through the gate.
   Status TryCatchUpWithPrimary() override {
     return Status::NotSupported("Not supported in tail reader mode.");
   }
@@ -149,6 +220,15 @@ class DBImplTailReader : public DBImplFollower {
   // Snapshots are not supported on a tail reader.
   const Snapshot* GetSnapshot() override { return nullptr; }
 
+  // Runs one catch-up step now, as the refresh thread does.
+  Status TEST_CatchUp() { return CatchUp(); }
+
+  // See DBImplSecondary::EnableSuperVersionCleanupDeferral().
+  using DBImplSecondary::TEST_PendingSuperVersionCleanups;
+
+  // Stops the refresh thread, so that only TEST_CatchUp() catches up.
+  void TEST_StopCatchUpThread() { StopCatchUpThread(); }
+
   // Checks the options of DB::OpenAsTailReader(), before the open.
   static Status ValidateOptions(
       const DBOptions& db_options,
@@ -171,12 +251,52 @@ class DBImplTailReader : public DBImplFollower {
                                bool finish_now) override;
   void FinishSealSwitches() override;
 
+  Status CatchUp() override;
+  ManifestUnitGate* RecoveryUnitGate() override { return this; }
+
  private:
   // Takes the write stop when a column family has
   // tail_reader_max_immutable_memtables immutable memtables or the memtables
   // use tail_reader_memtable_budget_bytes or more, and releases it otherwise.
-  // Runs at each seal. REQUIRES: mutex held.
+  // Runs at each seal and after each catch-up pass. REQUIRES: mutex held.
   void UpdateWriteStop();
+
+  // ManifestUnitGate. A writer flush without a fence token (it adds files
+  // and deletes none) holds as a unit that waits for its token
+  // (HoldWaitsForToken()): its data is after the newest fence, so it applies
+  // only together with the next tokened unit, and installs at that token.
+  // During the open (before FinishOpen()), every tokened unit applies, so
+  // the open ends at the newest token, and the units after it stay held for
+  // the first catch-up. REQUIRES: mutex held.
+  Status CheckUnit(const std::vector<VersionEdit>& unit, bool in_run) override;
+  bool HoldWaitsForToken() const override { return hold_waits_for_token_; }
+
+  // ManifestUnitGate. Links the new table files of `unit` into the reader
+  // directory and protects them (VersionSet::protected_table_files()), before
+  // the gate holds or applies the unit. REQUIRES: mutex held.
+  void OnUnitRead(const std::vector<VersionEdit>& unit) override;
+  Status CheckUnitImpl(const std::vector<VersionEdit>& unit, bool in_run);
+
+  // After a complete catch-up pass: retires the fence groups through the
+  // newest applied token, installs SuperVersions for the changed column
+  // families and publishes the read view. REQUIRES: mutex held.
+  Status InstallAndRetire(
+      const std::unordered_set<ColumnFamilyData*>& cfds_changed,
+      JobContext* job_context);
+
+  // The token of the installed writer state, and the newest token applied to
+  // the catch-up builders, which is installed with the next complete pass.
+  // Protected by mutex_.
+  std::optional<FenceToken> installed_token_;
+  std::optional<FenceToken> applied_token_;
+  // Set at the end of the open. The refresh thread does nothing before.
+  bool open_finished_ = false;
+  // The reason of the last gate hold in the running pass (none outside a
+  // pass). Protected by mutex_.
+  std::optional<Status> last_gate_status_;
+  // Whether the last gate hold is a unit that waits for its token (see
+  // CheckUnit()). Protected by mutex_.
+  bool hold_waits_for_token_ = false;
 };
 
 }  // namespace ROCKSDB_NAMESPACE
