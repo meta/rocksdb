@@ -56,16 +56,33 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImplSecondary::GetImpl)
 
   const Comparator* ucmp = get_impl_options.column_family->GetComparator();
   assert(ucmp);
-  // For a batched lazy read (MultiGetEntityLazy) use the sequence number the
-  // batch fixed (see GetImplOptions::lazy_columns_shared_sv); otherwise this
-  // instance's last sequence.
-  SequenceNumber snapshot = get_impl_options.lazy_columns_shared_sv != nullptr
-                                ? get_impl_options.lazy_columns_snapshot_seq
-                                : versions_->LastSequence();
-  GetWithTimestampReadCallback read_cb(snapshot);
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(
       get_impl_options.column_family);
   auto cfd = cfh->cfd();
+  // A tail reader snapshot pins a SuperVersion and a sequence number; the
+  // snapshot keeps its reference for the read. Reads without a snapshot do
+  // not call the hook. A batched lazy read (MultiGetEntityLazy) does not call
+  // it either: the batch resolved the snapshot once, and passes its
+  // SuperVersion and sequence number (see
+  // GetImplOptions::lazy_columns_shared_sv).
+  SuperVersion* pinned_sv = nullptr;
+  SequenceNumber pinned_seq = kMaxSequenceNumber;
+  if (read_options.snapshot != nullptr &&
+      get_impl_options.lazy_columns_shared_sv == nullptr) {
+    s = ResolveSnapshotForRead(read_options, cfd, &pinned_sv, &pinned_seq);
+    if (!s.ok()) {
+      CO_RETURN s;
+    }
+  }
+  // The read sequence number: the snapshot's for a tail reader snapshot; for
+  // a batched lazy read (MultiGetEntityLazy), the one the batch fixed (see
+  // GetImplOptions::lazy_columns_shared_sv); otherwise this instance's last
+  // sequence.
+  SequenceNumber snapshot = pinned_sv != nullptr ? pinned_seq
+                            : get_impl_options.lazy_columns_shared_sv != nullptr
+                                ? get_impl_options.lazy_columns_snapshot_seq
+                                : versions_->LastSequence();
+  GetWithTimestampReadCallback read_cb(snapshot);
   bool is_blob_index = false;
   bool* is_blob_ptr = get_impl_options.is_blob_index;
   std::string timestamp_storage;
@@ -90,13 +107,16 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImplSecondary::GetImpl)
   MergeContext merge_context;
   PrepareGetMergeOperands(get_impl_options, &merge_context);
 
-  // Acquire SuperVersion, or use the batch's shared one for a batched lazy read
-  // (see GetImplOptions::lazy_columns_shared_sv), skipping the per-key
-  // reference and its release.
+  // Acquire a SuperVersion, or borrow one without a reference: the snapshot's
+  // pinned SuperVersion, or the batch's shared one for a batched lazy read (see
+  // GetImplOptions::lazy_columns_shared_sv).
   const bool own_super_version =
-      get_impl_options.lazy_columns_shared_sv == nullptr;
+      get_impl_options.lazy_columns_shared_sv == nullptr &&
+      pinned_sv == nullptr;
   SuperVersion* super_version;
-  if (own_super_version) {
+  if (pinned_sv != nullptr) {
+    super_version = pinned_sv;
+  } else if (own_super_version) {
 #if defined(WITH_COROUTINES)
     super_version = cfd->GetReferencedSuperVersion(this);
 #else
