@@ -27,6 +27,7 @@
 #include "rocksdb/table.h"
 #include "util/atomic.h"
 #include "util/cast_util.h"
+#include "util/mutexlock.h"
 #include "util/string_util.h"
 #include "util/write_batch_util.h"
 
@@ -110,7 +111,80 @@ void DBImplSecondary::RetireSecondaryReadView(
   // the reclaimer in ReleaseSecondaryReadView().
 }
 
+namespace {
+// See DBImplSecondary::InlineSuperVersionCleanupScope.
+thread_local bool tl_inline_sv_cleanup = false;
+}  // namespace
+
+DBImplSecondary::InlineSuperVersionCleanupScope::
+    InlineSuperVersionCleanupScope()
+    : saved_(tl_inline_sv_cleanup) {
+  tl_inline_sv_cleanup = true;
+}
+
+DBImplSecondary::InlineSuperVersionCleanupScope::
+    ~InlineSuperVersionCleanupScope() {
+  tl_inline_sv_cleanup = saved_;
+}
+
+void DBImplSecondary::EnableSuperVersionCleanupDeferral() {
+  std::lock_guard<std::mutex> lock(retired_secondary_read_views_mutex_);
+  defer_sv_cleanup_ = true;
+}
+
+bool DBImplSecondary::DeferSuperVersionCleanup(SuperVersion* sv) {
+  if (tl_inline_sv_cleanup) {
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(retired_secondary_read_views_mutex_);
+    // Off before the reader opens and once the reclaimer stops (close).
+    if (!defer_sv_cleanup_) {
+      return false;
+    }
+    deferred_sv_cleanups_.push_back(sv);
+  }
+  retired_secondary_read_views_cv_.notify_all();
+  return true;
+}
+
+void DBImplSecondary::CleanupDeferredSuperVersions() {
+  std::vector<SuperVersion*> batch;
+  {
+    std::lock_guard<std::mutex> lock(retired_secondary_read_views_mutex_);
+    batch.swap(deferred_sv_cleanups_);
+    deferred_sv_cleanups_in_flight_ += batch.size();
+  }
+  if (batch.empty()) {
+    return;
+  }
+  {
+    InstrumentedMutexLock l(&mutex_);
+    for (SuperVersion* sv : batch) {
+      sv->Cleanup();
+    }
+  }
+  for (SuperVersion* sv : batch) {
+    delete sv;
+  }
+  RecordTick(stats_, NUMBER_SUPERVERSION_CLEANUPS, batch.size());
+  {
+    std::lock_guard<std::mutex> lock(retired_secondary_read_views_mutex_);
+    assert(deferred_sv_cleanups_in_flight_ >= batch.size());
+    deferred_sv_cleanups_in_flight_ -= batch.size();
+  }
+  retired_secondary_read_views_cv_.notify_all();
+}
+
+size_t DBImplSecondary::TEST_PendingSuperVersionCleanups() {
+  std::lock_guard<std::mutex> lock(retired_secondary_read_views_mutex_);
+  return deferred_sv_cleanups_.size() + deferred_sv_cleanups_in_flight_;
+}
+
 bool DBImplSecondary::HasReclaimableSecondaryReadView() const {
+  if (!deferred_sv_cleanups_.empty()) {
+    return true;
+  }
   for (const auto& read_view : retired_secondary_read_views_) {
     if (read_view.use_count() == 1) {
       return true;
@@ -121,7 +195,8 @@ bool DBImplSecondary::HasReclaimableSecondaryReadView() const {
 
 bool DBImplSecondary::AllSecondaryReadViewsReclaimed() const {
   return retired_secondary_read_views_.empty() &&
-         secondary_read_view_reclaims_in_flight_ == 0;
+         secondary_read_view_reclaims_in_flight_ == 0 &&
+         deferred_sv_cleanups_.empty() && deferred_sv_cleanups_in_flight_ == 0;
 }
 
 bool DBImplSecondary::ReclaimRetiredSecondaryReadViews() {
@@ -144,26 +219,36 @@ bool DBImplSecondary::ReclaimRetiredSecondaryReadViews() {
     }
     num_reclaiming = reclaimable_views.size();
     secondary_read_view_reclaims_in_flight_ += num_reclaiming;
-    if (num_reclaiming == 0) {
-      return AllSecondaryReadViewsReclaimed();
-    }
+  }
+  if (num_reclaiming == 0) {
+    // Views first, then the SuperVersions, so that the last references that
+    // the views drop are in the batch.
+    CleanupDeferredSuperVersions();
+    std::lock_guard<std::mutex> lock(retired_secondary_read_views_mutex_);
+    return AllSecondaryReadViewsReclaimed();
   }
 
   TEST_SYNC_POINT("DBImplSecondary::ReclaimRetiredReadViews:BeforeReclaim");
   reclaimable_views.clear();
-  bool all_reclaimed;
   {
     std::lock_guard<std::mutex> lock(retired_secondary_read_views_mutex_);
     assert(secondary_read_view_reclaims_in_flight_ >= num_reclaiming);
     secondary_read_view_reclaims_in_flight_ -= num_reclaiming;
-    all_reclaimed = AllSecondaryReadViewsReclaimed();
   }
   retired_secondary_read_views_cv_.notify_all();
+  CleanupDeferredSuperVersions();
+  bool all_reclaimed;
+  {
+    std::lock_guard<std::mutex> lock(retired_secondary_read_views_mutex_);
+    all_reclaimed = AllSecondaryReadViewsReclaimed();
+  }
   TEST_SYNC_POINT("DBImplSecondary::ReclaimRetiredReadViews:AfterReclaim");
   return all_reclaimed;
 }
 
 void DBImplSecondary::ReclaimRetiredSecondaryReadViewsLoop() {
+  // This thread drains the deferred SuperVersions, so it never queues one.
+  InlineSuperVersionCleanupScope inline_cleanup;
   while (true) {
     {
       std::unique_lock<std::mutex> lock(retired_secondary_read_views_mutex_);
@@ -187,9 +272,15 @@ void DBImplSecondary::ReclaimRetiredSecondaryReadViewsLoop() {
 
 void DBImplSecondary::CleanupRetiredSecondaryReadViews() {
   ReclaimRetiredSecondaryReadViews();
+  // Wait until no batch is in flight: the reclaimer's running batch, or one
+  // that it starts before this thread checks again. Do not wait for an empty
+  // queue: reads keep queueing while the catch-up runs, so that wait could last
+  // without end.
   std::unique_lock<std::mutex> lock(retired_secondary_read_views_mutex_);
-  retired_secondary_read_views_cv_.wait(
-      lock, [this]() { return secondary_read_view_reclaims_in_flight_ == 0; });
+  retired_secondary_read_views_cv_.wait(lock, [this]() {
+    return secondary_read_view_reclaims_in_flight_ == 0 &&
+           deferred_sv_cleanups_in_flight_ == 0;
+  });
 }
 
 void DBImplSecondary::DrainRetiredSecondaryReadViews() {
@@ -226,6 +317,9 @@ void DBImplSecondary::StopSecondaryReadViewReclaimer() {
   {
     std::lock_guard<std::mutex> lock(retired_secondary_read_views_mutex_);
     secondary_read_view_reclaimer_stopping_ = true;
+    // Later releases clean up inline. The reclaimer drains the queue before
+    // it exits.
+    defer_sv_cleanup_ = false;
   }
   retired_secondary_read_views_cv_.notify_all();
   TEST_SYNC_POINT("DBImplSecondary::StopSecondaryReadViewReclaimer:BeforeJoin");
@@ -1008,14 +1102,7 @@ Status DBImplSecondary::NewIteratorsImpl(
   iterators->clear();
   iterators->reserve(column_families.size());
 
-  std::shared_ptr<const SecondaryReadView> read_view =
-      AtomicSharedPtrLoad(&secondary_read_view_, std::memory_order_acquire);
-  if (read_view == nullptr) {
-    return Status::InvalidArgument("Secondary read view is not initialized");
-  }
-  TEST_SYNC_POINT("DBImplSecondary::NewIterators:AfterLoadReadView");
-
-  const SequenceNumber read_seq = read_view->sequence;
+  SequenceNumber read_seq = kMaxSequenceNumber;
   autovector<ColumnFamilySuperVersionPair, MultiGetContext::MAX_BATCH_SIZE>
       cf_sv_pairs;
   const auto cleanup_super_versions = [&]() {
@@ -1023,29 +1110,56 @@ Status DBImplSecondary::NewIteratorsImpl(
       CleanupSuperVersion(cf_sv_pair.super_version);
     }
   };
-  for (ColumnFamilyHandle* cf : column_families) {
-    ColumnFamilyHandleImpl* cfh =
-        static_cast_with_check<ColumnFamilyHandleImpl>(cf);
-    const SecondaryReadView::SuperVersions::const_iterator sv_iter =
-        read_view->super_versions.find(cfh->GetID());
-    if (sv_iter == read_view->super_versions.end()) {
-      if (!cfh->cfd()->IsDropped()) {
-        cleanup_super_versions();
-        ReleaseSecondaryReadView(&read_view);
-        return Status::InvalidArgument(
-            "Column family is not part of the secondary read view");
-      }
-      // A retained handle remains readable after its column family is dropped.
-      // Its immutable final SuperVersion is intentionally not published, since
-      // doing so would keep the dropped column family alive indefinitely.
-      cf_sv_pairs.emplace_back(cfh,
-                               cfh->cfd()->GetReferencedSuperVersion(this));
-    } else {
-      cf_sv_pairs.emplace_back(cfh, sv_iter->second->Ref());
+  if (tail_reader_mode_) {
+    // A tail reader writes to its memtables, and the follower read view is
+    // published only at open and at catch-up, so the view would hide reader
+    // writes. Take the current SuperVersions and the read sequence number
+    // under tail_pub_mu_, so that no seal publishes in between and the read
+    // covers the latest writes. A tail reader read never takes the DB mutex
+    // (see DBImpl::tail_pub_mu_).
+    MutexLock l(&tail_pub_mu_);
+    for (ColumnFamilyHandle* cf : column_families) {
+      ColumnFamilyHandleImpl* cfh =
+          static_cast_with_check<ColumnFamilyHandleImpl>(cf);
+      // Debug check that the lock above is still held for every reference.
+      tail_pub_mu_.AssertHeld();
+      cf_sv_pairs.emplace_back(cfh, cfh->cfd()->GetSuperVersion()->Ref());
     }
+    read_seq = versions_->LastSequence();
+  } else {
+    std::shared_ptr<const SecondaryReadView> read_view =
+        AtomicSharedPtrLoad(&secondary_read_view_, std::memory_order_acquire);
+    if (read_view == nullptr) {
+      return Status::InvalidArgument("Secondary read view is not initialized");
+    }
+    TEST_SYNC_POINT("DBImplSecondary::NewIterators:AfterLoadReadView");
+    read_seq = read_view->sequence;
+
+    for (ColumnFamilyHandle* cf : column_families) {
+      ColumnFamilyHandleImpl* cfh =
+          static_cast_with_check<ColumnFamilyHandleImpl>(cf);
+      const SecondaryReadView::SuperVersions::const_iterator sv_iter =
+          read_view->super_versions.find(cfh->GetID());
+      if (sv_iter == read_view->super_versions.end()) {
+        if (!cfh->cfd()->IsDropped()) {
+          cleanup_super_versions();
+          ReleaseSecondaryReadView(&read_view);
+          return Status::InvalidArgument(
+              "Column family is not part of the secondary read view");
+        }
+        // A retained handle remains readable after its column family is
+        // dropped. Its immutable final SuperVersion is intentionally not
+        // published, since doing so would keep the dropped column family alive
+        // indefinitely.
+        cf_sv_pairs.emplace_back(cfh,
+                                 cfh->cfd()->GetReferencedSuperVersion(this));
+      } else {
+        cf_sv_pairs.emplace_back(cfh, sv_iter->second->Ref());
+      }
+    }
+    ReleaseSecondaryReadView(&read_view);
+    TEST_SYNC_POINT("DBImplSecondary::NewIterators:AfterReleaseReadView");
   }
-  ReleaseSecondaryReadView(&read_view);
-  TEST_SYNC_POINT("DBImplSecondary::NewIterators:AfterReleaseReadView");
   for (size_t i = 0; i < cf_sv_pairs.size(); ++i) {
     const auto& cf_sv_pair = cf_sv_pairs[i];
     const ReadOptions& options = normalized_read_options[i];

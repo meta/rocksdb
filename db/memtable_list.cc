@@ -964,7 +964,8 @@ Status InstallMemtableAtomicFlushResults(
     const autovector<std::list<std::unique_ptr<FlushJobInfo>>*>&
         committed_flush_jobs_info,
     autovector<ReadOnlyMemTable*>* to_delete, FSDirectory* db_directory,
-    LogBuffer* log_buffer) {
+    LogBuffer* log_buffer,
+    const std::function<void(const Status&)>& manifest_write_callback) {
   AutoThreadOperationStageUpdater stage_updater(
       ThreadStatus::STAGE_MEMTABLE_INSTALL_FLUSH_RESULTS);
   mu->AssertHeld();
@@ -1080,6 +1081,16 @@ Status InstallMemtableAtomicFlushResults(
     });
   }
 
+  // Fence mode: the fence callback goes with the last column family's writer,
+  // after the removal above.
+  if (manifest_write_callback) {
+    manifest_wcbs.back() = [remove_last = manifest_wcbs.back(),
+                            &manifest_write_callback](const Status& status) {
+      remove_last(status);
+      manifest_write_callback(status);
+    };
+  }
+
   // this can release and reacquire the mutex.
   s = vset->LogAndApplyFlushResults(
       cfds, edit_lists, newest_committed_memtables, prep_tracker, read_options,
@@ -1134,20 +1145,42 @@ Status InstallMemtableAtomicFlushResults(
 
 void MemTableList::RemoveOldMemTables(
     uint64_t log_number, autovector<ReadOnlyMemTable*>* to_delete) {
+  size_t count = 0;
+  const auto& memlist = current_->memlist_;
+  for (auto it = memlist.rbegin(); it != memlist.rend(); ++it) {
+    if ((*it)->GetNextLogNumber() > log_number) {
+      break;
+    }
+    ++count;
+  }
+  RemoveOldestMemTables(count, to_delete);
+}
+
+void MemTableList::RemoveMemTablesThroughId(
+    uint64_t max_memtable_id, autovector<ReadOnlyMemTable*>* to_delete) {
+  assert(!IsFlushRunning());
+  size_t count = 0;
+  const auto& memlist = current_->memlist_;
+  for (std::list<ReadOnlyMemTable*>::const_reverse_iterator it =
+           memlist.rbegin();
+       it != memlist.rend(); ++it) {
+    if ((*it)->GetID() > max_memtable_id) {
+      break;
+    }
+    ++count;
+  }
+  RemoveOldestMemTables(count, to_delete);
+}
+
+void MemTableList::RemoveOldestMemTables(
+    size_t count, autovector<ReadOnlyMemTable*>* to_delete) {
   assert(to_delete != nullptr);
   InstallNewVersion();
   auto& memlist = current_->memlist_;
-  autovector<ReadOnlyMemTable*> old_memtables;
-  for (auto it = memlist.rbegin(); it != memlist.rend(); ++it) {
-    ReadOnlyMemTable* mem = *it;
-    if (mem->GetNextLogNumber() > log_number) {
-      break;
-    }
-    old_memtables.push_back(mem);
-  }
-
-  for (auto it = old_memtables.begin(); it != old_memtables.end(); ++it) {
-    ReadOnlyMemTable* mem = *it;
+  assert(count <= memlist.size());
+  for (size_t i = 0; i < count; ++i) {
+    ReadOnlyMemTable* mem = memlist.back();
+    assert(!mem->flush_in_progress_);
     current_->Remove(mem, to_delete);
     --num_flush_not_started_;
     if (0 == num_flush_not_started_) {
