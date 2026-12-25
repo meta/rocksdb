@@ -11,9 +11,12 @@
 #include <limits>
 #include <string>
 
+#include "db/version_set.h"
 #include "file/filename.h"
 #include "logging/logging.h"
 #include "rocksdb/comparator.h"
+#include "rocksdb/metadata.h"
+#include "test_util/sync_point.h"
 #include "util/hash_containers.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -33,13 +36,397 @@ Status DBImplTailReader::SealAtFence(const SealAtFenceOptions& options,
         "SealAtFenceOptions::wait_for_install is not supported in tail "
         "reader mode");
   }
-  return SealAtFenceImpl(token.ordinal, token.payload);
+  Status s = SealAtFenceImpl(token.ordinal, token.payload);
+  if (s.ok()) {
+    // The seal can make a held writer token installable; run the catch-up
+    // now instead of at the next period.
+    WakeCatchUp();
+  }
+  return s;
+}
+
+Status DBImplTailReader::GetLatestFence(FenceToken* token) {
+  if (token == nullptr) {
+    return Status::InvalidArgument("token must not be nullptr");
+  }
+  InstrumentedMutexLock l(&mutex_);
+  if (!installed_token_.has_value()) {
+    return Status::NotFound("No fence token is installed");
+  }
+  *token = *installed_token_;
+  return Status::OK();
+}
+
+void DBImplTailReader::OnUnitRead(const std::vector<VersionEdit>& unit) {
+  mutex_.AssertHeld();
+  // Background: the reader links a writer file into its own directory, so
+  // that the writer's purge does not remove a file the reader uses (see the
+  // follower). A base follower links a file when it applies the record that
+  // adds it. The gate can hold a unit for many fences, and the writer can
+  // compact the unit's files away meanwhile, so the reader links them as soon
+  // as it reads the unit. It keeps the links until no unit, builder or
+  // installed Version needs them. A failed link (the writer deleted the file)
+  // is not an error here: the file counts as missing when the unit is applied.
+  //
+  // The link is made by GetFileSize() below: the follower's file system
+  // (OnDemandFileSystem) hard-links a table file from the writer directory
+  // when the reader directory does not have it. The size itself is not used.
+  //
+  // A permanent gate hold (any status other than Incomplete) lasts until a
+  // reopen, so the units behind it never install: do not link their files.
+  // Incomplete can end without a reopen: the writer is ahead, or a flush
+  // without a token waits for its token.
+  if (last_gate_status_.has_value() && !last_gate_status_->IsIncomplete()) {
+    return;
+  }
+  const UnorderedSet<uint64_t>& protected_files =
+      versions_->protected_table_files();
+  for (const VersionEdit& edit : unit) {
+    for (const auto& level_and_file : edit.GetNewFiles()) {
+      const FileDescriptor& fd = level_and_file.second.fd;
+      if (protected_files.count(fd.GetNumber()) > 0) {
+        continue;
+      }
+      uint64_t size = 0;
+      const IOStatus io_s =
+          fs_->GetFileSize(TableFileName(immutable_db_options_.db_paths,
+                                         fd.GetNumber(), fd.GetPathId()),
+                           IOOptions(), &size, nullptr);
+      if (!io_s.ok()) {
+        ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
+                        "Tail reader: cannot link file %" PRIu64 ": %s",
+                        fd.GetNumber(), io_s.ToString().c_str());
+      }
+      versions_->AddProtectedTableFile(fd.GetNumber());
+    }
+  }
+}
+
+Status DBImplTailReader::CheckUnit(const std::vector<VersionEdit>& unit,
+                                   bool in_run) {
+  hold_waits_for_token_ = false;
+  Status s = CheckUnitImpl(unit, in_run);
+  if (!s.ok()) {
+    last_gate_status_ = s;
+  }
+  return s;
+}
+
+Status DBImplTailReader::CheckUnitImpl(const std::vector<VersionEdit>& unit,
+                                       bool in_run) {
+  mutex_.AssertHeld();
+  const SequenceNumber base = immutable_db_options_.reader_seqno_base;
+  std::optional<FenceToken> token;
+  bool adds_files = false;
+  bool deletes_files = false;
+  // A trivial move or refit deletes and adds the same file number; that is
+  // not a bulk load, even when the file was ingested.
+  UnorderedSet<uint64_t> deleted_numbers;
+  for (const VersionEdit& e : unit) {
+    for (const auto& [level, number] : e.GetDeletedFiles()) {
+      deleted_numbers.insert(number);
+    }
+  }
+  for (const VersionEdit& e : unit) {
+    // The reader seals and retires a fixed set of column families. During the
+    // open, the MANIFEST still lists them.
+    if (open_finished_ && e.IsColumnFamilyManipulation()) {
+      return Status::NotSupported(
+          "Tail reader: the writer added or dropped a column family");
+    }
+    // The two sequence number checks below return Corruption: a fence-mode
+    // writer never writes an edit or a file at or above reader_seqno_base
+    // (its reader_seqno_base guard), so these holds mean a damaged or foreign
+    // MANIFEST. The open checks the sequence numbers of the state it ends
+    // with (FinishOpen()).
+    if (open_finished_ && e.HasLastSequence() && e.GetLastSequence() >= base) {
+      return Status::Corruption(
+          "Tail reader: a writer sequence number reaches reader_seqno_base");
+    }
+    for (const auto& [level, f] : e.GetNewFiles()) {
+      if (open_finished_ && f.fd.largest_seqno >= base) {
+        return Status::Corruption(
+            "Tail reader: a writer file reaches reader_seqno_base");
+      }
+      // A tail reader does not install writer ingestions (bulk loads), so
+      // the catch-up holds here until the reader is reopened. The open takes
+      // the writer state as it is.
+      if (open_finished_ &&
+          (f.data_file_provenance & kProvenanceOriginMask) ==
+              DataFileProvenanceForOrigin(
+                  DataFileProvenance::Origin::kIngestion) &&
+          deleted_numbers.count(f.fd.GetNumber()) == 0) {
+        return Status::NotSupported(
+            "Tail reader: the writer ingested files (bulk load), which a tail "
+            "reader does not install; reopen the reader");
+      }
+      adds_files = true;
+    }
+    deletes_files = deletes_files || !e.GetDeletedFiles().empty();
+    if (e.HasFenceToken()) {
+      if (token.has_value() && token->ordinal != e.GetFenceOrdinal()) {
+        return Status::Corruption(
+            "Tail reader: the edits of one atomic group have different fence "
+            "tokens");
+      }
+      token = FenceToken{e.GetFenceOrdinal(), e.GetFencePayload()};
+    }
+  }
+  if (!token.has_value()) {
+    // A unit that adds files and deletes none is a writer flush without a
+    // token: its data is after the newest fence. It waits for the next
+    // tokened unit. A unit that deletes files applies at once: compactions,
+    // trivial moves and refits rewrite files that the reader has already
+    // installed, because units apply in order. Fence mode rejects
+    // DeleteFilesInRanges() and FIFO compaction (DBOptions::fence_mode), so
+    // the only unit that deletes and adds nothing is a compaction with empty
+    // output, whose input files are already installed too. Before the open
+    // has applied a token, the data belongs to the first fence, so it applies
+    // (without a token, FinishOpen() returns TryAgain).
+    const bool after_token =
+        open_finished_ || versions_->latest_fence_token().has_value();
+    if (adds_files && !deletes_files && !in_run && after_token) {
+      hold_waits_for_token_ = true;
+      return Status::Incomplete(
+          "Tail reader: writer data without a fence token waits for its "
+          "token");
+    }
+    return Status::OK();
+  }
+  // The open applies every tokened unit, so that it ends at the newest token.
+  if (!open_finished_) {
+    return Status::OK();
+  }
+  if (applied_token_.has_value() && token->ordinal <= applied_token_->ordinal) {
+    return Status::Corruption(
+        "Tail reader: writer fence tokens do not strictly grow");
+  }
+  // The reader position: the newest fence the reader has sealed.
+  const uint64_t position = last_fence_ordinal_.has_value()
+                                ? *last_fence_ordinal_
+                                : installed_token_->ordinal;
+  if (token->ordinal > position) {
+    return Status::Incomplete("The writer is ahead of the tail reader");
+  }
+  // The token must match a reader fence group exactly. This fails when the
+  // application skipped a seal that the writer made (see
+  // DB::OpenAsTailReader()), and the hold lasts until a reopen. Retiring
+  // through a nearby group instead would apply the records between the two
+  // groups twice, once from the memtables and once from the SST files.
+  bool has_group = false;
+  for (const FenceGroup& group : fence_groups_) {
+    has_group = has_group || group.ordinal == token->ordinal;
+  }
+  if (!has_group) {
+    return Status::Corruption(
+        "Tail reader: no reader fence group matches a writer fence token");
+  }
+  applied_token_ = token;
+  return Status::OK();
+}
+
+Status DBImplTailReader::InstallAndRetire(
+    const std::unordered_set<ColumnFamilyData*>& cfds_changed,
+    JobContext* job_context) {
+  mutex_.AssertHeld();
+  Status s;
+  const bool advanced = applied_token_.has_value() &&
+                        applied_token_->ordinal > installed_token_->ordinal;
+  // One SuperVersion per column family for this step: a column family can
+  // both drop memtables and get a new Version.
+  autovector<ColumnFamilyData*> cfds_to_install;
+  if (advanced) {
+    // The new Versions are already current, so the SuperVersions built below
+    // combine them with the remaining memtables.
+    s = RetireFenceGroupsThrough(applied_token_->ordinal, job_context,
+                                 &cfds_to_install);
+    // The new Versions are already current, so a failed retire would leave
+    // the records of the retired fences both in memtables and in SST files.
+    // It cannot fail here: the gate checked that the reader group exists, and
+    // a reader never flushes, so no memtable is being flushed (Busy).
+    assert(s.ok());
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  for (ColumnFamilyData* cfd : cfds_changed) {
+    if (!cfd->IsDropped() &&
+        std::find(cfds_to_install.begin(), cfds_to_install.end(), cfd) ==
+            cfds_to_install.end()) {
+      cfds_to_install.push_back(cfd);
+    }
+  }
+  for (ColumnFamilyData* cfd : cfds_to_install) {
+    job_context->superversion_contexts.emplace_back(true);
+    PrepareTailSuperVersion(cfd, &job_context->superversion_contexts.back());
+  }
+  job_context->superversion_contexts.emplace_back(false);
+  PublishTailSuperVersions(&job_context->superversion_contexts.back());
+  if (advanced || !cfds_changed.empty()) {
+    PublishSecondaryReadView();
+  }
+  if (advanced) {
+    installed_token_ = applied_token_;
+    ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                   "Tail reader installed writer fence %" PRIu64,
+                   installed_token_->ordinal);
+  }
+  return s;
+}
+
+Status DBImplTailReader::CatchUp() {
+  // One pass (see the class comment for the terms), in this order:
+  // 1. Under the DB mutex, read the new writer MANIFEST units and apply them
+  //    through the gate (ReadAndApply()). Then refresh the pending outputs
+  //    (RefreshPendingOutputs()) and protect every file that the catch-up
+  //    still needs (RebuildProtectedTableFiles()).
+  // 2. If the pass is complete, install the Versions, retire the reader
+  //    fence groups and publish, in the same DB mutex hold.
+  // 3. Pick the status of the pass. An error from ReadAndApply() or
+  //    InstallAndRetire() comes first, then a permanent gate hold, then a
+  //    MANIFEST switch, then TryAgain for an incomplete pass.
+  // 4. Delete the intermediate links that no live Version and no protected
+  //    set uses.
+  // 5. Without the DB mutex, clean up the deferred SuperVersions that are
+  //    queued at this point, so that their memtables are freed. A
+  //    SuperVersion that a read queues later waits for the reclaimer thread
+  //    or the next pass.
+  // 6. Under the DB mutex, update the write stop and find obsolete files.
+  //    Then purge them without the mutex.
+  //
+  // The catch-up cleans up deferred SuperVersions (step 5) and may hold the
+  // DB mutex, so its own releases are cleaned up inline.
+  InlineSuperVersionCleanupScope inline_cleanup;
+  std::unordered_set<ColumnFamilyData*> cfds_changed;
+  JobContext job_context(0);
+  Status s;
+  {
+    InstrumentedMutexLock l(&mutex_);
+    if (!open_finished_) {
+      return s;
+    }
+    TEST_SYNC_POINT("DBImplTailReader::CatchUp:Begin");
+    std::vector<std::string> files_to_delete;
+    bool manifest_switched = false;
+    // An early return of ReadAndApply() (for example, the old MANIFEST is
+    // gone) does not set it; such a pass appended nothing and must not
+    // retire.
+    bool incomplete = true;
+    auto* reactive =
+        static_cast_with_check<ReactiveVersionSet>(versions_.get());
+    last_gate_status_.reset();
+    s = reactive->ReadAndApply(
+        &mutex_, &manifest_reader_, manifest_reader_status_.get(),
+        &cfds_changed, &files_to_delete, this, &manifest_switched, &incomplete);
+    RefreshPendingOutputs();
+    // On every exit of the pass, protect every table file of the newest
+    // catch-up state, installed or not, and the new files of the held units
+    // (linked by OnUnitRead()). A failed pass can drop the Versions that use
+    // the files that are not installed yet.
+    reactive->RebuildProtectedTableFiles();
+    // A pass that appended Versions installs and retires them in this same
+    // DB mutex hold, also when the read then reported an error. Otherwise a
+    // seal could install Version(T) with the memtables of T still in it.
+    if (!incomplete) {
+      s.UpdateIfOk(InstallAndRetire(cfds_changed, &job_context));
+    }
+    // A permanent gate hold (any status other than Incomplete) is the error of
+    // this pass, also when the pass installed nothing, and so is a MANIFEST
+    // switch. Incomplete can end without a reopen: the writer is ahead, or a
+    // flush without a token waits for its token. An incomplete pass is
+    // reported as TryAgain only when neither error happened, so a permanent
+    // hold is logged with its own reason.
+    //
+    // A MANIFEST switch is reported only once no unit is held. A held tokened
+    // unit that waits because the writer is ahead applies after a later
+    // reader seal, and then the switch is reported. A held writer flush
+    // without a token never gets its token in the old MANIFEST. Then the
+    // switch is never reported or logged, and GetLatestFence() stops moving
+    // (see DB::OpenAsTailReader()).
+    if (last_gate_status_.has_value() && !last_gate_status_->IsIncomplete() &&
+        s.ok()) {
+      s = *last_gate_status_;
+    } else if (s.ok() && manifest_switched &&
+               reactive->NumHeldManifestUnits() == 0) {
+      s = Status::NotSupported(
+          "Tail reader: the writer started a new MANIFEST; reopen the reader");
+    } else if (incomplete && s.ok()) {
+      // A file that the newest state needs is gone, or failed to open. A
+      // later edit that deletes it heals this once the reader reaches its
+      // fence.
+      s = Status::TryAgain(
+          "Tail reader: a file of the writer state is missing or failed to "
+          "open; holding");
+    }
+    last_gate_status_.reset();
+    // files_to_delete holds the links of files that a builder found and a later
+    // applied edit deleted (VersionBuilder's intermediate files). The builder
+    // assumes that no installed Version uses such a file. The tail reader keeps
+    // its builders across passes that install nothing (incomplete passes), so
+    // the installed Version can still use such a file: for example, an
+    // open-time file that a trivial move re-added and a writer compaction then
+    // deleted, before the next install. Keep the link of every file that a live
+    // Version uses or that the catch-up still needs; the obsolete-file purge
+    // deletes it once neither holds.
+    UnorderedSet<uint64_t> keep_files;
+    if (!files_to_delete.empty()) {
+      std::vector<uint64_t> live_tables;
+      std::vector<uint64_t> live_blobs;
+      versions_->AddLiveFiles(&live_tables, &live_blobs);
+      keep_files.insert(live_tables.begin(), live_tables.end());
+      const UnorderedSet<uint64_t>& pending =
+          versions_->protected_table_files();
+      keep_files.insert(pending.begin(), pending.end());
+    }
+    for (const auto& file : files_to_delete) {
+      uint64_t number = 0;
+      FileType type;
+      const size_t slash = file.find_last_of('/');
+      if (ParseFileName(
+              slash == std::string::npos ? file : file.substr(slash + 1),
+              &number, &type) &&
+          keep_files.count(number) > 0) {
+        continue;
+      }
+      IOStatus io_s = fs_->DeleteFile(file, IOOptions(), nullptr);
+      if (!io_s.ok()) {
+        ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                       "Cannot delete file %s: %s", file.c_str(),
+                       io_s.ToString().c_str());
+      }
+    }
+  }
+  CleanupRetiredSecondaryReadViews();
+  job_context.Clean();
+  JobContext purge_job_context(0);
+  {
+    InstrumentedMutexLock l(&mutex_);
+    UpdateWriteStop();
+    // A full scan keeps the protected links (see OnUnitRead()).
+    FindObsoleteFiles(&purge_job_context, /*force=*/false);
+  }
+  if (purge_job_context.HaveSomethingToDelete()) {
+    PurgeObsoleteFiles(purge_job_context);
+  }
+  purge_job_context.Clean();
+  TEST_SYNC_POINT_CALLBACK("DBImplTailReader::CatchUp:End", &s);
+  return s;
 }
 
 Status DBImplTailReader::SwitchMemtableForSeal(ColumnFamilyData* cfd,
                                                WriteContext* write_context,
                                                bool finish_now) {
   mutex_.AssertHeld();
+  Status s;
+  TEST_SYNC_POINT_CALLBACK("DBImplTailReader::SwitchMemtableForSeal:Begin", &s);
+  if (!s.ok()) {
+    return s;
+  }
+  // The new memtable must start at LastSequence(): the lock-free tries of a
+  // multi column family read (DBImpl::MultiCFSnapshot()) retry when the
+  // earliest sequence number of a referenced mutable memtable is above the
+  // read's sequence number, which is how they notice a seal that came after
+  // they loaded it.
   MemTable* new_mem = cfd->ConstructNewMemtable(
       cfd->GetLatestMutableCFOptions(), versions_->LastSequence());
   // As the primary seal does: moves its memory out of the write buffer
@@ -52,7 +439,9 @@ Status DBImplTailReader::SwitchMemtableForSeal(ColumnFamilyData* cfd,
   // groups rely on.
   cfd->SetMemtable(new_mem);
   write_context->superversion_context.NewSuperVersion();
-  cfd->InstallSuperVersion(&write_context->superversion_context, &mutex_);
+  // The caller publishes the SuperVersions of all switched column families
+  // in one window (PublishTailSuperVersions()).
+  PrepareTailSuperVersion(cfd, &write_context->superversion_context);
   // UpdateWriteStop() walks every column family, so a seal of several column
   // families runs it once, in FinishSealSwitches(), instead of once per column
   // family. With finish_now = true, this skips the write buffer manager
@@ -82,7 +471,10 @@ void DBImplTailReader::UpdateWriteStop() {
       continue;
     }
     cap_reached = cap_reached || cfd->imm()->NumNotFlushed() >= cap;
-    // O(1) per column family.
+    // The memtable lists count a memtable until its last reference goes (O(1)
+    // per column family), so a retired memtable that a read still uses stays
+    // counted. A write buffer manager is not used: it can be shared with other
+    // DBs. The usage is also summed without a budget, for the log below.
     usage += cfd->imm()->ApproximateMemoryUsage() +
              cfd->mem()->ApproximateMemoryUsageFast();
   }
@@ -204,6 +596,7 @@ ColumnFamilyOptions DBImplTailReader::SanitizeCfOptions(
 
 Status DBImplTailReader::FinishOpen() {
   mutex_.AssertHeld();
+  TEST_SYNC_POINT("DBImplTailReader::FinishOpen:Begin");
   // Without a token, the writer's state matches no stream position.
   if (!versions_->latest_fence_token().has_value()) {
     return Status::TryAgain("The writer has not published a fence token yet");
@@ -215,7 +608,8 @@ Status DBImplTailReader::FinishOpen() {
   // right size that fails to open is not found (see DB::OpenAsTailReader()).
   if (SecondaryHasMissingFiles()) {
     return Status::TryAgain(
-        "A file of the writer's newest state is missing; retry the open");
+        "A file of the writer's state at its newest token is missing; retry "
+        "the open");
   }
   // The writer can persist data after its newest fence without a token (see
   // DBOptions::fence_mode), but the reader starts at the fence of that token.
@@ -240,7 +634,9 @@ Status DBImplTailReader::FinishOpen() {
   const SequenceNumber base = immutable_db_options_.reader_seqno_base;
   // Every writer file is below it too: VersionEdit::AddFile() raises an edit's
   // last sequence number to its file's largest one, and recovery sets
-  // LastSequence() to the largest value it read.
+  // LastSequence() to the largest value of the records it applied. The gate
+  // checks held records against reader_seqno_base before they apply
+  // (CheckUnit()).
   if (versions_->LastSequence() >= base) {
     return Status::InvalidArgument(
         "The writer's last sequence number reaches reader_seqno_base");
@@ -248,6 +644,29 @@ Status DBImplTailReader::FinishOpen() {
   versions_->SetLastAllocatedSequence(base - 1);
   versions_->SetLastPublishedSequence(base - 1);
   versions_->SetLastSequence(base - 1);
+  installed_token_ = versions_->latest_fence_token();
+  applied_token_ = installed_token_;
+  // Holds of the open-time recovery are not errors of a catch-up pass. A hold
+  // other than Incomplete comes only from a damaged MANIFEST; it is logged here
+  // and shows again at the first catch-up pass.
+  if (last_gate_status_.has_value() && !last_gate_status_->IsIncomplete()) {
+    ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                   "Tail reader open: the writer MANIFEST holds a unit that "
+                   "the reader cannot apply (%s); the first catch-up pass "
+                   "reports it again",
+                   last_gate_status_->ToString().c_str());
+  }
+  last_gate_status_.reset();
+  hold_waits_for_token_ = false;
+  // From here on, reads take tail_pub_mu_ instead of the DB mutex, and the
+  // reclaimer thread cleans up the SuperVersions whose last reference a read
+  // drops (see DBImpl::tail_pub_mu_). The open installs the first
+  // SuperVersions after this point.
+  for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+    cfd->SetTailPublishMutex(&tail_pub_mu_);
+  }
+  EnableSuperVersionCleanupDeferral();
+  open_finished_ = true;
   ROCKS_LOG_INFO(immutable_db_options_.info_log,
                  "Tail reader opened at fence %" PRIu64
                  "; reader sequence numbers start at %" PRIu64,

@@ -159,7 +159,8 @@ Status DBImpl::TEST_RetireFenceGroupsThrough(uint64_t fence_ordinal) {
   Status s;
   {
     InstrumentedMutexLock l(&mutex_);
-    s = RetireFenceGroupsThrough(fence_ordinal, &job_context);
+    s = RetireFenceGroupsThrough(fence_ordinal, &job_context,
+                                 /*retired_cfds=*/nullptr);
   }
   job_context.Clean();
   return s;

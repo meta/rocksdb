@@ -8,16 +8,22 @@
 // writer (the DBTestBase DB, in fence mode) and one reader in one process.
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "db/db_impl/db_impl_tail_reader.h"
 #include "db/db_test_util.h"
+#include "db/table_cache.h"
 #include "file/file_util.h"
 #include "port/stack_trace.h"
+#include "rocksdb/sst_file_writer.h"
 #include "rocksdb/utilities/backup_engine.h"
 #include "rocksdb/utilities/checkpoint.h"
 #include "test_util/sync_point.h"
@@ -60,6 +66,9 @@ class DBTailReaderTest : public DBTestBase {
     options.create_if_missing = true;
     options.env = env_;
     options.write_buffer_size = 64 << 20;
+    // Tests run the catch-up with TEST_CatchUp(); a reader seal also wakes
+    // the refresh thread, which then finds the same work.
+    options.follower_refresh_catchup_period_ms = 3600 * 1000;
     return options;
   }
 
@@ -153,6 +162,82 @@ class DBTailReaderTest : public DBTestBase {
   std::vector<ColumnFamilyHandle*> reader_handles_;
 };
 
+// The refresh thread starts during the open. A catch-up that runs after an
+// open failed (here: no writer token yet) returns without doing anything and
+// leaves no unchecked Status (ASSERT_STATUS_CHECKED builds).
+TEST_F(DBTailReaderTest, CatchUpAfterFailedOpen) {
+  Reopen(WriterOptions());
+  ASSERT_OK(Put("a", "writer", NoWal()));
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBImplFollower::PeriodicRefresh:BeforeCatchUp",
+        "DBImplTailReader::FinishOpen:Begin"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  Options options = ReaderOptions();
+  options.follower_refresh_catchup_period_ms = 1;
+  ASSERT_EQ(Status::Code::kTryAgain, OpenReader(options).code());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// A reader seal wakes the refresh thread. A seal during the last failed
+// catch-up attempt of a refresh pass must start the next pass at once. Here
+// each pass makes one attempt, and the refresh period and the retry wait are
+// one hour each, so a lost wake makes the test fail at its wait timeout.
+TEST_F(DBTailReaderTest, SealDuringLastFailedAttemptWakesNextPass) {
+  MakeTokenedWriter();
+  Options options = ReaderOptions();
+  options.follower_catchup_retry_count = 1;
+  options.follower_catchup_retry_wait_ms = 3600 * 1000;
+  ASSERT_OK(OpenReader(options));
+  // A lost wake fails the test after this wait instead of hanging it.
+  constexpr auto kWaitTimeout = std::chrono::minutes(5);
+  int passes = 0;
+  std::promise<void> first_pass_running;
+  std::promise<void> sealed;
+  std::shared_future<void> sealed_future = sealed.get_future().share();
+  std::promise<void> second_pass_done;
+  std::future<void> first_pass_future = first_pass_running.get_future();
+  std::future<void> second_pass_future = second_pass_done.get_future();
+  bool sealed_set = false;
+  auto set_sealed = [&]() {
+    if (!sealed_set) {
+      sealed_set = true;
+      sealed.set_value();
+    }
+  };
+  // Only the refresh thread runs catch-up passes in this test.
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplTailReader::CatchUp:End", [&](void* arg) {
+        ++passes;
+        if (passes == 1) {
+          first_pass_running.set_value();
+          sealed_future.wait_for(kWaitTimeout);
+          Status* s = static_cast<Status*>(arg);
+          s->PermitUncheckedError();
+          *s = Status::TryAgain("injected");
+        } else if (passes == 2) {
+          second_pass_done.set_value();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  // On every exit, release a first pass that still waits, then remove the
+  // callback (ClearAllCallBacks() waits for a running callback to return).
+  Defer cleanup([&]() {
+    set_sealed();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  ASSERT_OK(reader_->Put(NoWal(), "r", "11"));
+  ASSERT_OK(SealReader(11));
+  ASSERT_EQ(std::future_status::ready,
+            first_pass_future.wait_for(kWaitTimeout));
+  ASSERT_OK(reader_->Put(NoWal(), "r", "12"));
+  ASSERT_OK(SealReader(12));
+  set_sealed();
+  ASSERT_EQ(std::future_status::ready,
+            second_pass_future.wait_for(kWaitTimeout));
+}
+
 TEST_F(DBTailReaderTest, OpenNeedsTokenAndAllColumnFamilies) {
   CreateAndReopenWithCF({"pikachu"}, WriterOptions());
   ASSERT_OK(Put(0, "a", "writer", NoWal()));
@@ -198,20 +283,93 @@ TEST_F(DBTailReaderTest, OpenRetriesWhenWriterAddsColumnFamily) {
 }
 
 // The writer persisted data after its newest token (a flush without a
-// token). The reader starts at the token's fence, so the open waits for the
-// next token.
-TEST_F(DBTailReaderTest, OpenWaitsWhileWriterHasDataAfterToken) {
+// token). The open ends at the token and holds the later flush, which
+// installs with the next token that the reader has sealed.
+TEST_F(DBTailReaderTest, OpenEndsAtTokenAndHoldsLaterFlush) {
   MakeTokenedWriter();
   ASSERT_OK(Put("a", "after", NoWal()));
   ASSERT_OK(Flush());
-  ASSERT_EQ(Status::Code::kTryAgain, OpenReader(ReaderOptions()).code());
-  // The seal writes token 20 alone, because the flush persisted the interval.
-  ASSERT_OK(SealWriter(20));
   ASSERT_OK(OpenReader(ReaderOptions()));
   FenceToken token;
   ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(10, token.ordinal);
+  ASSERT_EQ("writer", ReaderGet(0, "a"));
+  // The reader replays the stream after fence 10.
+  ASSERT_OK(reader_->Put(NoWal(), "a", "after"));
+  ASSERT_EQ("after", ReaderGet(0, "a"));
+  // The seal writes token 20 alone, because the flush persisted the interval.
+  ASSERT_OK(SealWriter(20));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(10, token.ordinal);
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_OK(reader_->GetLatestFence(&token));
   ASSERT_EQ(20, token.ordinal);
   ASSERT_EQ("after", ReaderGet(0, "a"));
+  // The reader memtables through fence 20 are retired.
+  ASSERT_EQ(0, ReaderCfd(0)->imm()->NumNotFlushed());
+}
+
+// The open returns TryAgain, not Corruption or InvalidArgument, for writer
+// states that the gate of the open must not hold, or that it holds only in
+// part:
+// 0. Flushes without a token before the first token, then a writer reopen:
+//    the full state lists files and has no token.
+// 1. A flush without a token that starts a new writer MANIFEST: the full
+//    state carries no next file number, and the flush is held.
+// 2. A column family created after a flush without a token, before the
+//    first token.
+// 3. A writer reopen, then a flush without a token before the next seal. The
+//    held flush is the last unit the open reads.
+// After the next writer seal, the open succeeds.
+TEST_F(DBTailReaderTest, OpenReturnsTryAgainForHeldWriterStates) {
+  for (int c = 0; c < 4; ++c) {
+    SCOPED_TRACE("case " + std::to_string(c));
+    CloseReader();
+    ASSERT_OK(DestroyDB(reader_name_, ReaderOptions()));
+    Options writer_options = WriterOptions();
+    DestroyAndReopen(writer_options);
+    std::vector<std::string> cfs = {kDefaultColumnFamilyName};
+    if (c == 0) {
+      ASSERT_OK(Put("a", "writer", NoWal()));
+      ASSERT_OK(Flush());
+      Reopen(writer_options);
+    } else if (c == 1) {
+      MakeTokenedWriter();
+      // Every MANIFEST write starts a new MANIFEST (see
+      // DBFenceModeTest.TokenSurvivesManifestRollAndReopen).
+      writer_options.max_manifest_file_size = 1;
+      writer_options.max_manifest_space_amp_pct = 0;
+      Reopen(writer_options);
+      ASSERT_OK(Put("a", "after", NoWal()));
+      ASSERT_OK(Flush());
+    } else if (c == 2) {
+      ASSERT_OK(Put("a", "writer", NoWal()));
+      ASSERT_OK(Flush());
+      CreateColumnFamilies({"pikachu"}, writer_options);
+      cfs.push_back("pikachu");
+    } else {
+      MakeTokenedWriter();
+      Reopen(writer_options);
+      ASSERT_OK(Put("a", "after", NoWal()));
+      ASSERT_OK(Flush());
+    }
+    const Status open_status = OpenReader(ReaderOptions(), cfs);
+    // Report every case that fails, then go on with the next case.
+    EXPECT_TRUE(open_status.IsTryAgain()) << open_status.ToString();
+    if (!open_status.IsTryAgain()) {
+      continue;
+    }
+    ASSERT_OK(Put("z", "writer", NoWal()));
+    ASSERT_OK(SealWriter(20));
+    ASSERT_OK(OpenReader(ReaderOptions(), cfs));
+    FenceToken token;
+    ASSERT_OK(reader_->GetLatestFence(&token));
+    ASSERT_EQ(20, token.ordinal);
+    ASSERT_EQ("writer", ReaderGet(0, "z"));
+  }
 }
 
 // A writer reopen (without reuse_manifest_on_open) writes a new MANIFEST
@@ -807,38 +965,1461 @@ TEST_F(DBTailReaderTest, MissingWriterFileReturnsTryAgain) {
   ASSERT_EQ("writer", ReaderGet(0, "a"));
 }
 
-// The reader takes the writer state only at open: it starts no catch-up
-// thread, and a later writer fence does not change its state.
-TEST_F(DBTailReaderTest, ReaderKeepsOpenTimeWriterState) {
-  MakeTokenedWriter();
-  std::atomic<bool> catch_up_started{false};
-  SyncPoint::GetInstance()->SetCallBack(
-      "DBImplFollower::Recover:StartCatchUpThread",
-      [&](void*) { catch_up_started = true; });
-  SyncPoint::GetInstance()->EnableProcessing();
-  // Control: a plain follower of the same writer starts the catch-up thread,
-  // so the sync point is on the path that the reader skips.
-  {
-    const std::string follower_name = dbname_ + "_follower";
-    std::unique_ptr<DB> follower;
-    ASSERT_OK(
-        DB::OpenAsFollower(ReaderOptions(), follower_name, dbname_, &follower));
-    ASSERT_TRUE(catch_up_started.load());
-    follower.reset();
-    ASSERT_OK(DestroyDB(follower_name, ReaderOptions()));
+// A stream with records before and after fence 20 is applied to both DBs.
+// The reader installs the writer state of fence 20 only once it has sealed
+// fence 20 itself, and then drops its own memtables for fence 20 in the same
+// step, so a merge operand is never applied twice.
+TEST_F(DBTailReaderTest, InstallAndRetireAtReaderSeal) {
+  Options writer_options = WriterOptions();
+  writer_options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  Reopen(writer_options);
+  ASSERT_OK(Put("a", "writer", NoWal()));
+  ASSERT_OK(SealWriter(10));
+  Options options = ReaderOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  ASSERT_OK(OpenReader(options));
+
+  // Stream records between fences 10 and 20, applied to both DBs.
+  for (DB* db : {db_.get(), reader_.get()}) {
+    ASSERT_OK(db->Merge(NoWal(), "m", "x"));
+    ASSERT_OK(db->Put(NoWal(), "b", "v20"));
   }
-  catch_up_started = false;
-  // A tail reader starts no catch-up thread.
-  ASSERT_OK(OpenReader(ReaderOptions()));
-  ASSERT_FALSE(catch_up_started.load());
-  SyncPoint::GetInstance()->DisableProcessing();
-  SyncPoint::GetInstance()->ClearAllCallBacks();
-  ASSERT_OK(Put("later", "writer", NoWal()));
   ASSERT_OK(SealWriter(20));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+
+  // The writer is ahead: the reader has not sealed 20, so it installs nothing.
+  ASSERT_OK(reader->TEST_CatchUp());
   FenceToken token;
   ASSERT_OK(reader_->GetLatestFence(&token));
   ASSERT_EQ(10, token.ordinal);
-  ASSERT_EQ("NOT_FOUND", ReaderGet(0, "later"));
+  ASSERT_EQ("x", ReaderGet(0, "m"));
+
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(20, token.ordinal);
+  ASSERT_EQ("w20", token.payload);
+  // The reader memtables of fence 20 are gone; the SST files hold the data.
+  ASSERT_EQ(0, ReaderCfd(0)->imm()->NumNotFlushed());
+  ASSERT_EQ("x", ReaderGet(0, "m"));
+  ASSERT_EQ("v20", ReaderGet(0, "b"));
+
+  // Records after fence 20 stay in the reader memtable until fence 30.
+  ASSERT_OK(reader_->Merge(NoWal(), "m", "y"));
+  ASSERT_EQ("x,y", ReaderGet(0, "m"));
+}
+
+// The writer is behind: groups the writer has not published stay.
+TEST_F(DBTailReaderTest, WriterBehindKeepsNewerGroups) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  for (uint64_t fence : {20, 30}) {
+    for (DB* db : {db_.get(), reader_.get()}) {
+      ASSERT_OK(db->Put(NoWal(), "k" + std::to_string(fence), "v"));
+    }
+    ASSERT_OK(SealReader(fence));
+  }
+  ASSERT_OK(SealWriter(20));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  ASSERT_OK(reader->TEST_CatchUp());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(20, token.ordinal);
+  ASSERT_EQ(1, ReaderCfd(0)->imm()->NumNotFlushed());
+  ASSERT_EQ("v", ReaderGet(0, "k20"));
+  ASSERT_EQ("v", ReaderGet(0, "k30"));
+}
+
+// A writer compaction after the newest installable token is content-neutral
+// and installs even while the next token waits.
+TEST_F(DBTailReaderTest, CompactionInstallsWhileNextTokenWaits) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  for (DB* db : {db_.get(), reader_.get()}) {
+    ASSERT_OK(db->Put(NoWal(), "c", "v20"));
+  }
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(SealWriter(20));
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_OK(Put("d", "v30", NoWal()));
+  ASSERT_OK(SealWriter(30));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  ASSERT_OK(reader->TEST_CatchUp());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(20, token.ordinal);
+  // The compaction is installed; the data of fence 30 is not.
+  ASSERT_EQ("v20", ReaderGet(0, "c"));
+  ASSERT_EQ("NOT_FOUND", ReaderGet(0, "d"));
+  // The reader has the compaction output: the writer files below L0 (L0
+  // holds only the file of fence 30).
+  auto files_below_l0 = [](DB* db) {
+    ColumnFamilyMetaData md;
+    db->GetColumnFamilyMetaData(&md);
+    std::vector<std::string> names;
+    for (const LevelMetaData& level : md.levels) {
+      for (const SstFileMetaData& f : level.files) {
+        if (level.level > 0) {
+          names.push_back(f.name);
+        }
+      }
+    }
+    return names;
+  };
+  ASSERT_FALSE(files_below_l0(db_.get()).empty());
+  ASSERT_EQ(files_below_l0(db_.get()), files_below_l0(reader_.get()));
+  ColumnFamilyMetaData reader_md;
+  reader_->GetColumnFamilyMetaData(&reader_md);
+  ASSERT_TRUE(reader_md.levels[0].files.empty());
+}
+
+// The reader holds at a fence-step ingestion, because a tail reader does not
+// install writer bulk loads: it logs the error and keeps serving its installed
+// state.
+TEST_F(DBTailReaderTest, IngestionUnitHolds) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  const std::string sst = dbname_ + "_bulk.sst";
+  {
+    SstFileWriter writer(EnvOptions(), CurrentOptions());
+    ASSERT_OK(writer.Open(sst));
+    ASSERT_OK(writer.Put("bulk", "v"));
+    ASSERT_OK(writer.Finish());
+  }
+  ASSERT_OK(SealWriter(20));
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  ASSERT_OK(db_->IngestExternalFile({sst}, ifo));
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(SealReader(21));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  ASSERT_EQ(Status::Code::kNotSupported, reader->TEST_CatchUp().code());
+  // The seal of 20 wrote its token alone (no memtable left), so the reader
+  // installs 20 and holds at the bulk load.
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(20, token.ordinal);
+  ASSERT_EQ("NOT_FOUND", ReaderGet(0, "bulk"));
+}
+
+// When the writer starts a new MANIFEST (here: a writer reopen), the reader
+// applies what the old MANIFEST holds, then holds, and never shows the state
+// that only the new MANIFEST holds.
+TEST_F(DBTailReaderTest, ManifestSwitchHolds) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  for (DB* db : {db_.get(), reader_.get()}) {
+    ASSERT_OK(db->Put(NoWal(), "k20", "v"));
+  }
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(SealWriter(20));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  ASSERT_OK(reader->TEST_CatchUp());
+  Reopen(WriterOptions());
+  ASSERT_OK(Put("k30", "v", NoWal()));
+  ASSERT_OK(SealWriter(30));
+  ASSERT_OK(reader_->Put(NoWal(), "k30", "v"));
+  ASSERT_OK(SealReader(30));
+  // The reader holds: NotSupported once the old MANIFEST is read to its end,
+  // or a read error when the writer already deleted it.
+  for (int i = 0; i < 2; ++i) {
+    const Status catch_up_status = reader->TEST_CatchUp();
+    ASSERT_TRUE(catch_up_status.IsNotSupported() || catch_up_status.IsIOError())
+        << catch_up_status.ToString();
+  }
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(20, token.ordinal);
+  // Fence 30 stays in the reader memtables.
+  ASSERT_EQ(1, ReaderCfd(0)->imm()->NumNotFlushed());
+  ASSERT_EQ("v", ReaderGet(0, "k30"));
+  // A reopen takes the new MANIFEST.
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(30, token.ordinal);
+}
+
+// A read across two column families takes the first SuperVersion, then a
+// stream record writes both column families, both DBs seal fence 20, and the
+// reader installs it, before the read takes the second SuperVersion. The read
+// must still return one point of the stream: both old values or both new
+// values. Base MultiCFSnapshot retries because the reader's seal gave the
+// column families new memtables.
+class DBTailReaderReadTest : public DBTailReaderTest,
+                             public testing::WithParamInterface<std::string> {};
+
+TEST_P(DBTailReaderReadTest, ReadAcrossInstallSeesOnePoint) {
+  MakeTokenedWriter({"pikachu"});
+  ASSERT_OK(OpenReader(ReaderOptions(), {kDefaultColumnFamilyName, "pikachu"}));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  int ref_count = 0;
+  int before_ref_count = 0;
+  SyncPoint::GetInstance()->SetCallBack("DBImpl::MultiCFSnapshot::BeforeRefSV",
+                                        [&](void*) { ++before_ref_count; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::MultiCFSnapshot::AfterRefSV", [&](void*) {
+        if (++ref_count != 1) {
+          return;
+        }
+        WriteBatch reader_batch;
+        ASSERT_OK(reader_batch.Put(reader_handles_[0], "a", "new"));
+        ASSERT_OK(reader_batch.Put(reader_handles_[1], "a", "new"));
+        ASSERT_OK(reader_->Write(NoWal(), &reader_batch));
+        WriteBatch writer_batch;
+        ASSERT_OK(writer_batch.Put(handles_[0], "a", "new"));
+        ASSERT_OK(writer_batch.Put(handles_[1], "a", "new"));
+        ASSERT_OK(db_->Write(NoWal(), &writer_batch));
+        ASSERT_OK(SealReader(20));
+        ASSERT_OK(SealWriter(20));
+        ASSERT_OK(reader->TEST_CatchUp());
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::vector<std::string> values(2);
+  std::vector<Status> statuses(2);
+  ColumnFamilyHandle* cfs[2] = {reader_handles_[0], reader_handles_[1]};
+  Slice keys[2] = {"a", "a"};
+  if (GetParam() == "MultiGet") {
+    std::vector<Status> got = reader_->MultiGet(
+        ReadOptions(), {reader_handles_[0], reader_handles_[1]}, {"a", "a"},
+        &values);
+    statuses[0] = got[0];
+    statuses[1] = got[1];
+    ASSERT_OK(got[0]);
+    ASSERT_OK(got[1]);
+  } else if (GetParam() == "BatchedMultiGet") {
+    PinnableSlice pinned[2];
+    Status batched[2];
+    reader_->MultiGet(ReadOptions(), 2, cfs, keys, pinned, batched);
+    for (int i = 0; i < 2; ++i) {
+      statuses[i] = batched[i];
+      values[i] = pinned[i].ToString();
+    }
+  } else {
+    ASSERT_EQ("MultiGetEntity", GetParam());
+    PinnableWideColumns columns[2];
+    Status batched[2];
+    reader_->MultiGetEntity(ReadOptions(), 2, cfs, keys, columns, batched);
+    for (int i = 0; i < 2; ++i) {
+      statuses[i] = batched[i];
+      ASSERT_OK(batched[i]);
+      values[i] = columns[i].columns().front().value().ToString();
+    }
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_GE(ref_count, 2);
+  // The read retried after the install.
+  ASSERT_GT(before_ref_count, 2);
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ(values[0], values[1]);
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(20, token.ordinal);
+  ASSERT_EQ(0, ReaderCfd(0)->imm()->NumNotFlushed());
+}
+
+INSTANTIATE_TEST_CASE_P(DBTailReaderReadTest, DBTailReaderReadTest,
+                        testing::Values("MultiGet", "BatchedMultiGet",
+                                        "MultiGetEntity"));
+
+// Waits on `cv` until `pred` holds or 300 seconds pass, and returns `pred`.
+// 300 seconds is far longer than any wait here takes, so that a slow host does
+// not fail a test; a wait that never ends fails the test instead of hanging
+// it. The deadline uses the system clock, because libstdc++ waits on the
+// steady clock with pthread_cond_clockwait(), which TSAN does not intercept.
+template <typename Pred>
+static bool WaitUpTo300s(std::condition_variable& cv,
+                         std::unique_lock<std::mutex>& lock, Pred pred) {
+  return cv.wait_until(
+      lock, std::chrono::system_clock::now() + std::chrono::seconds(300), pred);
+}
+
+// Runs one catch-up pass of a tail reader on its own thread and stops it in
+// its first DB mutex hold (the sync point "DBImplTailReader::CatchUp:Begin")
+// until Release(). The tests below check that reads finish while the pass
+// holds the DB mutex. The caller stops the reader's refresh thread first, so
+// that the pass of this class is the only one.
+class CatchUpBlocker {
+ public:
+  explicit CatchUpBlocker(DBImplTailReader* reader)
+      : state_(std::make_shared<State>()) {
+    // The callback holds the state, not this object: it stays installed
+    // after the destructor, because clearing a callback waits for every
+    // callback that is still running, such as one that a test holds.
+    std::shared_ptr<State> state = state_;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImplTailReader::CatchUp:Begin", [state](void*) {
+          std::unique_lock<std::mutex> lock(state->mu);
+          if (state->blocked) {
+            return;
+          }
+          state->blocked = true;
+          state->cv.notify_all();
+          state->cv.wait(lock, [&] { return state->released; });
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    thread_ = port::Thread([reader] { EXPECT_OK(reader->TEST_CatchUp()); });
+    std::unique_lock<std::mutex> lock(state_->mu);
+    // A pass that never reaches the sync point fails the test here; the
+    // destructor still joins the pass.
+    EXPECT_TRUE(WaitUpTo300s(state_->cv, lock, [this] {
+      return state_->blocked;
+    })) << "the catch-up pass did not reach DBImplTailReader::CatchUp:Begin";
+  }
+
+  ~CatchUpBlocker() { Release(); }
+
+  // Lets the pass finish and waits for it.
+  void Release() {
+    {
+      std::lock_guard<std::mutex> lock(state_->mu);
+      state_->released = true;
+    }
+    state_->cv.notify_all();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+  // Runs `read` on its own thread (so it starts with empty thread-local
+  // SuperVersion slots) and returns whether it finished within 300 seconds
+  // while the pass holds the DB mutex. On a timeout it releases the pass, so
+  // that the read can finish and the test fails instead of hanging.
+  bool Finishes(const std::function<void()>& read) {
+    std::promise<void> done;
+    std::future<void> done_future = done.get_future();
+    port::Thread thread([&] {
+      read();
+      done.set_value();
+    });
+    const bool finished = done_future.wait_for(std::chrono::seconds(300)) ==
+                          std::future_status::ready;
+    if (!finished) {
+      Release();
+    }
+    thread.join();
+    return finished;
+  }
+
+ private:
+  struct State {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool blocked = false;
+    bool released = false;
+  };
+  std::shared_ptr<State> state_;
+  port::Thread thread_;
+};
+
+// The reads of a tail reader never wait for the DB mutex, which a catch-up
+// pass holds while it reads the writer's MANIFEST and opens table files. Each
+// read below runs on a new thread, so it refills its thread-local
+// SuperVersion slot, while a pass is stopped in its first DB mutex hold. The
+// reads see the reader writes after the last seal (b in the default column
+// family, c in the second one).
+TEST_F(DBTailReaderTest, ReadsFinishWhileCatchUpHoldsDBMutex) {
+  MakeTokenedWriter({"pikachu"});
+  Options options = ReaderOptions();
+  options.statistics = CreateDBStatistics();
+  ASSERT_OK(OpenReader(options, {kDefaultColumnFamilyName, "pikachu"}));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  // An iterator on the open state, refreshed below.
+  std::unique_ptr<Iterator> old_iter(
+      reader_->NewIterator(ReadOptions(), reader_handles_[0]));
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(reader_->Put(NoWal(), reader_handles_[0], "b", "r1"));
+  ASSERT_OK(reader_->Put(NoWal(), reader_handles_[1], "c", "r2"));
+  const uint64_t acquires =
+      options.statistics->getTickerCount(NUMBER_SUPERVERSION_ACQUIRES);
+
+  CatchUpBlocker blocker(reader);
+  std::string value;
+  ASSERT_TRUE(blocker.Finishes([&] {
+    EXPECT_OK(reader_->Get(ReadOptions(), reader_handles_[0], "b", &value));
+  }));
+  ASSERT_EQ("r1", value);
+
+  std::vector<std::string> values;
+  std::vector<Status> statuses;
+  ASSERT_TRUE(blocker.Finishes([&] {
+    statuses =
+        reader_->MultiGet(ReadOptions(), {reader_handles_[1]}, {"c"}, &values);
+  }));
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ("r2", values[0]);
+
+  ASSERT_TRUE(blocker.Finishes([&] {
+    statuses = reader_->MultiGet(ReadOptions(),
+                                 {reader_handles_[0], reader_handles_[1]},
+                                 {"b", "c"}, &values);
+  }));
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ("r1", values[0]);
+  ASSERT_EQ("r2", values[1]);
+
+  // kPersistedTier takes the locked try of DBImpl::MultiCFSnapshot() on its
+  // first try. It still reads the reader memtables (see
+  // DB::OpenAsTailReader()); "a" is only in the writer's files, so it reads
+  // "writer".
+  ReadOptions persisted;
+  persisted.read_tier = kPersistedTier;
+  ASSERT_TRUE(blocker.Finishes([&] {
+    statuses =
+        reader_->MultiGet(persisted, {reader_handles_[0], reader_handles_[1]},
+                          {"a", "a"}, &values);
+  }));
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ("writer", values[0]);
+  ASSERT_EQ("writer", values[1]);
+
+  ASSERT_TRUE(blocker.Finishes([&] {
+    std::unique_ptr<Iterator> iter(
+        reader_->NewIterator(ReadOptions(), reader_handles_[1]));
+    iter->Seek("c");
+    EXPECT_TRUE(iter->Valid());
+    EXPECT_EQ("r2", iter->value().ToString());
+  }));
+
+  ASSERT_TRUE(blocker.Finishes([&] {
+    std::vector<Iterator*> iters;
+    EXPECT_OK(reader_->NewIterators(
+        ReadOptions(), {reader_handles_[0], reader_handles_[1]}, &iters));
+    if (iters.size() != 2) {
+      ADD_FAILURE() << "NewIterators returned " << iters.size();
+      return;
+    }
+    iters[0]->Seek("b");
+    EXPECT_TRUE(iters[0]->Valid());
+    EXPECT_EQ("r1", iters[0]->value().ToString());
+    iters[1]->Seek("c");
+    EXPECT_TRUE(iters[1]->Valid());
+    EXPECT_EQ("r2", iters[1]->value().ToString());
+    for (Iterator* iter : iters) {
+      delete iter;
+    }
+  }));
+
+  ASSERT_TRUE(blocker.Finishes([&] {
+    EXPECT_OK(old_iter->Refresh());
+    old_iter->Seek("b");
+    EXPECT_TRUE(old_iter->Valid());
+    EXPECT_EQ("r1", old_iter->value().ToString());
+  }));
+  // The reads refilled their slots.
+  ASSERT_GT(options.statistics->getTickerCount(NUMBER_SUPERVERSION_ACQUIRES),
+            acquires);
+  blocker.Release();
+  old_iter.reset();
+  SyncPoint::GetInstance()->DisableProcessing();
+}
+
+// A read that drops the last reference to a SuperVersion does not clean it up
+// under the DB mutex on its own thread: the SuperVersion goes to a queue, and
+// the read returns while a catch-up pass holds the DB mutex. The next pass
+// cleans up the queue after its first DB mutex hold, before its obsolete file
+// scan. Close cleans up what is still queued.
+TEST_F(DBTailReaderTest, LastSuperVersionReferenceIsCleanedUpLater) {
+  MakeTokenedWriter({"pikachu"});
+  ASSERT_OK(OpenReader(ReaderOptions(), {kDefaultColumnFamilyName, "pikachu"}));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  // The read view of the open pins the open SuperVersions. After this seal,
+  // the SuperVersions below are pinned only by the reads.
+  ASSERT_OK(reader_->Put(NoWal(), reader_handles_[0], "b", "r1"));
+  ASSERT_OK(SealReader(20));
+  std::unique_ptr<Iterator> iter(
+      reader_->NewIterator(ReadOptions(), reader_handles_[0]));
+  ASSERT_OK(reader_->Put(NoWal(), reader_handles_[0], "b", "r2"));
+  ASSERT_OK(SealReader(30));
+
+  std::atomic<int> deferred{0};
+  SyncPoint::GetInstance()->SetCallBack("DBImpl::CleanupSuperVersion:Deferred",
+                                        [&](void*) { ++deferred; });
+  // Holds the reclaimer thread before it takes queued SuperVersions, so that
+  // only the catch-up pass below cleans them up.
+  std::mutex mu;
+  std::condition_variable cv;
+  bool reclaimer_released = false;
+  bool read_has_sv = false;
+  bool sealed = false;
+  auto release_reclaimer = [&] {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      reclaimer_released = true;
+    }
+    cv.notify_all();
+  };
+  // Also on an early return of a failed assert: release the reclaimer thread
+  // so that the close can join it, and close before the callbacks that use
+  // the locals of this test go away.
+  Defer release_at_end([&] {
+    release_reclaimer();
+    CloseReader();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplSecondary::ReclaimRetiredReadViewsLoop:BeforeReclaim", [&](void*) {
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&] { return reclaimer_released; });
+      });
+  // A one-CF MultiGet that holds its SuperVersion across a seal.
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::MultiCFSnapshot::SingleCFAfterRefSV", [&](void*) {
+        std::unique_lock<std::mutex> lock(mu);
+        if (read_has_sv) {
+          return;
+        }
+        read_has_sv = true;
+        cv.notify_all();
+        cv.wait(lock, [&] { return sealed; });
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::vector<std::string> values;
+  std::vector<Status> statuses;
+  std::promise<void> read_done;
+  std::future<void> read_done_future = read_done.get_future();
+  port::Thread read_thread([&] {
+    statuses =
+        reader_->MultiGet(ReadOptions(), {reader_handles_[0]}, {"b"}, &values);
+    read_done.set_value();
+  });
+  // Also on an early return of a failed assert: release the read and join it
+  // before the thread object goes away (a joinable thread would terminate the
+  // binary).
+  Defer join_read([&] {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      sealed = true;
+    }
+    cv.notify_all();
+    if (read_thread.joinable()) {
+      read_thread.join();
+    }
+  });
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(WaitUpTo300s(cv, lock, [&] { return read_has_sv; }));
+  }
+  ASSERT_OK(reader_->Put(NoWal(), reader_handles_[0], "b", "r3"));
+  ASSERT_OK(SealReader(40));
+
+  {
+    CatchUpBlocker blocker(reader);
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      sealed = true;
+    }
+    cv.notify_all();
+    const bool read_finished =
+        read_done_future.wait_for(std::chrono::seconds(300)) ==
+        std::future_status::ready;
+    if (!read_finished) {
+      blocker.Release();
+    }
+    read_thread.join();
+    ASSERT_TRUE(read_finished);
+    ASSERT_OK(statuses[0]);
+    // The read sequence number is loaded after the reference, and r3 is in
+    // the memtable of that SuperVersion.
+    ASSERT_EQ("r3", values[0]);
+    ASSERT_TRUE(blocker.Finishes([&] { iter.reset(); }));
+    ASSERT_GE(deferred.load(), 2);
+    ASSERT_GE(reader->TEST_PendingSuperVersionCleanups(), 2);
+  }
+  // The pass of the blocker finished: it cleaned up the queue.
+  ASSERT_EQ(0, reader->TEST_PendingSuperVersionCleanups());
+
+  // Close with queued SuperVersions. The first seal replaces the open
+  // SuperVersion of the second column family, which the read view of the open
+  // pins.
+  ASSERT_OK(reader_->Put(NoWal(), reader_handles_[1], "c", "r4"));
+  ASSERT_OK(SealReader(50));
+  iter.reset(reader_->NewIterator(ReadOptions(), reader_handles_[1]));
+  ASSERT_OK(reader_->Put(NoWal(), reader_handles_[1], "c", "r5"));
+  ASSERT_OK(SealReader(60));
+  const int deferred_before = deferred.load();
+  iter.reset();
+  ASSERT_GT(deferred.load(), deferred_before);
+  ASSERT_GE(reader->TEST_PendingSuperVersionCleanups(), 1);
+}
+
+// A publish window stores the SuperVersion, clears the thread-local slots,
+// and only then raises the SuperVersion number. An iterator Refresh() that
+// reads the new number while the window is open must then not find the
+// replaced SuperVersion in its warm slot (DoRefresh() asserts this in debug
+// builds); it refills the slot after the window.
+TEST_F(DBTailReaderTest, RefreshDuringPublishWindow) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  ASSERT_OK(reader_->Put(NoWal(), "b", "r1"));
+
+  std::mutex mu;
+  std::condition_variable cv;
+  bool iter_ready = false;
+  bool go = false;
+  bool refresh_reached_slot = false;
+  bool window_wait_timed_out = false;
+  port::Thread read_thread([&] {
+    // Warm this thread's slot, then take an iterator on the same SuperVersion.
+    EXPECT_EQ("r1", ReaderGet(0, "b"));
+    std::unique_ptr<Iterator> iter(reader_->NewIterator(ReadOptions()));
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      iter_ready = true;
+      cv.notify_all();
+      EXPECT_TRUE(WaitUpTo300s(cv, lock, [&] { return go; }));
+    }
+    EXPECT_OK(iter->Refresh());
+    iter->Seek("b");
+    EXPECT_TRUE(iter->Valid());
+    EXPECT_EQ("r2", iter->value().ToString());
+  });
+  // Also on an early return of a failed assert: release both waits and join
+  // the read before the thread object goes away (a joinable thread would
+  // terminate the binary).
+  Defer join_read([&] {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      go = true;
+      refresh_reached_slot = true;
+    }
+    cv.notify_all();
+    if (read_thread.joinable()) {
+      read_thread.join();
+    }
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(WaitUpTo300s(cv, lock, [&] { return iter_ready; }));
+  }
+  ASSERT_OK(reader_->Put(NoWal(), "b", "r2"));
+  auto reached_slot = [&](void*) {
+    std::lock_guard<std::mutex> lock(mu);
+    refresh_reached_slot = true;
+    cv.notify_all();
+  };
+  SyncPoint::GetInstance()->SetCallBack(
+      "ColumnFamilyData::GetThreadLocalSuperVersion:TailRefill", reached_slot);
+  SyncPoint::GetInstance()->SetCallBack(
+      "ColumnFamilyData::GetReferencedSuperVersion:ThreadLocalInUse",
+      reached_slot);
+  // In the window of the seal below: let the Refresh() run, and wait until
+  // it read its slot (it then waits for the window to close).
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::PublishTailSuperVersions:AfterStores", [&](void*) {
+        std::unique_lock<std::mutex> lock(mu);
+        if (go) {
+          return;
+        }
+        go = true;
+        cv.notify_all();
+        window_wait_timed_out =
+            !WaitUpTo300s(cv, lock, [&] { return refresh_reached_slot; });
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(SealReader(20));
+  read_thread.join();
+  // Both callbacks ran: the window callback released the Refresh(), and the
+  // Refresh() read its slot while the window was open.
+  std::lock_guard<std::mutex> lock(mu);
+  ASSERT_TRUE(go);
+  ASSERT_TRUE(refresh_reached_slot);
+  ASSERT_FALSE(window_wait_timed_out);
+}
+
+// A seal whose switch fails for the second column family still publishes the
+// SuperVersion of the first one, which already switched its memtable. So a
+// later write to the first column family, which goes to its new memtable, is
+// readable.
+TEST_F(DBTailReaderTest, FailedSealPublishesSwitchedColumnFamilies) {
+  MakeTokenedWriter({"pikachu"});
+  ASSERT_OK(OpenReader(ReaderOptions(), {kDefaultColumnFamilyName, "pikachu"}));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  ASSERT_OK(reader_->Put(NoWal(), reader_handles_[0], "b", "r1"));
+  ASSERT_OK(reader_->Put(NoWal(), reader_handles_[1], "c", "r1"));
+  int switches = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplTailReader::SwitchMemtableForSeal:Begin", [&](void* arg) {
+        if (++switches == 2) {
+          *static_cast<Status*>(arg) = Status::IOError("injected");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_EQ(Status::Code::kIOError, SealReader(20).code());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(2, switches);
+  ASSERT_EQ(1, ReaderCfd(0)->imm()->NumNotFlushed());
+  ASSERT_OK(reader_->Put(NoWal(), reader_handles_[0], "b", "r2"));
+  ASSERT_EQ("r2", ReaderGet(0, "b"));
+  ASSERT_EQ("r1", ReaderGet(1, "c"));
+}
+
+// The writer flushes fence 20 (file F) and fence 30 (file H), then compacts F
+// and H into one file and deletes them. A reader at position 20 needs F,
+// which is gone: it installs nothing and keeps fence 20 in its memtables.
+// Once the reader seals 30, the cut includes the compaction, needs no missing
+// file, and installs fence 30.
+TEST_F(DBTailReaderTest, MissingFileHoldsThenHeals) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  // The reader applies the stream through fence 20; the writer through 30.
+  for (uint64_t fence : {20, 30}) {
+    ASSERT_OK(Put("k" + std::to_string(fence), "v", NoWal()));
+    ASSERT_OK(SealWriter(fence));
+  }
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  // The seal also wakes the refresh thread, which finds the same hold.
+  ASSERT_OK(reader_->Put(NoWal(), "k20", "v"));
+  ASSERT_OK(SealReader(20));
+
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  ASSERT_EQ(Status::Code::kTryAgain, reader->TEST_CatchUp().code());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(10, token.ordinal);
+  ASSERT_EQ("v", ReaderGet(0, "k20"));
+  ASSERT_EQ("NOT_FOUND", ReaderGet(0, "k30"));
+
+  ASSERT_OK(reader_->Put(NoWal(), "k30", "v"));
+  ASSERT_OK(SealReader(30));
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(30, token.ordinal);
+  ASSERT_EQ(0, ReaderCfd(0)->imm()->NumNotFlushed());
+  ASSERT_EQ("v", ReaderGet(0, "k20"));
+  ASSERT_EQ("v", ReaderGet(0, "k30"));
+}
+
+// The installed Version can use a file that a held pass already applied as
+// deleted. Here the open-time file F (fence 10) is compacted away together
+// with the fence 20 file, and the compaction output is compacted away too
+// before the reader reaches fence 20. The pass that applies fence 20 and the
+// first compaction is incomplete (missing files) and installs nothing, so the
+// installed Version still uses F. The pass must keep the reader's link of F:
+// with a finite table cache, a read opens F again, and the writer has already
+// deleted it. Once the reader installs fence 30, no Version uses F, and the
+// purge deletes the link.
+TEST_F(DBTailReaderTest, IncompletePassKeepsLinksOfInstalledFiles) {
+  MakeTokenedWriter();
+  std::vector<LiveFileMetaData> writer_files;
+  db_->GetLiveFilesMetaData(&writer_files);
+  ASSERT_EQ(1, writer_files.size());
+  const std::string f_name = writer_files[0].relative_filename;
+  const uint64_t f_number = writer_files[0].file_number;
+  Options options = ReaderOptions();
+  options.max_open_files = 20;
+  ASSERT_OK(OpenReader(options));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(Put("k20", "v", NoWal()));
+  ASSERT_OK(SealWriter(20));
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ASSERT_OK(Put("k30", "v", NoWal()));
+  ASSERT_OK(SealWriter(30));
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  ASSERT_OK(reader_->Put(NoWal(), "k20", "v"));
+  ASSERT_OK(SealReader(20));
+  ASSERT_EQ(Status::Code::kTryAgain, reader->TEST_CatchUp().code());
+  ASSERT_OK(env_->FileExists(reader_name_ + "/" + f_name));
+  // A read that opens F again finds the link.
+  TableCache::Evict(ReaderCfd(0)->table_cache()->get_cache().get(), f_number);
+  ASSERT_EQ("writer", ReaderGet(0, "a"));
+
+  ASSERT_OK(reader_->Put(NoWal(), "k30", "v"));
+  ASSERT_OK(SealReader(30));
+  ASSERT_OK(reader->TEST_CatchUp());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(30, token.ordinal);
+  ASSERT_EQ("writer", ReaderGet(0, "a"));
+  ASSERT_TRUE(env_->FileExists(reader_name_ + "/" + f_name).IsNotFound());
+}
+
+// The same with a trivial move first: the writer moves F from L0 to L1 with
+// the same file number (no token), so the pass re-adds F before the
+// compaction deletes it again.
+TEST_F(DBTailReaderTest, IncompletePassKeepsLinkAfterTrivialMove) {
+  MakeTokenedWriter();
+  std::vector<LiveFileMetaData> writer_files;
+  db_->GetLiveFilesMetaData(&writer_files);
+  ASSERT_EQ(1, writer_files.size());
+  const std::string f_name = writer_files[0].relative_filename;
+  const uint64_t f_number = writer_files[0].file_number;
+  Options options = ReaderOptions();
+  options.max_open_files = 20;
+  ASSERT_OK(OpenReader(options));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  // An L0 -> L1 compaction of one file with no overlap is a trivial move.
+  ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+  writer_files.clear();
+  db_->GetLiveFilesMetaData(&writer_files);
+  ASSERT_EQ(1, writer_files.size());
+  ASSERT_EQ(f_number, writer_files[0].file_number);
+  ASSERT_EQ(1, writer_files[0].level);
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(Put("k20", "v", NoWal()));
+  ASSERT_OK(SealWriter(20));
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ASSERT_OK(Put("k30", "v", NoWal()));
+  ASSERT_OK(SealWriter(30));
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  ASSERT_OK(reader_->Put(NoWal(), "k20", "v"));
+  ASSERT_OK(SealReader(20));
+  ASSERT_EQ(Status::Code::kTryAgain, reader->TEST_CatchUp().code());
+  ASSERT_OK(env_->FileExists(reader_name_ + "/" + f_name));
+  TableCache::Evict(ReaderCfd(0)->table_cache()->get_cache().get(), f_number);
+  ASSERT_EQ("writer", ReaderGet(0, "a"));
+}
+
+// A pass whose table opens fail (here: injected Corruption) installs nothing,
+// but the catch-up still needs the new files of fence 20. Every purge, also
+// a full scan (delete_obsolete_files_period_micros = 0), keeps their links,
+// and the next pass installs fence 20.
+TEST_F(DBTailReaderTest, FailedPassKeepsLinksOfPendingFiles) {
+  MakeTokenedWriter({"pikachu"});
+  Options options = ReaderOptions();
+  // Large enough that a pass opens the new tables, so the fault can hit.
+  options.max_open_files = 200;
+  options.delete_obsolete_files_period_micros = 0;
+  ASSERT_OK(OpenReader(options, {kDefaultColumnFamilyName, "pikachu"}));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  std::vector<LiveFileMetaData> before;
+  db_->GetLiveFilesMetaData(&before);
+  for (int cf : {0, 1}) {
+    ASSERT_OK(Put(cf, "k20", "v20", NoWal()));
+    ASSERT_OK(reader_->Put(NoWal(), reader_handles_[cf], "k20", "v20"));
+  }
+  ASSERT_OK(SealWriter(20));
+  ASSERT_OK(SealReader(20));
+  std::vector<LiveFileMetaData> after;
+  db_->GetLiveFilesMetaData(&after);
+  std::vector<std::string> new_files;
+  for (const LiveFileMetaData& f : after) {
+    if (std::none_of(before.begin(), before.end(),
+                     [&](const LiveFileMetaData& b) {
+                       return b.file_number == f.file_number;
+                     })) {
+      new_files.push_back(f.relative_filename);
+    }
+  }
+  ASSERT_EQ(2, new_files.size());
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionBuilder::Rep::LoadTableHandlers::AfterFindTable", [](void* arg) {
+        *static_cast<Status*>(arg) = Status::Corruption("injected");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NOK(reader->TEST_CatchUp());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(10, token.ordinal);
+  for (const std::string& f : new_files) {
+    ASSERT_OK(env_->FileExists(reader_name_ + "/" + f));
+  }
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(20, token.ordinal);
+  for (int cf : {0, 1}) {
+    ASSERT_EQ("v20", ReaderGet(cf, "k20"));
+  }
+}
+
+// The reader stays one fence behind a writer that compacts after every flush
+// (level0_file_num_compaction_trigger = 1), so the writer deletes the files of
+// each fence before the reader reaches it. The reader links the files of a
+// unit when it reads the unit, before the hold, so it still installs and
+// retires at every fence that it seals.
+TEST_F(DBTailReaderTest, ReaderBehindStillInstalls) {
+  Options writer_options = WriterOptions();
+  writer_options.level0_file_num_compaction_trigger = 1;
+  Reopen(writer_options);
+  ASSERT_OK(Put("a", "writer", NoWal()));
+  ASSERT_OK(SealWriter(10));
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  FenceToken token;
+  for (uint64_t fence = 20; fence <= 60; fence += 10) {
+    // Every fence writes "a", so each compaction rewrites the L1 file.
+    ASSERT_OK(Put("a", "v" + std::to_string(fence), NoWal()));
+    ASSERT_OK(Put("k" + std::to_string(fence), "v", NoWal()));
+    ASSERT_OK(SealWriter(fence));
+    ASSERT_OK(dbfull()->TEST_WaitForCompact());
+    // The reader reads the units of this fence now, one fence behind.
+    const Status read_status = reader->TEST_CatchUp();
+    ASSERT_TRUE(read_status.ok() || read_status.IsTryAgain())
+        << read_status.ToString();
+    if (fence >= 30) {
+      const uint64_t behind = fence - 10;
+      ASSERT_OK(reader_->Put(NoWal(), "a", "v" + std::to_string(behind)));
+      ASSERT_OK(reader_->Put(NoWal(), "k" + std::to_string(behind), "v"));
+      ASSERT_OK(SealReader(behind));
+      ASSERT_OK(reader->TEST_CatchUp());
+      ASSERT_OK(reader_->GetLatestFence(&token));
+      ASSERT_EQ(behind, token.ordinal);
+    }
+  }
+  ASSERT_OK(reader_->Put(NoWal(), "a", "v60"));
+  ASSERT_OK(reader_->Put(NoWal(), "k60", "v"));
+  ASSERT_OK(SealReader(60));
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(60, token.ordinal);
+  ASSERT_EQ(0, ReaderCfd(0)->imm()->NumNotFlushed());
+  ASSERT_EQ("v60", ReaderGet(0, "a"));
+  for (uint64_t fence = 20; fence <= 60; fence += 10) {
+    ASSERT_EQ("v", ReaderGet(0, "k" + std::to_string(fence)));
+  }
+}
+
+// A bulk load holds the catch-up until the reader is reopened (NotSupported).
+// The reader does not link the files of the units behind that hold, because
+// they do not install before the reopen.
+TEST_F(DBTailReaderTest, PermanentHoldDoesNotLinkLaterFiles) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  ASSERT_OK(SealWriter(20));
+  const std::string sst = dbname_ + "_bulk_nolink.sst";
+  {
+    SstFileWriter writer(EnvOptions(), CurrentOptions());
+    ASSERT_OK(writer.Open(sst));
+    ASSERT_OK(writer.Put("bulk", "v"));
+    ASSERT_OK(writer.Finish());
+  }
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  ASSERT_OK(db_->IngestExternalFile({sst}, ifo));
+  std::vector<LiveFileMetaData> before;
+  db_->GetLiveFilesMetaData(&before);
+  ASSERT_OK(Put("k30", "v", NoWal()));
+  ASSERT_OK(SealWriter(30));
+  std::vector<LiveFileMetaData> after;
+  db_->GetLiveFilesMetaData(&after);
+  std::string f30;
+  for (const LiveFileMetaData& f : after) {
+    if (std::none_of(before.begin(), before.end(),
+                     [&](const LiveFileMetaData& b) {
+                       return b.file_number == f.file_number;
+                     })) {
+      f30 = f.relative_filename;
+    }
+  }
+  ASSERT_FALSE(f30.empty());
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(SealReader(21));
+  ASSERT_EQ(Status::Code::kNotSupported, reader->TEST_CatchUp().code());
+  ASSERT_TRUE(env_->FileExists(reader_name_ + "/" + f30).IsNotFound());
+}
+
+// The fence 20 file is compacted away before the reader applies fence 20, so
+// the pass is incomplete; the next unit is a bulk load at fence 21, which holds
+// until the reader is reopened. The pass reports that hold (NotSupported), not
+// the retryable TryAgain of a missing file.
+TEST_F(DBTailReaderTest, PermanentHoldReportedOverMissingFile) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  ASSERT_OK(Put("k20", "v", NoWal()));
+  ASSERT_OK(SealWriter(20));
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  const std::string sst = dbname_ + "_bulk_hold.sst";
+  {
+    SstFileWriter writer(EnvOptions(), CurrentOptions());
+    ASSERT_OK(writer.Open(sst));
+    ASSERT_OK(writer.Put("bulk", "v"));
+    ASSERT_OK(writer.Finish());
+  }
+  ASSERT_OK(db_->IngestExternalFile({sst}, ifo));
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(reader_->Put(NoWal(), "k20", "v"));
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(SealReader(21));
+  ASSERT_EQ(Status::Code::kNotSupported, reader->TEST_CatchUp().code());
+}
+
+// A writer compaction of column family P is applied in a pass that a missing
+// file of the default column family makes incomplete. The pass that later
+// installs changes only the default column family; P must get its new
+// SuperVersion too.
+//
+// The reader also runs a purge with a full scan after each pass. The file
+// that the incomplete pass linked for P is in no Version yet, so the purge
+// must keep its link.
+TEST_F(DBTailReaderTest, CfChangedInIncompletePassGetsNewSuperVersion) {
+  MakeTokenedWriter({"pikachu"});
+  Options options = ReaderOptions();
+  options.delete_obsolete_files_period_micros = 0;
+  ASSERT_OK(OpenReader(options, {kDefaultColumnFamilyName, "pikachu"}));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  // Fence 20 adds file F to the default column family; then P is compacted
+  // (no token); fence 30 adds file H, and a compaction of the default
+  // column family deletes F and H.
+  ASSERT_OK(Put(0, "k20", "v", NoWal()));
+  ASSERT_OK(SealWriter(20));
+  ASSERT_OK(db_->CompactRange(cro, handles_[1], nullptr, nullptr));
+  ASSERT_OK(Put(0, "k30", "v", NoWal()));
+  ASSERT_OK(SealWriter(30));
+  ASSERT_OK(db_->CompactRange(cro, handles_[0], nullptr, nullptr));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  ASSERT_OK(reader_->Put(NoWal(), "k20", "v"));
+  ASSERT_OK(SealReader(20));
+  // F is missing: the pass applies fence 20 and the compaction of P, and
+  // installs nothing.
+  ASSERT_EQ(Status::Code::kTryAgain, reader->TEST_CatchUp().code());
+  std::vector<LiveFileMetaData> writer_files;
+  db_->GetLiveFilesMetaData(&writer_files);
+  std::string p_file;
+  for (const LiveFileMetaData& f : writer_files) {
+    if (f.column_family_name == "pikachu") {
+      p_file = f.relative_filename;
+    }
+  }
+  ASSERT_FALSE(p_file.empty());
+  ASSERT_OK(env_->FileExists(reader_name_ + "/" + p_file));
+  ASSERT_OK(reader_->Put(NoWal(), "k30", "v"));
+  ASSERT_OK(SealReader(30));
+  ASSERT_OK(reader->TEST_CatchUp());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(30, token.ordinal);
+  ColumnFamilyData* p = ReaderCfd(1);
+  InstrumentedMutexLock l(reader->mutex());
+  ASSERT_EQ(p->current(), p->GetSuperVersion()->current);
+}
+
+// The reader seals fences 15 and 25 but not the writer's fence 20. Retiring
+// through 15 or 25 instead of 20 would apply the records between them twice,
+// so the unit holds with Corruption and nothing installs.
+TEST_F(DBTailReaderTest, WriterFenceWithoutReaderGroupHolds) {
+  Options writer_options = WriterOptions();
+  writer_options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  Reopen(writer_options);
+  ASSERT_OK(Put("a", "writer", NoWal()));
+  ASSERT_OK(SealWriter(10));
+  Options options = ReaderOptions();
+  options.merge_operator = writer_options.merge_operator;
+  ASSERT_OK(OpenReader(options));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  ASSERT_OK(db_->Merge(NoWal(), "m", "x"));
+  ASSERT_OK(SealWriter(20));
+  ASSERT_OK(reader_->Merge(NoWal(), "m", "x"));
+  ASSERT_OK(SealReader(15));
+  ASSERT_OK(reader_->Put(NoWal(), "b", "v"));
+  ASSERT_OK(SealReader(25));
+  ASSERT_EQ(Status::Code::kCorruption, reader->TEST_CatchUp().code());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(10, token.ordinal);
+  ASSERT_EQ(2, ReaderCfd(0)->imm()->NumNotFlushed());
+  ASSERT_EQ("x", ReaderGet(0, "m"));
+}
+
+// After an incomplete pass applied fence 20, the writer restarts and deletes
+// the old MANIFEST. The passes that then fail early must not retire fence 20,
+// whose writer Version was never installed.
+TEST_F(DBTailReaderTest, EarlyReturnAfterIncompletePassDoesNotRetire) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  for (uint64_t fence : {20, 30}) {
+    ASSERT_OK(Put("k" + std::to_string(fence), "v", NoWal()));
+    ASSERT_OK(SealWriter(fence));
+  }
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(reader_->Put(NoWal(), "k20", "v"));
+  ASSERT_OK(SealReader(20));
+  ASSERT_EQ(Status::Code::kTryAgain, reader->TEST_CatchUp().code());
+
+  Reopen(WriterOptions());
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_NOK(reader->TEST_CatchUp());
+  }
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(10, token.ordinal);
+  ASSERT_EQ("v", ReaderGet(0, "k20"));
+  ASSERT_EQ(1, ReaderCfd(0)->imm()->NumNotFlushed());
+}
+
+// The fence 20 flush of two column families is one atomic group. When a new
+// table fails to open at the end of the pass, the group is not complete, so
+// the pass installs nothing and retires nothing. The next pass installs it.
+TEST_F(DBTailReaderTest, IncompleteAtomicGroupHolds) {
+  MakeTokenedWriter({"pikachu"});
+  Options options = ReaderOptions();
+  // With the check on, the open-time unique ID check marks a file that fails
+  // to open as missing, so the pass would not reach the end-of-pass checks.
+  options.verify_sst_unique_id_in_manifest = false;
+  ASSERT_OK(OpenReader(options, {kDefaultColumnFamilyName, "pikachu"}));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  for (int cf : {0, 1}) {
+    ASSERT_OK(Put(cf, "k20", "v", NoWal()));
+    ASSERT_OK(reader_->Put(NoWal(), reader_handles_[cf], "k20", "v"));
+  }
+  ASSERT_OK(SealWriter(20));
+  ASSERT_OK(SealReader(20));
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionBuilder::Rep::LoadTableHandlers::AfterFindTable", [&](void* arg) {
+        *static_cast<Status*>(arg) = Status::Corruption("injected");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status s = reader->TEST_CatchUp();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_NOK(s);
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(10, token.ordinal);
+  ASSERT_EQ(1, ReaderCfd(0)->imm()->NumNotFlushed());
+  ASSERT_EQ(1, ReaderCfd(1)->imm()->NumNotFlushed());
+
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(20, token.ordinal);
+  ASSERT_EQ("v", ReaderGet(0, "k20"));
+  ASSERT_EQ("v", ReaderGet(1, "k20"));
+}
+
+// One column family. The pass applies fence 20, whose file was compacted
+// away (a missing file, so a Version of the fence 10 state is saved), then
+// the compaction that deletes it and fence 30. The end-of-pass Version skips
+// its tables, which fail to open. The saved Version must not install, and
+// nothing is retired; the next pass installs fence 30.
+TEST_F(DBTailReaderTest, SavedVersionDoesNotInstallWhenEndOfPassFails) {
+  MakeTokenedWriter();
+  Options options = ReaderOptions();
+  // See IncompleteAtomicGroupHolds.
+  options.verify_sst_unique_id_in_manifest = false;
+  ASSERT_OK(OpenReader(options));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  ASSERT_OK(Put("k20", "v", NoWal()));
+  ASSERT_OK(SealWriter(20));
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ASSERT_OK(Put("k30", "v", NoWal()));
+  ASSERT_OK(SealWriter(30));
+  for (uint64_t fence : {20, 30}) {
+    ASSERT_OK(reader_->Put(NoWal(), "k" + std::to_string(fence), "v"));
+    ASSERT_OK(SealReader(fence));
+  }
+
+  bool end_of_pass = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionEditHandlerPointInTime::CheckIterationResult:BeforeBuild",
+      [&](void*) { end_of_pass = true; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionBuilder::Rep::LoadTableHandlers::AfterFindTable", [&](void* arg) {
+        if (end_of_pass) {
+          *static_cast<Status*>(arg) = Status::Corruption("injected");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Status s = reader->TEST_CatchUp();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(end_of_pass);
+  ASSERT_EQ(Status::Code::kTryAgain, s.code());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(10, token.ordinal);
+  ASSERT_EQ("v", ReaderGet(0, "k20"));
+  ASSERT_EQ("v", ReaderGet(0, "k30"));
+
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(30, token.ordinal);
+  ASSERT_EQ("v", ReaderGet(0, "k20"));
+  ASSERT_EQ("v", ReaderGet(0, "k30"));
+}
+
+// A MultiGet reads its sequence number S, then, before it takes any
+// SuperVersion, a stream record writes both column families and the reader
+// installs its fence. The read retries and sees the new values in both.
+TEST_F(DBTailReaderTest, MultiGetWithSBeforeIntervalRecords) {
+  MakeTokenedWriter({"pikachu"});
+  ASSERT_OK(OpenReader(ReaderOptions(), {kDefaultColumnFamilyName, "pikachu"}));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  int before_ref_count = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::MultiCFSnapshot::BeforeRefSV", [&](void*) {
+        if (++before_ref_count != 1) {
+          return;
+        }
+        WriteBatch reader_batch;
+        ASSERT_OK(reader_batch.Put(reader_handles_[0], "a", "new"));
+        ASSERT_OK(reader_batch.Put(reader_handles_[1], "a", "new"));
+        ASSERT_OK(reader_->Write(NoWal(), &reader_batch));
+        WriteBatch writer_batch;
+        ASSERT_OK(writer_batch.Put(handles_[0], "a", "new"));
+        ASSERT_OK(writer_batch.Put(handles_[1], "a", "new"));
+        ASSERT_OK(db_->Write(NoWal(), &writer_batch));
+        ASSERT_OK(SealReader(20));
+        ASSERT_OK(SealWriter(20));
+        ASSERT_OK(reader->TEST_CatchUp());
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::vector<std::string> values;
+  std::vector<Status> statuses =
+      reader_->MultiGet(ReadOptions(), {reader_handles_[0], reader_handles_[1]},
+                        {"a", "a"}, &values);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_GT(before_ref_count, 2);
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ("new", values[0]);
+  ASSERT_EQ("new", values[1]);
+}
+
+// A column family without records in the fence interval keeps its data
+// across an install that also installs a writer compaction of it.
+TEST_F(DBTailReaderTest, ColumnFamilyWithoutIntervalRecords) {
+  MakeTokenedWriter({"pikachu", "eevee"});
+  ASSERT_OK(OpenReader(ReaderOptions(),
+                       {kDefaultColumnFamilyName, "pikachu", "eevee"}));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  int ref_count = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::MultiCFSnapshot::AfterRefSV", [&](void*) {
+        if (++ref_count != 1) {
+          return;
+        }
+        ASSERT_OK(reader_->Put(NoWal(), reader_handles_[0], "a", "new"));
+        ASSERT_OK(db_->Put(NoWal(), handles_[0], "a", "new"));
+        ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[2], nullptr,
+                                    nullptr));
+        ASSERT_OK(SealReader(20));
+        ASSERT_OK(SealWriter(20));
+        ASSERT_OK(reader->TEST_CatchUp());
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::vector<std::string> values;
+  std::vector<Status> statuses =
+      reader_->MultiGet(ReadOptions(), {reader_handles_[0], reader_handles_[2]},
+                        {"a", "a"}, &values);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ("writer", values[1]);
+  ASSERT_EQ("writer", ReaderGet(2, "a"));
+  ASSERT_EQ("new", ReaderGet(0, "a"));
+}
+
+// A pass applies a held merge unit and appends Version(20), and then the read
+// of the old MANIFEST fails because the writer reopened and deleted it. The
+// same DB mutex hold still retires the memtables of fence 20, so a later seal
+// never installs Version(20) together with them: the merge operand counts
+// once.
+TEST_F(DBTailReaderTest, ReadErrorAfterAppendStillRetires) {
+  Options writer_options = WriterOptions();
+  writer_options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  Reopen(writer_options);
+  ASSERT_OK(Put("a", "writer", NoWal()));
+  ASSERT_OK(SealWriter(10));
+  Options options = ReaderOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  ASSERT_OK(OpenReader(options));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  for (DB* db : {db_.get(), reader_.get()}) {
+    ASSERT_OK(db->Merge(NoWal(), "m", "x"));
+  }
+  ASSERT_OK(SealWriter(20));
+  // The writer is ahead: the unit of fence 20 is held.
+  ASSERT_OK(reader->TEST_CatchUp());
+  Reopen(writer_options);
+  ASSERT_OK(SealReader(20));
+  // The held unit applies, then the read of the deleted old MANIFEST fails.
+  ASSERT_EQ(Status::Code::kIOError, reader->TEST_CatchUp().code());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(20, token.ordinal);
+  ASSERT_OK(reader_->Put(NoWal(), "after", "v"));
+  ASSERT_OK(SealReader(21));
+  ASSERT_EQ("x", ReaderGet(0, "m"));
+}
+
+// A writer refit of a file that was ingested before the reader opened is not
+// a bulk load, so the reader installs it.
+TEST_F(DBTailReaderTest, TrivialMoveOfIngestedFileInstalls) {
+  Reopen(WriterOptions());
+  ASSERT_OK(Put("a", "writer", NoWal()));
+  ASSERT_OK(SealWriter(10));
+  const std::string sst = dbname_ + "_moved.sst";
+  {
+    SstFileWriter writer(EnvOptions(), CurrentOptions());
+    ASSERT_OK(writer.Open(sst));
+    ASSERT_OK(writer.Put("z", "bulk"));
+    ASSERT_OK(writer.Finish());
+  }
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{11, "w11"};
+  ASSERT_OK(db_->IngestExternalFile({sst}, ifo));
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  ASSERT_EQ("bulk", ReaderGet(0, "z"));
+  // The ingested file overlaps nothing, so it is at the bottom level. Move it
+  // up to L1 without rewriting it (a refit: the edit deletes and adds the
+  // same file number), with no fence token.
+  ASSERT_EQ("1,0,0,0,0,0,1", FilesPerLevel(0));
+  CompactRangeOptions cro;
+  cro.change_level = true;
+  cro.target_level = 1;
+  const Slice z("z");
+  ASSERT_OK(db_->CompactRange(cro, &z, &z));
+  ASSERT_EQ("1,1", FilesPerLevel(0));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_EQ("bulk", ReaderGet(0, "z"));
+  ASSERT_EQ("writer", ReaderGet(0, "a"));
+}
+
+// Writer flushes without a token in the interval (10, 20] form a run with the
+// tokened unit of 20. The reader holds the run while the writer is ahead, and
+// installs it once, at 20, in the first pass after the reader sealed 20. A
+// Merge in the interval reads once.
+TEST_F(DBTailReaderTest, RunOfFlushesWithoutTokenInstallsOnce) {
+  Options writer_options = WriterOptions();
+  writer_options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  Reopen(writer_options);
+  Options options = ReaderOptions();
+  options.merge_operator = writer_options.merge_operator;
+  ASSERT_OK(Put("m", "a", NoWal()));
+  ASSERT_OK(SealWriter(10));
+  ASSERT_OK(OpenReader(options));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+
+  // Interval (10, 20] on both DBs: a Put and a Merge, with a writer flush
+  // between them and one after them.
+  ASSERT_OK(Put("x", "1", NoWal()));
+  ASSERT_OK(reader_->Put(NoWal(), "x", "1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->Merge(NoWal(), "m", "b"));
+  ASSERT_OK(reader_->Merge(NoWal(), "m", "b"));
+  ASSERT_OK(Flush());
+  // The reader reads the two flushes and holds them: no token yet.
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_EQ("a,b", ReaderGet(0, "m"));
+  // Token 20 is written alone. The reader has not sealed 20 yet, so it holds.
+  ASSERT_OK(SealWriter(20));
+  ASSERT_OK(reader->TEST_CatchUp());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(10, token.ordinal);
+  ASSERT_EQ("a,b", ReaderGet(0, "m"));
+  // The reader seals 20 and installs the run in one pass.
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(20, token.ordinal);
+  ASSERT_EQ("a,b", ReaderGet(0, "m"));
+  ASSERT_EQ("1", ReaderGet(0, "x"));
+  ASSERT_EQ(0, ReaderCfd(0)->imm()->NumNotFlushed());
+}
+
+// A writer compaction can delete the files of a run before the run's token
+// is written. The reader read those units already, holds the whole run, and
+// installs the compaction output at the token.
+TEST_F(DBTailReaderTest, RunWithCompactionBeforeToken) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  for (const char* key : {"c", "d"}) {
+    ASSERT_OK(Put(key, "v", NoWal()));
+    ASSERT_OK(reader_->Put(NoWal(), key, "v"));
+    ASSERT_OK(Flush());
+  }
+  ASSERT_OK(reader->TEST_CatchUp());
+  // The compaction deletes the two flushed files (and the open-time file),
+  // and the writer purges them.
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(0, NumTableFilesAtLevel(0));
+  ASSERT_OK(SealWriter(20));
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(reader->TEST_CatchUp());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(20, token.ordinal);
+  ASSERT_EQ(0, ReaderCfd(0)->imm()->NumNotFlushed());
+  for (const char* key : {"a", "b", "c", "d"}) {
+    ASSERT_EQ(key[0] < 'c' ? "writer" : "v", ReaderGet(0, key));
+  }
+}
+
+// A retire frees memory, which ends a budget write stop.
+TEST_F(DBTailReaderTest, RetireEndsBudgetStop) {
+  MakeTokenedWriter();
+  Options options = ReaderOptions();
+  options.write_buffer_size = 64 << 10;
+  options.tail_reader_memtable_budget_bytes = 512 << 10;
+  ASSERT_OK(OpenReader(options));
+  static_cast_with_check<DBImplTailReader>(reader_.get())
+      ->TEST_StopCatchUpThread();
+  WriteOptions no_slowdown = NoWal();
+  no_slowdown.no_slowdown = true;
+  const std::string value(4 << 10, 'v');
+  Status s;
+  int written = 0;
+  for (; written < 1000 && s.ok(); ++written) {
+    const std::string key = "k" + std::to_string(written);
+    s = reader_->Put(no_slowdown, key, value);
+    if (s.ok()) {
+      ASSERT_OK(db_->Put(NoWal(), key, value));
+    }
+  }
+  ASSERT_EQ(Status::Code::kIncomplete, s.code());
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(SealWriter(20));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_OK(reader_->Put(no_slowdown, "after", "v"));
+  ASSERT_EQ(value, ReaderGet(0, "k0"));
 }
 
 #endif  // OS_LINUX

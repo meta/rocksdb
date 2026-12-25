@@ -27,6 +27,7 @@
 #include "test_util/sync_point.h"
 #include "util/cast_util.h"
 #include "util/hash_containers.h"
+#include "util/mutexlock.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -3958,6 +3959,53 @@ Status DBImpl::SwitchMemtableForSeal(ColumnFamilyData* cfd,
                                          false /* refresh_wbm_accounting */);
 }
 
+void DBImpl::PrepareTailSuperVersion(ColumnFamilyData* cfd,
+                                     SuperVersionContext* sv_context) {
+  mutex_.AssertHeld();
+  assert(tail_reader_mode_);
+#ifndef NDEBUG
+  for (const auto& entry : pending_tail_svs_) {
+    // One SuperVersion per column family and window: a second one would be
+    // built from the same state and only waste a version number.
+    assert(entry.first != cfd);
+  }
+#endif  // NDEBUG
+  pending_tail_svs_.emplace_back(
+      cfd, cfd->PrepareSuperVersion(sv_context,
+                                    /*new_seqno_to_time_mapping=*/{}));
+}
+
+void DBImpl::PublishTailSuperVersions(SuperVersionContext* finish_context) {
+  mutex_.AssertHeld();
+  assert(tail_reader_mode_);
+  if (pending_tail_svs_.empty()) {
+    return;
+  }
+  autovector<SuperVersion*> replaced;
+  {
+    // The publish window (see tail_pub_mu_). Nothing in it can fail; it can
+    // wait only for the thread-local storage mutex.
+    MutexLock l(&tail_pub_mu_);
+#ifndef NDEBUG
+    assert(!tail_window_open_);
+    tail_window_open_ = true;
+#endif  // NDEBUG
+    TEST_SYNC_POINT("DBImpl::PublishTailSuperVersions:InWindow");
+    for (const auto& [cfd, new_sv] : pending_tail_svs_) {
+      replaced.push_back(cfd->PublishSuperVersion(new_sv));
+    }
+    TEST_SYNC_POINT("DBImpl::PublishTailSuperVersions:AfterStores");
+#ifndef NDEBUG
+    tail_window_open_ = false;
+#endif  // NDEBUG
+  }
+  for (size_t i = 0; i < pending_tail_svs_.size(); ++i) {
+    pending_tail_svs_[i].first->FinishSuperVersionInstall(
+        finish_context, replaced[i], pending_tail_svs_[i].second);
+  }
+  pending_tail_svs_.clear();
+}
+
 Status DBImpl::PreprocessTailReaderWrite(const WriteOptions& write_options,
                                          WriteContext* write_context) {
   assert(tail_reader_mode_);
@@ -3968,12 +4016,12 @@ Status DBImpl::PreprocessTailReaderWrite(const WriteOptions& write_options,
   Status status;
   // The common case takes no DB mutex. A full memtable is sealed here, like a
   // flush trigger on a primary, but a tail reader never flushes: the sealed
-  // memtable stays in memory until Close. Each switch passes finish_now =
-  // false, and FinishSealSwitches() runs once after the loop, as in
-  // SealAtFenceImpl(). It updates the write stop (see "Write stops" in
-  // DB::OpenAsTailReader()) before the check below. The update walks every
-  // column family, so running it once keeps a write that seals many column
-  // families from walking them once per seal.
+  // memtable stays in memory until the catch-up installs the writer state of
+  // its fence. Each switch passes finish_now = false, and FinishSealSwitches()
+  // runs once after the loop, as in SealAtFenceImpl(). It updates the write
+  // stop (see "Write stops" in DB::OpenAsTailReader()) before the check below.
+  // The update walks every column family, so running it once keeps a write that
+  // seals many column families from walking them once per seal.
   if (UNLIKELY(!flush_scheduler_.Empty())) {
     InstrumentedMutexLock l(&mutex_);
     WaitForPendingWrites();
@@ -3987,6 +4035,9 @@ Status DBImpl::PreprocessTailReaderWrite(const WriteOptions& write_options,
       }
       cfd->UnrefAndTryDelete();
     }
+    // Also after an error, so that every column family that switched gets
+    // its SuperVersion.
+    PublishTailSuperVersions(&write_context->superversion_context);
     if (switch_attempted) {
       FinishSealSwitches();
     }
@@ -4289,6 +4340,12 @@ Status DBImpl::SealAtFenceImpl(uint64_t fence_ordinal, const Slice& payload) {
     s = SwitchMemtableForSeal(cfd, &write_context,
                               !defer_wbm_accounting_refresh /* finish_now */);
   }
+  if (tail_reader_mode_) {
+    // The tail reader's switches only prepare their SuperVersions. Publish
+    // them together, also after an error, so that every column family that
+    // switched gets its SuperVersion.
+    PublishTailSuperVersions(&write_context.superversion_context);
+  }
   if (switch_attempted && defer_wbm_accounting_refresh) {
     FinishSealSwitches();
   }
@@ -4345,8 +4402,9 @@ Status DBImpl::SealAtFenceImpl(uint64_t fence_ordinal, const Slice& payload) {
   return s;
 }
 
-Status DBImpl::RetireFenceGroupsThrough(uint64_t fence_ordinal,
-                                        JobContext* job_context) {
+Status DBImpl::RetireFenceGroupsThrough(
+    uint64_t fence_ordinal, JobContext* job_context,
+    autovector<ColumnFamilyData*>* retired_cfds) {
   mutex_.AssertHeld();
   assert(job_context != nullptr);
   std::deque<FenceGroup>::iterator group_it =
@@ -4405,6 +4463,10 @@ Status DBImpl::RetireFenceGroupsThrough(uint64_t fence_ordinal,
     // SuperVersion no longer references the dropped memtables.
     cfd->imm()->RemoveMemTablesThroughId(last_memtable_id,
                                          &job_context->memtables_to_free);
+    if (retired_cfds != nullptr) {
+      retired_cfds->push_back(cfd);
+      continue;
+    }
     // Use a SuperVersion that the caller created before it took the mutex.
     // Allocate one here only when the caller created too few.
     while (next_sv_context < sv_contexts.size() &&
@@ -4423,10 +4485,12 @@ Status DBImpl::RetireFenceGroupsThrough(uint64_t fence_ordinal,
                  fence_ordinal, targets.size());
 
   if (!targets.empty()) {
-    // At least one column family dropped a memtable. The SuperVersion installs
-    // above recompute the write stall conditions, and a smaller immutable
-    // memtable count can end a write stop. Wake the writers that wait in
-    // DelayWrite(), as the end of a flush does. Also refresh the flushable
+    // At least one column family dropped a memtable, and a smaller immutable
+    // memtable count can end a write stop. Without retired_cfds, the
+    // SuperVersion installs above recompute the write stall conditions. With
+    // retired_cfds, the caller installs the SuperVersions before it releases
+    // the DB mutex, so the woken writers see them. Wake the writers that wait
+    // in DelayWrite(), as the end of a flush does. Also refresh the flushable
     // memory that the write buffer manager sees, which otherwise only a flush
     // or a memtable switch refreshes.
     if (write_buffer_manager_->ShouldTrackFlushInitiator()) {

@@ -1909,6 +1909,14 @@ class VersionBuilder::Rep : public MutableScalars {
     return result;
   }
 
+  void AddAddedFileNumbers(UnorderedSet<uint64_t>* numbers) const {
+    for (int level = 0; level < num_levels_; level++) {
+      for (const auto& added : levels_[level].added_files) {
+        numbers->insert(added.first);
+      }
+    }
+  }
+
   void ClearFoundFiles() {
     assert(track_found_and_missing_files_);
     found_files_.clear();
@@ -2288,6 +2296,11 @@ std::vector<std::string> VersionBuilder::GetAndClearIntermediateFiles() {
 }
 
 void VersionBuilder::ClearFoundFiles() { return rep_->ClearFoundFiles(); }
+
+void VersionBuilder::AddAddedFileNumbers(
+    UnorderedSet<uint64_t>* numbers) const {
+  rep_->AddAddedFileNumbers(numbers);
+}
 
 BaseReferencedVersionBuilder::BaseReferencedVersionBuilder(
     ColumnFamilyData* cfd, Version* base_version,
