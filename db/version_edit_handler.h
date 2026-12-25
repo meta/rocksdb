@@ -266,7 +266,8 @@ class VersionEditHandler : public VersionEditHandlerBase {
   // 0 uses DBOptions::max_file_opening_threads. Each call opens the new files
   // of one column family, and each extra thread is started and joined for
   // that call. A catch-up that runs often and adds few files per pass sets 1,
-  // so that it starts no thread.
+  // so that it starts no thread. With 1, a pass that adds many files opens
+  // them one at a time.
   void SetFileOpeningThreads(int threads) { file_opening_threads_ = threads; }
 
  protected:

@@ -3975,13 +3975,16 @@ void DBImpl::PrepareTailSuperVersion(ColumnFamilyData* cfd,
                                     /*new_seqno_to_time_mapping=*/{}));
 }
 
-void DBImpl::PublishTailSuperVersions(SuperVersionContext* finish_context) {
+void DBImpl::PublishTailSuperVersions(
+    SuperVersionContext* finish_context,
+    const std::unordered_set<ColumnFamilyData*>* ingested_cfds) {
   mutex_.AssertHeld();
   assert(tail_reader_mode_);
   if (pending_tail_svs_.empty()) {
     return;
   }
   autovector<SuperVersion*> replaced;
+  TEST_SYNC_POINT("DBImpl::PublishTailSuperVersions:BeforeWindow");
   {
     // The publish window (see tail_pub_mu_). Nothing in it can fail; it can
     // wait only for the thread-local storage mutex.
@@ -3991,8 +3994,24 @@ void DBImpl::PublishTailSuperVersions(SuperVersionContext* finish_context) {
     tail_window_open_ = true;
 #endif  // NDEBUG
     TEST_SYNC_POINT("DBImpl::PublishTailSuperVersions:InWindow");
+    // The counter is odd only inside the window, so a read that holds
+    // tail_pub_mu_ never sees it odd and never waits for an ingestion. A read
+    // without the mutex loads it before and after its references and retries
+    // when it changed (DBImpl::MultiCFSnapshot()).
+    if (ingested_cfds != nullptr) {
+      assert(ingestion_state_counter_.load(std::memory_order_relaxed) % 2 == 0);
+      ingestion_state_counter_.fetch_add(1, std::memory_order_acq_rel);
+    }
     for (const auto& [cfd, new_sv] : pending_tail_svs_) {
+      // Recorded together with the store of the same column family, so that
+      // a column family that gets no SuperVersion records nothing.
+      if (ingested_cfds != nullptr && ingested_cfds->count(cfd) > 0) {
+        cfd->SetLastIngestVersionNumber(cfd->current()->GetVersionNumber());
+      }
       replaced.push_back(cfd->PublishSuperVersion(new_sv));
+    }
+    if (ingested_cfds != nullptr) {
+      ingestion_state_counter_.fetch_add(1, std::memory_order_release);
     }
     TEST_SYNC_POINT("DBImpl::PublishTailSuperVersions:AfterStores");
 #ifndef NDEBUG
@@ -4037,7 +4056,8 @@ Status DBImpl::PreprocessTailReaderWrite(const WriteOptions& write_options,
     }
     // Also after an error, so that every column family that switched gets
     // its SuperVersion.
-    PublishTailSuperVersions(&write_context->superversion_context);
+    PublishTailSuperVersions(&write_context->superversion_context,
+                             /*ingested_cfds=*/nullptr);
     if (switch_attempted) {
       FinishSealSwitches();
     }
@@ -4047,6 +4067,15 @@ Status DBImpl::PreprocessTailReaderWrite(const WriteOptions& write_options,
     InstrumentedMutexLock l(&mutex_);
     status = DelayWrite(last_batch_group_size_, write_thread_, write_options);
   }
+  // The bulk write stop lasts from a bulk seal until the publish window of its
+  // install has stored the new SuperVersions and the last ingestion Versions
+  // (see "Reads during a bulk install" in db_impl_tail_reader.h).
+  // The catch-up ends the stop after the window, with a seq_cst update of the
+  // write controller under the DB mutex. IsStopped() above is a relaxed load,
+  // so by itself it orders nothing. This acquire fence makes a write that saw
+  // the stop end also see the stores of the window, so a read at the sequence
+  // number of this write never uses a SuperVersion without the bulk files.
+  std::atomic_thread_fence(std::memory_order_acquire);
   return status;
 }
 
@@ -4344,7 +4373,8 @@ Status DBImpl::SealAtFenceImpl(uint64_t fence_ordinal, const Slice& payload) {
     // The tail reader's switches only prepare their SuperVersions. Publish
     // them together, also after an error, so that every column family that
     // switched gets its SuperVersion.
-    PublishTailSuperVersions(&write_context.superversion_context);
+    PublishTailSuperVersions(&write_context.superversion_context,
+                             /*ingested_cfds=*/nullptr);
   }
   if (switch_attempted && defer_wbm_accounting_refresh) {
     FinishSealSwitches();

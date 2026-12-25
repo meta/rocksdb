@@ -31,12 +31,59 @@ DBImplTailReader::DBImplTailReader(const DBOptions& db_options,
 
 Status DBImplTailReader::SealAtFence(const SealAtFenceOptions& options,
                                      const FenceToken& token) {
+  bool inserted = false;
   if (options.wait_for_install) {
-    return Status::NotSupported(
-        "SealAtFenceOptions::wait_for_install is not supported in tail "
-        "reader mode");
+    // A bulk seal follows the seal of the fence before the bulk load, with no
+    // record in between (see SealAtFenceOptions::wait_for_install). The reader
+    // uses the writer's rule for a fence-step ingestion
+    // (DBImpl::CheckFenceStepIngestion()): nothing may be written since the
+    // newest fence step, which is the last successful seal or the end of the
+    // open (FinishOpen()). It compares sequence numbers, not memtables, because
+    // a write that fills a memtable can be followed by a write group with no
+    // record that seals the full memtable and leaves the mutable one empty.
+    // Catch-up passes never change LastSequence(). The MANIFEST apply code
+    // (VersionEditHandler::CheckIterationResult()) can only raise it to a
+    // writer sequence number. Writer sequence numbers stay below
+    // reader_seqno_base, and the reader's LastSequence() is at least
+    // reader_seqno_base - 1 from the end of the open on. This check does not
+    // see a write that races with the seal.
+    InstrumentedMutexLock l(&mutex_);
+    if (!newest_fence_step_sequence_.has_value() ||
+        versions_->LastSequence() != *newest_fence_step_sequence_) {
+      return Status::InvalidArgument(
+          "SealAtFenceOptions::wait_for_install needs a seal or the open "
+          "right before it, with no write in between");
+    }
+    // Check the ordinal before F_b is recorded, as SealAtFenceImpl() does.
+    // Otherwise a catch-up pass between the insert and that check could
+    // stop writes for a bulk fence at or below the reader position, and if
+    // another thread is blocked in a write, the seal would then wait behind
+    // it until shutdown.
+    const std::optional<uint64_t> newest = NewestFenceOrdinal();
+    if (newest.has_value() && token.ordinal <= *newest) {
+      return Status::InvalidArgument(
+          "Fence ordinal must be larger than the previous fence ordinal");
+    }
+    // Record the bulk fence F_b (see SealAtFenceOptions::wait_for_install)
+    // before the seal moves the reader position to it. When the reader has
+    // not sealed F_b yet, the position check holds the bulk unit until the
+    // seal, so no catch-up pass can install F_b or see it as a fence that was
+    // not bulk sealed. UpdateWriteStop() stops writes only for a bulk fence at
+    // or below the reader position, so nothing stops writes before the seal.
+    inserted = bulk_fence_ordinals_.insert(token.ordinal).second;
   }
+  TEST_SYNC_POINT("DBImplTailReader::SealAtFence:BeforeSeal");
   Status s = SealAtFenceImpl(token.ordinal, token.payload);
+  if (options.wait_for_install) {
+    InstrumentedMutexLock l(&mutex_);
+    if (!s.ok() && inserted) {
+      bulk_fence_ordinals_.erase(token.ordinal);
+    }
+    // Writes that the application issues after this call returns stop until
+    // the catch-up installs the writer state of this fence (the bulk write
+    // stop).
+    UpdateWriteStop();
+  }
   if (s.ok()) {
     // The seal can make a held writer token installable; run the catch-up
     // now instead of at the next period.
@@ -119,6 +166,7 @@ Status DBImplTailReader::CheckUnitImpl(const std::vector<VersionEdit>& unit,
   std::optional<FenceToken> token;
   bool adds_files = false;
   bool deletes_files = false;
+  bool adds_ingested_files = false;
   // A trivial move or refit deletes and adds the same file number; that is
   // not a bulk load, even when the file was ingested.
   UnorderedSet<uint64_t> deleted_numbers;
@@ -134,11 +182,13 @@ Status DBImplTailReader::CheckUnitImpl(const std::vector<VersionEdit>& unit,
       return Status::NotSupported(
           "Tail reader: the writer added or dropped a column family");
     }
-    // The two sequence number checks below return Corruption: a fence-mode
-    // writer never writes an edit or a file at or above reader_seqno_base
-    // (its reader_seqno_base guard), so these holds mean a damaged or foreign
-    // MANIFEST. The open checks the sequence numbers of the state it ends
-    // with (FinishOpen()).
+    // The two sequence number checks below return Corruption. The
+    // reader_seqno_base guard of a fence-mode writer keeps its writes below
+    // the base, but it does not check ingested files: an ingestion can give a
+    // file a sequence number at or above the base. With the default base
+    // (2^55), the writer would first have to use 2^55 sequence numbers, so in
+    // practice these holds mean a damaged or foreign MANIFEST. The open checks
+    // the sequence numbers of the state it ends with (FinishOpen()).
     if (open_finished_ && e.HasLastSequence() && e.GetLastSequence() >= base) {
       return Status::Corruption(
           "Tail reader: a writer sequence number reaches reader_seqno_base");
@@ -148,18 +198,11 @@ Status DBImplTailReader::CheckUnitImpl(const std::vector<VersionEdit>& unit,
         return Status::Corruption(
             "Tail reader: a writer file reaches reader_seqno_base");
       }
-      // A tail reader does not install writer ingestions (bulk loads), so
-      // the catch-up holds here until the reader is reopened. The open takes
-      // the writer state as it is.
-      if (open_finished_ &&
-          (f.data_file_provenance & kProvenanceOriginMask) ==
-              DataFileProvenanceForOrigin(
-                  DataFileProvenance::Origin::kIngestion) &&
-          deleted_numbers.count(f.fd.GetNumber()) == 0) {
-        return Status::NotSupported(
-            "Tail reader: the writer ingested files (bulk load), which a tail "
-            "reader does not install; reopen the reader");
-      }
+      adds_ingested_files = adds_ingested_files ||
+                            ((f.data_file_provenance & kProvenanceOriginMask) ==
+                                 DataFileProvenanceForOrigin(
+                                     DataFileProvenance::Origin::kIngestion) &&
+                             deleted_numbers.count(f.fd.GetNumber()) == 0);
       adds_files = true;
     }
     deletes_files = deletes_files || !e.GetDeletedFiles().empty();
@@ -171,6 +214,15 @@ Status DBImplTailReader::CheckUnitImpl(const std::vector<VersionEdit>& unit,
       }
       token = FenceToken{e.GetFenceOrdinal(), e.GetFencePayload()};
     }
+  }
+  // An ingestion without a fence token is not a fence-step bulk load, so the
+  // reader cannot install it (see the bulk fence check below). A fence-mode
+  // writer rejects such an ingestion, so only a writer that is not in fence
+  // mode reaches this check.
+  if (open_finished_ && adds_ingested_files && !token.has_value()) {
+    return Status::NotSupported(
+        "Tail reader: the writer ingested files (bulk load) without a fence "
+        "token");
   }
   if (!token.has_value()) {
     // A unit that adds files and deletes none is a writer flush without a
@@ -208,6 +260,17 @@ Status DBImplTailReader::CheckUnitImpl(const std::vector<VersionEdit>& unit,
   if (token->ordinal > position) {
     return Status::Incomplete("The writer is ahead of the tail reader");
   }
+  // A bulk load adds data that no reader memtable has. It applies only at a
+  // fence that the reader sealed with wait_for_install, because that seal
+  // stops reader writes until the install. Otherwise a record after the bulk
+  // load, such as a merge on a bulk key, would be read without the bulk data.
+  // This check comes after the position check, so that a writer ahead of the
+  // reader is not reported as misuse.
+  if (adds_ingested_files && bulk_fence_ordinals_.count(token->ordinal) == 0) {
+    return Status::NotSupported(
+        "Tail reader: the writer ingested files (bulk load) at a fence that "
+        "the reader did not seal with SealAtFenceOptions::wait_for_install");
+  }
   // The token must match a reader fence group exactly. This fails when the
   // application skipped a seal that the writer made (see
   // DB::OpenAsTailReader()), and the hold lasts until a reopen. Retiring
@@ -222,6 +285,7 @@ Status DBImplTailReader::CheckUnitImpl(const std::vector<VersionEdit>& unit,
         "Tail reader: no reader fence group matches a writer fence token");
   }
   applied_token_ = token;
+  install_marks_ingestion_ = install_marks_ingestion_ || adds_ingested_files;
   return Status::OK();
 }
 
@@ -235,6 +299,13 @@ Status DBImplTailReader::InstallAndRetire(
   // One SuperVersion per column family for this step: a column family can
   // both drop memtables and get a new Version.
   autovector<ColumnFamilyData*> cfds_to_install;
+  // An install with ingested files is an ingestion-marked install (see
+  // install_marks_ingestion_ and "Reads during a bulk install" in
+  // db_impl_tail_reader.h). The changed column families of this pass hold
+  // every column family of the bulk unit: the catch-up keeps them across
+  // incomplete passes and returns them from the pass that appends its
+  // Versions, also when the read then fails.
+  const bool marks_ingestion = advanced && install_marks_ingestion_;
   if (advanced) {
     // The new Versions are already current, so the SuperVersions built below
     // combine them with the remaining memtables.
@@ -261,12 +332,19 @@ Status DBImplTailReader::InstallAndRetire(
     PrepareTailSuperVersion(cfd, &job_context->superversion_contexts.back());
   }
   job_context->superversion_contexts.emplace_back(false);
-  PublishTailSuperVersions(&job_context->superversion_contexts.back());
+  PublishTailSuperVersions(&job_context->superversion_contexts.back(),
+                           marks_ingestion ? &cfds_changed : nullptr);
   if (advanced || !cfds_changed.empty()) {
     PublishSecondaryReadView();
   }
   if (advanced) {
     installed_token_ = applied_token_;
+    install_marks_ingestion_ = false;
+    // The bulk write stop of these fences ends. The next UpdateWriteStop()
+    // releases the writes.
+    bulk_fence_ordinals_.erase(
+        bulk_fence_ordinals_.begin(),
+        bulk_fence_ordinals_.upper_bound(installed_token_->ordinal));
     ROCKS_LOG_INFO(immutable_db_options_.info_log,
                    "Tail reader installed writer fence %" PRIu64,
                    installed_token_->ordinal);
@@ -480,7 +558,19 @@ void DBImplTailReader::UpdateWriteStop() {
   }
   const bool budget_reached = budget > 0 && usage >= budget;
   const bool stop = cap_reached || budget_reached;
-  if (stop && tail_reader_write_stop_token_ == nullptr) {
+  // Only a bulk fence that the reader has sealed stops writes (the bulk write
+  // stop). A bulk seal records its fence before the seal, so a stop taken in
+  // between would make the seal wait behind a stopped write.
+  const bool bulk_stop = !bulk_fence_ordinals_.empty() &&
+                         last_fence_ordinal_.has_value() &&
+                         *bulk_fence_ordinals_.begin() <= *last_fence_ordinal_;
+  if (bulk_stop && tail_reader_write_stop_token_ == nullptr) {
+    ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                   "Tail reader writes stop until the writer state of bulk "
+                   "load fence %" PRIu64 " is installed",
+                   *bulk_fence_ordinals_.rbegin());
+    tail_reader_write_stop_token_ = write_controller_.GetStopToken();
+  } else if (stop && tail_reader_write_stop_token_ == nullptr) {
     ROCKS_LOG_WARN(
         immutable_db_options_.info_log,
         "Tail reader writes stop:%s%s (memtables use %" PRIu64
@@ -492,7 +582,7 @@ void DBImplTailReader::UpdateWriteStop() {
                     : "",
         usage, budget, cap);
     tail_reader_write_stop_token_ = write_controller_.GetStopToken();
-  } else if (!stop && tail_reader_write_stop_token_ != nullptr) {
+  } else if (!stop && !bulk_stop && tail_reader_write_stop_token_ != nullptr) {
     tail_reader_write_stop_token_.reset();
     bg_cv_.SignalAll();
   }
@@ -644,6 +734,9 @@ Status DBImplTailReader::FinishOpen() {
   versions_->SetLastAllocatedSequence(base - 1);
   versions_->SetLastPublishedSequence(base - 1);
   versions_->SetLastSequence(base - 1);
+  // The open ends at the writer's newest token, with no reader write after
+  // it, so it is a fence step: the next fence can be a bulk seal.
+  newest_fence_step_sequence_ = base - 1;
   installed_token_ = versions_->latest_fence_token();
   applied_token_ = installed_token_;
   // Holds of the open-time recovery are not errors of a catch-up pass. A hold
