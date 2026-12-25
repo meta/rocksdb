@@ -66,7 +66,7 @@ Status DBImplFollower::Recover(
   Status s;
   s = static_cast<ReactiveVersionSet*>(versions_.get())
           ->Recover(column_families, &manifest_reader_, &manifest_reporter_,
-                    &manifest_reader_status_);
+                    &manifest_reader_status_, RecoveryUnitGate());
   if (!s.ok()) {
     if (manifest_reader_status_) {
       manifest_reader_status_->PermitUncheckedError();
@@ -78,17 +78,11 @@ Status DBImplFollower::Recover(
         versions_->GetColumnFamilySet()->GetDefault(), this, &mutex_);
     default_cf_internal_stats_ = default_cf_handle_->cfd()->internal_stats();
 
-    // Start the periodic catch-up thread. A tail reader starts no catch-up
-    // thread. The catch-up would seal the reader's mutable memtable outside
-    // the write thread, and RemoveOldMemTables() would drop every memtable
-    // that the reader sealed, because their next log number is 0.
+    // Start the periodic catch-up thread
     // TODO: See if it makes sense to have a threadpool, rather than a thread
     // per follower DB instance
-    if (!tail_reader_mode_) {
-      TEST_SYNC_POINT("DBImplFollower::Recover:StartCatchUpThread");
-      catch_up_thread_.reset(
-          new port::Thread(&DBImplFollower::PeriodicRefresh, this));
-    }
+    catch_up_thread_.reset(
+        new port::Thread(&DBImplFollower::PeriodicRefresh, this));
   }
 
   return s;
@@ -197,12 +191,10 @@ Status DBImplFollower::TryCatchUpWithLeader() {
 
 void DBImplFollower::PeriodicRefresh() {
   while (!stop_requested_.load()) {
-    MutexLock l(&mu_);
-    int64_t wait_until =
-        immutable_db_options_.clock->NowMicros() +
-        immutable_db_options_.follower_refresh_catchup_period_ms * 1000;
-    immutable_db_options_.clock->TimedWait(
-        &cv_, std::chrono::microseconds(wait_until));
+    // mu_ is held only around the waits, so that WakeCatchUp() never waits
+    // for a running catch-up, and a wake during a pass is kept for the next
+    // wait.
+    WaitForCatchUp(immutable_db_options_.follower_refresh_catchup_period_ms);
     if (stop_requested_.load()) {
       break;
     }
@@ -211,7 +203,8 @@ void DBImplFollower::PeriodicRefresh() {
          i < immutable_db_options_.follower_catchup_retry_count &&
          !stop_requested_.load();
          ++i) {
-      s = TryCatchUpWithLeader();
+      TEST_SYNC_POINT("DBImplFollower::PeriodicRefresh:BeforeCatchUp");
+      s = CatchUp();
 
       if (s.ok()) {
         ROCKS_LOG_INFO(immutable_db_options_.info_log,
@@ -219,10 +212,12 @@ void DBImplFollower::PeriodicRefresh() {
                        static_cast<unsigned long long>(i));
         break;
       }
-      wait_until = immutable_db_options_.clock->NowMicros() +
-                   immutable_db_options_.follower_catchup_retry_wait_ms * 1000;
-      immutable_db_options_.clock->TimedWait(
-          &cv_, std::chrono::microseconds(wait_until));
+      // No wait after the last attempt: the wait would clear a wake that came
+      // during that attempt, and the next pass would then start only after the
+      // full refresh period.
+      if (i + 1 < immutable_db_options_.follower_catchup_retry_count) {
+        WaitForCatchUp(immutable_db_options_.follower_catchup_retry_wait_ms);
+      }
     }
     if (!s.ok()) {
       ROCKS_LOG_WARN(immutable_db_options_.info_log,
@@ -231,7 +226,20 @@ void DBImplFollower::PeriodicRefresh() {
   }
 }
 
-Status DBImplFollower::Close() {
+void DBImplFollower::WaitForCatchUp(uint64_t wait_ms) {
+  MutexLock l(&mu_);
+  // StopCatchUpThread() sets stop_requested_ before it signals under mu_, so
+  // checking it here under mu_ loses no stop request.
+  if (!wake_requested_ && !stop_requested_.load()) {
+    const int64_t wait_until =
+        immutable_db_options_.clock->NowMicros() + wait_ms * 1000;
+    immutable_db_options_.clock->TimedWait(
+        &cv_, std::chrono::microseconds(wait_until));
+  }
+  wake_requested_ = false;
+}
+
+void DBImplFollower::StopCatchUpThread() {
   if (catch_up_thread_) {
     stop_requested_.store(true);
     {
@@ -241,6 +249,10 @@ Status DBImplFollower::Close() {
     catch_up_thread_->join();
     catch_up_thread_.reset();
   }
+}
+
+Status DBImplFollower::Close() {
+  StopCatchUpThread();
 
   ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem_);
 

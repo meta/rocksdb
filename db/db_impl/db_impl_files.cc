@@ -328,7 +328,18 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
   // job_context->blob_delete_files as "grabbed for purge" so that other threads
   // calling FindObsoleteFiles with full_scan=true will not add these files to
   // candidate list for purge.
-  for (const auto& sst_to_del : job_context->sst_delete_files) {
+  // A tail reader keeps the links that its catch-up still needs (see
+  // VersionSet::protected_table_files()): the purge only releases the
+  // metadata of such a file (it is not grabbed for purge), and a full scan
+  // treats it as live.
+  const UnorderedSet<uint64_t>& protected_files =
+      versions_->protected_table_files();
+  for (auto& sst_to_del : job_context->sst_delete_files) {
+    if (!protected_files.empty() &&
+        protected_files.count(sst_to_del.metadata->fd.GetNumber()) > 0) {
+      sst_to_del.only_delete_metadata = true;
+      continue;
+    }
     MarkAsGrabbedForPurge(sst_to_del.metadata->fd.GetNumber());
   }
 
@@ -345,6 +356,9 @@ void DBImpl::FindObsoleteFiles(JobContext* job_context, bool force,
 
   if (doing_the_full_scan) {
     versions_->AddLiveFiles(&job_context->sst_live, &job_context->blob_live);
+    job_context->sst_live.insert(job_context->sst_live.end(),
+                                 protected_files.begin(),
+                                 protected_files.end());
     // Preserve uncommitted ingestion files in this purge snapshot.
     for (const auto& [first_file_number, num_files] :
          pending_ingestion_outputs_) {
