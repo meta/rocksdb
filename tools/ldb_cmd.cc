@@ -5474,6 +5474,12 @@ void UnsafeRemoveSstFileCommand::DoCommand() {
     column_families_.emplace_back(kDefaultColumnFamilyName, options_);
   }
   Status s = w.Recover(column_families_);
+  if (s.ok() && w.Versions().latest_fence_token().has_value()) {
+    // Removing a file removes data without a fence token
+    // (DBOptions::fence_mode).
+    s = Status::NotSupported(
+        "unsafe_remove_sst_file does not support a DB with a fence token");
+  }
 
   ColumnFamilyData* cfd = nullptr;
   int level = -1;
