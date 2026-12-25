@@ -575,7 +575,45 @@ class MemTableList {
     return !memlist.empty() && memlist.back()->GetNextLogNumber() <= log_number;
   }
 
+  // Used only for fence groups (DBImpl::RetireFenceGroupsThrough()), which
+  // drop memtables without a flush. Scanning from the oldest memtable, removes
+  // those with an ID <= max_memtable_id and stops at the first one with a
+  // larger ID. The removed memtables are not flushed. A memtable whose last
+  // reference this list held goes to `to_delete`, or to the memtable history
+  // when max_write_buffer_size_to_maintain > 0.
+  //
+  // REQUIRES: db mutex held, and no memtable of this list is being flushed
+  // (IsFlushRunning() is false).
+  void RemoveMemTablesThroughId(uint64_t max_memtable_id,
+                                autovector<ReadOnlyMemTable*>* to_delete);
+
+  // Returns whether RemoveMemTablesThroughId(max_memtable_id) would remove
+  // anything, so that a caller can skip the call and the SuperVersion install
+  // that follows it. O(1), for the same reason as HasOldMemTablesToRemove().
+  //
+  // REQUIRES: db mutex held.
+  bool HasMemTablesThroughId(uint64_t max_memtable_id) const {
+    return GetEarliestMemTableID() <= max_memtable_id;
+  }
+
+  // Returns whether a flush has picked any memtable of this list and has not
+  // committed or rolled back yet. This includes a flush that has written its
+  // SST file and waits until older memtables commit first. O(1): the picked
+  // memtables are exactly those that are not "flush not started" (the count
+  // that IsFlushPendingOrRunning() also uses).
+  //
+  // REQUIRES: db mutex held.
+  bool IsFlushRunning() const {
+    return static_cast<size_t>(num_flush_not_started_) <
+           current_->memlist_.size();
+  }
+
  private:
+  // Removes the `count` oldest memtables, which no flush has started on. Shared
+  // by RemoveOldMemTables() and RemoveMemTablesThroughId().
+  void RemoveOldestMemTables(size_t count,
+                             autovector<ReadOnlyMemTable*>* to_delete);
+
   friend Status InstallMemtableAtomicFlushResults(
       const autovector<MemTableList*>* imm_lists,
       const autovector<ColumnFamilyData*>& cfds,
