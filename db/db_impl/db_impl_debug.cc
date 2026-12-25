@@ -401,6 +401,11 @@ const autovector<uint64_t>& DBImpl::TEST_GetFilesToQuarantine() const {
   return error_handler_.GetFilesToQuarantine();
 }
 
+bool DBImpl::TEST_IsFileQuarantined(uint64_t file_number) const {
+  InstrumentedMutexLock l(&mutex_);
+  return error_handler_.IsFileQuarantined(file_number);
+}
+
 void DBImpl::TEST_DeleteObsoleteFiles() {
   InstrumentedMutexLock l(&mutex_);
   DeleteObsoleteFiles();
