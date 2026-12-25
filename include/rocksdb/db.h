@@ -2436,23 +2436,30 @@ class DB {
   // that persists the last memtable through this fence writes the token with
   // its SST files. If no memtable through this fence is left at the seal
   // (earlier flushes persisted all data up to it), the next flush job writes
-  // the token alone. A newer seal that comes before the token is written can
-  // replace it: then only the newer token is written. An error recovery that
-  // retries flushes, or a Close(), before that next job runs can skip the
-  // token of a fence with no memtable through it left, and GetLatestFence()
-  // then returns an older token. If no column family has data to flush,
-  // Flush() returns at once and does not wait for that next job.
-  // GetLatestFence() shows when the token is in the MANIFEST. The application
-  // calls this after it writes the last record before the fence and before it
-  // writes the first record after it.
+  // the token alone. A newer seal, or a fence-step ingestion
+  // (IngestExternalFileOptions::fence_token) with a newer token, that comes
+  // before the token is written can replace it: then only the newer token is
+  // written. An error recovery that retries flushes, a fence-step ingestion
+  // with a newer token that fails before its MANIFEST write, or a Close(),
+  // before that next job runs can skip the token of a fence with no memtable
+  // through it left; GetLatestFence() then returns an older token until this
+  // token or a later one is written. While the DB stays open, the next flush
+  // job writes the skipped token, and when no flush job runs, the publish task
+  // (DBOptions::fence_publish_interval_sec, unless it is 0) queues one. If no
+  // column family has data to flush, Flush() returns at once and does not wait
+  // for that next job. GetLatestFence() shows when the token is in the
+  // MANIFEST. The application calls this after it writes the last record
+  // before the fence and before it writes the first record after it.
   //
   // If a background error stops background work when a fence with data is
   // sealed, the flush request of the seal is dropped. If Resume() then clears
   // the error without a flush (a soft error on a DB with more than one data
   // path, where automatic recovery is off), the memtables of this fence and
   // its token wait for the next flush: the next seal, a full memtable,
-  // Flush(), the write buffer manager or Close(). Without fence mode, pending
-  // immutable memtables wait in the same way after such a Resume().
+  // Flush(), the write buffer manager or Close(). The publish task does not
+  // queue that flush, because memtables through the fence are left. Without
+  // fence mode, pending immutable memtables wait in the same way after such a
+  // Resume().
   //
   // Requires DBOptions::fence_mode. Returns InvalidArgument if fence mode is
   // off, if `options.wait_for_install` is true, or if `token.ordinal` is not
@@ -2469,14 +2476,16 @@ class DB {
   // Returns in `*token` the newest fence token in the MANIFEST (EXPERIMENTAL;
   // see FenceToken). All records before that fence are in SST files. Records
   // after it can be in SST files too, from flushes without a token (see
-  // DBOptions::fence_mode). Returns NotFound if the DB has no token yet, which
-  // is the case until the flush after the first SealAtFence(). Before a token
-  // exists, a flush persists data without a token, so NotFound does not mean
-  // that nothing is persisted. So that no record written after the open is
-  // persisted while the MANIFEST holds no token, call SealAtFence() before the
-  // first write after each open, until GetLatestFence() returns a token. On a
-  // secondary instance, and on a read-only open with best_efforts_recovery, the
-  // token can be ahead of the state that the instance shows.
+  // DBOptions::fence_mode). Returns NotFound if the MANIFEST has no token yet.
+  // The first token comes from a fence flush after a seal (which can write the
+  // token alone), or from a fence-step ingestion
+  // (IngestExternalFileOptions::fence_token). Before a token exists, a flush
+  // persists data without a token, so NotFound does not mean that nothing is
+  // persisted. So that no record written after the open is persisted while the
+  // MANIFEST holds no token, call SealAtFence() before the first write after
+  // each open, until GetLatestFence() returns a token. On a secondary instance,
+  // and on a read-only open with best_efforts_recovery, the token can be ahead
+  // of the state that the instance shows.
   virtual Status GetLatestFence(FenceToken* /*token*/) {
     return Status::NotSupported("GetLatestFence not implemented");
   }
@@ -2784,7 +2793,11 @@ class DB {
   // record the result atomically to the MANIFEST.
   // If this function returns OK, all column families' ingestion must succeed.
   // If this function returns NOK, or the process crashes, then non-of the
-  // files will be ingested into the database after recovery.
+  // files will be ingested into the database after recovery. Exception: in
+  // fence mode (DBOptions::fence_mode), a fence-step ingestion whose commit
+  // fails in its own MANIFEST I/O can still be in the database after the DB is
+  // reopened, because its record may already be in the MANIFEST (see
+  // IngestExternalFileOptions::fence_token).
   // Note that it is possible for application to observe a mixed state during
   // the execution of this function. If the user performs range scan over the
   // column families with iterators, iterator on one column family may return
@@ -2838,7 +2851,9 @@ class DB {
   // passed to a single IngestExternalFiles() call, in the order the handles
   // appear in `handles` (so for overlapping keys a later handle's data wins).
   // Handles that target the same column family must have been prepared with the
-  // same IngestExternalFileOptions. On failure all handles are rolled back.
+  // same IngestExternalFileOptions. On failure all handles are rolled back,
+  // except after a fence-mode commit that fails in its own MANIFEST I/O, which
+  // keeps the files (see IngestExternalFileOptions::fence_token).
   virtual Status CommitFileIngestionHandles(
       std::vector<std::unique_ptr<FileIngestionHandle>> handles) = 0;
 

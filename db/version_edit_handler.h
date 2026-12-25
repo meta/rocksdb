@@ -258,15 +258,20 @@ class VersionEditHandler : public VersionEditHandlerBase {
   // Fence token order check (DBOptions::fence_mode). Every tokened edit must
   // have a larger ordinal than the previous one, with two exceptions that may
   // repeat it: the later edits of one atomic group (every column family edit of
-  // a flush carries the same token), and the first tokened edits of a MANIFEST
-  // file (its full state restates the newest token; see the layout diagram in
-  // VersionSet::WriteCurrentStateToManifest()). `fence_ordinal_` is the newest
-  // ordinal read so far, `fence_ordinal_may_repeat_` says whether the next
-  // tokened edit may repeat it, and `fence_token_seen_in_file_` says whether
-  // the current MANIFEST file had a tokened edit yet.
+  // a flush or of a fence-step ingestion carries the same token), and the first
+  // tokened edits of a MANIFEST file (its full state restates the newest token;
+  // see the layout diagram in VersionSet::WriteCurrentStateToManifest()).
+  // `fence_ordinal_` is the newest ordinal read so far,
+  // `fence_ordinal_may_repeat_` says whether the next tokened edit may repeat
+  // it, and `fence_token_seen_in_file_` says whether the current MANIFEST file
+  // had a tokened edit yet.
   std::optional<uint64_t> fence_ordinal_;
   bool fence_ordinal_may_repeat_ = false;
   bool fence_token_seen_in_file_ = false;
+  // Whether the edits read so far in the current MANIFEST file can be its
+  // full state, which can restate the newest token (see the example at
+  // VersionSet::latest_fence_token_last_sequence()).
+  bool may_be_full_state_ = true;
   std::shared_ptr<IOTracer> io_tracer_;
   bool skip_load_table_files_;
   bool initialized_;
@@ -474,6 +479,7 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
     // sequence number for CheckIterationResult().
     last_sequence_from_previous_manifest_ = true;
     fence_token_seen_in_file_ = false;
+    may_be_full_state_ = true;
     cfs_awaiting_from_previous_manifest_ = cfs_awaiting_file_list_;
     cfs_not_yet_in_manifest_.clear();
     for (const auto& builder : builders_) {

@@ -6061,6 +6061,7 @@ void VersionSet::ApplyLegacyOptionsFileNumber(uint64_t number) {
 void VersionSet::Reset() {
   // A recovery that starts again must not keep a token of the abandoned try.
   latest_fence_token_.reset();
+  latest_fence_token_last_sequence_.reset();
   if (column_family_set_) {
     WriteBufferManager* wbm = column_family_set_->write_buffer_manager();
     WriteController* wc = column_family_set_->write_controller();
@@ -6885,7 +6886,7 @@ Status VersionSet::ProcessManifestWrites(
           // queues the edits (DBImpl).
           assert(!latest_fence_token_.has_value() ||
                  edit->GetFenceOrdinal() >= latest_fence_token_->ordinal);
-          ApplyFenceToken(*edit);
+          ApplyFenceToken(*edit, false /* restates_token */);
         }
         if (edit->HasNextFile()) {
           committed_next_file_number_ =
@@ -8564,7 +8565,11 @@ Status VersionSet::WriteCurrentStateToManifest(
   // which every record carries the token. A reader then sees the files of all
   // column families and the token as one unit. The info records stay outside
   // the group, because a point-in-time recovery rejects a column family add
-  // inside an atomic group.
+  // inside an atomic group. VersionEditHandler recognizes this tokened full
+  // state by its layout: no record with a last sequence number comes before
+  // the tokened group. A record with a last sequence number added before it
+  // would make the full state set L(T) (see the example at
+  // VersionSet::latest_fence_token_last_sequence()).
   //
   // Example with column families 0 (default) and 1, and newest token 20. Only
   // the column family records are shown; the DB ID, WAL and options file
