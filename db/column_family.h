@@ -619,7 +619,11 @@ class ColumnFamilyData {
   }
 
   // Called under the DB mutex by the ingestion, after LogAndApply() and before
-  // the ingested sequence numbers are published.
+  // the ingested sequence numbers are published. A tail reader's bulk install
+  // also calls it, in the publish window that stores the column family's new
+  // SuperVersion (DBImpl::PublishTailSuperVersions()). That install publishes
+  // no sequence number (see "Reads during a bulk install" in
+  // db/db_impl/db_impl_tail_reader.h).
   void SetLastIngestVersionNumber(uint64_t version_number) {
     if (last_ingest_version_number_.LoadRelaxed() < version_number) {
       last_ingest_version_number_.StoreRelaxed(version_number);
@@ -719,6 +723,35 @@ class ColumnFamilyData {
                            InstrumentedMutex* db_mutex,
                            std::optional<std::shared_ptr<SeqnoToTimeMapping>>
                                new_seqno_to_time_mapping = {});
+
+  // The three steps of InstallSuperVersion(), which calls them in this order.
+  // The tail reader (DBImplTailReader) calls them separately: its reads take
+  // no DB mutex, so it publishes the SuperVersions of several column families
+  // at once under DBImpl::tail_pub_mu_ (see
+  // DBImpl::PublishTailSuperVersions()). All three require the DB mutex.
+  //
+  // PrepareSuperVersion() builds the new SuperVersion from the current
+  // memtables and Version. It does not make it visible.
+  SuperVersion* PrepareSuperVersion(
+      SuperVersionContext* sv_context,
+      std::optional<std::shared_ptr<SeqnoToTimeMapping>>
+          new_seqno_to_time_mapping);
+
+  // PublishSuperVersion() makes new_sv current and returns the replaced one.
+  // In the tail reader, the caller also holds tail_publish_mutex_.
+  SuperVersion* PublishSuperVersion(SuperVersion* new_sv);
+
+  // FinishSuperVersionInstall() releases the replaced SuperVersion
+  // (old_sv, may be null) and queues the write stall notification.
+  void FinishSuperVersionInstall(SuperVersionContext* sv_context,
+                                 SuperVersion* old_sv, SuperVersion* new_sv);
+
+  // Set by the tail reader for every column family before its first
+  // SuperVersion install, and never changed later (a tail reader cannot
+  // create or drop column families). When set, every SuperVersion store holds
+  // this mutex, and a thread-local slot refill takes it instead of the DB
+  // mutex, so that reads never wait for the DB mutex.
+  void SetTailPublishMutex(port::Mutex* mu) { tail_publish_mutex_ = mu; }
 
   void ResetThreadLocalSuperVersions();
 
@@ -935,7 +968,10 @@ class ColumnFamilyData {
   // without it. Readers load it after they load the last sequence number
   // (acquire), and the ingestion stores it before it publishes the sequence
   // number (release), so a reader that sees an ingested sequence number also
-  // sees this value.
+  // sees this value. A tail reader's bulk install publishes no sequence
+  // number. Its bulk write stop and the acquire fence in
+  // DBImpl::PreprocessTailReaderWrite() give the same order (see "Reads
+  // during a bulk install" in db/db_impl/db_impl_tail_reader.h).
   RelaxedAtomic<uint64_t> last_ingest_version_number_{0};
 
   // See AddReplacedVersion(). Ordered by cutoff. Guarded by the DB mutex.
@@ -957,6 +993,9 @@ class ColumnFamilyData {
   // Thread's local copy of SuperVersion pointer
   // This needs to be destructed before mutex_
   std::unique_ptr<ThreadLocalPtr> local_sv_;
+
+  // See SetTailPublishMutex().
+  port::Mutex* tail_publish_mutex_ = nullptr;
 
   // pointers for a circular linked list. we use it to support iterations over
   // all column families that are alive (note: dropped column families can also

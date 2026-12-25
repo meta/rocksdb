@@ -6059,6 +6059,9 @@ void VersionSet::ApplyLegacyOptionsFileNumber(uint64_t number) {
 }
 
 void VersionSet::Reset() {
+  // A recovery that starts again must not keep a token of the abandoned try.
+  latest_fence_token_.reset();
+  latest_fence_token_last_sequence_.reset();
   if (column_family_set_) {
     WriteBufferManager* wbm = column_family_set_->write_buffer_manager();
     WriteController* wc = column_family_set_->write_controller();
@@ -6569,6 +6572,10 @@ Status VersionSet::ProcessManifestWrites(
   std::unordered_map<uint32_t, MutableCFState> curr_state;
   VersionEdit wal_additions;
   OptionsFileManifestState options_manifest_state;
+  // The fence token of the current Version, read under the DB mutex together
+  // with curr_state, so that the full state never claims a newer token than
+  // its content.
+  std::optional<FenceToken> curr_fence_token;
   if (new_descriptor_log) {
     pending_manifest_file_number_ = NewFileNumber();
     batch_edits.back()->SetNextFile(next_file_number_.load());
@@ -6592,6 +6599,7 @@ Status VersionSet::ProcessManifestWrites(
       wal_additions.AddWal(wal.first, wal.second);
     }
     options_manifest_state = options_file_manifest_state();
+    curr_fence_token = latest_fence_token_;
   }
 
   uint64_t new_manifest_file_size = 0;
@@ -6651,9 +6659,9 @@ Status VersionSet::ProcessManifestWrites(
             CreateManifestWriter(std::move(descriptor_file), descriptor_fname,
                                  opt_file_opts, manifest_preallocation_size);
         raw_desc_log_ptr = new_desc_log_ptr.get();
-        s = WriteCurrentStateToManifest(write_options, curr_state,
-                                        wal_additions, options_manifest_state,
-                                        raw_desc_log_ptr, io_s);
+        s = WriteCurrentStateToManifest(
+            write_options, curr_state, wal_additions, options_manifest_state,
+            curr_fence_token, raw_desc_log_ptr, io_s);
         assert(s == io_s);
       }
       if (!io_s.ok()) {
@@ -6873,6 +6881,13 @@ Status VersionSet::ProcessManifestWrites(
           ApplyCommittedOptionsFileNumber(
               edit->GetCommittedOptionsFileNumber());
         }
+        if (edit->HasFenceToken()) {
+          // The fence-mode flush install asserts the strict order before it
+          // queues the edits (DBImpl).
+          assert(!latest_fence_token_.has_value() ||
+                 edit->GetFenceOrdinal() >= latest_fence_token_->ordinal);
+          ApplyFenceToken(*edit, false /* restates_token */);
+        }
         if (edit->HasNextFile()) {
           committed_next_file_number_ =
               std::max(committed_next_file_number_, edit->GetNextFile());
@@ -6963,7 +6978,10 @@ Status VersionSet::ProcessManifestWrites(
   }
 #endif  // NDEBUG
 
+  // The callbacks of this batch's writers run in finish_batch() and read it.
+  finishing_batch_manifest_io_failed_ = !io_s.ok();
   finish_batch(s);
+  finishing_batch_manifest_io_failed_ = false;
   return s;
 }
 
@@ -8483,7 +8501,8 @@ Status VersionSet::WriteCurrentStateToManifest(
     const std::unordered_map<uint32_t, MutableCFState>& curr_state,
     const VersionEdit& wal_additions,
     const OptionsFileManifestState& options_file_manifest_state,
-    log::Writer* log, IOStatus& io_s) {
+    const std::optional<FenceToken>& fence_token, log::Writer* log,
+    IOStatus& io_s) {
   // TODO: Break up into multiple records to reduce memory usage on recovery?
 
   // WARNING: This method doesn't hold a mutex!!
@@ -8539,114 +8558,179 @@ Status VersionSet::WriteCurrentStateToManifest(
     return io_s;
   }
 
+  // Each live column family has two records: its info (name, comparator) and
+  // its files. Without a fence token, the two records of each column family
+  // follow each other. With a fence token (DBOptions::fence_mode), all info
+  // records come first, and then the file records form one atomic group in
+  // which every record carries the token. A reader then sees the files of all
+  // column families and the token as one unit. The info records stay outside
+  // the group, because a point-in-time recovery rejects a column family add
+  // inside an atomic group. VersionEditHandler recognizes this tokened full
+  // state by its layout: no record with a last sequence number comes before
+  // the tokened group. A record with a last sequence number added before it
+  // would make the full state set L(T) (see the example at
+  // VersionSet::latest_fence_token_last_sequence()).
+  //
+  // Example with column families 0 (default) and 1, and newest token 20. Only
+  // the column family records are shown; the DB ID, WAL and options file
+  // records before and after them are left out:
+  //   without a token: [info 0][files 0][info 1][files 1]
+  //   with a token:    [info 0][info 1][files 0][files 1]
+  //                                    |<-atomic group->|
+  // With a token, [files 0] carries token 20 and says that 1 record of the
+  // group is left, and [files 1] carries token 20 and says that 0 are left.
+  // The newest token of the previous MANIFEST file is also 20. Recovery
+  // (VersionEditHandler) accepts that both records repeat ordinal 20:
+  // [files 0] is the first tokened record of this MANIFEST file, and
+  // [files 1] is a later record of the same atomic group.
+  auto write_cf_info = [&](ColumnFamilyData* cfd) -> Status {
+    // Store column family info
+    VersionEdit edit;
+    if (cfd->GetID() != 0) {
+      // default column family is always there,
+      // no need to explicitly write it
+      edit.AddColumnFamily(cfd->GetName());
+      edit.SetColumnFamily(cfd->GetID());
+    }
+    edit.SetComparatorName(
+        cfd->internal_comparator().user_comparator()->Name());
+    edit.SetPersistUserDefinedTimestamps(
+        cfd->ioptions().persist_user_defined_timestamps);
+    std::string record;
+    if (!edit.EncodeTo(&record)) {
+      return Status::Corruption("Unable to Encode VersionEdit:" +
+                                edit.DebugString(true));
+    }
+    io_s = log->AddRecord(write_options, record);
+    if (!io_s.ok()) {
+      return io_s;
+    }
+    return Status::OK();
+  };
+  auto write_cf_files = [&](ColumnFamilyData* cfd,
+                            uint32_t remaining_in_group) -> Status {
+    // Save files
+    VersionEdit edit;
+    edit.SetColumnFamily(cfd->GetID());
+
+    const auto* current = cfd->current();
+    assert(current);
+
+    const auto* vstorage = current->storage_info();
+    assert(vstorage);
+
+    for (int level = 0; level < cfd->NumberLevels(); level++) {
+      const auto& level_files = vstorage->LevelFiles(level);
+
+      for (const auto& f : level_files) {
+        assert(f);
+        // Preserves all persisted metadata, including file_open_metadata
+        // so live SSTs still benefit from fast_sst_open after a MANIFEST
+        // rotation.
+        edit.AddExistingFile(level, *f, /*provenance_flags_to_set=*/0);
+      }
+    }
+
+    edit.SetCompactCursors(vstorage->GetCompactCursors());
+
+    const auto& blob_files = vstorage->GetBlobFiles();
+    for (const auto& meta : blob_files) {
+      assert(meta);
+
+      const uint64_t blob_file_number = meta->GetBlobFileNumber();
+
+      edit.AddBlobFile(blob_file_number, meta->GetTotalBlobCount(),
+                       meta->GetTotalBlobBytes(), meta->GetChecksumMethod(),
+                       meta->GetChecksumValue());
+      if (meta->GetGarbageBlobCount() > 0) {
+        edit.AddBlobFileGarbage(blob_file_number, meta->GetGarbageBlobCount(),
+                                meta->GetGarbageBlobBytes());
+      }
+    }
+
+    for (const uint64_t blob_file_number : vstorage->GetDroppedBlobFiles()) {
+      edit.AddDroppedBlobFile(blob_file_number);
+    }
+
+    const auto iter = curr_state.find(cfd->GetID());
+    assert(iter != curr_state.end());
+    uint64_t log_number = iter->second.log_number;
+    edit.SetLogNumber(log_number);
+
+    if (cfd->GetID() == 0) {
+      // min_log_number_to_keep is for the whole db, not for specific column
+      // family. So it does not need to be set for every column family, just
+      // need to be set once. Since default CF can never be dropped, we set
+      // the min_log to the default CF here.
+      uint64_t min_log = min_log_number_to_keep();
+      if (min_log != 0) {
+        edit.SetMinLogNumberToKeep(min_log);
+      }
+    }
+
+    const std::string& full_history_ts_low = iter->second.full_history_ts_low;
+    if (!full_history_ts_low.empty()) {
+      edit.SetFullHistoryTsLow(full_history_ts_low);
+    }
+
+    edit.SetLastSequence(descriptor_last_sequence_);
+
+    if (fence_token.has_value()) {
+      // In fence mode, flushes without a token can persist data after the
+      // token's fence, so this state can hold more than the token says. Its
+      // last sequence number then exceeds that of the tokened edit, because
+      // every added file raises descriptor_last_sequence_ to its largest
+      // sequence number (VersionEdit::AddFile()). A few other edits also raise
+      // it, for example the sequence number preallocation at open.
+      edit.MarkAtomicGroup(remaining_in_group);
+      edit.SetFenceToken(fence_token->ordinal, fence_token->payload);
+    }
+
+    const Comparator* ucmp = cfd->user_comparator();
+    assert(ucmp);
+    std::string record;
+    if (!edit.EncodeTo(&record, ucmp->timestamp_size())) {
+      return Status::Corruption("Unable to Encode VersionEdit:" +
+                                edit.DebugString(true));
+    }
+    io_s = log->AddRecord(write_options, record);
+    if (!io_s.ok()) {
+      return io_s;
+    }
+    return Status::OK();
+  };
+
+  autovector<ColumnFamilyData*> live_cfds;
   for (auto cfd : *column_family_set_) {
     assert(cfd);
-
     if (cfd->IsDropped()) {
       continue;
     }
     assert(cfd->initialized());
-    {
-      // Store column family info
-      VersionEdit edit;
-      if (cfd->GetID() != 0) {
-        // default column family is always there,
-        // no need to explicitly write it
-        edit.AddColumnFamily(cfd->GetName());
-        edit.SetColumnFamily(cfd->GetID());
+    live_cfds.push_back(cfd);
+  }
+  if (!fence_token.has_value()) {
+    for (auto cfd : live_cfds) {
+      Status s = write_cf_info(cfd);
+      if (s.ok()) {
+        s = write_cf_files(cfd, 0 /* remaining_in_group */);
       }
-      edit.SetComparatorName(
-          cfd->internal_comparator().user_comparator()->Name());
-      edit.SetPersistUserDefinedTimestamps(
-          cfd->ioptions().persist_user_defined_timestamps);
-      std::string record;
-      if (!edit.EncodeTo(&record)) {
-        return Status::Corruption("Unable to Encode VersionEdit:" +
-                                  edit.DebugString(true));
-      }
-      io_s = log->AddRecord(write_options, record);
-      if (!io_s.ok()) {
-        return io_s;
+      if (!s.ok()) {
+        return s;
       }
     }
-
-    {
-      // Save files
-      VersionEdit edit;
-      edit.SetColumnFamily(cfd->GetID());
-
-      const auto* current = cfd->current();
-      assert(current);
-
-      const auto* vstorage = current->storage_info();
-      assert(vstorage);
-
-      for (int level = 0; level < cfd->NumberLevels(); level++) {
-        const auto& level_files = vstorage->LevelFiles(level);
-
-        for (const auto& f : level_files) {
-          assert(f);
-          // Preserves all persisted metadata, including file_open_metadata
-          // so live SSTs still benefit from fast_sst_open after a MANIFEST
-          // rotation.
-          edit.AddExistingFile(level, *f, /*provenance_flags_to_set=*/0);
-        }
+  } else {
+    for (auto cfd : live_cfds) {
+      Status s = write_cf_info(cfd);
+      if (!s.ok()) {
+        return s;
       }
-
-      edit.SetCompactCursors(vstorage->GetCompactCursors());
-
-      const auto& blob_files = vstorage->GetBlobFiles();
-      for (const auto& meta : blob_files) {
-        assert(meta);
-
-        const uint64_t blob_file_number = meta->GetBlobFileNumber();
-
-        edit.AddBlobFile(blob_file_number, meta->GetTotalBlobCount(),
-                         meta->GetTotalBlobBytes(), meta->GetChecksumMethod(),
-                         meta->GetChecksumValue());
-        if (meta->GetGarbageBlobCount() > 0) {
-          edit.AddBlobFileGarbage(blob_file_number, meta->GetGarbageBlobCount(),
-                                  meta->GetGarbageBlobBytes());
-        }
-      }
-
-      for (const uint64_t blob_file_number : vstorage->GetDroppedBlobFiles()) {
-        edit.AddDroppedBlobFile(blob_file_number);
-      }
-
-      const auto iter = curr_state.find(cfd->GetID());
-      assert(iter != curr_state.end());
-      uint64_t log_number = iter->second.log_number;
-      edit.SetLogNumber(log_number);
-
-      if (cfd->GetID() == 0) {
-        // min_log_number_to_keep is for the whole db, not for specific column
-        // family. So it does not need to be set for every column family, just
-        // need to be set once. Since default CF can never be dropped, we set
-        // the min_log to the default CF here.
-        uint64_t min_log = min_log_number_to_keep();
-        if (min_log != 0) {
-          edit.SetMinLogNumberToKeep(min_log);
-        }
-      }
-
-      const std::string& full_history_ts_low = iter->second.full_history_ts_low;
-      if (!full_history_ts_low.empty()) {
-        edit.SetFullHistoryTsLow(full_history_ts_low);
-      }
-
-      edit.SetLastSequence(descriptor_last_sequence_);
-
-      const Comparator* ucmp = cfd->user_comparator();
-      assert(ucmp);
-      std::string record;
-      if (!edit.EncodeTo(&record, ucmp->timestamp_size())) {
-        return Status::Corruption("Unable to Encode VersionEdit:" +
-                                  edit.DebugString(true));
-      }
-      io_s = log->AddRecord(write_options, record);
-      if (!io_s.ok()) {
-        return io_s;
+    }
+    for (size_t i = 0; i < live_cfds.size(); ++i) {
+      Status s = write_cf_files(
+          live_cfds[i], static_cast<uint32_t>(live_cfds.size() - 1 - i));
+      if (!s.ok()) {
+        return s;
       }
     }
   }
@@ -9332,11 +9416,14 @@ void VersionSet::GetObsoleteFiles(std::vector<ObsoleteFileInfo>* files,
   assert(blob_files->empty());
   assert(manifest_filenames->empty());
 
-  // Every SST in obsolete_files_ was part of an installed Version (see
-  // ~Version()), so none is an unfinished output of a running job and none
-  // needs min_pending_output protection. Those at or above
-  // min_listener_pending_output might still be reported to event listeners,
-  // so they stay for a later call (see DBImpl::listener_pending_outputs_).
+  // Every SST in obsolete_files_ was part of a Version (see ~Version()): an
+  // installed one, or on a tail reader one that a failed catch-up pass built
+  // and dropped. So none is an unfinished output of a running job and none
+  // needs min_pending_output protection (a tail reader keeps the links that its
+  // catch-up still needs, see VersionSet::protected_table_files()). Those at or
+  // above min_listener_pending_output might still be reported to event
+  // listeners, so they stay for a later call (see
+  // DBImpl::listener_pending_outputs_).
   std::vector<ObsoleteFileInfo> pending_files;
   for (auto& f : obsolete_files_) {
     if (f.metadata->fd.GetNumber() < min_listener_pending_output) {
@@ -9523,7 +9610,7 @@ Status ReactiveVersionSet::Recover(
     const std::vector<ColumnFamilyDescriptor>& column_families,
     std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
     std::unique_ptr<log::Reader::Reporter>* manifest_reporter,
-    std::unique_ptr<Status>* manifest_reader_status) {
+    std::unique_ptr<Status>* manifest_reader_status, ManifestUnitGate* gate) {
   assert(manifest_reader != nullptr);
   assert(manifest_reporter != nullptr);
   assert(manifest_reader_status != nullptr);
@@ -9543,6 +9630,7 @@ Status ReactiveVersionSet::Recover(
       column_families, const_cast<ReactiveVersionSet*>(this), io_tracer_,
       read_options_, trust_manifest_recovery_, defer_sst_file_opening_,
       EpochNumberRequirement::kMightMissing));
+  manifest_tailer_->SetUnitGate(gate);
 
   manifest_tailer_->Iterate(*reader, manifest_reader_status->get());
 
@@ -9578,9 +9666,12 @@ Status ReactiveVersionSet::ReadAndApply(
     std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
     Status* manifest_read_status,
     std::unordered_set<ColumnFamilyData*>* cfds_changed,
-    std::vector<std::string>* files_to_delete) {
+    std::vector<std::string>* files_to_delete, ManifestUnitGate* gate,
+    bool* manifest_switched, bool* incomplete) {
   assert(manifest_reader != nullptr);
   assert(cfds_changed != nullptr);
+  assert(gate == nullptr ||
+         (manifest_switched != nullptr && incomplete != nullptr));
   mu->AssertHeld();
 
   // An error from applying a MANIFEST record is final. The tailer can have
@@ -9593,7 +9684,20 @@ Status ReactiveVersionSet::ReadAndApply(
   Status s;
   log::Reader* reader = manifest_reader->get();
   assert(reader);
-  s = MaybeSwitchManifest(reader->GetReporter(), manifest_reader);
+  if (gate == nullptr) {
+    s = MaybeSwitchManifest(reader->GetReporter(), manifest_reader);
+  } else {
+    // A tail reader keeps reading the MANIFEST it has. It only notes that
+    // CURRENT names another one. GetCurrentManifestPath() writes the number
+    // it reads, so pass a local, not manifest_file_number_.
+    std::string current_path;
+    uint64_t current_number = 0;
+    s = GetCurrentManifestPath(dbname_, fs_.get(), /*is_retry=*/false,
+                               &current_path, &current_number);
+    if (s.ok()) {
+      *manifest_switched = current_path != reader->file()->file_name();
+    }
+  }
   if (!s.ok()) {
     return s;
   }
@@ -9615,8 +9719,21 @@ Status ReactiveVersionSet::ReadAndApply(
     resume_after_manifest_read_error_ = false;
   }
   assert(manifest_tailer_->status().ok());
+  manifest_tailer_->SetUnitGate(gate);
+  manifest_tailer_->SetRequireAllColumnFamiliesComplete(gate != nullptr);
+  // A tail reader catches up at every seal, and a pass usually adds few
+  // files per column family, so it opens them on this thread (see
+  // SetFileOpeningThreads()). A bulk load pass can add many files; their opens
+  // then lengthen the DB mutex hold. Get(), MultiGet() and iterators of a tail
+  // reader do not wait for it (see DBImpl::tail_pub_mu_).
+  manifest_tailer_->SetFileOpeningThreads(gate != nullptr ? 1 : 0);
   manifest_tailer_->Iterate(*(manifest_reader->get()), manifest_read_status);
   s = manifest_tailer_->status();
+  if (incomplete != nullptr) {
+    // A pass that appended its Versions counts as complete, also when the
+    // read then reports an error: the caller must install and retire it.
+    *incomplete = !manifest_tailer_->LastPassAppendedVersions();
+  }
   if (manifest_reader->get()->hasReadError()) {
     resume_after_manifest_read_error_ = true;
     if (s.ok()) {
@@ -9628,7 +9745,10 @@ Status ReactiveVersionSet::ReadAndApply(
                           manifest_reader->get()->file()->file_name());
     }
   }
-  if (s.ok()) {
+  // A gated pass that installs nothing (incomplete) keeps the changed column
+  // families in the tailer, so that the pass that installs gets all of them,
+  // also when that pass then reports a read error.
+  if (gate == nullptr ? s.ok() : manifest_tailer_->LastPassAppendedVersions()) {
     *cfds_changed = std::move(manifest_tailer_->GetUpdatedColumnFamilies());
   }
   if (files_to_delete) {
@@ -9636,6 +9756,17 @@ Status ReactiveVersionSet::ReadAndApply(
   }
 
   return s;
+}
+
+void ReactiveVersionSet::RebuildProtectedTableFiles() {
+  protected_table_files_.clear();
+  if (manifest_tailer_) {
+    manifest_tailer_->AddPendingFileNumbers(&protected_table_files_);
+  }
+}
+
+size_t ReactiveVersionSet::NumHeldManifestUnits() const {
+  return manifest_tailer_ ? manifest_tailer_->NumHeldUnits() : 0;
 }
 
 Status ReactiveVersionSet::NewManifestReader(
