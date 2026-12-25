@@ -607,6 +607,10 @@ class DB {
   // destroyed (DestroyColumnFamilyHandle). Use this method to destroy
   // column family handles (except for DefaultColumnFamily()!) before closing
   // a DB.
+  // If the column family is or will be dropped, free every PinnableSlice and
+  // PinnableWideColumns that its reads filled before you destroy its last
+  // handle. They can pin data in a cache that is freed with the column family.
+  // GetMergeOperands() results can be freed later, but before the DB is closed.
   virtual Status DestroyColumnFamilyHandle(ColumnFamilyHandle* column_family);
 
   // Set the database entry for "key" to "value".

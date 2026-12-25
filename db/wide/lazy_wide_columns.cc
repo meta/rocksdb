@@ -160,7 +160,8 @@ class LazyWideColumns::Rep {
 
   // Pins the SuperVersion for this result's lifetime. Declared before
   // `resolver_` so the resolver (which references the Version) is destroyed
-  // first.
+  // first. `entity_` is declared earlier, so ~Rep() releases it explicitly
+  // before this pin.
   Cleanable pin_;
 
   // On-demand blob resolver, bound to entity_.columns() + blob_columns_.
@@ -187,7 +188,12 @@ class LazyWideColumns::Rep {
     ThreadStatusUtil::SetThreadOperation(
         ThreadStatus::OperationType::OP_UNKNOWN);
     resolver_.reset();  // borrows the pinned Version; drop before the pin
-    pin_.Reset();       // runs CleanupSuperVersionHandle if this was last ref
+    // Release the pinned block or blob value before the SuperVersion. Releasing
+    // the SuperVersion can free the last owners of the block cache or the blob
+    // cache, for example the options and the table readers of a dropped column
+    // family.
+    entity_.Reset();
+    pin_.Reset();  // runs CleanupSuperVersionHandle if this was last ref
     ThreadStatusUtil::SetThreadOperation(saved_op);
   }
 
