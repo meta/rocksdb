@@ -21,12 +21,16 @@
 #include "db/db_test_util.h"
 #include "db/log_reader.h"
 #include "db/log_writer.h"
+#include "db/periodic_task_scheduler.h"
+#include "db/version_util.h"
 #include "file/filename.h"
 #include "file/writable_file_writer.h"
 #include "memtable/flush_initiator.h"
 #include "port/stack_trace.h"
+#include "rocksdb/sst_file_writer.h"
 #include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/transaction_db.h"
+#include "test_util/mock_time_env.h"
 #include "test_util/sync_point.h"
 #include "util/defer.h"
 #include "utilities/fault_injection_fs.h"
@@ -613,6 +617,43 @@ class DBFenceModeTest : public DBFenceTest {
     return token.ordinal;
   }
 
+  // Seals at `ordinal` while an automatic error recovery stops background
+  // work, then lets the recovery finish. The recovery thread waits before it
+  // takes the DB mutex, so that the seal can run. The flush queue drops the
+  // seal's request, and the recovery queues no flush when no memtable is left.
+  void SealDuringErrorRecovery(uint64_t ordinal) {
+    // On every exit, also after a failed ASSERT, release the recovery thread,
+    // so that Close() does not wait for it.
+    Defer release([]() {
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->LoadDependency({});
+      SyncPoint::GetInstance()->ClearTrace();
+    });
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"DBFenceModeTest::SealDuringErrorRecovery:Sealed",
+          "RecoverFromRetryableBGIOError:BeforeStart"},
+         {"RecoverFromRetryableBGIOError:RecoverSuccess",
+          "DBFenceModeTest::SealDuringErrorRecovery:Recovered"}});
+    SyncPoint::GetInstance()->EnableProcessing();
+    IOStatus error = IOStatus::IOError("Retryable IO Error");
+    error.SetRetryable(true);
+    dbfull()->TEST_SetBGError(error, BackgroundErrorReason::kFlushNoWAL);
+    ASSERT_EQ(Status::Severity::kSoftError,
+              dbfull()->TEST_GetBGError().severity());
+    ASSERT_OK(Seal(ordinal));
+    // While background work is stopped, the task does not call
+    // ScheduleFenceFlush() either.
+    std::atomic<int> queued{0};
+    SyncPoint::GetInstance()->SetCallBack("DBImpl::PublishFenceToken:Queued",
+                                          [&](void*) { queued++; });
+    dbfull()->TEST_PublishFenceToken();
+    SyncPoint::GetInstance()->ClearCallBack("DBImpl::PublishFenceToken:Queued");
+    ASSERT_EQ(0, queued.load());
+    TEST_SYNC_POINT("DBFenceModeTest::SealDuringErrorRecovery:Sealed");
+    TEST_SYNC_POINT("DBFenceModeTest::SealDuringErrorRecovery:Recovered");
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+  }
+
   // One MANIFEST record, as the fence tests check it.
   struct ManifestRecord {
     uint64_t fence_ordinal = 0;  // 0 if the record has no fence token
@@ -739,7 +780,9 @@ TEST_F(DBFenceModeTest, FlushPersistsDataAfterFenceWithoutToken) {
     ASSERT_GT(largest[1], seal_seq);
 
     // MANIFEST: the token edit comes first, and the edit of the later data
-    // has no token. Its last sequence number is above the token edit's.
+    // has no token. Its last sequence number is above the token edit's, which
+    // the open uses to tell that data after the token was persisted
+    // (VersionSet::latest_fence_token_last_sequence()).
     std::vector<ManifestRecord> records;
     for (const ManifestRecord& r : ReadManifest()) {
       if (r.new_files > 0) {
@@ -1565,8 +1608,9 @@ TEST_F(DBFenceModeTest, RejectsWalWritesAndOperationsWithoutFence) {
   ASSERT_EQ(nullptr, handle);
   ASSERT_EQ(Status::Code::kNotSupported,
             db_->DropColumnFamily(handles_[1]).code());
+  // An ingestion without a fence token adds data without a fence.
   ASSERT_EQ(
-      Status::Code::kNotSupported,
+      Status::Code::kInvalidArgument,
       db_->IngestExternalFile({"/nonexistent.sst"}, IngestExternalFileOptions())
           .code());
   Slice begin("a");
@@ -1976,6 +2020,775 @@ TEST_F(DBFenceModeTest, SealOnReadOnlyDbIsNotSupported) {
   Close();
   ASSERT_OK(ReadOnlyReopen(FenceModeOptions()));
   ASSERT_EQ(Status::Code::kNotSupported, Seal(20).code());
+}
+
+// The seal of a fence with no memtable left queues the flush request that
+// writes its token. A background error that stops background work makes the
+// flush queue drop that request, and the recovery queues no flush when no
+// memtable is left. The kPublishFence periodic task then queues the request
+// again, and the flush thread writes the token.
+TEST_F(DBFenceModeTest, PublishQueuesTokenAfterErrorRecovery) {
+  Options options = FenceModeOptions();
+  // Registered, but too slow to run during the test, which calls the task by
+  // hand.
+  options.fence_publish_interval_sec = 3600;
+  Reopen(options);
+  ASSERT_TRUE(dbfull()->TEST_GetPeriodicTaskScheduler().TEST_HasTask(
+      PeriodicTaskType::kPublishFence));
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  ASSERT_NO_FATAL_FAILURE(SealDuringErrorRecovery(20));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(10, LatestFence());
+
+  dbfull()->TEST_PublishFenceToken();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(20, LatestFence());
+  // Nothing new to write: no MANIFEST write.
+  int manifest_writes = 0;
+  SyncPoint::GetInstance()->SetCallBack("VersionSet::LogAndApply:WriteManifest",
+                                        [&](void*) { ++manifest_writes; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  dbfull()->TEST_PublishFenceToken();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(0, manifest_writes);
+
+  Reopen(options);
+  ASSERT_EQ(20, LatestFence());
+  ASSERT_EQ(Status::Code::kInvalidArgument, Seal(20).code());
+  ASSERT_OK(Seal(21));
+
+  // 0 disables the task.
+  options.fence_publish_interval_sec = 0;
+  Reopen(options);
+  ASSERT_FALSE(dbfull()->TEST_GetPeriodicTaskScheduler().TEST_HasTask(
+      PeriodicTaskType::kPublishFence));
+}
+
+// A paused DB runs no flush: the seal's request and the task write nothing
+// until ContinueBackgroundWork().
+TEST_F(DBFenceModeTest, PublishWaitsWhileBackgroundWorkIsPaused) {
+  Options options = FenceModeOptions();
+  options.fence_publish_interval_sec = 3600;
+  Reopen(options);
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(db_->PauseBackgroundWork());
+  ASSERT_OK(Seal(20));
+  int manifest_writes = 0;
+  SyncPoint::GetInstance()->SetCallBack("VersionSet::LogAndApply:WriteManifest",
+                                        [&](void*) { ++manifest_writes; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  dbfull()->TEST_PublishFenceToken();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(0, manifest_writes);
+  ASSERT_EQ(10, LatestFence());
+  // The flush request of the seal writes the token.
+  ASSERT_OK(db_->ContinueBackgroundWork());
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(20, LatestFence());
+}
+
+// The task does not write a token while an older fence still waits for its
+// flush; the flush writes the newest token instead.
+TEST_F(DBFenceModeTest, PublishWaitsForOlderFenceFlush) {
+  Reopen(FenceModeOptions());
+  test::SleepingBackgroundTask sleeping_task;
+  env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask, &sleeping_task,
+                 Env::Priority::HIGH);
+  sleeping_task.WaitUntilSleeping();
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(Seal(20));
+  std::atomic<int> queued{0};
+  SyncPoint::GetInstance()->SetCallBack("DBImpl::PublishFenceToken:Queued",
+                                        [&](void*) { queued++; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  dbfull()->TEST_PublishFenceToken();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearCallBack("DBImpl::PublishFenceToken:Queued");
+  ASSERT_EQ(0, queued.load());
+  ASSERT_EQ(0, LatestFence());
+  sleeping_task.WakeUp();
+  sleeping_task.WaitUntilDone();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(20, LatestFence());
+}
+
+class DBFenceModeIngestTest : public DBFenceModeTest {
+ protected:
+  ~DBFenceModeIngestTest() override {
+    for (const std::string& path : sst_paths_) {
+      // A file that an ingestion moved is already gone.
+      Status s = env_->DeleteFile(path);
+      EXPECT_TRUE(s.ok() || s.IsNotFound() || s.IsPathNotFound())
+          << s.ToString();
+    }
+  }
+
+  // Writes an SST file with `key` and returns its path. The fixture deletes
+  // the file at the end of the test.
+  std::string MakeSst(const std::string& key) {
+    const std::string path = dbname_ + "_ingest_" + key + ".sst";
+    SstFileWriter writer(EnvOptions(), CurrentOptions());
+    EXPECT_OK(writer.Open(path));
+    EXPECT_OK(writer.Put(key, "bulk"));
+    EXPECT_OK(writer.Finish());
+    sst_paths_.push_back(path);
+    return path;
+  }
+
+  std::vector<std::string> sst_paths_;
+
+  IngestExternalFileOptions WithToken(uint64_t ordinal) {
+    IngestExternalFileOptions ifo;
+    ifo.fence_token = FenceToken{ordinal, "p" + std::to_string(ordinal)};
+    return ifo;
+  }
+};
+
+// An ingested file that overlaps a key in the sealed memtable makes the
+// ingestion flush that memtable first. Whichever job runs that flush (the
+// seal's own job or the ingestion's), it writes token 10 before the ingestion
+// writes token 11, and the bulk value hides the older one.
+TEST_F(DBFenceModeIngestTest, IngestOverlappingSealedMemtable) {
+  DestroyAndReopen(FenceModeOptions());
+  ASSERT_OK(Put("k", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("k")}, WithToken(11)));
+  ASSERT_EQ(11, LatestFence());
+  ASSERT_EQ((std::vector<uint64_t>{10, 11}), TokenAndFileOrder());
+  ASSERT_EQ("bulk", Get("k"));
+}
+
+TEST_F(DBFenceModeIngestTest, IngestIsAFenceStep) {
+  CreateAndReopenWithCF({"pikachu"}, FenceModeOptions());
+  ASSERT_OK(Put(0, "a", "v", NoWal()));
+  ASSERT_OK(Put(1, "a", "v", NoWal()));
+  // The seal's own flush cannot run before the ingestion has counted itself,
+  // so the ingestion must flush through fence 10 itself.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBImpl::IngestExternalFile:AfterIncIngestFileCounter",
+        "DBImpl::BGWorkFlush"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  // Fence A = 10 is sealed right before the bulk load; B = 11 is its token.
+  // The seal's flush may still be queued: the ingestion flushes through A.
+  ASSERT_OK(Seal(10));
+  IngestExternalFileArg arg0;
+  arg0.column_family = handles_[0];
+  arg0.external_files = {MakeSst("bulk0")};
+  arg0.options = WithToken(11);
+  IngestExternalFileArg arg1 = arg0;
+  arg1.column_family = handles_[1];
+  arg1.external_files = {MakeSst("bulk1")};
+  ASSERT_OK(db_->IngestExternalFiles({arg0, arg1}));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearTrace();
+  ASSERT_EQ(11, LatestFence());
+  // The flush through fence 10 commits before the record of token 11: one
+  // file edit per column family with token 10, then the ingestion's edits.
+  std::vector<std::pair<uint64_t, size_t>> file_edits;  // (token, files)
+  for (const ManifestRecord& r : ReadManifest()) {
+    if (r.new_files > 0) {
+      file_edits.emplace_back(r.fence_ordinal, r.new_files);
+    }
+  }
+  ASSERT_EQ(4, file_edits.size());
+  ASSERT_EQ(10, file_edits[0].first);
+  ASSERT_EQ(10, file_edits[1].first);
+  ASSERT_EQ(11, file_edits[2].first);
+  ASSERT_EQ(11, file_edits[3].first);
+  ASSERT_EQ("bulk", Get(0, "bulk0"));
+  ASSERT_EQ("bulk", Get(1, "bulk1"));
+  ASSERT_EQ("v", Get(1, "a"));
+  ASSERT_EQ(Status::Code::kInvalidArgument, Seal(11).code());
+
+  ReopenWithColumnFamilies({"default", "pikachu"}, FenceModeOptions());
+  ASSERT_EQ(11, LatestFence());
+  ASSERT_EQ("bulk", Get(0, "bulk0"));
+  ASSERT_OK(Put(0, "b", "v", NoWal()));
+  ASSERT_OK(Seal(12));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(12, LatestFence());
+}
+
+TEST_F(DBFenceModeIngestTest, IngestRejectsBadFenceSteps) {
+  CreateAndReopenWithCF({"pikachu"}, FenceModeOptions());
+  const std::string file = MakeSst("bulk");
+  // No seal yet.
+  ASSERT_EQ(Status::Code::kInvalidArgument,
+            db_->IngestExternalFile({file}, WithToken(11)).code());
+  ASSERT_OK(Put(0, "a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  // No token.
+  ASSERT_EQ(
+      Status::Code::kInvalidArgument,
+      db_->IngestExternalFile({file}, IngestExternalFileOptions()).code());
+  // A token that is not larger than the newest fence.
+  ASSERT_EQ(Status::Code::kInvalidArgument,
+            db_->IngestExternalFile({file}, WithToken(10)).code());
+  // A write after the seal.
+  ASSERT_OK(Put(0, "b", "v", NoWal()));
+  ASSERT_EQ(Status::Code::kInvalidArgument,
+            db_->IngestExternalFile({file}, WithToken(11)).code());
+  ASSERT_OK(Seal(20));
+  // Different tokens in one call.
+  IngestExternalFileArg arg0;
+  arg0.column_family = handles_[0];
+  arg0.external_files = {file};
+  arg0.options = WithToken(21);
+  IngestExternalFileArg arg1 = arg0;
+  arg1.column_family = handles_[1];
+  arg1.external_files = {MakeSst("bulk1")};
+  arg1.options = WithToken(22);
+  ASSERT_EQ(Status::Code::kInvalidArgument,
+            db_->IngestExternalFiles({arg0, arg1}).code());
+  IngestExternalFileOptions behind = WithToken(21);
+  behind.ingest_behind = true;
+  ASSERT_EQ(Status::Code::kNotSupported,
+            db_->IngestExternalFile({file}, behind).code());
+  IngestExternalFileOptions generated = WithToken(21);
+  generated.allow_db_generated_files = true;
+  ASSERT_EQ(Status::Code::kNotSupported,
+            db_->IngestExternalFile({file}, generated).code());
+  arg0.atomic_replace_range = RangeOpt();
+  // Base rejects atomic_replace_range with snapshot_consistency; turn that off
+  // so that only the fence check rejects it.
+  arg0.options.snapshot_consistency = false;
+  ASSERT_EQ(Status::Code::kNotSupported,
+            db_->IngestExternalFiles({arg0}).code());
+  // A good step still works after the rejects.
+  ASSERT_OK(db_->IngestExternalFile({file}, WithToken(21)));
+  ASSERT_EQ(21, LatestFence());
+
+  // A token without fence mode.
+  Close();
+  DestroyAndReopen(FenceOptions());
+  ASSERT_EQ(Status::Code::kInvalidArgument,
+            db_->IngestExternalFile({MakeSst("plain")}, WithToken(1)).code());
+  ASSERT_OK(
+      db_->IngestExternalFile({MakeSst("plain")}, IngestExternalFileOptions()));
+}
+
+// A fence-step ingestion writes a newer token while the token-only commit of
+// an empty fence waits in the flush thread. The flush thread must not write
+// the older token after the ingestion's record, which would lower the ordinal
+// in the MANIFEST.
+TEST_F(DBFenceModeIngestTest,
+       TokenOnlyCommitSkipsWhileIngestionWritesNewerToken) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  // Keep the only flush thread busy, so that the token-only commit of fence
+  // 20 waits.
+  test::SleepingBackgroundTask sleeping_task;
+  env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask, &sleeping_task,
+                 Env::Priority::HIGH);
+  sleeping_task.WaitUntilSleeping();
+  ASSERT_OK(Seal(20));
+  ASSERT_EQ(10, LatestFence());
+  const std::string file = MakeSst("bulk");
+
+  // Arm the callback only for the MANIFEST write that carries the
+  // ingestion's token; the ingestion can write other MANIFEST records first.
+  // Then wake the flush thread, and wait until its job has decided on the
+  // token-only commit: it either starts the commit or ends with nothing.
+  bool armed = false;
+  bool woken = false;
+  port::Mutex mu;
+  port::CondVar cv(&mu);
+  bool flush_decided = false;
+  auto decided = [&](void*) {
+    MutexLock l(&mu);
+    flush_decided = true;
+    cv.SignalAll();
+  };
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void*) { armed = true; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CommitFenceTokenOnly:BeforeLogAndApply", decided);
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundCallFlush:FlushFinish:0", decided);
+  SyncPoint::GetInstance()->SetCallBack("VersionSet::LogAndApply:WriteManifest",
+                                        [&](void*) {
+                                          if (!armed || woken) {
+                                            return;
+                                          }
+                                          woken = true;
+                                          // The ingestion's record is in the
+                                          // MANIFEST queue and the DB mutex is
+                                          // released.
+                                          sleeping_task.WakeUp();
+                                          MutexLock l(&mu);
+                                          while (!flush_decided) {
+                                            cv.Wait();
+                                          }
+                                        });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(db_->IngestExternalFile({file}, WithToken(21)));
+  sleeping_task.WaitUntilDone();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(woken);
+  ASSERT_EQ(21, LatestFence());
+  std::vector<uint64_t> tokens;
+  for (const ManifestRecord& r : ReadManifest()) {
+    if (r.fence_ordinal > 0) {
+      tokens.push_back(r.fence_ordinal);
+    }
+  }
+  ASSERT_EQ((std::vector<uint64_t>{10, 21}), tokens);
+  Reopen(FenceModeOptions());
+  ASSERT_EQ(21, LatestFence());
+}
+
+TEST_F(DBFenceModeTest, LdbUpdateManifestKeepsToken) {
+  Options options = FenceModeOptions();
+  Reopen(options);
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  Close();
+  // ldb update_manifest recovers the MANIFEST and writes a new one through
+  // OfflineManifestWriter.
+  OfflineManifestWriter writer(options, dbname_);
+  ASSERT_OK(writer.Recover({{kDefaultColumnFamilyName, options}}));
+  VersionEdit edit;
+  edit.SetColumnFamily(0);
+  std::unique_ptr<FSDirectory> db_dir;
+  ASSERT_OK(env_->GetFileSystem()->NewDirectory(dbname_, IOOptions(), &db_dir,
+                                                nullptr));
+  ASSERT_OK(
+      writer.LogAndApply(ReadOptions(), WriteOptions(),
+                         writer.Versions().GetColumnFamilySet()->GetDefault(),
+                         &edit, db_dir.get()));
+  Reopen(options);
+  ASSERT_EQ(10, LatestFence());
+  ASSERT_EQ("v", Get("a"));
+}
+
+// A failed MANIFEST write of a fence-step ingestion, after the record was
+// synced, is unrecoverable, keeps the staged files, and the reopen finds the
+// record with its files.
+TEST_F(DBFenceModeIngestTest,
+       FailedIngestionWriteIsUnrecoverableAndKeepsFiles) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  const std::string file = MakeSst("bulk");
+  bool armed = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void*) { armed = true; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::ProcessManifestWrites:AfterSyncManifest", [&](void* arg) {
+        if (armed) {
+          *static_cast<IOStatus*>(arg) = IOStatus::IOError("injected");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_EQ(Status::Code::kIOError,
+            db_->IngestExternalFile({file}, WithToken(11)).code());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(Status::Severity::kUnrecoverableError,
+            dbfull()->TEST_GetBGError().severity());
+  ASSERT_EQ(dbfull()->TEST_GetBGError().code(), dbfull()->Resume().code());
+  Close();
+  ASSERT_NO_FATAL_FAILURE(Reopen(FenceModeOptions()));
+  ASSERT_EQ(11, LatestFence());
+  ASSERT_EQ("bulk", Get("bulk"));
+}
+
+// A handle prepared before an unrecoverable error takes no fence step: its
+// commit returns the background error. Otherwise its token would claim the
+// data of the failed bulk load, whose files the new MANIFEST would not hold.
+TEST_F(DBFenceModeIngestTest, PreparedHandleCommitFailsOnStoppedDB) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  std::unique_ptr<FileIngestionHandle> handle;
+  ASSERT_OK(db_->PrepareFileIngestion(
+      db_->DefaultColumnFamily(), {MakeSst("bulk12")}, WithToken(12), &handle));
+  bool armed = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void*) { armed = true; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::ProcessManifestWrites:AfterSyncManifest", [&](void* arg) {
+        if (armed) {
+          *static_cast<IOStatus*>(arg) = IOStatus::IOError("injected");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_EQ(Status::Code::kIOError,
+            db_->IngestExternalFile({MakeSst("bulk11")}, WithToken(11)).code());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(Status::Severity::kUnrecoverableError,
+            dbfull()->TEST_GetBGError().severity());
+  std::vector<std::unique_ptr<FileIngestionHandle>> handles;
+  handles.push_back(std::move(handle));
+  ASSERT_EQ(dbfull()->TEST_GetBGError().code(),
+            db_->CommitFileIngestionHandles(std::move(handles)).code());
+  Close();
+  Reopen(FenceModeOptions());
+  ASSERT_EQ(11, LatestFence());
+  ASSERT_EQ("bulk", Get("bulk11"));
+  ASSERT_EQ("NOT_FOUND", Get("bulk12"));
+}
+
+// A fence-step ingestion whose MANIFEST write reaches the head of the queue
+// after the DB stopped does not commit. In the field, the write that stops the
+// DB is, for example, a token-only commit or a compaction install whose
+// MANIFEST I/O fails ahead of the ingestion. The test sets an unrecoverable
+// error when the ingestion's write reaches the head of the queue. The
+// ingestion returns the background error, and after a reopen the DB holds
+// neither its token nor its file. An ingestion that an earlier writer commits
+// in its own batch skips this check (not tested).
+TEST_F(DBFenceModeIngestTest, IngestionAtQueueHeadAfterStopDoesNotCommit) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  bool armed = false;
+  bool stopped = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void*) { armed = true; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WakeUpAndNotDone", [&](void* arg) {
+        if (!armed || stopped) {
+          return;
+        }
+        stopped = true;
+        auto* mu = static_cast<InstrumentedMutex*>(arg);
+        mu->Unlock();
+        IOStatus error = IOStatus::IOError("injected");
+        error.SetDataLoss(true);
+        dbfull()->TEST_SetBGError(error, BackgroundErrorReason::kManifestWrite);
+        mu->Lock();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Status s = db_->IngestExternalFile({MakeSst("bulk")}, WithToken(11));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(stopped);
+  ASSERT_EQ(Status::Severity::kUnrecoverableError,
+            dbfull()->TEST_GetBGError().severity());
+  ASSERT_EQ(dbfull()->TEST_GetBGError().code(), s.code());
+  Close();
+  Reopen(FenceModeOptions());
+  ASSERT_EQ(10, LatestFence());
+  ASSERT_EQ("NOT_FOUND", Get("bulk"));
+}
+
+// A rejected fence-step ingestion flushes nothing, even when its file
+// overlaps a memtable. Here a write after the seal makes it fail the
+// fence-step check.
+TEST_F(DBFenceModeIngestTest, RejectedIngestionFlushesNothing) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(Put("k", "v", NoWal()));
+  std::vector<LiveFileMetaData> files_before;
+  db_->GetLiveFilesMetaData(&files_before);
+  ASSERT_EQ(Status::Code::kInvalidArgument,
+            db_->IngestExternalFile({MakeSst("k")}, WithToken(11)).code());
+  std::vector<LiveFileMetaData> files_after;
+  db_->GetLiveFilesMetaData(&files_after);
+  ASSERT_EQ(files_before.size(), files_after.size());
+  uint64_t active_entries = 0;
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kNumEntriesActiveMemTable,
+                                  &active_entries));
+  ASSERT_EQ(1, active_entries);
+}
+
+// A fence-step ingestion whose commit fails before its MANIFEST I/O (here, a
+// new file fails to open) sets no background error, as in base, and leaves
+// its ordinal free for a retry. This holds also when the file overlaps a key
+// in the DB: it then gets a global sequence number, and the failed commit
+// still raises the last sequence number.
+TEST_F(DBFenceModeIngestTest, FailureBeforeIngestionWriteKeepsOrdinalFree) {
+  for (const std::string key : {"bulk", "a"}) {
+    SCOPED_TRACE("key " + key);
+    DestroyAndReopen(FenceModeOptions());
+    ASSERT_OK(Put("a", "v", NoWal()));
+    ASSERT_OK(Seal(10));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    const SequenceNumber seq_before = db_->GetLatestSequenceNumber();
+    bool armed = false;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+        [&](void*) { armed = true; });
+    SyncPoint::GetInstance()->SetCallBack(
+        "TableCache::GetTableReader:BeforeOpenFile", [&](void* arg) {
+          if (armed) {
+            *static_cast<Status*>(arg) = Status::IOError("Table open error");
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_EQ(Status::Code::kIOError,
+              db_->IngestExternalFile({MakeSst(key)}, WithToken(11)).code());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_TRUE(armed);
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+    if (key == "a") {
+      ASSERT_GT(db_->GetLatestSequenceNumber(), seq_before);
+    }
+    ASSERT_OK(db_->IngestExternalFile({MakeSst(key)}, WithToken(11)));
+    ASSERT_EQ(11, LatestFence());
+    ASSERT_EQ("bulk", Get(key));
+  }
+}
+
+// Repeated "seal, then ingest" steps keep one fence group.
+TEST_F(DBFenceModeIngestTest, SealAndIngestKeepOneGroup) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  for (uint64_t ordinal = 10; ordinal < 50; ordinal += 2) {
+    ASSERT_OK(Seal(ordinal));
+    ASSERT_OK(db_->IngestExternalFile(
+        {MakeSst("bulk" + std::to_string(ordinal))}, WithToken(ordinal + 1)));
+  }
+  ASSERT_EQ(49, LatestFence());
+  ASSERT_EQ(1, dbfull()->TEST_GetFenceGroups().size());
+}
+
+// A failed MANIFEST write of a token-only commit is unrecoverable.
+TEST_F(DBFenceModeTest, FailedTokenOnlyCommitIsUnrecoverable) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  bool armed = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CommitFenceTokenOnly:BeforeLogAndApply",
+      [&](void*) { armed = true; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::ProcessManifestWrites:AfterSyncManifest", [&](void* arg) {
+        if (armed) {
+          *static_cast<IOStatus*>(arg) = IOStatus::IOError("injected");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Seal(20));
+  ASSERT_EQ(Status::Code::kIOError,
+            dbfull()->TEST_WaitForBackgroundWork().code());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(armed);
+  ASSERT_EQ(Status::Severity::kUnrecoverableError,
+            dbfull()->TEST_GetBGError().severity());
+  ASSERT_EQ(dbfull()->TEST_GetBGError().code(), dbfull()->Resume().code());
+  Close();
+  Reopen(FenceModeOptions());
+  ASSERT_EQ(20, LatestFence());
+}
+
+// Handles committed together must carry one fence token.
+TEST_F(DBFenceModeIngestTest, HandlesCommittedTogetherNeedOneToken) {
+  CreateAndReopenWithCF({"pikachu"}, FenceModeOptions());
+  ASSERT_OK(Put(0, "a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  std::unique_ptr<FileIngestionHandle> h0;
+  std::unique_ptr<FileIngestionHandle> h1;
+  ASSERT_OK(db_->PrepareFileIngestion(handles_[0], {MakeSst("bulk0")},
+                                      WithToken(11), &h0));
+  ASSERT_OK(db_->PrepareFileIngestion(handles_[1], {MakeSst("bulk1")},
+                                      WithToken(12), &h1));
+  std::vector<std::unique_ptr<FileIngestionHandle>> handles;
+  handles.push_back(std::move(h0));
+  handles.push_back(std::move(h1));
+  ASSERT_EQ(Status::Code::kInvalidArgument,
+            db_->CommitFileIngestionHandles(std::move(handles)).code());
+  ASSERT_EQ("NOT_FOUND", Get(0, "bulk0"));
+}
+
+// Two bulk loads in a row need no seal in between. The reopen of a DB with a
+// token and no data after it is a fence step too, so a bulk load may follow it
+// at once.
+TEST_F(DBFenceModeIngestTest, BackToBackAndAfterReopen) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("bulk1")}, WithToken(11)));
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("bulk2")}, WithToken(12)));
+  ASSERT_EQ(12, LatestFence());
+  // The reopen is a fence step, so the next bulk load needs no seal first.
+  Reopen(FenceModeOptions());
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("bulk3")}, WithToken(13)));
+  ASSERT_EQ(13, LatestFence());
+  // A write after the open needs a seal before the next bulk load.
+  ASSERT_OK(Put("b", "v", NoWal()));
+  ASSERT_EQ(Status::Code::kInvalidArgument,
+            db_->IngestExternalFile({MakeSst("bulk4")}, WithToken(14)).code());
+  ASSERT_OK(Seal(14));
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("bulk4")}, WithToken(15)));
+  ASSERT_EQ(15, LatestFence());
+  ASSERT_EQ("bulk", Get("bulk1"));
+  ASSERT_EQ("bulk", Get("bulk3"));
+  ASSERT_EQ("bulk", Get("bulk4"));
+}
+
+// The open is not a fence step when the DB has data after its newest token,
+// or when the MANIFEST does not show where that token ends:
+// 1. A flush without a token (here the shutdown flush) persists "x" after 10.
+//    Another process that applies the same stream holds "x" in memory and
+//    cannot take a bulk load at 11 either. The application seals 11 and
+//    bulk loads at 12 instead.
+// 2. Two restarts with no seal in between: the second open reads token 10
+//    only from the state that starts the MANIFEST file of the first open.
+//    This needs each open to start a new MANIFEST file, so the test turns off
+//    the options that reuse the old one.
+TEST_F(DBFenceModeIngestTest, OpenWithDataAfterTokenIsNoFenceStep) {
+  Options options = FenceModeOptions();
+  options.reuse_manifest_on_open = false;
+  options.optimize_manifest_for_recovery = false;
+  for (bool data_after_token : {true, false}) {
+    SCOPED_TRACE("data_after_token " + std::to_string(data_after_token));
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", "v", NoWal()));
+    ASSERT_OK(Seal(10));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    if (data_after_token) {
+      ASSERT_OK(Put("x", "v", NoWal()));
+    } else {
+      Reopen(options);
+    }
+    Reopen(options);
+    Status s = db_->IngestExternalFile({MakeSst("bulk11")}, WithToken(11));
+    ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
+    ASSERT_NE(std::string::npos, s.ToString().find("requires a seal first"));
+    ASSERT_OK(Seal(11));
+    ASSERT_OK(db_->IngestExternalFile({MakeSst("bulk12")}, WithToken(12)));
+    ASSERT_EQ(12, LatestFence());
+    ASSERT_EQ("bulk", Get("bulk12"));
+    ASSERT_EQ("NOT_FOUND", Get("bulk11"));
+    ASSERT_EQ(data_after_token ? "v" : "NOT_FOUND", Get("x"));
+  }
+}
+
+// After a restart at token 10, a bulk load between fences 10 and 11 can still
+// be applied with token 11, because the open is a fence step. Each case
+// leaves token 10 in the MANIFEST without the bulk load:
+// 1. A restart after the seal of 10, before the ingestion.
+// 2. An ingestion whose MANIFEST write failed before the record reached the
+//    file. The error is unrecoverable, so the DB is reopened.
+// BackToBackAndAfterReopen covers a clean restart between two bulk loads.
+TEST_F(DBFenceModeIngestTest, BulkLoadAtNextOrdinalAfterRestart) {
+  auto fault_fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> fault_env = NewCompositeEnv(fault_fs);
+  // Close before fault_env goes away, also after a failed assert.
+  Defer close_before_env([this]() { Close(); });
+  Options options = FenceModeOptions();
+  options.env = fault_env.get();
+  for (bool failed_write : {false, true}) {
+    SCOPED_TRACE("failed_write " + std::to_string(failed_write));
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", "v", NoWal()));
+    ASSERT_OK(Seal(10));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    if (failed_write) {
+      // Fail the MANIFEST append of the ingestion's record, after the table
+      // files are opened, so no byte of the record reaches the file.
+      bool armed = false;
+      SyncPoint::GetInstance()->SetCallBack(
+          "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+          [&](void*) { armed = true; });
+      SyncPoint::GetInstance()->SetCallBack(
+          "VersionSet::ProcessManifestWrites:AddRecord", [&](void*) {
+            if (armed) {
+              fault_fs->SetFilesystemActive(false,
+                                            IOStatus::IOError("injected"));
+            }
+          });
+      SyncPoint::GetInstance()->EnableProcessing();
+      ASSERT_EQ(
+          Status::Code::kIOError,
+          db_->IngestExternalFile({MakeSst("bulk")}, WithToken(11)).code());
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+      fault_fs->SetFilesystemActive(true);
+      ASSERT_EQ(Status::Severity::kUnrecoverableError,
+                dbfull()->TEST_GetBGError().severity());
+    }
+    Close();
+    Reopen(options);
+    ASSERT_EQ(10, LatestFence());
+    ASSERT_OK(db_->IngestExternalFile({MakeSst("bulk")}, WithToken(11)));
+    ASSERT_EQ(11, LatestFence());
+    ASSERT_EQ("bulk", Get("bulk"));
+  }
+}
+
+// Data written after the newest seal blocks a fence-step ingestion also when
+// a flush without a token already persisted it.
+TEST_F(DBFenceModeIngestTest, RejectsDataAfterSealThatIsFlushed) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(Put("b", "v", NoWal()));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_TRUE(Cfd(0)->mem()->IsEmpty());
+  ASSERT_EQ(0, NumImm(0));
+  ASSERT_EQ(Status::Code::kInvalidArgument,
+            db_->IngestExternalFile({MakeSst("bulk")}, WithToken(11)).code());
+  ASSERT_OK(Seal(11));
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("bulk")}, WithToken(12)));
+  ASSERT_EQ(12, LatestFence());
+}
+
+// A huge publish interval would overflow the timer's microsecond math.
+TEST_F(DBFenceModeTest, PublishIntervalHasAnUpperBound) {
+  Options options = FenceModeOptions();
+  options.fence_publish_interval_sec = std::numeric_limits<uint64_t>::max();
+  ASSERT_EQ(Status::Code::kInvalidArgument, TryReopen(options).code());
+  options.fence_publish_interval_sec = std::numeric_limits<uint32_t>::max();
+  ASSERT_OK(TryReopen(options));
+}
+
+// The kPublishFence periodic task runs on its timer and queues the request
+// that writes the token. A mock clock drives the timer, so the task cannot run
+// during the error recovery, and the test does not wait for real time.
+TEST_F(DBFenceModeTest, PublishTaskRunsOnItsTimer) {
+  auto mock_clock = std::make_shared<MockSystemClock>(env_->GetSystemClock());
+  // Clears all callbacks and enables processing, so it comes first.
+  mock_clock->InstallTimedWaitFixCallback();
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::StartPeriodicTaskScheduler:Init", [&](void* arg) {
+        static_cast<PeriodicTaskScheduler*>(arg)->TEST_OverrideTimer(
+            mock_clock.get());
+      });
+  // The test timer keeps a raw pointer to the clock, so close the DB first.
+  Defer close_before_clock([this]() { Close(); });
+  Options options = FenceModeOptions();
+  options.fence_publish_interval_sec = 1;
+  Reopen(options);
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  // The mock clock stands still, so the task cannot run during the recovery.
+  ASSERT_NO_FATAL_FAILURE(SealDuringErrorRecovery(20));
+  ASSERT_EQ(10, LatestFence());
+  SyncPoint::GetInstance()->EnableProcessing();
+  dbfull()->TEST_WaitForPeriodicTaskRun(
+      [&] { mock_clock->MockSleepForSeconds(1); });
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(20, LatestFence());
 }
 
 TEST_F(DBFenceModeTest, SealRequiresFenceModeAndLargerOrdinal) {
