@@ -416,6 +416,12 @@ Status ArenaWrappedDBIter::Refresh(const Snapshot* snapshot) {
   if (cfd_ == nullptr || db_impl_ == nullptr || !allow_refresh_) {
     return Status::NotSupported("Creating renew iterator is not allowed.");
   }
+  // A tail reader snapshot is a set of pinned SuperVersions, not a sequence
+  // number that a current SuperVersion can be read at.
+  if (snapshot != nullptr && db_impl_->tail_reader_mode()) {
+    return Status::NotSupported(
+        "Refresh with a snapshot is not supported on a tail reader");
+  }
   assert(db_iter_ != nullptr);
 
   // TODO(yiwu): For last_seq_same_as_publish_seq_==false, this is not the
