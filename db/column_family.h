@@ -619,7 +619,11 @@ class ColumnFamilyData {
   }
 
   // Called under the DB mutex by the ingestion, after LogAndApply() and before
-  // the ingested sequence numbers are published.
+  // the ingested sequence numbers are published. A tail reader's bulk install
+  // also calls it, in the publish window that stores the column family's new
+  // SuperVersion (DBImpl::PublishTailSuperVersions()). That install publishes
+  // no sequence number (see "Reads during a bulk install" in
+  // db/db_impl/db_impl_tail_reader.h).
   void SetLastIngestVersionNumber(uint64_t version_number) {
     if (last_ingest_version_number_.LoadRelaxed() < version_number) {
       last_ingest_version_number_.StoreRelaxed(version_number);
@@ -964,7 +968,10 @@ class ColumnFamilyData {
   // without it. Readers load it after they load the last sequence number
   // (acquire), and the ingestion stores it before it publishes the sequence
   // number (release), so a reader that sees an ingested sequence number also
-  // sees this value.
+  // sees this value. A tail reader's bulk install publishes no sequence
+  // number. Its bulk write stop and the acquire fence in
+  // DBImpl::PreprocessTailReaderWrite() give the same order (see "Reads
+  // during a bulk install" in db/db_impl/db_impl_tail_reader.h).
   RelaxedAtomic<uint64_t> last_ingest_version_number_{0};
 
   // See AddReplacedVersion(). Ordered by cutoff. Guarded by the DB mutex.
