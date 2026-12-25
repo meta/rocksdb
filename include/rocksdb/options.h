@@ -2217,10 +2217,10 @@ struct DBOptions {
   // Requirements, checked at open (InvalidArgument or NotSupported):
   // atomic_flush = true; min_write_buffer_number_to_merge = 1 and no MemPurge
   // in every column family; no unordered_write, two_write_queues,
-  // enable_pipelined_write, best_efforts_recovery,
-  // best_efforts_blob_db_repair, persist_stats_to_disk,
-  // enable_blob_direct_write, user-defined timestamps, FIFO compaction or
-  // TransactionDB. Every write must set WriteOptions::disableWAL = true,
+  // enable_pipelined_write, best_efforts_recovery, best_efforts_blob_db_repair,
+  // persist_stats_to_disk, enable_blob_direct_write, user-defined timestamps,
+  // FIFO compaction or TransactionDB; reader_seqno_base in range (see
+  // reader_seqno_base). Every write must set WriteOptions::disableWAL = true,
   // otherwise it returns InvalidArgument. IngestExternalFile(s) and
   // PrepareFileIngestion() require IngestExternalFileOptions::fence_token and
   // return InvalidArgument without it. These return NotSupported:
@@ -2294,6 +2294,57 @@ struct DBOptions {
   //
   // Default: 60
   uint64_t fence_publish_interval_sec = 60;
+
+  // EXPERIMENTAL: the first sequence number of a tail reader (see
+  // DB::OpenAsTailReader()). A tail reader writes the stream into its own
+  // memtables with sequence numbers from this value on, and reads them together
+  // with the SST files of its writer, whose sequence numbers must stay below
+  // it. So a reader record always wins over the writer's copy of an older
+  // record. A tail reader open fails with InvalidArgument if the writer state
+  // has a sequence number at or above this value. In fence mode (fence_mode), a
+  // write that would get a sequence number at or above this value fails with
+  // InvalidArgument. Each DB checks its own value, so set the same value on the
+  // writer and on its tail readers; then the error shows on the writer, not at
+  // a later reader open. Ingested files are not checked. A fence-mode open and
+  // a tail reader open fail with InvalidArgument if this value is 0 or at least
+  // kMaxSequenceNumber. A tail reader uses the sequence numbers from
+  // reader_seqno_base up to kMaxSequenceNumber (2^56 - 1) in each session. A
+  // reader write that would reach kMaxSequenceNumber fails with
+  // InvalidArgument, so leave the reader enough room. The default 2^55 leaves
+  // half of the sequence number space to each side.
+  //
+  // Default: 1 << 55
+  uint64_t reader_seqno_base = uint64_t{1} << 55;
+
+  // EXPERIMENTAL: the memtable memory budget of a tail reader, in bytes. It
+  // counts the mutable and immutable memtables of every column family. When
+  // the memtables use this much or more, writes to the reader stop. See "Write
+  // stops" in DB::OpenAsTailReader() for how the stop works and when it ends.
+  // The stop is checked at each seal. So before writes stop, the memtables can
+  // pass the budget by up to about one full memtable (write_buffer_size) per
+  // column family, plus the rest of the write group that filled the last
+  // memtable. The budget uses the same measure as rocksdb.size-all-mem-tables.
+  // An immutable memtable counts its used bytes, so the allocated memory can be
+  // larger by up to about one arena block per memtable, plus unused per-core
+  // arena space when memtables are written concurrently. 0 means no budget.
+  // Other DBs ignore it.
+  //
+  // Default: 0
+  uint64_t tail_reader_memtable_budget_bytes = 0;
+
+  // EXPERIMENTAL: the number of immutable memtables of one column family at
+  // which writes to a tail reader stop (see "Write stops" in
+  // DB::OpenAsTailReader()). The stop is checked at each seal. A read checks
+  // every immutable memtable, and the reader keeps every memtable until Close,
+  // so this bounds the read cost and the memtable count. It must be at least
+  // 1; INT_MAX means no cap. A tail reader ignores max_write_buffer_number for
+  // this. Other DBs ignore it. The default, 64, is an estimate, not a measured
+  // value: a read then checks at most 65 memtables per column family (64
+  // immutable ones and the mutable one), and the reader can still seal many
+  // times before writes stop.
+  //
+  // Default: 64
+  int tail_reader_max_immutable_memtables = 64;
 
   // When DB files other than SST, blob and WAL files are created, use this
   // filesystem temperature. (See also `wal_write_temperature` and various
@@ -3706,7 +3757,8 @@ struct IngestExternalFileOptions {
   // In fence mode these return NotSupported:
   // - ingest_behind: it loads data below existing data, out of stream order.
   // - allow_db_generated_files: its files keep their own sequence numbers,
-  //   which can be below data already in the DB, out of stream order.
+  //   which can be below data already in the DB, out of stream order, and
+  //   which can fall in a tail reader's range (see reader_seqno_base).
   // - atomic_replace_range: its record deletes files. In fence mode only
   //   compactions delete files, so a process that follows this DB's MANIFEST
   //   sees flush and ingestion records add files only.

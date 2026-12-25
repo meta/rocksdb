@@ -1008,14 +1008,7 @@ Status DBImplSecondary::NewIteratorsImpl(
   iterators->clear();
   iterators->reserve(column_families.size());
 
-  std::shared_ptr<const SecondaryReadView> read_view =
-      AtomicSharedPtrLoad(&secondary_read_view_, std::memory_order_acquire);
-  if (read_view == nullptr) {
-    return Status::InvalidArgument("Secondary read view is not initialized");
-  }
-  TEST_SYNC_POINT("DBImplSecondary::NewIterators:AfterLoadReadView");
-
-  const SequenceNumber read_seq = read_view->sequence;
+  SequenceNumber read_seq = kMaxSequenceNumber;
   autovector<ColumnFamilySuperVersionPair, MultiGetContext::MAX_BATCH_SIZE>
       cf_sv_pairs;
   const auto cleanup_super_versions = [&]() {
@@ -1023,29 +1016,53 @@ Status DBImplSecondary::NewIteratorsImpl(
       CleanupSuperVersion(cf_sv_pair.super_version);
     }
   };
-  for (ColumnFamilyHandle* cf : column_families) {
-    ColumnFamilyHandleImpl* cfh =
-        static_cast_with_check<ColumnFamilyHandleImpl>(cf);
-    const SecondaryReadView::SuperVersions::const_iterator sv_iter =
-        read_view->super_versions.find(cfh->GetID());
-    if (sv_iter == read_view->super_versions.end()) {
-      if (!cfh->cfd()->IsDropped()) {
-        cleanup_super_versions();
-        ReleaseSecondaryReadView(&read_view);
-        return Status::InvalidArgument(
-            "Column family is not part of the secondary read view");
-      }
-      // A retained handle remains readable after its column family is dropped.
-      // Its immutable final SuperVersion is intentionally not published, since
-      // doing so would keep the dropped column family alive indefinitely.
-      cf_sv_pairs.emplace_back(cfh,
-                               cfh->cfd()->GetReferencedSuperVersion(this));
-    } else {
-      cf_sv_pairs.emplace_back(cfh, sv_iter->second->Ref());
+  if (tail_reader_mode_) {
+    // A tail reader writes to its memtables, and the follower read view is
+    // published only at open and at catch-up, so the view would hide reader
+    // writes. Take the current SuperVersions and the read sequence number
+    // under the DB mutex, so that no seal runs in between and the read covers
+    // the latest writes.
+    InstrumentedMutexLock l(&mutex_);
+    for (ColumnFamilyHandle* cf : column_families) {
+      ColumnFamilyHandleImpl* cfh =
+          static_cast_with_check<ColumnFamilyHandleImpl>(cf);
+      cf_sv_pairs.emplace_back(cfh, cfh->cfd()->GetSuperVersion()->Ref());
     }
+    read_seq = versions_->LastSequence();
+  } else {
+    std::shared_ptr<const SecondaryReadView> read_view =
+        AtomicSharedPtrLoad(&secondary_read_view_, std::memory_order_acquire);
+    if (read_view == nullptr) {
+      return Status::InvalidArgument("Secondary read view is not initialized");
+    }
+    TEST_SYNC_POINT("DBImplSecondary::NewIterators:AfterLoadReadView");
+    read_seq = read_view->sequence;
+
+    for (ColumnFamilyHandle* cf : column_families) {
+      ColumnFamilyHandleImpl* cfh =
+          static_cast_with_check<ColumnFamilyHandleImpl>(cf);
+      const SecondaryReadView::SuperVersions::const_iterator sv_iter =
+          read_view->super_versions.find(cfh->GetID());
+      if (sv_iter == read_view->super_versions.end()) {
+        if (!cfh->cfd()->IsDropped()) {
+          cleanup_super_versions();
+          ReleaseSecondaryReadView(&read_view);
+          return Status::InvalidArgument(
+              "Column family is not part of the secondary read view");
+        }
+        // A retained handle remains readable after its column family is
+        // dropped. Its immutable final SuperVersion is intentionally not
+        // published, since doing so would keep the dropped column family alive
+        // indefinitely.
+        cf_sv_pairs.emplace_back(cfh,
+                                 cfh->cfd()->GetReferencedSuperVersion(this));
+      } else {
+        cf_sv_pairs.emplace_back(cfh, sv_iter->second->Ref());
+      }
+    }
+    ReleaseSecondaryReadView(&read_view);
+    TEST_SYNC_POINT("DBImplSecondary::NewIterators:AfterReleaseReadView");
   }
-  ReleaseSecondaryReadView(&read_view);
-  TEST_SYNC_POINT("DBImplSecondary::NewIterators:AfterReleaseReadView");
   for (size_t i = 0; i < cf_sv_pairs.size(); ++i) {
     const auto& cf_sv_pair = cf_sv_pairs[i];
     const ReadOptions& options = normalized_read_options[i];
