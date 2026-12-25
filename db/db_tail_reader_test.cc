@@ -14,9 +14,11 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "db/db_impl/db_impl_tail_reader.h"
@@ -183,6 +185,26 @@ class DBTailReaderTest : public DBTestBase {
     EXPECT_OK(writer.Finish());
     sst_paths_.push_back(path);
     return path;
+  }
+
+  // Bulk loads `keys[cf]` = `values[cf]` into the writer column families 0 and
+  // 1 in one fence-step ingestion with the token (`fence`, `payload`), then
+  // deletes the external files, which the ingestion copied into the DB. `tag`
+  // makes the file names unique.
+  void IngestTwoCfBulkLoad(const std::string (&keys)[2],
+                           const std::string (&values)[2], uint64_t fence,
+                           const std::string& payload, const std::string& tag) {
+    std::vector<IngestExternalFileArg> args(2);
+    for (int cf : {0, 1}) {
+      args[cf].column_family = handles_[cf];
+      args[cf].external_files = {
+          MakeSst(keys[cf], values[cf], tag + "_" + std::to_string(cf))};
+      args[cf].options.fence_token = FenceToken{fence, payload};
+    }
+    ASSERT_OK(db_->IngestExternalFiles(args));
+    for (const IngestExternalFileArg& arg : args) {
+      ASSERT_OK(env_->DeleteFile(arg.external_files[0]));
+    }
   }
 
   ColumnFamilyData* ReaderCfd(int cf) {
@@ -4699,6 +4721,1047 @@ TEST_F(DBTailReaderTest, RetireEndsBudgetStop) {
   ASSERT_OK(reader_->Put(no_slowdown, "after", "v"));
   ASSERT_EQ(value, ReaderGet(0, "k0"));
 }
+
+// Returns a seed from the clock, above the fixed seeds; SCOPED_TRACE prints
+// it, so a failure can be rerun with it. DBTailReaderRandomTest and
+// DBTailReaderConcurrentReadTest below both use it.
+static int TimeBasedSeed() {
+  return static_cast<int>(
+             std::chrono::system_clock::now().time_since_epoch().count() %
+             1000000) +
+         1000;
+}
+
+// Randomized catch-up test. Background: the catch-up must install writer state
+// only when the result shows exactly the stream position of the reader: no
+// record lost and no merge operand applied twice. The unit tests above check
+// one hold or fault each; this test mixes them in random order.
+//
+// The stream is a list of steps. Each step is a few records (Put, Merge or
+// Delete over 8 keys in 2 column families) that end with a seal at the step's
+// fence, or a bulk load (one ingested key at a fence that follows the seal or
+// the bulk load of the step before, see SealAtFenceOptions::wait_for_install).
+// The writer and the reader apply the same steps in the same order, each at its
+// own pace. A model holds the expected value of every key after each step.
+//
+// Positions: a position is the number of steps that one side (the writer or the
+// reader) has applied. Steps have 0-based indexes. Position 0 is the start
+// state at fence 10, and position p > 0 is the state after step p - 1, at the
+// fence of that step. A position counts steps; it is not a fence ordinal, so it
+// is not the "reader position" of DBImplTailReader (the newest fence that the
+// reader has sealed). reader_fence() maps the reader's position to that fence.
+//
+// Random actions: advance the writer or the reader by one step (a writer step
+// can include a flush without a token or a writer reopen inside the step,
+// before its seal), run a catch-up pass (sometimes with a failed table open, a
+// failed read of the writer's CURRENT file, or, while a bulk fence waits for
+// its install, inside a MultiGet), compact the writer, reopen the writer (a
+// MANIFEST switch), make the writer roll its MANIFEST, or reopen the reader. A
+// reader write that a write stop holds gets a few catch-up passes, then the
+// reader is reopened, as an application would. A random action can also check
+// the reads. Variants per seed: a writer that compacts after every flush, a
+// finite table cache, and the reader's immutable memtable cap.
+//
+// Checked after every catch-up pass and reopen: every key reads the model value
+// at the reader's position (Get and MultiGet across both column families), the
+// installed fence is at or below the reader's fence, and it never goes down
+// within one reader session. When a reader write gets Incomplete (a write
+// stop), the test runs a catch-up pass, up to 3 times. If after such a pass the
+// installed fence is the reader's fence, the write stop (a bulk-seal stop, and
+// in a few seeds a memtable cap stop) must be over: the write right after that
+// pass must not get Incomplete. At the end both sides reach the last step, and
+// the reader must hold the last fence (see the final phase for why).
+//
+// Then both sides apply one more record step, which one catch-up pass must
+// install (the progress check), and the reader has no immutable memtables left.
+// In the seeds without a table cache limit, a pass with a failed table open
+// runs just before it and must install nothing. This also proves that the test
+// can inject that fault.
+//
+// The seeds 1 to 32 are fixed, so that CI runs the same streams, and one more
+// seed per run comes from the clock (TimeBasedSeed()). To run more seeds,
+// change the range of INSTANTIATE_TEST_CASE_P below.
+
+class DBTailReaderRandomTest : public DBTailReaderTest,
+                               public testing::WithParamInterface<int> {
+ protected:
+  struct Op {
+    int cf;
+    int type;  // 0: Put, 1: Merge, 2: Delete (see Apply())
+    std::string key;
+    std::string value;
+  };
+  struct Step {
+    uint64_t fence;
+    bool bulk;
+    std::vector<Op> ops;
+  };
+  // The value of each key in each column family; a missing key is absent.
+  using State = std::map<std::pair<int, std::string>, std::string>;
+
+  // Fails reads of the writer's CURRENT file while `fail_current` is set, so
+  // that a catch-up pass returns early, before it reads any MANIFEST record.
+  class FailCurrentFS : public FileSystemWrapper {
+   public:
+    explicit FailCurrentFS(const std::shared_ptr<FileSystem>& target)
+        : FileSystemWrapper(target) {}
+    static const char* kClassName() { return "FailCurrentFS"; }
+    const char* Name() const override { return kClassName(); }
+    IOStatus NewSequentialFile(const std::string& fname,
+                               const FileOptions& opts,
+                               std::unique_ptr<FSSequentialFile>* result,
+                               IODebugContext* dbg) override {
+      if (fail_current.load() && fname.size() >= 8 &&
+          fname.compare(fname.size() - 8, 8, "/CURRENT") == 0) {
+        return IOStatus::IOError("injected CURRENT read error");
+      }
+      return target()->NewSequentialFile(fname, opts, result, dbg);
+    }
+    std::atomic<bool> fail_current{false};
+  };
+
+  // 8 keys make the steps overwrite and merge the same keys often, and 24 steps
+  // leave room for several bulk loads, reopens and MANIFEST switches in one
+  // seed, while a seed stays far below the 60-second test limit (coverage
+  // choices).
+  static constexpr int kKeys = 8;
+  static constexpr int kSteps = 24;
+
+  // Applies `op` to `state`. Op::type codes: 0 Put, 1 Merge, 2 Delete.
+  static void Apply(const Op& op, State* state) {
+    const auto k = std::make_pair(op.cf, op.key);
+    if (op.type == 0) {
+      (*state)[k] = op.value;
+    } else if (op.type == 1) {
+      auto it = state->find(k);
+      if (it == state->end()) {
+        (*state)[k] = op.value;
+      } else {
+        it->second += "," + op.value;
+      }
+    } else {
+      state->erase(k);
+    }
+  }
+
+  // Writes `op` to `db` through the column family handle `cf`. Op::type
+  // codes: 0 Put, 1 Merge, 2 Delete.
+  static Status WriteOp(DB* db, const WriteOptions& wo, ColumnFamilyHandle* cf,
+                        const Op& op) {
+    if (op.type == 0) {
+      return db->Put(wo, cf, op.key, op.value);
+    } else if (op.type == 1) {
+      return db->Merge(wo, cf, op.key, op.value);
+    }
+    return db->Delete(wo, cf, op.key);
+  }
+
+  // The value of `key` in column family `cf` of `state`, or "NOT_FOUND".
+  static std::string ValueIn(const State& state, int cf,
+                             const std::string& key) {
+    auto it = state.find(std::make_pair(cf, key));
+    return it == state.end() ? "NOT_FOUND" : it->second;
+  }
+
+  // Checks every key of both column families against `expected`.
+  void CheckReads(const State& expected) {
+    std::vector<ColumnFamilyHandle*> cfs;
+    std::vector<Slice> keys;
+    std::vector<std::string> key_strings;
+    key_strings.reserve(2 * kKeys + 4);
+    for (int cf : {0, 1}) {
+      for (int i = 0; i < kKeys + 2; ++i) {
+        key_strings.push_back(i < kKeys ? "k" + std::to_string(i)
+                                        : (i == kKeys ? "a" : "b"));
+        cfs.push_back(reader_handles_[cf]);
+      }
+    }
+    for (const std::string& k : key_strings) {
+      keys.emplace_back(k);
+    }
+    std::vector<std::string> values;
+    std::vector<Status> statuses =
+        reader_->MultiGet(ReadOptions(), cfs, keys, &values);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const int cf = i < static_cast<size_t>(kKeys + 2) ? 0 : 1;
+      SCOPED_TRACE("cf " + std::to_string(cf) + " key " + key_strings[i]);
+      const std::string want = ValueIn(expected, cf, key_strings[i]);
+      ASSERT_EQ(want, ReaderGet(cf, key_strings[i]));
+      if (statuses[i].IsNotFound()) {
+        ASSERT_EQ("NOT_FOUND", want);
+      } else {
+        ASSERT_OK(statuses[i]);
+        ASSERT_EQ(want, values[i]);
+      }
+    }
+  }
+};
+
+TEST_P(DBTailReaderRandomTest, CatchUpKeepsStreamPosition) {
+  const int seed = GetParam();
+  SCOPED_TRACE("seed " + std::to_string(seed));
+  Random rnd(seed);
+
+  // The stream and the model state at each position: states[p] is the state
+  // after p steps (state 0 is fence 10).
+  std::vector<Step> steps;
+  std::vector<State> states(1);
+  for (int cf : {0, 1}) {
+    states[0][std::make_pair(cf, std::string("a"))] = "writer";
+    states[0][std::make_pair(cf, std::string("b"))] = "writer";
+  }
+  uint64_t fence = 10;
+  for (int i = 0; i < kSteps; ++i) {
+    Step step;
+    // A bulk load follows the seal of a record step or another bulk load. A
+    // step after the first is a bulk step with a chance of 1 in 6, so most
+    // seeds have a few bulk loads, some of them two in a row, and most steps
+    // carry records (a test-coverage choice, not measured). Step 0 is a record
+    // step only so that every seed starts the same way; the unit test
+    // FirstSealAfterOpenCanBeABulkSeal covers a bulk seal right after the open.
+    step.bulk = i > 0 && rnd.OneIn(6);
+    // The gaps of 5 and 10 are arbitrary (any growing fences work). The gap to
+    // the fence before shows the kind of a step: 5 before a bulk fence, 10
+    // before a record fence.
+    fence += step.bulk ? 5 : 10;
+    step.fence = fence;
+    if (step.bulk) {
+      // One bulk load ingests the same key into both column families.
+      const std::string key = "k" + std::to_string(rnd.Uniform(kKeys));
+      for (int cf : {0, 1}) {
+        step.ops.push_back(Op{
+            cf, 0, key, "bulk" + std::to_string(i) + "_" + std::to_string(cf)});
+      }
+    } else {
+      const int n = 1 + static_cast<int>(rnd.Uniform(4));
+      for (int j = 0; j < n; ++j) {
+        step.ops.push_back(Op{
+            static_cast<int>(rnd.Uniform(2)), static_cast<int>(rnd.Uniform(3)),
+            "k" + std::to_string(rnd.Uniform(kKeys)),
+            "v" + std::to_string(i) + "_" + std::to_string(j)});
+      }
+    }
+    State next = states.back();
+    for (const Op& op : step.ops) {
+      Apply(op, &next);
+    }
+    steps.push_back(step);
+    states.push_back(next);
+  }
+  // The position whose fence is `f`, or -1 if no step has that fence.
+  auto pos_of_fence = [&](uint64_t f) -> int {
+    if (f == 10) {
+      return 0;
+    }
+    for (int i = 0; i < kSteps; ++i) {
+      if (steps[i].fence == f) {
+        return i + 1;
+      }
+    }
+    return -1;
+  };
+
+  Options writer_options = WriterOptions();
+  writer_options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  // Lag variant: a writer that compacts after every flush deletes the files
+  // of a fence soon, often before a lagging reader reaches it.
+  writer_options.level0_file_num_compaction_trigger = rnd.OneIn(2) ? 1 : 4;
+  CreateAndReopenWithCF({"pikachu"}, writer_options);
+  for (int cf : {0, 1}) {
+    ASSERT_OK(db_->Put(NoWal(), handles_[cf], "a", "writer"));
+    ASSERT_OK(db_->Put(NoWal(), handles_[cf], "b", "writer"));
+  }
+  ASSERT_OK(SealWriter(10));
+  Options options = ReaderOptions();
+  options.merge_operator = writer_options.merge_operator;
+  auto fail_current_fs = std::make_shared<FailCurrentFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> reader_env = NewCompositeEnv(fail_current_fs);
+  options.env = reader_env.get();
+  // The reader uses `reader_env`, so close it before the env goes away.
+  Defer close_reader([this]() { CloseReader(); });
+  // A cap of 4 to 11 immutable memtables: small enough that some seeds hit the
+  // write stop within the steps of a seed, large enough that most do not (an
+  // estimate).
+  options.tail_reader_max_immutable_memtables = 4 + rnd.Uniform(8);
+  // A finite table cache opens only a few files per build, and reads open the
+  // others again. 20 is the smallest value: the open raises smaller ones to 20.
+  options.max_open_files = rnd.OneIn(2) ? -1 : 20;
+  const std::vector<std::string> cf_names = {kDefaultColumnFamilyName,
+                                             "pikachu"};
+  DBImplTailReader* reader = nullptr;
+  // The positions of the reader and the writer: the number of steps each has
+  // applied (see "Positions" in the overview).
+  int reader_pos = 0;
+  int writer_pos = 0;
+  // The reader's installed fence, as GetLatestFence() returns it.
+  uint64_t installed_fence = 10;
+  // The position whose state the reads must show. This is the reader position,
+  // except after bulk seals that the catch-up has not installed yet: their bulk
+  // keys are not visible until the install, so the reads show the state before
+  // the oldest such bulk step (writes stop until the install). Record steps
+  // above the installed fence are visible from the reader's own memtables.
+  auto visible_pos = [&]() {
+    int p = reader_pos;
+    while (p > 0 && steps[p - 1].bulk && installed_fence < steps[p - 1].fence) {
+      --p;
+    }
+    return p;
+  };
+  auto expected = [&]() -> const State& { return states[visible_pos()]; };
+  // Whether a writer open now would be a fence step, so that the next step may
+  // be a bulk load right after the open. A writer open is a fence step only
+  // when its MANIFEST still holds the edit with the newest token and no data
+  // after it (see IngestExternalFileOptions::fence_token). The writer reopen
+  // action and the MANIFEST roll action below rely on this rule:
+  // - Each writer step writes such an edit (a seal or an ingestion), so
+  //   advance_writer() sets this to true.
+  // - A writer reopen starts a new MANIFEST whose full state only restates the
+  //   token, so it sets this to false.
+  // - The MANIFEST roll action applies one writer step with the roll setting
+  //   on, and restores the MANIFEST limits right after that step. The
+  //   compactions that the step starts finish before the step returns, and one
+  //   of them can start a new MANIFEST after the step's edit. So the roll
+  //   action sets this to false after the step.
+  bool writer_open_is_fence_step = true;
+  auto advance_writer = [&]() {
+    const Step& step = steps[writer_pos];
+    if (step.bulk) {
+      ASSERT_NO_FATAL_FAILURE(IngestTwoCfBulkLoad(
+          {step.ops[0].key, step.ops[1].key},
+          {step.ops[0].value, step.ops[1].value}, step.fence, "w",
+          "_s" + std::to_string(seed) + "_" + std::to_string(writer_pos)));
+      ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    } else {
+      // A flush without a token, or a writer reopen (whose shutdown flush
+      // persists the records so far without a token), inside the step, before
+      // its seal. One step in three draws a flush and one in twelve a reopen,
+      // so most steps still end with records in memtables (a coverage choice).
+      // A flush drawn at record index 0 (before the step's first record) finds
+      // the writer memtables empty, so it writes nothing.
+      const size_t n = step.ops.size();
+      const size_t flush_at =
+          rnd.OneIn(3) ? rnd.Uniform(static_cast<int>(n) + 1) : n + 1;
+      const size_t reopen_at =
+          rnd.OneIn(12) ? rnd.Uniform(static_cast<int>(n) + 1) : n + 1;
+      for (size_t j = 0; j <= n; ++j) {
+        if (j == flush_at) {
+          ASSERT_OK(db_->Flush(FlushOptions()));
+          // A compaction that the flush starts must commit before the seal,
+          // so that a seed replays the same MANIFEST order.
+          ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+        }
+        if (j == reopen_at) {
+          // The shutdown flush of the reopen must start no compaction: whether
+          // such a compaction commits before the close depends on thread
+          // timing, and a seed must replay the same MANIFEST order. The
+          // reopen with writer_options turns compactions on again.
+          for (int cf : {0, 1}) {
+            ASSERT_OK(db_->SetOptions(handles_[cf],
+                                      {{"disable_auto_compactions", "true"}}));
+          }
+          ASSERT_NO_FATAL_FAILURE(
+              ReopenWithColumnFamilies(cf_names, writer_options));
+          ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+        }
+        if (j == n) {
+          break;
+        }
+        const Op& op = step.ops[j];
+        ASSERT_OK(WriteOp(db_.get(), NoWal(), handles_[op.cf], op));
+      }
+      ASSERT_OK(SealWriter(step.fence));
+    }
+    writer_open_is_fence_step = true;
+    ++writer_pos;
+  };
+
+  auto open_reader = [&]() {
+    // After a writer reopen or MANIFEST roll, a new reader gets TryAgain
+    // until the writer writes a tokened record (a seal or a fence-step
+    // ingestion) in its new MANIFEST, so the retry advances the writer by one
+    // step. One retry is enough: a writer reopen or roll is followed by
+    // at least one more step (see the guards in the action loop).
+    Status open_s = OpenReader(options, cf_names);
+    for (int attempt = 0; open_s.IsTryAgain() && attempt < 1; ++attempt) {
+      ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+      if (writer_pos < kSteps) {
+        ASSERT_NO_FATAL_FAILURE(advance_writer());
+      }
+      open_s = OpenReader(options, cf_names);
+    }
+    ASSERT_OK(open_s);
+    reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+    reader->TEST_StopCatchUpThread();
+    FenceToken token;
+    ASSERT_OK(reader_->GetLatestFence(&token));
+    reader_pos = pos_of_fence(token.ordinal);
+    ASSERT_GE(reader_pos, 0);
+    // The open lands at the writer's newest fence.
+    ASSERT_EQ(writer_pos == 0 ? uint64_t{10} : steps[writer_pos - 1].fence,
+              token.ordinal);
+    installed_fence = token.ordinal;
+    CheckReads(expected());
+  };
+  // The fence of the reader's position: the newest fence that it has sealed.
+  auto reader_fence = [&]() {
+    return reader_pos == 0 ? 10 : steps[reader_pos - 1].fence;
+  };
+  // Counts the injected table-open faults of fault-1 passes (see `fault` at
+  // catch_up below, and the progress check at the end of the test).
+  std::atomic<int> fault1_hits{0};
+  // Runs one fault-1 pass and returns its status.
+  auto fault1_pass = [&]() {
+    // Only the table opens of this pass fail, not those of writer jobs.
+    const std::thread::id pass_thread = std::this_thread::get_id();
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionBuilder::Rep::LoadTableHandlers::AfterFindTable",
+        [pass_thread, &fault1_hits](void* arg) {
+          if (std::this_thread::get_id() == pass_thread) {
+            fault1_hits.fetch_add(1, std::memory_order_relaxed);
+            *static_cast<Status*>(arg) = Status::Corruption("injected");
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    Status pass_s = reader->TEST_CatchUp();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    return pass_s;
+  };
+  // One catch-up pass. `fault`: 0 none; 1 a failed table open in the pass; 2 a
+  // failed read of CURRENT, so the pass returns before it reads the MANIFEST
+  // (after an incomplete pass, such a pass must not retire). While a bulk fence
+  // waits for its install, a pass without a fault sometimes runs inside a
+  // MultiGet of both column families, between its two SuperVersion references;
+  // the MultiGet must return the bulk key from one stream point (the state
+  // before the waiting bulk loads, or the state at one of them). A pass without
+  // an injected CURRENT fault returns OK, TryAgain or IOError (a lost MANIFEST
+  // tail); any other code (a gate hold, or an error from applying a MANIFEST
+  // record) is one that a valid stream never causes.
+  auto catch_up = [&](int fault) {
+    const int pending_from = visible_pos();
+    const bool bulk_pending = pending_from < reader_pos;
+    Status s;
+    if (fault == 1) {
+      s = fault1_pass();
+      // Allowed: OK, TryAgain when the injected fault (or a missing file)
+      // leaves the pass incomplete, and IOError from a lost MANIFEST tail.
+      ASSERT_TRUE(s.ok() || s.IsTryAgain() || s.IsIOError()) << s.ToString();
+    } else if (fault == 2) {
+      fail_current_fs->fail_current.store(true);
+      s = reader->TEST_CatchUp();
+      fail_current_fs->fail_current.store(false);
+      ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+    } else if (bulk_pending && rnd.OneIn(2)) {
+      const Op& op0 = steps[reader_pos - 1].ops[0];
+      int refs = 0;
+      SyncPoint::GetInstance()->SetCallBack(
+          "DBImpl::MultiCFSnapshot::AfterRefSV", [&](void*) {
+            if (++refs == 1) {
+              s = reader->TEST_CatchUp();
+            }
+          });
+      SyncPoint::GetInstance()->EnableProcessing();
+      std::vector<std::string> values;
+      std::vector<Status> statuses = reader_->MultiGet(
+          ReadOptions(), {reader_handles_[0], reader_handles_[1]},
+          {op0.key, op0.key}, &values);
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+      // Without the hook, this would be a plain read.
+      ASSERT_GE(refs, 1);
+      auto value_of = [&](const State& st, int cf, size_t i) {
+        return ValueIn(st, cf, op0.key) ==
+               (statuses[i].IsNotFound() ? "NOT_FOUND" : values[i]);
+      };
+      for (size_t i = 0; i < 2; ++i) {
+        ASSERT_TRUE(statuses[i].ok() || statuses[i].IsNotFound())
+            << statuses[i].ToString();
+      }
+      // With bulk loads in a row, the pass can install any of them.
+      bool one_point = false;
+      for (int p = pending_from; p <= reader_pos && !one_point; ++p) {
+        one_point = value_of(states[p], 0, 0) && value_of(states[p], 1, 1);
+      }
+      ASSERT_TRUE(one_point) << values[0] << " / " << values[1];
+      ASSERT_TRUE(s.ok() || s.IsTryAgain() || s.IsIOError()) << s.ToString();
+    } else {
+      s = reader->TEST_CatchUp();
+      ASSERT_TRUE(s.ok() || s.IsTryAgain() || s.IsIOError()) << s.ToString();
+    }
+    FenceToken token;
+    ASSERT_OK(reader_->GetLatestFence(&token));
+    ASSERT_LE(token.ordinal, reader_fence());
+    ASSERT_GE(token.ordinal, installed_fence);
+    installed_fence = token.ordinal;
+    CheckReads(expected());
+  };
+  WriteOptions no_slowdown = NoWal();
+  no_slowdown.no_slowdown = true;
+  // Applies the next step to the reader, or reopens the reader when a write
+  // stop does not end after a few catch-up passes.
+  auto advance_reader = [&]() {
+    const Step& step = steps[reader_pos];
+    if (step.bulk) {
+      ASSERT_OK(BulkSealReader(step.fence));
+      ++reader_pos;
+      return;
+    }
+    for (const Op& op : step.ops) {
+      Status s;
+      // Up to 4 write attempts with a catch-up pass between them, then a
+      // reopen, as an application would. A write stop can hit only the first
+      // record of a step. The stop changes only at seals and at catch-up passes
+      // (DBImplTailReader::UpdateWriteStop()), and no write here fills the
+      // 64 MB reader memtable, so no write here seals. So when the stop hits,
+      // no record of this step is in the reader yet, and catch_up() can check
+      // the reads against expected().
+      for (int attempt = 0; attempt < 4; ++attempt) {
+        s = WriteOp(reader_.get(), no_slowdown, reader_handles_[op.cf], op);
+        if (!s.IsIncomplete() || attempt == 3) {
+          break;
+        }
+        // A write stop: the catch-up may end it. A pass that installs
+        // through the reader's fence retires every reader memtable and
+        // erases the bulk fences through it, so the write stop must end
+        // (tail_reader_memtable_budget_bytes is 0 here, its default).
+        ASSERT_NO_FATAL_FAILURE(catch_up(0));
+        if (installed_fence == reader_fence()) {
+          s = WriteOp(reader_.get(), no_slowdown, reader_handles_[op.cf], op);
+          ASSERT_FALSE(s.IsIncomplete())
+              << "an install through the reader position left the write stop";
+          break;
+        }
+      }
+      if (s.IsIncomplete()) {
+        // The reopen moves the reader to the writer's newest fence (see
+        // open_reader). The step is then either already part of that fence, or
+        // a later advance_reader() applies it.
+        ASSERT_NO_FATAL_FAILURE(open_reader());
+        return;
+      }
+      ASSERT_OK(s);
+    }
+    ASSERT_OK(SealReader(step.fence));
+    ++reader_pos;
+  };
+  ASSERT_NO_FATAL_FAILURE(open_reader());
+  // 12 actions per step: a writer or reader step is a quarter of the actions
+  // each, so both sides usually reach the last step before the loop ends. The
+  // split of the other actions (25% catch-up, 8% compaction, 5% writer reopen,
+  // 5% roll, 3% reader open, 4% read check) is a coverage choice, not
+  // measured.
+  for (int iter = 0; iter < 12 * kSteps; ++iter) {
+    SCOPED_TRACE("iter " + std::to_string(iter) + " writer " +
+                 std::to_string(writer_pos) + " reader " +
+                 std::to_string(reader_pos));
+    const uint32_t action = rnd.Uniform(100);
+    if (action < 25) {
+      if (writer_pos < kSteps) {
+        ASSERT_NO_FATAL_FAILURE(advance_writer());
+      }
+    } else if (action < 50) {
+      if (reader_pos < kSteps) {
+        ASSERT_NO_FATAL_FAILURE(advance_reader());
+      }
+    } else if (action < 75) {
+      // One pass in four has a fault: 1 a failed table open, 2 a failed read
+      // of CURRENT (see catch_up).
+      catch_up(rnd.OneIn(4) ? 1 + static_cast<int>(rnd.Uniform(2)) : 0);
+    } else if (action < 83) {
+      CompactRangeOptions cro;
+      if (rnd.OneIn(2)) {
+        cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+      }
+      ASSERT_OK(
+          db_->CompactRange(cro, handles_[rnd.Uniform(2)], nullptr, nullptr));
+      ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    } else if (action < 88) {
+      // A writer reopen starts a new MANIFEST and deletes the old one. A new
+      // reader can open only after the writer's next tokened write, so a
+      // later step must follow. That step can be a bulk load only when a
+      // writer open is a fence step (see writer_open_is_fence_step).
+      if (writer_pos < kSteps &&
+          (!steps[writer_pos].bulk || writer_open_is_fence_step)) {
+        ASSERT_NO_FATAL_FAILURE(
+            ReopenWithColumnFamilies(cf_names, writer_options));
+        ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+        writer_open_is_fence_step = false;
+      }
+    } else if (action < 93) {
+      // RollManifestOnEveryWrite() makes the MANIFEST writes of the next
+      // writer step, and of the compactions that the step starts, start a new
+      // MANIFEST. An ingestion may still write to the old MANIFEST:
+      // VersionSet::ProcessManifestWrites() lets a batch with a foreground
+      // operation go 25% over the current MANIFEST size limit, so a bulk step
+      // may not roll. The SetDBOptions() call below restores the writer's
+      // limits, so the roll lasts for one step only. A later writer step must
+      // follow, so that a new reader can open (see the writer reopen above).
+      if (writer_pos < kSteps - 1) {
+        ASSERT_OK(RollManifestOnEveryWrite(db_.get()));
+        ASSERT_NO_FATAL_FAILURE(advance_writer());
+        // See writer_open_is_fence_step.
+        writer_open_is_fence_step = false;
+      }
+      ASSERT_OK(db_->SetDBOptions(
+          {{"max_manifest_file_size",
+            std::to_string(writer_options.max_manifest_file_size)},
+           {"max_manifest_space_amp_pct",
+            std::to_string(writer_options.max_manifest_space_amp_pct)}}));
+    } else if (action < 96) {
+      // Only before the writer's last step, so that catch-up passes must
+      // install the last fence in most seeds (an estimate).
+      if (writer_pos < kSteps) {
+        ASSERT_NO_FATAL_FAILURE(open_reader());
+      }
+    } else {
+      ASSERT_NO_FATAL_FAILURE(CheckReads(expected()));
+    }
+    if (HasFatalFailure()) {
+      return;
+    }
+  }
+
+  // Both sides reach the last step; the reader installs it.
+  SCOPED_TRACE("final phase");
+  while (writer_pos < kSteps) {
+    ASSERT_NO_FATAL_FAILURE(advance_writer());
+  }
+  while (reader_pos < kSteps) {
+    ASSERT_NO_FATAL_FAILURE(advance_reader());
+  }
+  // The reader must hold the last fence. No random reader open starts after
+  // the writer's last step. So catch-up passes must install it, unless a reader
+  // open that finished after the writer's last step already moved the reader
+  // there: a write-stop reopen, or a random open whose TryAgain retry applied
+  // the writer's last step. 6 passes are enough for a held run, a MANIFEST
+  // switch and an incomplete pass to resolve (an estimate with margin).
+  for (int i = 0; i < 6 && installed_fence != steps.back().fence; ++i) {
+    ASSERT_NO_FATAL_FAILURE(catch_up(0));
+  }
+  ASSERT_EQ(steps.back().fence, installed_fence);
+  ASSERT_NO_FATAL_FAILURE(CheckReads(states[kSteps]));
+
+  // Progress check: a catch-up that never installs would still pass the value
+  // checks above, through the write-stop reopens and reader opens. So both
+  // sides apply one more record step, with no writer reopen or MANIFEST roll
+  // after it, and a catch-up pass (not a reopen) must install it. A lagging
+  // reader can legitimately install nothing during the random actions, for
+  // example when the writer compacts away the files of each older fence, or
+  // starts a new MANIFEST, before the reader reaches it.
+  const uint64_t extra_fence = steps.back().fence + 10;
+  State extra_state = states[kSteps];
+  for (int cf : {0, 1}) {
+    ASSERT_OK(db_->Put(NoWal(), handles_[cf], "a", "extra"));
+    // no_slowdown: no write stop is on here, and a regression that leaves one
+    // on fails with the seed instead of hanging.
+    ASSERT_OK(reader_->Put(no_slowdown, reader_handles_[cf], "a", "extra"));
+    extra_state[std::make_pair(cf, std::string("a"))] = "extra";
+  }
+  ASSERT_OK(SealWriter(extra_fence));
+  ASSERT_OK(SealReader(extra_fence));
+  FenceToken token;
+  if (options.max_open_files == -1) {
+    // The table opens of this pass fail, so it must install nothing. The hit
+    // count proves that the fault-1 hook fires. Without this check, the fault-1
+    // passes above could run with no fault and nobody would notice, for example
+    // after the sync point is renamed, or when table opens move off the pass
+    // thread. This pass always has a table to open: the new files of the extra
+    // step. The seeds with max_open_files = 20 skip it, because the load limit
+    // of VersionBuilder::Rep::LoadTableHandlers() (a part of the table cache
+    // capacity) can skip the open.
+    const int hits_before = fault1_hits.load();
+    Status fault_s = fault1_pass();
+    ASSERT_GT(fault1_hits.load(), hits_before);
+    ASSERT_TRUE(fault_s.IsTryAgain()) << fault_s.ToString();
+    ASSERT_OK(reader_->GetLatestFence(&token));
+    ASSERT_EQ(steps.back().fence, token.ordinal);
+    ASSERT_NO_FATAL_FAILURE(CheckReads(extra_state));
+  }
+  // One pass without a fault installs the extra step: it is a record step after
+  // a fully installed state, and the writer starts no new MANIFEST after its
+  // last step.
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(extra_fence, token.ordinal);
+  ASSERT_NO_FATAL_FAILURE(CheckReads(extra_state));
+  for (int cf : {0, 1}) {
+    ASSERT_EQ(0, ReaderCfd(cf)->imm()->NumNotFlushed());
+  }
+}
+
+INSTANTIATE_TEST_CASE_P(DBTailReaderRandomTest, DBTailReaderRandomTest,
+                        ::testing::Range(1, 33));
+// One more seed per run, taken from the clock, so that each CI run also tries
+// a new stream. SCOPED_TRACE prints it; to rerun it, put it in the range above.
+INSTANTIATE_TEST_CASE_P(TimeSeed, DBTailReaderRandomTest,
+                        ::testing::Values(TimeBasedSeed()));
+
+// Randomized concurrent read test. Background: tail reader reads take no DB
+// mutex; seals and installs publish their SuperVersions under tail_pub_mu_
+// (see DBImpl::tail_pub_mu_). This test checks the results of reads that run
+// during seals, catch-up passes and bulk installs.
+//
+// The stream is a list of steps made from a seed: a Put of the next value to
+// one of 8 keys (each key belongs to one of 2 column families), a seal at the
+// next fence, or, after every fourth seal, a bulk load at the next fence. A
+// bulk load writes key "bk0" into column family 0 and key "bk1" into column
+// family 1 in one ingestion. Step i writes the value i (zero-padded), so a read
+// result names the stream position of each key. The driver thread applies each
+// step to the writer and then to the reader; a catch-up thread runs passes in a
+// loop, and each pass must return OK or TryAgain. Four read threads check, in a
+// loop:
+// - Get of one key: the value is the key's value at some stream position at or
+//   after every Put that returned before the read started.
+// - A MultiGet of every key over both column families, NewIterators() over both
+//   column families, and a MultiGet at a reader snapshot (read twice): the
+//   result is the state of the stream at one position P, and P is at or after
+//   every Put that returned before the read started (for the snapshot, before
+//   GetSnapshot()).
+//
+// What the checks can see: a read must never miss a Put that returned before
+// it started. Only a bulk install changes both column families at once. A Put
+// changes one key, and a seal or an install of the reader's own records changes
+// no value. So a read that takes one column family's SuperVersion before such a
+// step and the other's after it still returns one stream position, and the
+// check cannot tell. The lock-free try of MultiGet() can take its references
+// this way: it loads its sequence number first, so it hides any later Put.
+// NewIterators() and GetSnapshot() take all their references under
+// tail_pub_mu_. A read that sees one bulk key from after a bulk install and the
+// other from before it fails the check. The checks do not see whether a read
+// overlapped an install.
+//
+// The sizes (about 600 steps, 8 seals per 100 steps, a bulk load after every
+// fourth seal, four read threads, seeds 1 to 4) are coverage choices that keep
+// each seed well inside the 60-second unit-test limit. The seeds 1 to 4 are
+// fixed, so that CI runs the same streams, and one more seed per run comes from
+// the clock (TimeBasedSeed()).
+class DBTailReaderConcurrentReadTest : public DBTailReaderTest,
+                                       public testing::WithParamInterface<int> {
+ protected:
+  enum class StepType { kPut, kSeal, kBulk };
+  struct Step {
+    StepType type;
+    // The key of a Put; empty for a seal and a bulk load.
+    std::string key;
+  };
+  static constexpr int kKeys = 8;
+  // The result of a failed read, or of a value that names no step.
+  static constexpr size_t kBadRead = std::numeric_limits<size_t>::max();
+
+  static std::string Key(int k) { return "k" + std::to_string(k); }
+  static std::string BulkKey(int cf) { return "bk" + std::to_string(cf); }
+  // Key k belongs to column family k % 2; bulk key "bk<cf>" to column family
+  // cf.
+  static int CfOf(const std::string& key) {
+    return key[0] == 'b' ? key[2] - '0' : (key[1] - '0') % 2;
+  }
+  static std::string Value(size_t index) {
+    // The largest size_t has 20 digits, so 24 bytes always hold the text and
+    // the terminating NUL.
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%08zu", index);
+    return buf;
+  }
+
+  // Whether `step` writes `key`.
+  static bool Writes(const Step& step, const std::string& key) {
+    if (step.type == StepType::kBulk) {
+      return key == BulkKey(0) || key == BulkKey(1);
+    }
+    return step.type == StepType::kPut && step.key == key;
+  }
+
+  // The last step at or before `pos` that writes `key`, or 0.
+  size_t LastWrite(const std::string& key, size_t pos) const {
+    for (size_t i = std::min(pos, steps_.size() - 1); i > 0; --i) {
+      if (Writes(steps_[i], key)) {
+        return i;
+      }
+    }
+    return 0;
+  }
+
+  // `observed` maps every key to the step index of its value (0 if not
+  // found). Returns an empty string when it is the stream state at one
+  // position at or after `published`, else a description of the problem.
+  std::string CheckOnePosition(const std::map<std::string, size_t>& observed,
+                               size_t published) const {
+    size_t pos = 0;
+    for (const auto& [key, index] : observed) {
+      if (index >= steps_.size() ||
+          (index != 0 && !Writes(steps_[index], key))) {
+        return "key " + key + " has a failed read or a wrong value";
+      }
+      pos = std::max(pos, index);
+    }
+    if (pos < published) {
+      return "position " + std::to_string(pos) + " is before published " +
+             std::to_string(published);
+    }
+    for (const auto& [key, index] : observed) {
+      if (LastWrite(key, pos) != index) {
+        return "key " + key + " reads step " + std::to_string(index) +
+               " at position " + std::to_string(pos);
+      }
+    }
+    return "";
+  }
+
+  // Returns the step index that `value` names, or kBadRead if it names none.
+  static size_t ParseValue(const std::string& value) {
+    if (value.size() != 8 ||
+        value.find_first_not_of("0123456789") != std::string::npos) {
+      return kBadRead;
+    }
+    return static_cast<size_t>(std::stoull(value));
+  }
+  // Returns 0 for NotFound, kBadRead for another failed read, else the step
+  // index of `value`.
+  static size_t Parse(const Status& s, const std::string& value) {
+    if (s.IsNotFound()) {
+      return 0;
+    }
+    return s.ok() ? ParseValue(value) : kBadRead;
+  }
+
+  std::vector<Step> steps_;
+};
+
+TEST_P(DBTailReaderConcurrentReadTest, ReadsSeeOneStreamPosition) {
+  const int seed = GetParam();
+  SCOPED_TRACE("seed " + std::to_string(seed));
+  Random rnd(seed);
+  // Step 0 is a placeholder, so that step indexes start at 1.
+  steps_.push_back({StepType::kSeal, ""});
+  int fences = 0;
+  while (steps_.size() < 600) {
+    const uint32_t r = rnd.Uniform(100);
+    if (r < 8) {
+      steps_.push_back({StepType::kSeal, ""});
+      ++fences;
+      // A bulk load follows every fourth seal.
+      if (fences % 4 == 0) {
+        steps_.push_back({StepType::kBulk, ""});
+      }
+    } else {
+      steps_.push_back(
+          {StepType::kPut, Key(static_cast<int>(rnd.Uniform(kKeys)))});
+    }
+  }
+  steps_.push_back({StepType::kSeal, ""});
+
+  MakeTokenedWriter({"pikachu"});
+  ASSERT_OK(OpenReader(ReaderOptions(), {kDefaultColumnFamilyName, "pikachu"}));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  // MakeTokenedWriter() wrote "a" and "b"; this test uses other keys.
+
+  std::atomic<size_t> published{0};
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> checks{0};
+  // Reader threads report a problem through fail(); the driver checks
+  // `failed` and the test thread reads `failure` after the join.
+  std::atomic<bool> failed{false};
+  std::mutex failure_mu;
+  std::string failure;
+  auto fail = [&](const std::string& what) {
+    std::lock_guard<std::mutex> lock(failure_mu);
+    if (failure.empty()) {
+      failure = "seed " + std::to_string(seed) + ": " + what;
+    }
+    failed.store(true);
+  };
+  std::vector<std::string> all_keys;
+  for (int k = 0; k < kKeys; ++k) {
+    all_keys.push_back(Key(k));
+  }
+  all_keys.push_back(BulkKey(0));
+  all_keys.push_back(BulkKey(1));
+  auto multi_get = [&](const ReadOptions& ro) {
+    std::vector<ColumnFamilyHandle*> cfs;
+    std::vector<Slice> keys;
+    for (const std::string& key : all_keys) {
+      cfs.push_back(reader_handles_[CfOf(key)]);
+      keys.emplace_back(key);
+    }
+    std::vector<std::string> values;
+    std::vector<Status> statuses = reader_->MultiGet(ro, cfs, keys, &values);
+    std::map<std::string, size_t> observed;
+    for (size_t i = 0; i < all_keys.size(); ++i) {
+      observed[all_keys[i]] = Parse(statuses[i], values[i]);
+      if (observed[all_keys[i]] == kBadRead) {
+        fail("MultiGet of " + all_keys[i] + ": " + statuses[i].ToString());
+      }
+    }
+    return observed;
+  };
+
+  std::vector<port::Thread> threads;
+  // Stops and joins the threads also when an ASSERT returns early, so that no
+  // joinable thread is destroyed.
+  Defer join_threads([&]() {
+    stop.store(true);
+    for (port::Thread& thread : threads) {
+      if (thread.joinable()) {
+        thread.join();
+      }
+    }
+  });
+  threads.emplace_back([&] {
+    while (!stop.load()) {
+      // With no faults and no writer MANIFEST switch, a pass returns OK, or
+      // TryAgain when it is incomplete (for example, a writer compaction
+      // deleted a file that the pass needs; a later edit heals that). Any
+      // other code is a gate hold, a failed install, or an error from reading
+      // or applying the writer's CURRENT or MANIFEST file; none of them
+      // happens here on correct code.
+      const Status s = reader->TEST_CatchUp();
+      if (!s.ok() && !s.IsTryAgain()) {
+        fail("catch-up thread: a pass returns " + s.ToString());
+      }
+    }
+  });
+  // Thread 0 runs Get, thread 1 MultiGet, thread 2 NewIterators(), and thread
+  // 3 a MultiGet at a snapshot.
+  for (int t = 0; t < 4; ++t) {
+    threads.emplace_back([&, t] {
+      Random thread_rnd(seed * 10 + t);
+      while (!stop.load()) {
+        const size_t before = published.load();
+        std::string problem;
+        if (t == 0) {
+          const std::string key =
+              all_keys[thread_rnd.Uniform(static_cast<int>(all_keys.size()))];
+          std::string value;
+          const Status s = reader_->Get(
+              ReadOptions(), reader_handles_[CfOf(key)], key, &value);
+          const size_t index = Parse(s, value);
+          if (index == kBadRead || index >= steps_.size() ||
+              (index != 0 && !Writes(steps_[index], key))) {
+            problem =
+                "Get of " + key + " returns " + s.ToString() + " " + value;
+          } else if (LastWrite(key, before) > index) {
+            problem = "Get of " + key + " misses step " +
+                      std::to_string(LastWrite(key, before));
+          }
+        } else if (t == 1) {
+          problem = CheckOnePosition(multi_get(ReadOptions()), before);
+        } else if (t == 2) {
+          std::vector<Iterator*> iters;
+          Status s =
+              reader_->NewIterators(ReadOptions(), reader_handles_, &iters);
+          std::map<std::string, size_t> observed;
+          for (const std::string& key : all_keys) {
+            observed[key] = 0;
+          }
+          if (!s.ok()) {
+            problem = "NewIterators() returns " + s.ToString();
+          }
+          for (Iterator* iter : iters) {
+            for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+              const std::string key = iter->key().ToString();
+              if (observed.count(key) > 0) {
+                observed[key] = ParseValue(iter->value().ToString());
+              }
+            }
+            if (!iter->status().ok() && problem.empty()) {
+              problem = "iterator status " + iter->status().ToString();
+            }
+            delete iter;
+          }
+          if (problem.empty()) {
+            problem = CheckOnePosition(observed, before);
+          }
+        } else {
+          const Snapshot* snapshot = reader_->GetSnapshot();
+          ReadOptions at_snapshot;
+          at_snapshot.snapshot = snapshot;
+          const std::map<std::string, size_t> first = multi_get(at_snapshot);
+          problem = CheckOnePosition(first, before);
+          if (problem.empty() && multi_get(at_snapshot) != first) {
+            problem = "a snapshot read changed";
+          }
+          reader_->ReleaseSnapshot(snapshot);
+        }
+        if (!problem.empty()) {
+          fail("reader thread " + std::to_string(t) + ": " + problem);
+        }
+        checks.fetch_add(1);
+      }
+    });
+  }
+
+  // After a bulk seal, reader writes stop until the catch-up thread installs
+  // that fence. The reader writes use no_slowdown and retry, so that an install
+  // that never comes fails the test with its seed after a bound, instead of
+  // blocking it until the test runner kills it. The bound is 300 seconds, as
+  // for the other waits in this file, so that a slow host does not fail the
+  // test; on correct code the install comes within a few catch-up passes.
+  WriteOptions no_slowdown = NoWal();
+  no_slowdown.no_slowdown = true;
+  uint64_t fence = 10;
+  for (size_t i = 1; i < steps_.size() && !failed.load(); ++i) {
+    const Step& step = steps_[i];
+    if (step.type == StepType::kPut) {
+      const int cf = CfOf(step.key);
+      ASSERT_OK(db_->Put(NoWal(), handles_[cf], step.key, Value(i)));
+      const std::chrono::steady_clock::time_point deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(300);
+      Status s =
+          reader_->Put(no_slowdown, reader_handles_[cf], step.key, Value(i));
+      while (s.IsIncomplete() && !failed.load() &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+        s = reader_->Put(no_slowdown, reader_handles_[cf], step.key, Value(i));
+      }
+      if (failed.load()) {
+        break;
+      }
+      ASSERT_OK(s) << "seed " << seed << ": the reader write of step " << i
+                   << " stays stopped";
+      published.store(i);
+    } else if (step.type == StepType::kSeal) {
+      ++fence;
+      ASSERT_OK(SealWriter(fence));
+      ASSERT_OK(SealReader(fence));
+    } else {
+      ++fence;
+      ASSERT_NO_FATAL_FAILURE(IngestTwoCfBulkLoad(
+          {BulkKey(0), BulkKey(1)}, {Value(i), Value(i)}, fence,
+          "w" + std::to_string(fence),
+          "_c" + std::to_string(seed) + "_" + std::to_string(i)));
+      ASSERT_OK(BulkSealReader(fence));
+    }
+  }
+  stop.store(true);
+  for (port::Thread& thread : threads) {
+    thread.join();
+  }
+  ASSERT_EQ("", failure);
+  ASSERT_GT(checks.load(), 0);
+  // At the end one more catch-up pass installs the last seal: the reader token
+  // is the last fence, no reader immutable memtable is left, and every key
+  // reads its last value.
+  ASSERT_OK(reader->TEST_CatchUp());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(fence, token.ordinal);
+  for (int cf : {0, 1}) {
+    ASSERT_EQ(0, ReaderCfd(cf)->imm()->NumNotFlushed());
+  }
+  for (const std::string& key : all_keys) {
+    std::string value;
+    const Status s =
+        reader_->Get(ReadOptions(), reader_handles_[CfOf(key)], key, &value);
+    ASSERT_EQ(LastWrite(key, steps_.size() - 1), Parse(s, value)) << key;
+  }
+}
+
+INSTANTIATE_TEST_CASE_P(DBTailReaderConcurrentReadTest,
+                        DBTailReaderConcurrentReadTest, ::testing::Range(1, 5));
+// One more seed per run from the clock, as for DBTailReaderRandomTest.
+INSTANTIATE_TEST_CASE_P(TimeSeed, DBTailReaderConcurrentReadTest,
+                        ::testing::Values(TimeBasedSeed()));
 
 #endif  // OS_LINUX
 
