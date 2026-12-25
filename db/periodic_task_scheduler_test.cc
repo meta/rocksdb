@@ -92,7 +92,8 @@ TEST_F(PeriodicTaskSchedulerTest, Basic) {
 
   const PeriodicTaskScheduler& scheduler =
       dbfull()->TEST_GetPeriodicTaskScheduler();
-  ASSERT_EQ((int)PeriodicTaskType::kMax - 1, scheduler.TEST_GetValidTaskNum());
+  // kPublishFence is registered only in fence mode.
+  ASSERT_EQ((int)PeriodicTaskType::kMax - 2, scheduler.TEST_GetValidTaskNum());
 
   ASSERT_EQ(1, dump_st_counter);
   ASSERT_EQ(1, pst_st_counter);
@@ -495,7 +496,8 @@ TEST_F(PeriodicTaskSchedulerTest, MultiInstances) {
 
   const PeriodicTaskScheduler& scheduler = dbi->TEST_GetPeriodicTaskScheduler();
   // kRecordSeqnoTime is not registered since the feature is not enabled
-  ASSERT_EQ(kInstanceNum * ((int)PeriodicTaskType::kMax - 1),
+  // kPublishFence is registered only in fence mode.
+  ASSERT_EQ(kInstanceNum * ((int)PeriodicTaskType::kMax - 2),
             scheduler.TEST_GetValidTaskNum());
 
   int expected_run = kInstanceNum;

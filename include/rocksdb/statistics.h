@@ -888,6 +888,20 @@ enum Histograms : uint32_t {
   // Time spent opening the secondary DB inside DB::OpenAndCompact().
   OPEN_AND_COMPACT_DB_OPEN_MICROS,
 
+  // Tail reader (DB::OpenAsTailReader()): the time (microseconds) of the DB
+  // mutex hold in which one catch-up pass reads and applies the writer
+  // MANIFEST, installs, and deletes the file links that the reader no longer
+  // uses. A second hold of the pass, for the write stop and finding obsolete
+  // files, is not counted. Seals, GetLatestFence(), and writes that seal a
+  // full memtable or wait on a write stop wait for this hold. Reads do not
+  // take the DB mutex, so they do not wait for it. Requires stats level >
+  // kExceptTimers.
+  TAIL_READER_CATCH_UP_MUTEX_MICROS,
+  // Tail reader: the time (microseconds) of one DB::SealAtFence() call, from
+  // the call until it returns, also for calls that fail. Requires stats level
+  // > kExceptTimers.
+  TAIL_READER_SEAL_MICROS,
+
   HISTOGRAM_ENUM_MAX
 };
 

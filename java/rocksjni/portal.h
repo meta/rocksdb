@@ -6098,6 +6098,10 @@ class HistogramTypeJni {
       case ROCKSDB_NAMESPACE::Histograms::
           IO_DISPATCHER_ASYNC_READ_PREFETCH_LEAD_MICROS:
         return 0x4E;
+      case ROCKSDB_NAMESPACE::Histograms::TAIL_READER_CATCH_UP_MUTEX_MICROS:
+        return 0x4F;
+      case ROCKSDB_NAMESPACE::Histograms::TAIL_READER_SEAL_MICROS:
+        return 0x50;
       case ROCKSDB_NAMESPACE::Histograms::HISTOGRAM_ENUM_MAX:
         // 0x3E is reserved for backwards compatibility on current minor
         // version.
@@ -6280,6 +6284,10 @@ class HistogramTypeJni {
       case 0x4E:
         return ROCKSDB_NAMESPACE::Histograms::
             IO_DISPATCHER_ASYNC_READ_PREFETCH_LEAD_MICROS;
+      case 0x4F:
+        return ROCKSDB_NAMESPACE::Histograms::TAIL_READER_CATCH_UP_MUTEX_MICROS;
+      case 0x50:
+        return ROCKSDB_NAMESPACE::Histograms::TAIL_READER_SEAL_MICROS;
       case 0x3E:
         // 0x3E is reserved for backwards compatibility on current minor
         // version.
