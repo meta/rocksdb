@@ -9721,10 +9721,11 @@ Status ReactiveVersionSet::ReadAndApply(
   assert(manifest_tailer_->status().ok());
   manifest_tailer_->SetUnitGate(gate);
   manifest_tailer_->SetRequireAllColumnFamiliesComplete(gate != nullptr);
-  // A tail reader catches up at every seal, and a pass adds few files per
-  // column family, so it opens them on this thread (see
-  // SetFileOpeningThreads()). Seals and writes that seal a full memtable wait
-  // for the DB mutex during the pass; reads do not (see DBImpl::tail_pub_mu_).
+  // A tail reader catches up at every seal, and a pass usually adds few
+  // files per column family, so it opens them on this thread (see
+  // SetFileOpeningThreads()). A bulk load pass can add many files; their opens
+  // then lengthen the DB mutex hold. Get(), MultiGet() and iterators of a tail
+  // reader do not wait for it (see DBImpl::tail_pub_mu_).
   manifest_tailer_->SetFileOpeningThreads(gate != nullptr ? 1 : 0);
   manifest_tailer_->Iterate(*(manifest_reader->get()), manifest_read_status);
   s = manifest_tailer_->status();
