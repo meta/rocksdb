@@ -619,10 +619,12 @@ class ColumnFamilyData {
   }
 
   // Called under the DB mutex by the ingestion, after LogAndApply() and before
-  // the ingested sequence numbers are published. A tail reader's bulk install
-  // also calls it, in the publish window that stores the column family's new
-  // SuperVersion (DBImpl::PublishTailSuperVersions()). That install publishes
-  // no sequence number (see "Reads during a bulk install" in
+  // the ingested sequence numbers are published. A tail reader's
+  // ingestion-marked install (a bulk load or a full state, see
+  // DBImplTailReader::install_marks_ingestion_) also calls it, in the publish
+  // window that stores the column family's new SuperVersion
+  // (DBImpl::PublishTailSuperVersions()). That install publishes no sequence
+  // number (see "Reads during a bulk install" in
   // db/db_impl/db_impl_tail_reader.h).
   void SetLastIngestVersionNumber(uint64_t version_number) {
     if (last_ingest_version_number_.LoadRelaxed() < version_number) {
@@ -971,7 +973,13 @@ class ColumnFamilyData {
   // sees this value. A tail reader's bulk install publishes no sequence
   // number. Its bulk write stop and the acquire fence in
   // DBImpl::PreprocessTailReaderWrite() give the same order (see "Reads
-  // during a bulk install" in db/db_impl/db_impl_tail_reader.h).
+  // during a bulk install" in db/db_impl/db_impl_tail_reader.h). The install
+  // of a full state of a new writer MANIFEST also sets this value, and it has
+  // no write stop of its own. That is safe: a full state that installs at once
+  // restates the applied state and adds no data, so the mark is only
+  // conservative; and a full state that holds a bulk load of an unread
+  // MANIFEST tail installs at or after that bulk fence, whose bulk write stop
+  // (the reader bulk-sealed it) is still in place.
   RelaxedAtomic<uint64_t> last_ingest_version_number_{0};
 
   // See AddReplacedVersion(). Ordered by cutoff. Guarded by the DB mutex.
