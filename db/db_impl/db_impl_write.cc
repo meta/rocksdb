@@ -3899,6 +3899,80 @@ void DBImpl::SetUnrecoverableFenceManifestError(const Status& s) {
                             BackgroundErrorReason::kManifestWriteNoWAL);
 }
 
+std::optional<uint64_t> DBImpl::NewestFenceOrdinal() const {
+  mutex_.AssertHeld();
+  std::optional<uint64_t> newest = last_fence_ordinal_;
+  auto raise = [&newest](uint64_t ordinal) {
+    if (!newest.has_value() || ordinal > *newest) {
+      newest = ordinal;
+    }
+  };
+  if (versions_->latest_fence_token().has_value()) {
+    raise(versions_->latest_fence_token()->ordinal);
+  }
+  if (max_queued_fence_ordinal_.has_value()) {
+    raise(*max_queued_fence_ordinal_);
+  }
+  return newest;
+}
+
+void DBImpl::PublishFenceToken() {
+  InstrumentedMutexLock l(&mutex_);
+  // While a background error stops background work, the flush queue takes
+  // only error recovery flushes and would drop this request, so this check
+  // only avoids a request that the queue would drop. A later run, after the
+  // recovery, queues the request.
+  if (!immutable_db_options_.fence_mode || fence_groups_.empty() ||
+      shutting_down_.load(std::memory_order_acquire) ||
+      error_handler_.IsBGWorkStopped()) {
+    return;
+  }
+  // Every fence-mode flush job runs the token-only commit first, so a queued
+  // request is enough. The unscheduled_flushes_ check only avoids a duplicate
+  // request; the result is the same without it.
+  if (unscheduled_flushes_ > 0 || !NewestFenceNeedsTokenOnlyCommit()) {
+    return;
+  }
+  ScheduleFenceFlush(FlushReason::kFence);
+  ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                 "Publish task queued the token write of fence %" PRIu64,
+                 fence_groups_.back().ordinal);
+  TEST_SYNC_POINT("DBImpl::PublishFenceToken:Queued");
+}
+
+Status DBImpl::CheckFenceStepIngestion(const FenceToken& token) const {
+  mutex_.AssertHeld();
+  if (!FenceRulesActive()) {
+    return Status::InvalidArgument(
+        "A fence-step ingestion requires a sealed fence before it");
+  }
+  const std::optional<uint64_t> newest_ordinal = NewestFenceOrdinal();
+  if (newest_ordinal.has_value() && token.ordinal <= *newest_ordinal) {
+    return Status::InvalidArgument(
+        "The fence token of an ingestion must be larger than the previous "
+        "fence ordinal");
+  }
+  // Nothing may be written after the newest fence step. Flushes without a
+  // token can persist such writes, so check sequence numbers, not memtables.
+  // The value is empty when the open was not a fence step: the DB has data
+  // after its newest token, or the open cannot tell (see the open in
+  // db_impl_open.cc). A seal is then needed first.
+  if (!newest_fence_step_sequence_.has_value()) {
+    return Status::InvalidArgument(
+        "A fence-step ingestion requires a seal first: the DB opened with data "
+        "after its newest fence token, or with no record of where that token "
+        "ends, so the open is not a fence step");
+  }
+  if (versions_->LastSequence() != *newest_fence_step_sequence_) {
+    return Status::InvalidArgument(
+        "A fence-step ingestion requires that nothing was written since the "
+        "newest fence step (the seal of the previous fence, an earlier "
+        "fence-step ingestion, or the open of a DB that has a token and no "
+        "data after it)");
+  }
+  return Status::OK();
+}
+
 void DBImpl::ScheduleFenceFlush(FlushReason flush_reason) {
   mutex_.AssertHeld();
   assert(FenceRulesActive());
@@ -3940,6 +4014,12 @@ bool DBImpl::NewestFenceNeedsTokenOnlyCommit() const {
       group.ordinal <= versions_->latest_fence_token()->ordinal) {
     return false;
   }
+  // A queued MANIFEST write (an ingestion or another token-only commit)
+  // already carries this or a newer token.
+  if (max_queued_fence_ordinal_.has_value() &&
+      group.ordinal <= *max_queued_fence_ordinal_) {
+    return false;
+  }
   // A memtable through the group means that a flush writes the token. Such a
   // memtable stays in the list until its flush is installed.
   for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
@@ -3955,11 +4035,18 @@ Status DBImpl::CommitFenceTokenOnly() {
   mutex_.AssertHeld();
   assert(NewestFenceNeedsTokenOnlyCommit());
   const FenceGroup& group = fence_groups_.back();
+  // Unlike an ingestion, this never gives the ordinal back after a failure
+  // before the MANIFEST I/O. The edit adds no file, so such a failure is
+  // close to unreachable. If it happens, the token stays unwritten until a
+  // newer seal or fence-step ingestion writes a newer one; neither the
+  // publish task nor a flush job retries it.
+  max_queued_fence_ordinal_ = group.ordinal;
   VersionEdit edit;
   edit.SetColumnFamily(0);
   edit.SetFenceToken(group.ordinal, group.payload);
-  // Commit alone, so that another writer of a shared MANIFEST batch never
-  // passes its error to this edit: every failure of this write is its own.
+  // Commit alone, so that another writer of a shared MANIFEST batch (for
+  // example an ingestion whose table fails to open) never passes its error to
+  // this edit: every failure of this write is then its own.
   edit.MarkNoGroupCommit();
   TEST_SYNC_POINT("DBImpl::CommitFenceTokenOnly:BeforeLogAndApply");
   bool manifest_io_failed = false;
@@ -4009,6 +4096,12 @@ bool DBImpl::FenceJobCompletesGroup(
   mutex_.AssertHeld();
   if (versions_->latest_fence_token().has_value() &&
       group.ordinal <= versions_->latest_fence_token()->ordinal) {
+    return false;
+  }
+  // A queued MANIFEST write (an ingestion or a token-only commit) already
+  // carries this or a newer token.
+  if (max_queued_fence_ordinal_.has_value() &&
+      group.ordinal <= *max_queued_fence_ordinal_) {
     return false;
   }
   // The job's own memtables stay in the list until the install, so the
@@ -4064,11 +4157,8 @@ Status DBImpl::SealAtFenceImpl(uint64_t fence_ordinal, const Slice& payload) {
   WaitForPendingWrites();
 
   Status s;
-  const std::optional<FenceToken>& latest_token =
-      versions_->latest_fence_token();
-  if ((last_fence_ordinal_.has_value() &&
-       fence_ordinal <= *last_fence_ordinal_) ||
-      (latest_token.has_value() && fence_ordinal <= latest_token->ordinal)) {
+  const std::optional<uint64_t> newest_ordinal = NewestFenceOrdinal();
+  if (newest_ordinal.has_value() && fence_ordinal <= *newest_ordinal) {
     s = Status::InvalidArgument(
         "Fence ordinal must be larger than the previous fence ordinal");
   } else if (error_handler_.IsDBStopped()) {
@@ -4126,6 +4216,9 @@ Status DBImpl::SealAtFenceImpl(uint64_t fence_ordinal, const Slice& payload) {
     std::sort(group.last_memtable_ids.begin(), group.last_memtable_ids.end());
     fence_groups_.push_back(std::move(group));
     last_fence_ordinal_ = fence_ordinal;
+    // The seal holds the write thread, so no write is between the seal and
+    // this sequence number.
+    newest_fence_step_sequence_ = versions_->LastSequence();
     if (immutable_db_options_.fence_mode) {
       // Fence mode reads only the newest group (the flush limits and the
       // token of the next flush; see FenceRulesActive()). Memtable IDs only
