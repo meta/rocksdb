@@ -1780,9 +1780,15 @@ class DBImpl : public DB
   //   then move to that later group. Callers must not use MemPurge together
   //   with fence groups. This function does not check it.
   //
+  // A tail reader passes `retired_cfds`: then the memtables are removed, and
+  // the column families that dropped memtables are appended to it instead of
+  // getting a new SuperVersion here. The caller installs one SuperVersion per
+  // column family for the whole catch-up step (see PublishTailSuperVersions()).
+  //
   // REQUIRES: mutex_ is held.
   Status RetireFenceGroupsThrough(uint64_t fence_ordinal,
-                                  JobContext* job_context);
+                                  JobContext* job_context,
+                                  autovector<ColumnFamilyData*>* retired_cfds);
 
   // Initialize a brand new DB. The DB directory is expected to be empty before
   // calling it. Push new manifest file name into `new_filenames`.
@@ -3999,6 +4005,22 @@ class DBImpl : public DB
   Status PreprocessTailReaderWrite(const WriteOptions& write_options,
                                    WriteContext* write_context);
 
+  // Tail reader only (see tail_pub_mu_). PrepareTailSuperVersion() builds the
+  // new SuperVersion of `cfd` from a SuperVersion that `sv_context` holds and
+  // queues it. PublishTailSuperVersions() makes every queued SuperVersion
+  // current in one publish window, then releases the replaced ones into
+  // `finish_context` (freed when the caller cleans it after the DB mutex).
+  // REQUIRES: mutex_ held.
+  void PrepareTailSuperVersion(ColumnFamilyData* cfd,
+                               SuperVersionContext* sv_context);
+  void PublishTailSuperVersions(SuperVersionContext* finish_context);
+
+  // Tail reader only: hands the SuperVersion whose last reference a read
+  // dropped to a background thread, which cleans it up under the DB mutex.
+  // Returns false when nothing took it; the caller then cleans it up itself.
+  // DBImplSecondary implements it. REQUIRES: mutex_ not held.
+  virtual bool DeferSuperVersionCleanup(SuperVersion* /*sv*/) { return false; }
+
   // Queues a fence-mode flush request (ScheduleFenceFlush()) when the newest
   // fence group needs a token-only commit (NewestFenceNeedsTokenOnlyCommit())
   // and no flush request waits to be scheduled. The flush thread then writes
@@ -5342,6 +5364,39 @@ class DBImpl : public DB
   // application writes to, with memtables only. Set before the open recovers
   // the DB, and never changed afterwards.
   bool tail_reader_mode_ = false;
+
+  // Tail reader only. Background: a tail reader's catch-up holds the DB mutex
+  // while it reads the writer's MANIFEST and opens table files, so a read that
+  // waits for the DB mutex can wait for that I/O. So the reads of a tail
+  // reader never take the DB mutex. Instead, every SuperVersion store holds
+  // this mutex too (ColumnFamilyData::SetTailPublishMutex()). A read of
+  // several column families takes it in the locked try of MultiCFSnapshot()
+  // (its last try, and every kPersistedTier read) and in NewIteratorsImpl().
+  // The lock-free tries of MultiCFSnapshot() stay consistent through the
+  // earliest sequence number check of the mutable memtable (see
+  // DBImplTailReader::SwitchMemtableForSeal()). A read of one column family
+  // takes this mutex only to refill its thread-local SuperVersion slot, and
+  // loads the last sequence number without it.
+  //
+  // A step that changes several column families (a seal, or a catch-up
+  // install) builds their SuperVersions under the DB mutex first, then
+  // stores them all in one publish window (PublishTailSuperVersions()). A read
+  // that holds this mutex sees every column family either before or after
+  // the step. The window does no I/O and no logging, and it drops no last
+  // reference. It clears the thread-local SuperVersion slots, which takes the
+  // process-wide thread-local storage mutex and visits every thread, so a read
+  // can also wait for that scan.
+  //
+  // Lock order: mutex_, then tail_pub_mu_, then the thread-local storage
+  // mutex. No thread takes mutex_ while it holds tail_pub_mu_.
+  port::Mutex tail_pub_mu_;
+  // SuperVersions that PrepareTailSuperVersion() built and the next
+  // PublishTailSuperVersions() stores. Protected by mutex_.
+  autovector<std::pair<ColumnFamilyData*, SuperVersion*>> pending_tail_svs_;
+#ifndef NDEBUG
+  // True inside a publish window. Protected by mutex_.
+  bool tail_window_open_ = false;
+#endif  // NDEBUG
 
   // A tail reader holds this write stop while its memtables use
   // tail_reader_memtable_budget_bytes or more, or a column family has

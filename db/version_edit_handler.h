@@ -19,6 +19,45 @@ namespace ROCKSDB_NAMESPACE {
 
 struct FileMetaData;
 
+// Decides, for a tail reader (DB::OpenAsTailReader()), whether a MANIFEST
+// unit may be applied now. A unit is one VersionEdit outside an atomic group,
+// or one complete atomic group.
+class ManifestUnitGate {
+ public:
+  virtual ~ManifestUnitGate() = default;
+
+  // Called under the DB mutex before `unit` is applied. Returns OK to apply
+  // it. Any other status keeps the unit and every later unit: Incomplete when
+  // the unit can be applied later (in this Iterate(), when a later unit ends
+  // its run, or in a later Iterate()), and an error when it cannot. The gate
+  // keeps its own record of the reason.
+  //
+  // Runs: a unit can wait for a later unit (HoldWaitsForToken()), for example
+  // a writer flush without a fence token, which may apply only together with
+  // the next unit that carries a token. Iterate() then checks every unit up
+  // to and including that tokened unit, the earlier ones with `in_run` =
+  // true, and applies them all in one go once all checks pass.
+  //
+  // `in_run` = true means that the unit is part of a run, and the tokened
+  // unit that ends the run is checked right after it. The gate then must not
+  // hold the unit only because it waits for a token, but it must still
+  // return an error for a unit that it can never apply. Only the check of
+  // the tokened unit (with `in_run` = false) may change the gate's token
+  // state, so a failed check leaves the token state as it was. The record of
+  // the hold reason still changes.
+  virtual Status CheckUnit(const std::vector<VersionEdit>& unit,
+                           bool in_run) = 0;
+
+  // Whether the last hold that CheckUnit() returned is a unit that waits for
+  // the next tokened unit (see CheckUnit()).
+  virtual bool HoldWaitsForToken() const = 0;
+
+  // Called under the DB mutex for every unit that Iterate() reads for the
+  // first time, before the hold check, also for a unit that waits behind a
+  // held one.
+  virtual void OnUnitRead(const std::vector<VersionEdit>& unit) = 0;
+};
+
 class VersionEditHandlerBase {
  public:
   explicit VersionEditHandlerBase(const ReadOptions& read_options)
@@ -35,6 +74,13 @@ class VersionEditHandlerBase {
 
   uint64_t GetLastValidRecordEnd() const { return last_valid_record_end_; }
 
+  // With a gate, Iterate() asks it before it applies each unit, and keeps the
+  // units it may not apply yet in memory, in order, for the next Iterate().
+  // Their records count as read. See ManifestUnitGate.
+  void SetUnitGate(ManifestUnitGate* gate) { unit_gate_ = gate; }
+
+  size_t NumHeldUnits() const { return held_units_.size(); }
+
  protected:
   explicit VersionEditHandlerBase(const ReadOptions& read_options,
                                   uint64_t max_read_size)
@@ -50,6 +96,10 @@ class VersionEditHandlerBase {
   virtual void CheckIterationResult(const log::Reader& /*reader*/,
                                     Status* /*s*/) {}
 
+  // Called for each unit that the gate holds (see SetUnitGate()), when it is
+  // added to the held units.
+  virtual void OnUnitHeld(const std::vector<VersionEdit>& /*unit*/) {}
+
   void ResetReadState() {
     read_buffer_.Clear();
     last_valid_record_end_ = 0;
@@ -63,9 +113,30 @@ class VersionEditHandlerBase {
   // For non-atomic edits, this advances after each edit is decoded.
   // For atomic groups, this only advances after the entire group is
   // decoded, so an incomplete atomic group at the tail is excluded.
+  // With a gate, it also moves past the units that the gate holds (see
+  // SetUnitGate()).
   uint64_t last_valid_record_end_ = 0;
 
+  // Adds the new table files of the held units to `numbers`.
+  void AddHeldUnitFileNumbers(UnorderedSet<uint64_t>* numbers) const;
+
  private:
+  // Applies one unit (see ManifestUnitGate).
+  Status ApplyUnit(std::vector<VersionEdit>& unit, size_t* recovered_edits);
+
+  // Applies `unit`, or keeps it when the gate says so or an earlier unit of
+  // this Iterate() is held (`*held`).
+  Status ProcessUnit(std::vector<VersionEdit>&& unit, bool* held,
+                     size_t* recovered_edits);
+
+  // Applies the held units, in order, while the gate allows it; a unit that
+  // waits for a token applies together with the run up to the next tokened
+  // unit (see ManifestUnitGate::CheckUnit()). Sets `*held` when a unit is
+  // still held.
+  Status DrainHeldUnits(bool* held, size_t* recovered_edits);
+
+  ManifestUnitGate* unit_gate_ = nullptr;
+  std::deque<std::vector<VersionEdit>> held_units_;
   AtomicGroupReadBuffer read_buffer_;
   const uint64_t max_manifest_read_size_;
 };
@@ -191,7 +262,20 @@ class VersionEditHandler : public VersionEditHandlerBase {
     return Status::OK();
   }
 
+  // Sets the number of threads that open the table files of a new Version;
+  // 0 uses DBOptions::max_file_opening_threads. Each call opens the new files
+  // of one column family, and each extra thread is started and joined for
+  // that call. A catch-up that runs often and adds few files per pass sets 1,
+  // so that it starts no thread.
+  void SetFileOpeningThreads(int threads) { file_opening_threads_ = threads; }
+
  protected:
+  int FileOpeningThreads() const {
+    return file_opening_threads_ > 0
+               ? file_opening_threads_
+               : version_set_->db_options_->max_file_opening_threads;
+  }
+
   explicit VersionEditHandler(
       bool read_only, std::vector<ColumnFamilyDescriptor> column_families,
       VersionSet* version_set, bool track_found_and_missing_files,
@@ -220,6 +304,9 @@ class VersionEditHandler : public VersionEditHandlerBase {
                            bool* cf_in_builders) const;
 
   void CheckIterationResult(const log::Reader& reader, Status* s) override;
+
+  // Keeps the next file number of a held unit (see OnUnitHeld()).
+  void OnUnitHeld(const std::vector<VersionEdit>& unit) override;
 
   ColumnFamilyData* CreateCfAndInit(const ColumnFamilyOptions& cf_options,
                                     const VersionEdit& edit);
@@ -251,6 +338,8 @@ class VersionEditHandler : public VersionEditHandlerBase {
   std::unordered_map<uint32_t, std::string> do_not_open_column_families_;
   VersionEditParams version_edit_params_;
   bool no_error_if_files_missing_;
+  // See SetFileOpeningThreads().
+  int file_opening_threads_ = 0;
   // Set by ManifestTailer when it starts reading another MANIFEST file, and
   // cleared by the first record in that file with a last sequence number.
   // That record is not required to be at least the previous file's.
@@ -334,6 +423,36 @@ class VersionEditHandlerPointInTime : public VersionEditHandler {
   ~VersionEditHandlerPointInTime() override;
 
   bool HasMissingFiles() const;
+
+  // Completeness mode, for a tail reader. A pass is one Iterate() call. With
+  // this set, a pass appends no Version at all unless it is complete. A pass
+  // is complete when all of these hold:
+  // 1. The pass ended without an error.
+  // 2. No column family's builder has a missing file.
+  // 3. The end of the pass built a Version for every column family.
+  //
+  // The end of the pass can fail to build a Version when a table fails to
+  // open: the open error is skipped, not reported. Then versions_ can keep a
+  // Version saved earlier in the pass, before an edit that added a missing
+  // file (its version number is below the numbers of the end-of-pass
+  // Versions), or the pre-group Versions of an atomic group
+  // (atomic_update_versions_ is not empty). Both would install an older
+  // state, so CheckIterationResult() counts each case as incomplete.
+  //
+  // The builders keep the applied edits, so a later pass appends once every
+  // column family is complete. A tail reader needs this: installing an older
+  // state of one column family would not match the fence it retires.
+  void SetRequireAllColumnFamiliesComplete(bool value) {
+    require_all_cfs_complete_ = value;
+  }
+
+  // Whether the last pass appended its Versions: it is complete (see
+  // SetRequireAllColumnFamiliesComplete()), or, without completeness mode,
+  // it ended without an error. Appended means that the Versions are current
+  // in the VersionSet, but no SuperVersion shows them yet. The tail reader
+  // must then publish SuperVersions and retire the matching fence groups in
+  // the same DB mutex hold (DBImplTailReader::InstallAndRetire()).
+  bool LastPassAppendedVersions() const { return last_pass_appended_versions_; }
 
   // Returns the column family's log number as of the Version most recently
   // installed for it by this handler, i.e. the log number that the MANIFEST
@@ -440,6 +559,8 @@ class VersionEditHandlerPointInTime : public VersionEditHandler {
   // The log number of the Version last installed for each column family. See
   // GetInstalledVersionLogNumber().
   std::unordered_map<uint32_t, uint64_t> installed_version_log_numbers_;
+  bool require_all_cfs_complete_ = false;
+  bool last_pass_appended_versions_ = false;
 };
 
 // A class similar to `VersionEditHandlerPointInTime` that parse MANIFEST and
@@ -511,6 +632,11 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
   }
 
   std::vector<std::string> GetAndClearIntermediateFiles();
+
+  // Adds to `numbers` the table files that the builders hold (added by
+  // applied edits and not deleted again) and the new table files of the held
+  // units.
+  void AddPendingFileNumbers(UnorderedSet<uint64_t>* numbers) const;
 
  protected:
   Status Initialize() override;
