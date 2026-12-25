@@ -341,6 +341,15 @@ Status DBImpl::ValidateOptions(const DBOptions& db_options) {
         "More than four DB paths are not supported yet. ");
   }
 
+  // The periodic task timer adds the period in microseconds to the current
+  // time. This conservative bound (about 136 years) keeps that sum from
+  // overflowing.
+  if (db_options.fence_publish_interval_sec >
+      std::numeric_limits<uint32_t>::max()) {
+    return Status::InvalidArgument(
+        "fence_publish_interval_sec must be at most 4294967295");
+  }
+
   if (db_options.allow_mmap_reads && db_options.use_direct_reads) {
     // Protect against assert in PosixMMapReadableFile constructor
     return Status::NotSupported(
@@ -3099,6 +3108,30 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
         impl->immutable_db_options_.avoid_unnecessary_blocking_io &&
         impl->immutable_db_options_.compaction_service == nullptr &&
         !impl->disable_delete_obsolete_files_;
+    // Open as a fence step (see "Fence step" in include/rocksdb/fence.h). A
+    // reopen of a DB with a token T is a fence step, like a seal, when the DB
+    // has no data after T: fence-mode writes skip the WAL, so the open
+    // recovers only data that is in SST files. An ingestion with a token above
+    // T may then follow at once, for example a bulk load right after a
+    // restart. A flush without a token can persist data after T, and when it
+    // writes files, they raise the last sequence number above L(T), the
+    // largest last sequence number of the edits with T
+    // (VersionSet::latest_fence_token_last_sequence()). The open is then not
+    // a fence step, and an ingestion needs a seal first, as on another
+    // process that applies the same stream and holds that data in memory. When
+    // the token was read only from the full state that starts a MANIFEST
+    // file, L(T) is empty: the open cannot tell, and it is not a fence step
+    // either. A write after the open still needs a seal before the next
+    // ingestion (CheckFenceStepIngestion()). User writes start only after
+    // Open() returns, so LastSequence() does not change before then.
+    const std::optional<SequenceNumber>& token_last_sequence =
+        impl->versions_->latest_fence_token_last_sequence();
+    if (impl->immutable_db_options_.fence_mode &&
+        impl->versions_->latest_fence_token().has_value() &&
+        token_last_sequence.has_value() &&
+        impl->versions_->LastSequence() == *token_last_sequence) {
+      impl->newest_fence_step_sequence_ = impl->versions_->LastSequence();
+    }
     impl->opened_successfully_ = true;
   } else {
     persist_options_status.PermitUncheckedError();
