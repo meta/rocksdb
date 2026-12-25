@@ -259,6 +259,15 @@ bool RunStressTestImpl(SharedState* shared) {
       threads[0]->stats.Merge(threads[i]->stats);
     }
     threads[0]->stats.Report((db_label + "Stress Test").c_str());
+    if (FLAGS_fence_mode) {
+      fprintf(stdout,
+              "Fence-step ingestions: %" PRIu64 " attempts, %" PRIu64
+              " committed, %" PRIu64
+              " skipped after the stream lock wait timed out\n",
+              shared->FenceIngestionAttempts()->load(),
+              shared->FenceIngestionCommits()->load(),
+              shared->FenceIngestionSkips()->load());
+    }
   }
 
   for (unsigned int i = 0; i < n; i++) {
