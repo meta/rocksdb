@@ -195,7 +195,8 @@ enum class FlushReason : int {
   // SwitchMemtable will not be called for this flush reason.
   kCatchUpAfterErrorRecovery = 0xe,
   kMemtableMaxRangeDeletions = 0xf,
-  // A fence-mode flush that DB::SealAtFence() schedules (see
+  // A fence-mode flush that DB::SealAtFence() or the fence publish task
+  // (DBOptions::fence_publish_interval_sec) schedules (see
   // DBOptions::fence_mode). In fence mode a flush job covers the next step (the
   // memtables that hold the records before the newest fence, or the data after
   // it) whatever its request lists, and each job queues the next step with its

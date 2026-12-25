@@ -1835,6 +1835,9 @@ class DBImpl : public DB
   // WAL).
   Status TEST_RetireFenceGroupsThrough(uint64_t fence_ordinal);
 
+  // Runs the kPublishFence periodic task once.
+  void TEST_PublishFenceToken() { PublishFenceToken(); }
+
   // Returns a copy of the fence groups that are not retired yet, oldest
   // first.
   std::vector<FenceGroup> TEST_GetFenceGroups();
@@ -3870,9 +3873,10 @@ class DBImpl : public DB
   // Queues one atomic flush request with `flush_reason` and schedules it, if
   // work is left: a token-only commit (NewestFenceNeedsTokenOnlyCommit()), or
   // a fence flush step (an immutable memtable up to the newest atomic flush
-  // cut). See the overview at FenceRulesActive(). A seal calls it with
-  // FlushReason::kFence. The end of each fence-mode flush job calls it with
-  // the job's own reason. REQUIRES: mutex held, FenceRulesActive().
+  // cut). See the overview at FenceRulesActive(). A seal and the publish task
+  // call it with FlushReason::kFence. The end of each fence-mode flush job
+  // calls it with the job's own reason. REQUIRES: mutex held,
+  // FenceRulesActive().
   void ScheduleFenceFlush(FlushReason flush_reason);
 
   // Returns whether the flush queue already holds a request that covers
@@ -3900,7 +3904,9 @@ class DBImpl : public DB
   // data up to the fence before the seal, for example when nothing was written
   // in the interval and the previous flush job has finished. Its token must
   // then be committed alone, before any flush of later data
-  // (CommitFenceTokenOnly()). REQUIRES: mutex held.
+  // (CommitFenceTokenOnly()). Returns false when a queued MANIFEST write
+  // carries the same or a newer token (max_queued_fence_ordinal_). REQUIRES:
+  // mutex held.
   bool NewestFenceNeedsTokenOnlyCommit() const;
 
   // Commits a MANIFEST edit that holds only the token of the newest sealed
@@ -3916,7 +3922,8 @@ class DBImpl : public DB
   // remaining memtable through the group. The commit writes the token of the
   // newest sealed group if the job completes it. Otherwise it writes the
   // token of the job's own group (running_fence_job_group_) if the job
-  // completes that one. Otherwise it writes no token.
+  // completes that one. Otherwise it writes no token. A group whose token is
+  // at or below max_queued_fence_ordinal_ counts as written.
   //
   // Two cases need this rule, as examples with fences 10 and 20:
   // 1. A seal at 20 lands after a job for the memtables after fence 10 (a
@@ -3952,6 +3959,27 @@ class DBImpl : public DB
   // example a table file that fails to open, keeps the base error handling.
   std::function<void(const Status&)> FencedCommitCallback(
       bool* manifest_io_failed);
+
+  // Queues a fence-mode flush request (ScheduleFenceFlush()) when the newest
+  // fence group needs a token-only commit (NewestFenceNeedsTokenOnlyCommit())
+  // and no flush request waits to be scheduled. The flush thread then writes
+  // the token, so that only the flush thread and a fence-step ingestion write
+  // tokens. It does nothing while a background error stops background work. The
+  // periodic task kPublishFence calls it (see
+  // DBOptions::fence_publish_interval_sec). REQUIRES: mutex not held.
+  void PublishFenceToken();
+
+  // Returns the largest of last_fence_ordinal_, the MANIFEST's token and
+  // max_queued_fence_ordinal_, or empty if none is set. A new fence must have
+  // a larger ordinal. REQUIRES: mutex held.
+  std::optional<uint64_t> NewestFenceOrdinal() const;
+
+  // Fence mode: checks a fence-step ingestion
+  // (IngestExternalFileOptions::fence_token) before it runs, under the DB mutex
+  // and the write thread. See the option comment, and "Fence step" in
+  // include/rocksdb/fence.h. The five steps of the fence-step commit are in
+  // the overview in CommitFileIngestionHandles(). REQUIRES: mutex held.
+  Status CheckFenceStepIngestion(const FenceToken& token) const;
 
   // Below functions are for executing flush, compaction in the background. A
   // dequeue is the communication channel between threads that asks for the work
@@ -5202,15 +5230,44 @@ class DBImpl : public DB
   // can resume.
   std::unordered_map<uint64_t, uint32_t> lock_wal_owner_thread_id_counts_;
 
+  // Newest-fence state. In fence mode, five values describe the newest fence:
+  // four fields below and the MANIFEST's token in VersionSet. This list says
+  // which events set each value and what reads it. The four fields are
+  // protected by mutex_.
+  // - fence_groups_.back(): set by a seal only. Read as the flush limit
+  //   (FenceFlushLimitId()) and for the token of the next flush.
+  // - last_fence_ordinal_: set by a seal, and by a fence-step ingestion that
+  //   succeeds. Read by NewestFenceOrdinal().
+  // - max_queued_fence_ordinal_: set by a token-only commit and by a
+  //   fence-step ingestion, before they queue their MANIFEST write. Read by
+  //   the checks that skip older tokens (FenceTokenForCommit(),
+  //   NewestFenceNeedsTokenOnlyCommit()) and by NewestFenceOrdinal().
+  // - versions_->latest_fence_token(): set by MANIFEST recovery and by
+  //   LogAndApply(). Read by NewestFenceOrdinal(), FenceRulesActive(),
+  //   GetLatestFence() and the checks that skip older tokens.
+  // - newest_fence_step_sequence_: set by an open that is a fence step, by a
+  //   seal, and by a fence-step ingestion, also one that fails before its
+  //   MANIFEST I/O. Read by CheckFenceStepIngestion().
+  // A new seal or fence-step ingestion needs an ordinal above
+  // NewestFenceOrdinal().
+  //
   // Fence groups that are not retired yet, oldest first, and the ordinal of
-  // the newest successful SealAtFenceImpl() call (empty before the first
-  // one). See FenceGroup. Protected by mutex_. Each successful seal adds one
-  // group. RetireFenceGroupsThrough() removes groups. In fence mode, only the
-  // newest group is kept, because only it is read: its memtable IDs are the
-  // flush limits, and it gives the token of the next flush (see
-  // FenceRulesActive()). Without fence mode, a DB that seals but never retires
-  // keeps every group. A group uses about 64 bytes plus 16 bytes per column
-  // family, plus the payload (estimate from the struct layout).
+  // the newest successful SealAtFenceImpl() call or fence-step ingestion
+  // (empty before the first one). See FenceGroup. Protected by mutex_. Each
+  // successful seal adds one group. RetireFenceGroupsThrough() removes groups.
+  // In fence mode, only the newest group is kept, because only it is read: its
+  // memtable IDs are the flush limits, and it gives the token of the next
+  // flush (see FenceRulesActive()). Without fence mode, a DB that seals but
+  // never retires keeps every group. A group uses about 64 bytes plus 16 bytes
+  // per column family, plus the payload (estimate from the struct layout).
+  //
+  // A fence-step ingestion adds no group. After an ingestion with token B that
+  // follows the seal of fence A, the newest group is still A, while
+  // last_fence_ordinal_ is B. This is safe for two reasons. First, the
+  // ingestion flushed every memtable through A, and the MANIFEST token and
+  // max_queued_fence_ordinal_ are at B, so no flush or token-only commit
+  // writes the token of A again. Second, data written after B is also after
+  // A, so A still works as the flush limit.
   std::deque<FenceGroup> fence_groups_;
   std::optional<uint64_t> last_fence_ordinal_;
 
@@ -5222,6 +5279,25 @@ class DBImpl : public DB
   // group's token (FenceTokenForCommit()). Fence mode runs at most one flush
   // job at a time. Protected by mutex_.
   std::optional<FenceGroup> running_fence_job_group_;
+
+  // The largest fence ordinal of a token-only commit (CommitFenceTokenOnly())
+  // or a fence-step ingestion that is queued or written. MANIFEST writes run
+  // in queue order, so FenceTokenForCommit() and
+  // NewestFenceNeedsTokenOnlyCommit() skip a token when a queued write
+  // carries the same or a newer one, which would otherwise lower the ordinal
+  // in the MANIFEST. A flush commit does not set it: fence mode runs one
+  // flush job at a time, and the memtables of a commit stay listed until its
+  // install, so no other commit can skip its token. An ingestion that fails
+  // before its MANIFEST I/O gives its ordinal back (sets the value it had
+  // before), so a retry can use the same ordinal. A token-only commit that
+  // fails before its MANIFEST I/O keeps the ordinal. Protected by mutex_.
+  std::optional<uint64_t> max_queued_fence_ordinal_;
+
+  // In fence mode, the last sequence number at the newest fence step (see
+  // "Fence step" in include/rocksdb/fence.h). A fence-step ingestion requires
+  // that the DB has written nothing since (CheckFenceStepIngestion()). Empty
+  // until the first fence step. Protected by mutex_.
+  std::optional<SequenceNumber> newest_fence_step_sequence_;
 };
 
 class GetWithTimestampReadCallback : public ReadCallback {

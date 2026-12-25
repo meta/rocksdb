@@ -1194,8 +1194,9 @@ class VersionEdit {
   // The fence token (see FenceToken in include/rocksdb/fence.h) of the DB state
   // after this edit. In fence mode, every column family edit of a flush job
   // that completes a fence group carries the same token, chosen at the commit
-  // (DBImpl::FenceTokenForCommit()). A token-only edit carries only a token,
-  // and every file record of the full state at the start of a MANIFEST
+  // (DBImpl::FenceTokenForCommit()). Every column family edit of a fence-step
+  // ingestion carries the ingestion's token. A token-only edit carries only a
+  // token, and every file record of the full state at the start of a MANIFEST
   // restates the newest token.
   void SetFenceToken(uint64_t ordinal, const Slice& payload) {
     has_fence_token_ = true;
