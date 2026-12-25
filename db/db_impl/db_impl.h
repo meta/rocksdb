@@ -4539,6 +4539,14 @@ class DBImpl : public DB
   // A non-OK status will be returned if for a column family that enables
   // user-defined timestamp feature, the specified `ReadOptions.timestamp`
   // attemps to read collapsed history.
+  //
+  // Tail reader snapshot: it returns the SuperVersions and the sequence number
+  // that the snapshot pinned. Each SuperVersion gets a new reference, whatever
+  // the value of `extra_sv_ref`. It sets `*sv_from_thread_local` to false, so
+  // the caller releases each SuperVersion with CleanupSuperVersion(), never
+  // through the thread-local cache. The thread-local cache must hold only the
+  // current SuperVersion. The callback must be null. On failure it returns the
+  // status of ResolveSnapshotForRead() and holds no reference.
   template <class T, typename IterDerefFuncType>
   Status MultiCFSnapshot(const ReadOptions& read_options,
                          ReadCallback* callback,
