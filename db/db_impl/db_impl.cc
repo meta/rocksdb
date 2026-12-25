@@ -4540,14 +4540,14 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
       // See SuperVersionMissesIngestion(). The sequence number is read again
       // after the new reference, for the reason given above.
       //
-      // References: the read owns one reference to node->super_version.
-      // Without extra_sv_ref it came from the thread-local slot, which is then
-      // marked kSVInUse. ReplaceSuperVersionMissingIngestion() takes a new
-      // reference under the DB mutex and releases the old one. When the
-      // ingestion installed its SuperVersion, it marked every thread-local
-      // slot kSVObsolete. On success the caller of this function releases the
-      // new reference, and on an error sv_cleanup_func() releases it. Both
-      // call ReturnAndCleanupSuperVersion(), and
+      // References: the read owns one reference to node->super_version. Without
+      // extra_sv_ref it came from the thread-local slot, which is then marked
+      // kSVInUse. ReplaceSuperVersionMissingIngestion() takes a new reference
+      // under the DB mutex (tail_pub_mu_ in a tail reader) and releases the old
+      // one. When the ingestion installed its SuperVersion, it marked every
+      // thread-local slot kSVObsolete. On success the caller of this function
+      // releases the new reference, and on an error sv_cleanup_func() releases
+      // it. Both call ReturnAndCleanupSuperVersion(), and
       // ReturnThreadLocalSuperVersion() keeps a reference only in a slot that
       // is still kSVInUse, so the new reference is released and not cached.
       // With extra_sv_ref, the reference is independent of the slot and is
@@ -4604,9 +4604,8 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
           // A tail reader read never takes the DB mutex (see tail_pub_mu_).
           // Every SuperVersion store of a tail reader holds tail_pub_mu_, so
           // it keeps every column family on its current SuperVersion just as
-          // well. The ingestion wait below is not needed: a tail reader never
-          // changes ingestion_state_counter_ (it does not ingest, and the
-          // catch-up holds writer bulk loads).
+          // well. The ingestion wait below is not needed: a tail reader
+          // changes ingestion_state_counter_ only inside a publish window.
           tail_pub_mu_.Lock();
           assert(ingestion_state_counter_.load(std::memory_order_acquire) % 2 ==
                  0);
@@ -4729,6 +4728,13 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
       // two loads sees the odd value or a later one. If the first load already
       // sees the even value after the ingestion, the ingestion had installed
       // every SuperVersion and published its sequence numbers before it.
+      // A tail reader's bulk install follows the same argument with
+      // tail_pub_mu_ in place of the DB mutex: it makes the counter odd, stores
+      // its SuperVersions and marks the cached ones obsolete in one publish
+      // window that holds tail_pub_mu_ (PublishTailSuperVersions()), and a
+      // reference refills an obsolete slot under tail_pub_mu_
+      // (ColumnFamilyData::GetThreadLocalSuperVersion()). It publishes no
+      // sequence number.
       if (!retry && s.ok() && check_ingestion) {
         const uint64_t ingestion_state_after =
             ingestion_state_counter_.load(std::memory_order_acquire);
@@ -7391,11 +7397,16 @@ SuperVersion* DBImpl::ReplaceSuperVersionMissingIngestion(ColumnFamilyData* cfd,
                                                           SuperVersion* sv) {
   SuperVersion* current;
   TEST_SYNC_POINT("DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock");
-  {
+  if (tail_reader_mode_) {
+    // A tail reader read never takes the DB mutex (see tail_pub_mu_).
+    MutexLock l(&tail_pub_mu_);
+    current = cfd->GetSuperVersion()->Ref();
+  } else {
     InstrumentedMutexLock l(&mutex_);
     current = cfd->GetSuperVersion()->Ref();
   }
-  // CleanupSuperVersion() takes the DB mutex if this is the last reference.
+  // CleanupSuperVersion() takes the DB mutex if this is the last reference
+  // (a tail reader defers that cleanup to a background thread).
   CleanupSuperVersion(sv);
   return current;
 }

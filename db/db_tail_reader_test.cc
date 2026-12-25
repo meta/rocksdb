@@ -45,6 +45,12 @@ class DBTailReaderTest : public DBTestBase {
   ~DBTailReaderTest() override {
     CloseReader();
     EXPECT_OK(DestroyDB(reader_name_, ReaderOptions()));
+    for (const std::string& path : sst_paths_) {
+      // A file that an ingestion moved is already gone.
+      Status s = env_->DeleteFile(path);
+      EXPECT_TRUE(s.ok() || s.IsNotFound() || s.IsPathNotFound())
+          << s.ToString();
+    }
   }
 
  protected:
@@ -94,6 +100,36 @@ class DBTailReaderTest : public DBTestBase {
         FenceToken{ordinal, "r" + std::to_string(ordinal)});
   }
 
+  // Seals the reader at the bulk fence `ordinal` (wait_for_install).
+  Status BulkSealReader(uint64_t ordinal) {
+    SealAtFenceOptions bulk;
+    bulk.wait_for_install = true;
+    return reader_->SealAtFence(
+        bulk, FenceToken{ordinal, "r" + std::to_string(ordinal)});
+  }
+
+  // Opens a writer with a string append merge operator, writes "a" and seals
+  // fence 10, opens the reader on it with its catch-up thread stopped, and
+  // seals fence 20 on the writer. The bulk load tests start from here.
+  // `writer_options`, if not null, receives the writer's options.
+  void OpenMergeWriterAndReader(DBImplTailReader** reader,
+                                Options* writer_options = nullptr) {
+    Options options = WriterOptions();
+    options.merge_operator = MergeOperators::CreateStringAppendOperator();
+    Reopen(options);
+    ASSERT_OK(Put("a", "writer", NoWal()));
+    ASSERT_OK(SealWriter(10));
+    Options reader_options = ReaderOptions();
+    reader_options.merge_operator = options.merge_operator;
+    ASSERT_OK(OpenReader(reader_options));
+    *reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+    (*reader)->TEST_StopCatchUpThread();
+    ASSERT_OK(SealWriter(20));
+    if (writer_options != nullptr) {
+      *writer_options = options;
+    }
+  }
+
   // Opens the reader on the column families `cf_names` of the writer.
   Status OpenReader(const Options& options,
                     const std::vector<std::string>& cf_names = {
@@ -132,6 +168,20 @@ class DBTailReaderTest : public DBTestBase {
     return value;
   }
 
+  // Writes an SST file with one key and returns its path. `tag` keeps the
+  // paths of files with the same key apart. The fixture deletes the file at
+  // the end of the test.
+  std::string MakeSst(const std::string& key, const std::string& value,
+                      const std::string& tag = "") {
+    const std::string path = dbname_ + "_ingest_" + key + tag + ".sst";
+    SstFileWriter writer(EnvOptions(), CurrentOptions());
+    EXPECT_OK(writer.Open(path));
+    EXPECT_OK(writer.Put(key, value));
+    EXPECT_OK(writer.Finish());
+    sst_paths_.push_back(path);
+    return path;
+  }
+
   ColumnFamilyData* ReaderCfd(int cf) {
     return static_cast_with_check<ColumnFamilyHandleImpl>(reader_handles_[cf])
         ->cfd();
@@ -158,6 +208,8 @@ class DBTailReaderTest : public DBTestBase {
   }
 
   std::string reader_name_;
+  // The files that MakeSst() wrote.
+  std::vector<std::string> sst_paths_;
   std::unique_ptr<DB> reader_;
   std::vector<ColumnFamilyHandle*> reader_handles_;
 };
@@ -618,10 +670,8 @@ TEST_F(DBTailReaderTest, SealNeverFlushes) {
 
   // The ordinal must be larger than the open-time token.
   ASSERT_EQ(Status::Code::kInvalidArgument, SealReader(10).code());
-  SealAtFenceOptions bulk;
-  bulk.wait_for_install = true;
-  ASSERT_EQ(Status::Code::kNotSupported,
-            reader_->SealAtFence(bulk, FenceToken{11, "r11"}).code());
+  // A bulk seal after a reader write since the open returns InvalidArgument.
+  ASSERT_EQ(Status::Code::kInvalidArgument, BulkSealReader(11).code());
   ASSERT_OK(SealReader(11));
   ASSERT_EQ(1, ReaderCfd(0)->imm()->NumNotFlushed());
   ASSERT_EQ("reader", ReaderGet(0, "x"));
@@ -1073,23 +1123,15 @@ TEST_F(DBTailReaderTest, CompactionInstallsWhileNextTokenWaits) {
   ASSERT_TRUE(reader_md.levels[0].files.empty());
 }
 
-// The reader holds at a fence-step ingestion, because a tail reader does not
-// install writer bulk loads: it logs the error and keeps serving its installed
-// state.
-TEST_F(DBTailReaderTest, IngestionUnitHolds) {
+// The reader seals the bulk fence 21 without wait_for_install, so the
+// catch-up holds the bulk unit.
+TEST_F(DBTailReaderTest, IngestionUnitHoldsWithoutBulkSeal) {
   MakeTokenedWriter();
   ASSERT_OK(OpenReader(ReaderOptions()));
-  const std::string sst = dbname_ + "_bulk.sst";
-  {
-    SstFileWriter writer(EnvOptions(), CurrentOptions());
-    ASSERT_OK(writer.Open(sst));
-    ASSERT_OK(writer.Put("bulk", "v"));
-    ASSERT_OK(writer.Finish());
-  }
   ASSERT_OK(SealWriter(20));
   IngestExternalFileOptions ifo;
   ifo.fence_token = FenceToken{21, "w21"};
-  ASSERT_OK(db_->IngestExternalFile({sst}, ifo));
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("bulk", "v")}, ifo));
   ASSERT_OK(SealReader(20));
   ASSERT_OK(SealReader(21));
   auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
@@ -1100,6 +1142,562 @@ TEST_F(DBTailReaderTest, IngestionUnitHolds) {
   ASSERT_OK(reader_->GetLatestFence(&token));
   ASSERT_EQ(20, token.ordinal);
   ASSERT_EQ("NOT_FOUND", ReaderGet(0, "bulk"));
+}
+
+// A writer flush without a token in (10, 20], then the seal of 20 (its token
+// alone) and a bulk load at 21: the reader applies the run of fence 20 and the
+// bulk load in one pass, and installs both at 21.
+TEST_F(DBTailReaderTest, RunBeforeBulkLoadInstalls) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  ASSERT_OK(Put("c", "v", NoWal()));
+  ASSERT_OK(reader_->Put(NoWal(), "c", "v"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(SealWriter(20));
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("bulk", "v")}, ifo));
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(BulkSealReader(21));
+  ASSERT_OK(reader->TEST_CatchUp());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(21, token.ordinal);
+  ASSERT_EQ("v", ReaderGet(0, "c"));
+  ASSERT_EQ("v", ReaderGet(0, "bulk"));
+  ASSERT_EQ(0, ReaderCfd(0)->imm()->NumNotFlushed());
+}
+
+// A run that ends at a bulk unit: a writer flush without a token in
+// (10, 20], then the seal of 20, whose token-only commit is skipped because
+// the bulk load at 21 queues its newer token first. The writer MANIFEST holds
+// [flush without a token][bulk load with token 21], and the reader installs
+// both at 21.
+TEST_F(DBTailReaderTest, RunEndingAtBulkLoadInstalls) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  ASSERT_OK(Put("c", "v", NoWal()));
+  ASSERT_OK(reader_->Put(NoWal(), "c", "v"));
+  ASSERT_OK(Flush());
+  // The paused flush thread cannot run the token-only commit of 20 before
+  // the ingestion queues token 21. The ingestion has no memtable to flush.
+  ASSERT_OK(db_->PauseBackgroundWork());
+  ASSERT_OK(db_->SealAtFence(SealAtFenceOptions(), FenceToken{20, "w20"}));
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("bulk", "v")}, ifo));
+  ASSERT_OK(db_->ContinueBackgroundWork());
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  FenceToken token;
+  ASSERT_OK(db_->GetLatestFence(&token));
+  ASSERT_EQ(21, token.ordinal);
+
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(BulkSealReader(21));
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(21, token.ordinal);
+  ASSERT_EQ("v", ReaderGet(0, "c"));
+  ASSERT_EQ("v", ReaderGet(0, "bulk"));
+  ASSERT_EQ(0, ReaderCfd(0)->imm()->NumNotFlushed());
+}
+
+// Bulk load at fence 21, after a seal at fence 20. After the reader's bulk
+// seal, its writes stop until it installs fence 21; until then a read shows
+// the state at fence 20. A merge after the bulk load applies to the bulk
+// value.
+TEST_F(DBTailReaderTest, BulkSealHoldsWritesUntilInstall) {
+  DBImplTailReader* reader = nullptr;
+  ASSERT_NO_FATAL_FAILURE(OpenMergeWriterAndReader(&reader));
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("a", "bulk")}, ifo));
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(BulkSealReader(21));
+
+  WriteOptions no_slowdown = NoWal();
+  no_slowdown.no_slowdown = true;
+  ASSERT_EQ(Status::Code::kIncomplete,
+            reader_->Merge(no_slowdown, "a", "m").code());
+  uint64_t stopped = 0;
+  ASSERT_TRUE(reader_->GetIntProperty("rocksdb.is-write-stopped", &stopped));
+  ASSERT_EQ(1, stopped);
+  ASSERT_EQ("writer", ReaderGet(0, "a"));
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(10, token.ordinal);
+
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(21, token.ordinal);
+  ASSERT_EQ("bulk", ReaderGet(0, "a"));
+  ASSERT_OK(reader_->Merge(no_slowdown, "a", "m"));
+  ASSERT_EQ("bulk,m", ReaderGet(0, "a"));
+  ASSERT_TRUE(reader_->GetIntProperty("rocksdb.is-write-stopped", &stopped));
+  ASSERT_EQ(0, stopped);
+}
+
+// A catch-up pass that runs after a bulk seal recorded its fence but before
+// the seal moved the reader position must not stop writes: the seal would
+// then wait behind a stopped write. After the seal, writes stop.
+TEST_F(DBTailReaderTest, BulkFenceHoldsWritesOnlyAfterItsSeal) {
+  DBImplTailReader* reader = nullptr;
+  ASSERT_NO_FATAL_FAILURE(OpenMergeWriterAndReader(&reader));
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("a", "bulk")}, ifo));
+  ASSERT_OK(SealReader(20));
+  uint64_t stopped_before_seal = 1;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplTailReader::SealAtFence:BeforeSeal", [&](void*) {
+        EXPECT_OK(reader->TEST_CatchUp());
+        EXPECT_TRUE(reader_->GetIntProperty("rocksdb.is-write-stopped",
+                                            &stopped_before_seal));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(BulkSealReader(21));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(0, stopped_before_seal);
+  uint64_t stopped = 0;
+  ASSERT_TRUE(reader_->GetIntProperty("rocksdb.is-write-stopped", &stopped));
+  ASSERT_EQ(1, stopped);
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_TRUE(reader_->GetIntProperty("rocksdb.is-write-stopped", &stopped));
+  ASSERT_EQ(0, stopped);
+  ASSERT_EQ("bulk", ReaderGet(0, "a"));
+}
+
+// Two bulk loads in a row (21, then 22) with no plain seal in between, which
+// the writer publishes one at a time. Writes stay stopped until the writer
+// publishes 22, and the install of 22 ends the stop of both bulk seals.
+TEST_F(DBTailReaderTest, TwoBulkLoadsInARow) {
+  DBImplTailReader* reader = nullptr;
+  ASSERT_NO_FATAL_FAILURE(OpenMergeWriterAndReader(&reader));
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(BulkSealReader(21));
+  ASSERT_OK(BulkSealReader(22));
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("b", "bulk21")}, ifo));
+  // Only 21 is published: the stop of the bulk seal at 22 stays.
+  ASSERT_OK(reader->TEST_CatchUp());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(21, token.ordinal);
+  uint64_t stopped = 0;
+  ASSERT_TRUE(reader_->GetIntProperty("rocksdb.is-write-stopped", &stopped));
+  ASSERT_EQ(1, stopped);
+  ifo.fence_token = FenceToken{22, "w22"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("c", "bulk22")}, ifo));
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(22, token.ordinal);
+  ASSERT_TRUE(reader_->GetIntProperty("rocksdb.is-write-stopped", &stopped));
+  ASSERT_EQ(0, stopped);
+  ASSERT_EQ("bulk21", ReaderGet(0, "b"));
+  ASSERT_EQ("bulk22", ReaderGet(0, "c"));
+  // A merge after 22 applies to the bulk value.
+  ASSERT_OK(reader_->Merge(NoWal(), "c", "m"));
+  ASSERT_EQ("bulk22,m", ReaderGet(0, "c"));
+}
+
+// Two bulk loads that the writer publishes before the reader catches up
+// install in one pass.
+TEST_F(DBTailReaderTest, TwoPublishedBulkLoadsInstallTogether) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  ASSERT_OK(SealWriter(20));
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("b", "bulk21")}, ifo));
+  ifo.fence_token = FenceToken{22, "w22"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("c", "bulk22")}, ifo));
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(BulkSealReader(21));
+  ASSERT_OK(BulkSealReader(22));
+  ASSERT_OK(reader->TEST_CatchUp());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(22, token.ordinal);
+  uint64_t stopped = 0;
+  ASSERT_TRUE(reader_->GetIntProperty("rocksdb.is-write-stopped", &stopped));
+  ASSERT_EQ(0, stopped);
+  ASSERT_EQ("bulk22", ReaderGet(0, "c"));
+}
+
+// A bulk seal whose ordinal 15 is below the reader's last fence 20 fails
+// before it records its fence, so writes do not stop, also not in a catch-up
+// pass that would run before the seal.
+TEST_F(DBTailReaderTest, FailedBulkSealDoesNotStopWrites) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  ASSERT_OK(SealReader(20));
+  bool window_reached = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplTailReader::SealAtFence:BeforeSeal", [&](void*) {
+        window_reached = true;
+        EXPECT_OK(reader->TEST_CatchUp());
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_EQ(Status::Code::kInvalidArgument, BulkSealReader(15).code());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_FALSE(window_reached);
+  uint64_t stopped = 1;
+  ASSERT_TRUE(reader_->GetIntProperty("rocksdb.is-write-stopped", &stopped));
+  ASSERT_EQ(0, stopped);
+  WriteOptions no_slowdown = NoWal();
+  no_slowdown.no_slowdown = true;
+  ASSERT_OK(reader_->Put(no_slowdown, "k", "v"));
+}
+
+// A write that blocks after the bulk seal of 21 resumes when the catch-up
+// installs 21, and its merge applies to the bulk value.
+TEST_F(DBTailReaderTest, BlockedWriteResumesAtBulkInstall) {
+  DBImplTailReader* reader = nullptr;
+  ASSERT_NO_FATAL_FAILURE(OpenMergeWriterAndReader(&reader));
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("a", "bulk")}, ifo));
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(BulkSealReader(21));
+  // The catch-up runs only after the write waits in the write stop. Both
+  // waits below are bounded (300 seconds), so that a missing stop or a missing
+  // release fails the test instead of hanging it.
+  std::promise<void> write_waits;
+  std::future<void> write_waits_future = write_waits.get_future();
+  std::atomic<bool> write_waits_set{false};
+  SyncPoint::GetInstance()->SetCallBack("DBImpl::DelayWrite:Wait", [&](void*) {
+    if (!write_waits_set.exchange(true)) {
+      write_waits.set_value();
+    }
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status write_status;
+  std::promise<void> write_done;
+  std::future<void> write_done_future = write_done.get_future();
+  port::Thread writer([&]() {
+    write_status = reader_->Merge(NoWal(), "a", "m");
+    write_done.set_value();
+  });
+  // If an assertion fails before the join, the shutdown releases the stopped
+  // write, so the thread can be joined.
+  Defer join_writer([&]() {
+    if (writer.joinable()) {
+      static_cast_with_check<DBImpl>(reader_.get())
+          ->CancelAllBackgroundWork(false /* wait */);
+      writer.join();
+    }
+  });
+  ASSERT_EQ(std::future_status::ready,
+            write_waits_future.wait_for(std::chrono::seconds(300)))
+      << "the merge did not wait in the bulk write stop";
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_EQ(std::future_status::ready,
+            write_done_future.wait_for(std::chrono::seconds(300)))
+      << "the merge did not resume after the install";
+  writer.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(write_status);
+  ASSERT_EQ("bulk,m", ReaderGet(0, "a"));
+}
+
+// A bulk seal that fails after it recorded its fence (here: the calling
+// thread holds LockWAL()) removes the record again, so a later plain seal of
+// the same fence does not stop writes.
+TEST_F(DBTailReaderTest, FailedBulkSealRemovesItsFence) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  ASSERT_OK(reader_->LockWAL());
+  ASSERT_EQ(Status::Code::kAborted, BulkSealReader(21).code());
+  ASSERT_OK(reader_->UnlockWAL());
+  ASSERT_OK(SealReader(21));
+  // The pass finds nothing new on the writer, and its write stop check would
+  // stop writes if fence 21 were still recorded as a bulk fence.
+  ASSERT_OK(reader->TEST_CatchUp());
+  uint64_t stopped = 1;
+  ASSERT_TRUE(reader_->GetIntProperty("rocksdb.is-write-stopped", &stopped));
+  ASSERT_EQ(0, stopped);
+}
+
+// After a writer restart at token 10, the writer bulk loads at 11 at once (the
+// writer open is a fence step). A reader open waits for the writer's next
+// token after a restart, and the bulk load's token 11 is that token: the open
+// ends at 11 with the bulk data.
+TEST_F(DBTailReaderTest, ReaderOpensAtBulkLoadRightAfterWriterRestart) {
+  MakeTokenedWriter();
+  Reopen(WriterOptions());
+  ASSERT_EQ(Status::Code::kTryAgain, OpenReader(ReaderOptions()).code());
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{11, "w11"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("bulk", "v")}, ifo));
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(11, token.ordinal);
+  ASSERT_EQ("v", ReaderGet(0, "bulk"));
+  ASSERT_EQ("writer", ReaderGet(0, "a"));
+}
+
+// A reader that opened at the writer's token 10 cannot seal 10 again. When the
+// next record of the stream is the bulk load at 11, the bulk seal of 11 is the
+// first seal after the open.
+TEST_F(DBTailReaderTest, FirstSealAfterOpenCanBeABulkSeal) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{11, "w11"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("bulk", "v")}, ifo));
+  ASSERT_OK(BulkSealReader(11));
+  ASSERT_OK(reader->TEST_CatchUp());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(11, token.ordinal);
+  ASSERT_EQ("v", ReaderGet(0, "bulk"));
+  uint64_t stopped = 1;
+  ASSERT_TRUE(reader_->GetIntProperty("rocksdb.is-write-stopped", &stopped));
+  ASSERT_EQ(0, stopped);
+}
+
+// The writer seals 10, then "x" is written after 10 on both processes, and
+// the writer restarts: its shutdown flush persists "x" without a token. The
+// writer open is then no fence step, so the bulk load between 10 and 11 is
+// refused on both processes, the writer with InvalidArgument at the
+// ingestion, and the reader with InvalidArgument at the bulk seal (it wrote
+// "x" after its open, its newest fence step). The application seals 11 on
+// both, and bulk loads at 12; the reader installs 12 with the bulk data and
+// "x".
+TEST_F(DBTailReaderTest, BulkLoadAfterWriterRestartWithDataAfterToken) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  ASSERT_OK(Put("x", "after10", NoWal()));
+  ASSERT_OK(reader_->Put(NoWal(), "x", "after10"));
+  Reopen(WriterOptions());
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{11, "w11"};
+  Status s = db_->IngestExternalFile({MakeSst("bulk11", "v")}, ifo);
+  ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
+  ASSERT_NE(std::string::npos, s.ToString().find("requires a seal first"));
+  ASSERT_EQ(Status::Code::kInvalidArgument, BulkSealReader(11).code());
+
+  ASSERT_OK(SealWriter(11));
+  ASSERT_OK(SealReader(11));
+  ifo.fence_token = FenceToken{12, "w12"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("bulk12", "v")}, ifo));
+  ASSERT_OK(BulkSealReader(12));
+  // The writer started a new MANIFEST at its restart, which this reader does
+  // not follow, so the reader opens again; the open installs the writer's
+  // state at 12.
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(12, token.ordinal);
+  ASSERT_EQ("v", ReaderGet(0, "bulk12"));
+  ASSERT_EQ("NOT_FOUND", ReaderGet(0, "bulk11"));
+  ASSERT_EQ("after10", ReaderGet(0, "x"));
+  uint64_t stopped = 1;
+  ASSERT_TRUE(reader_->GetIntProperty("rocksdb.is-write-stopped", &stopped));
+  ASSERT_EQ(0, stopped);
+}
+
+// A write after the newest token fills a reader memtable; the next reader
+// write group has no record (an empty batch), but it seals the full memtable
+// and leaves the mutable one empty. After a writer restart, the writer refuses
+// a bulk load at 11, because a write came after its newest fence step, and the
+// reader must refuse the bulk seal of 11 for the same reason, so that both keep
+// the same ordinals.
+TEST_F(DBTailReaderTest, BulkSealAfterRecordFreeWriteGroupIsRefused) {
+  MakeTokenedWriter();
+  Options options = ReaderOptions();
+  options.write_buffer_size = 64 << 10;
+  ASSERT_OK(OpenReader(options));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  const std::string big(128 << 10, 'v');
+  ASSERT_OK(Put("x", big, NoWal()));
+  ASSERT_OK(reader_->Put(NoWal(), "x", big));
+  WriteBatch empty;
+  ASSERT_OK(reader_->Write(NoWal(), &empty));
+  uint64_t active_entries = 1;
+  ASSERT_TRUE(reader_->GetIntProperty("rocksdb.num-entries-active-mem-table",
+                                      &active_entries));
+  ASSERT_EQ(0, active_entries);
+  Reopen(WriterOptions());
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{11, "w11"};
+  Status s = db_->IngestExternalFile({MakeSst("bulk11", "v")}, ifo);
+  ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
+  s = BulkSealReader(11);
+  ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
+  // Both then seal 11, and a bulk load at 12 is accepted on both.
+  ASSERT_OK(SealWriter(11));
+  ASSERT_OK(SealReader(11));
+  ifo.fence_token = FenceToken{12, "w12"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("bulk12", "v")}, ifo));
+  ASSERT_OK(BulkSealReader(12));
+}
+
+// The pass that applies the held bulk unit appends its Versions, then fails
+// to read the old MANIFEST, which the writer deleted at a reopen. The changed
+// column families of that pass hold column family 0, so its install gives
+// column family 0 its new SuperVersion.
+TEST_F(DBTailReaderTest, BulkInstallAfterReadError) {
+  DBImplTailReader* reader = nullptr;
+  Options writer_options;
+  ASSERT_NO_FATAL_FAILURE(OpenMergeWriterAndReader(&reader, &writer_options));
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("a", "bulk")}, ifo));
+  // The first pass reads the bulk unit and holds it (the reader is at 20).
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(reader->TEST_CatchUp());
+  Reopen(writer_options);
+  ASSERT_OK(BulkSealReader(21));
+  // The held bulk unit applies, then the read of the deleted old MANIFEST
+  // fails.
+  ASSERT_EQ(Status::Code::kIOError, reader->TEST_CatchUp().code());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(21, token.ordinal);
+  ASSERT_EQ("bulk", ReaderGet(0, "a"));
+  // The install ends the bulk stop, although the pass then failed.
+  uint64_t stopped = 1;
+  ASSERT_TRUE(reader_->GetIntProperty("rocksdb.is-write-stopped", &stopped));
+  ASSERT_EQ(0, stopped);
+  WriteOptions no_slowdown = NoWal();
+  no_slowdown.no_slowdown = true;
+  ASSERT_OK(reader_->Merge(no_slowdown, "a", "m"));
+}
+
+// A single column family iterator takes its SuperVersion before the bulk
+// install, and a merge after the bulk load is written before the iterator
+// would read its sequence number. The iterator must not show that merge over
+// the SuperVersion without the bulk data.
+TEST_F(DBTailReaderTest, BulkInstallDuringIteratorCreation) {
+  DBImplTailReader* reader = nullptr;
+  ASSERT_NO_FATAL_FAILURE(OpenMergeWriterAndReader(&reader));
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("a", "bulk")}, ifo));
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(BulkSealReader(21));
+
+  bool done = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplSecondary::NewIterator:AfterRefSV", [&](void*) {
+        if (done) {
+          return;
+        }
+        done = true;
+        ASSERT_OK(reader->TEST_CatchUp());
+        ASSERT_OK(reader_->Merge(NoWal(), "a", "m"));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::unique_ptr<Iterator> it(reader_->NewIterator(ReadOptions()));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(done);
+  it->Seek("a");
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ("writer", it->value().ToString());
+  ASSERT_OK(it->status());
+  it.reset();
+  ASSERT_EQ("bulk,m", ReaderGet(0, "a"));
+}
+
+// A single column family MultiGet takes its SuperVersion before the bulk
+// install, then reads its sequence number after a merge that the install
+// released. The last-ingest mark makes it take the new SuperVersion.
+TEST_F(DBTailReaderTest, BulkInstallDuringSingleCfMultiGet) {
+  DBImplTailReader* reader = nullptr;
+  ASSERT_NO_FATAL_FAILURE(OpenMergeWriterAndReader(&reader));
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("a", "bulk")}, ifo));
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(BulkSealReader(21));
+
+  bool done = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::MultiCFSnapshot::SingleCFAfterRefSV", [&](void*) {
+        if (done) {
+          return;
+        }
+        done = true;
+        ASSERT_OK(reader->TEST_CatchUp());
+        ASSERT_OK(reader_->Merge(NoWal(), "a", "m"));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::vector<std::string> values;
+  std::vector<Status> statuses =
+      reader_->MultiGet(ReadOptions(), {reader_handles_[0]}, {"a"}, &values);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(done);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ("bulk,m", values[0]);
+}
+
+// The install of a bulk load in two column families runs between the two
+// SuperVersion references of a multi column family read. The reader writes
+// nothing at the bulk load, so only the ingestion counter makes the read
+// retry; both column families then show the bulk data.
+TEST_F(DBTailReaderTest, BulkInstallMakesMultiCfReadRetry) {
+  MakeTokenedWriter({"pikachu"});
+  ASSERT_OK(OpenReader(ReaderOptions(), {kDefaultColumnFamilyName, "pikachu"}));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  ASSERT_OK(SealWriter(20));
+  IngestExternalFileArg arg0;
+  arg0.column_family = handles_[0];
+  arg0.external_files = {MakeSst("a", "bulk", "0")};
+  arg0.options.fence_token = FenceToken{21, "w21"};
+  IngestExternalFileArg arg1 = arg0;
+  arg1.column_family = handles_[1];
+  arg1.external_files = {MakeSst("a", "bulk", "1")};
+  ASSERT_OK(db_->IngestExternalFiles({arg0, arg1}));
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(BulkSealReader(21));
+
+  int ref_count = 0;
+  int before_ref_count = 0;
+  SyncPoint::GetInstance()->SetCallBack("DBImpl::MultiCFSnapshot::BeforeRefSV",
+                                        [&](void*) { ++before_ref_count; });
+  SyncPoint::GetInstance()->SetCallBack("DBImpl::MultiCFSnapshot::AfterRefSV",
+                                        [&](void*) {
+                                          if (++ref_count == 1) {
+                                            ASSERT_OK(reader->TEST_CatchUp());
+                                          }
+                                        });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::vector<std::string> values;
+  std::vector<Status> statuses =
+      reader_->MultiGet(ReadOptions(), {reader_handles_[0], reader_handles_[1]},
+                        {"a", "a"}, &values);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ("bulk", values[0]);
+  ASSERT_EQ("bulk", values[1]);
+  // The read retried after the install.
+  ASSERT_GT(before_ref_count, 2);
 }
 
 // When the writer starts a new MANIFEST (here: a writer reopen), the reader
@@ -1666,6 +2264,200 @@ TEST_F(DBTailReaderTest, FailedSealPublishesSwitchedColumnFamilies) {
   ASSERT_EQ("r1", ReaderGet(1, "c"));
 }
 
+// A bulk load in the default column family only, while the second column
+// family has reader records that the same install retires. Reads that run
+// while the catch-up holds the DB mutex with the new Versions current but no
+// SuperVersion published yet (the sync point before the publish window)
+// finish and see the state before the install in both column families; reads
+// after the install see the bulk data.
+TEST_F(DBTailReaderTest, ReadsFinishDuringBulkInstall) {
+  MakeTokenedWriter({"pikachu"});
+  ASSERT_OK(OpenReader(ReaderOptions(), {kDefaultColumnFamilyName, "pikachu"}));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  for (DB* db : {db_.get(), reader_.get()}) {
+    ColumnFamilyHandle* cf = db == db_.get() ? handles_[1] : reader_handles_[1];
+    ASSERT_OK(db->Put(NoWal(), cf, "c", "stream"));
+  }
+  ASSERT_OK(SealWriter(20));
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  ASSERT_OK(db_->IngestExternalFile(handles_[0], {MakeSst("a", "bulk")}, ifo));
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(BulkSealReader(21));
+
+  ReadOptions persisted;
+  persisted.read_tier = kPersistedTier;
+  // The reads that run while the catch-up holds the DB mutex. The new
+  // Versions are current, but no read can see them yet.
+  std::vector<std::function<void()>> reads;
+  reads.emplace_back([&] {
+    std::vector<std::string> values;
+    std::vector<Status> statuses =
+        reader_->MultiGet(persisted, {reader_handles_[0], reader_handles_[1]},
+                          {"a", "c"}, &values);
+    EXPECT_OK(statuses[0]);
+    EXPECT_EQ("writer", values[0]);
+    EXPECT_OK(statuses[1]);
+    EXPECT_EQ("stream", values[1]);
+  });
+  reads.emplace_back([&] {
+    std::vector<std::string> values;
+    std::vector<Status> statuses = reader_->MultiGet(
+        ReadOptions(), {reader_handles_[0], reader_handles_[1]}, {"a", "c"},
+        &values);
+    EXPECT_OK(statuses[0]);
+    EXPECT_OK(statuses[1]);
+    EXPECT_EQ("writer", values[0]);
+    EXPECT_EQ("stream", values[1]);
+  });
+  reads.emplace_back([&] {
+    std::vector<std::string> values;
+    std::vector<Status> statuses =
+        reader_->MultiGet(ReadOptions(), {reader_handles_[0]}, {"a"}, &values);
+    EXPECT_OK(statuses[0]);
+    EXPECT_EQ("writer", values[0]);
+  });
+  reads.emplace_back([&] {
+    std::vector<Iterator*> iters;
+    EXPECT_OK(reader_->NewIterators(
+        ReadOptions(), {reader_handles_[0], reader_handles_[1]}, &iters));
+    for (Iterator* iter : iters) {
+      iter->SeekToFirst();
+      EXPECT_TRUE(iter->Valid());
+      if (iter->Valid()) {
+        EXPECT_NE("bulk", iter->value().ToString());
+      }
+      EXPECT_OK(iter->status());
+      delete iter;
+    }
+  });
+  // The callback starts each read on its own thread and waits up to 300
+  // seconds for it. A read that does not finish in time is a failure. The
+  // test joins the threads only after the pass, so a read that waits for the
+  // DB mutex finishes once the pass releases it.
+  std::vector<std::promise<void>> done(reads.size());
+  std::vector<port::Thread> threads;
+  bool reads_ran = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::PublishTailSuperVersions:BeforeWindow", [&](void*) {
+        if (reads_ran) {
+          return;
+        }
+        reads_ran = true;
+        for (size_t i = 0; i < reads.size(); ++i) {
+          std::future<void> done_future = done[i].get_future();
+          threads.emplace_back([&reads, &done, i] {
+            reads[i]();
+            done[i].set_value();
+          });
+          if (done_future.wait_for(std::chrono::seconds(300)) !=
+              std::future_status::ready) {
+            ADD_FAILURE() << "Read " << i << " waited for the catch-up";
+          }
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  // EXPECT, not ASSERT: the threads must be joined below.
+  EXPECT_OK(reader->TEST_CatchUp());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearCallBack(
+      "DBImpl::PublishTailSuperVersions:BeforeWindow");
+  for (port::Thread& thread : threads) {
+    thread.join();
+  }
+  ASSERT_TRUE(reads_ran);
+  std::vector<std::string> values;
+  std::vector<Status> statuses =
+      reader_->MultiGet(ReadOptions(), {reader_handles_[0], reader_handles_[1]},
+                        {"a", "c"}, &values);
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ("bulk", values[0]);
+  ASSERT_EQ("stream", values[1]);
+  ASSERT_EQ(0, ReaderCfd(1)->imm()->NumNotFlushed());
+}
+
+// A one column family MultiGet that took its SuperVersion before a bulk
+// install finds that it misses the bulk load and takes a new reference
+// (DBImpl::ReplaceSuperVersionMissingIngestion()) without the DB mutex, while
+// the next catch-up pass holds it.
+TEST_F(DBTailReaderTest, MissedBulkLoadReReferenceSkipsDBMutex) {
+  DBImplTailReader* reader = nullptr;
+  ASSERT_NO_FATAL_FAILURE(OpenMergeWriterAndReader(&reader));
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("a", "bulk")}, ifo));
+  ASSERT_OK(SealReader(20));
+  ASSERT_OK(BulkSealReader(21));
+
+  std::mutex mu;
+  std::condition_variable cv;
+  bool read_has_sv = false;
+  bool installed = false;
+  std::atomic<int> re_references{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::MultiCFSnapshot::SingleCFAfterRefSV", [&](void*) {
+        std::unique_lock<std::mutex> lock(mu);
+        if (read_has_sv) {
+          return;
+        }
+        read_has_sv = true;
+        cv.notify_all();
+        cv.wait(lock, [&] { return installed; });
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::ReplaceSuperVersionMissingIngestion:BeforeLock",
+      [&](void*) { ++re_references; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::vector<std::string> values;
+  std::vector<Status> statuses;
+  std::promise<void> read_done;
+  std::future<void> read_done_future = read_done.get_future();
+  port::Thread read_thread([&] {
+    statuses =
+        reader_->MultiGet(ReadOptions(), {reader_handles_[0]}, {"a"}, &values);
+    read_done.set_value();
+  });
+  // If an assertion fails before the join, release the read and join it.
+  Defer join_read([&]() {
+    if (read_thread.joinable()) {
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        installed = true;
+      }
+      cv.notify_all();
+      read_thread.join();
+    }
+  });
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    ASSERT_TRUE(WaitUpTo300s(cv, lock, [&] { return read_has_sv; }));
+  }
+  ASSERT_OK(reader->TEST_CatchUp());
+  {
+    CatchUpBlocker blocker(reader);
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      installed = true;
+    }
+    cv.notify_all();
+    const bool read_finished =
+        read_done_future.wait_for(std::chrono::seconds(300)) ==
+        std::future_status::ready;
+    if (!read_finished) {
+      blocker.Release();
+    }
+    read_thread.join();
+    ASSERT_TRUE(read_finished);
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_GE(re_references.load(), 1);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ("bulk", values[0]);
+}
+
 // The writer flushes fence 20 (file F) and fence 30 (file H), then compacts F
 // and H into one file and deletes them. A reader at position 20 needs F,
 // which is gone: it installs nothing and keeps fence 20 in its memtables.
@@ -1906,13 +2698,7 @@ TEST_F(DBTailReaderTest, PermanentHoldDoesNotLinkLaterFiles) {
   auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
   reader->TEST_StopCatchUpThread();
   ASSERT_OK(SealWriter(20));
-  const std::string sst = dbname_ + "_bulk_nolink.sst";
-  {
-    SstFileWriter writer(EnvOptions(), CurrentOptions());
-    ASSERT_OK(writer.Open(sst));
-    ASSERT_OK(writer.Put("bulk", "v"));
-    ASSERT_OK(writer.Finish());
-  }
+  const std::string sst = MakeSst("bulk", "v", "_nolink");
   IngestExternalFileOptions ifo;
   ifo.fence_token = FenceToken{21, "w21"};
   ASSERT_OK(db_->IngestExternalFile({sst}, ifo));
@@ -1951,13 +2737,7 @@ TEST_F(DBTailReaderTest, PermanentHoldReportedOverMissingFile) {
   ASSERT_OK(SealWriter(20));
   IngestExternalFileOptions ifo;
   ifo.fence_token = FenceToken{21, "w21"};
-  const std::string sst = dbname_ + "_bulk_hold.sst";
-  {
-    SstFileWriter writer(EnvOptions(), CurrentOptions());
-    ASSERT_OK(writer.Open(sst));
-    ASSERT_OK(writer.Put("bulk", "v"));
-    ASSERT_OK(writer.Finish());
-  }
+  const std::string sst = MakeSst("bulk", "v", "_hold");
   ASSERT_OK(db_->IngestExternalFile({sst}, ifo));
   CompactRangeOptions cro;
   cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
@@ -2291,16 +3071,9 @@ TEST_F(DBTailReaderTest, TrivialMoveOfIngestedFileInstalls) {
   Reopen(WriterOptions());
   ASSERT_OK(Put("a", "writer", NoWal()));
   ASSERT_OK(SealWriter(10));
-  const std::string sst = dbname_ + "_moved.sst";
-  {
-    SstFileWriter writer(EnvOptions(), CurrentOptions());
-    ASSERT_OK(writer.Open(sst));
-    ASSERT_OK(writer.Put("z", "bulk"));
-    ASSERT_OK(writer.Finish());
-  }
   IngestExternalFileOptions ifo;
   ifo.fence_token = FenceToken{11, "w11"};
-  ASSERT_OK(db_->IngestExternalFile({sst}, ifo));
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("z", "bulk")}, ifo));
   ASSERT_OK(OpenReader(ReaderOptions()));
   ASSERT_EQ("bulk", ReaderGet(0, "z"));
   // The ingested file overlaps nothing, so it is at the bottom level. Move it
