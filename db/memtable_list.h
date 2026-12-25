@@ -217,7 +217,8 @@ class MemTableListVersion {
       const autovector<std::list<std::unique_ptr<FlushJobInfo>>*>&
           committed_flush_jobs_info,
       autovector<ReadOnlyMemTable*>* to_delete, FSDirectory* db_directory,
-      LogBuffer* log_buffer);
+      LogBuffer* log_buffer,
+      const std::function<void(const Status&)>& manifest_write_callback);
 
   // REQUIRE: m is an immutable memtable
   void Add(ReadOnlyMemTable* m, autovector<ReadOnlyMemTable*>* to_delete);
@@ -596,6 +597,24 @@ class MemTableList {
     return GetEarliestMemTableID() <= max_memtable_id;
   }
 
+  // Returns the number of immutable memtables with an ID <= max_memtable_id.
+  // Used by the fence-mode flush token rule (DBImpl::FenceTokenForCommit()).
+  //
+  // REQUIRES: db mutex held.
+  int NumMemTablesThroughId(uint64_t max_memtable_id) const {
+    int count = 0;
+    const auto& memlist = current_->memlist_;
+    for (std::list<ReadOnlyMemTable*>::const_reverse_iterator it =
+             memlist.rbegin();
+         it != memlist.rend(); ++it) {
+      if ((*it)->GetID() > max_memtable_id) {
+        break;
+      }
+      ++count;
+    }
+    return count;
+  }
+
   // Returns whether a flush has picked any memtable of this list and has not
   // committed or rolled back yet. This includes a flush that has written its
   // SST file and waits until older memtables commit first. O(1): the picked
@@ -623,7 +642,8 @@ class MemTableList {
       const autovector<std::list<std::unique_ptr<FlushJobInfo>>*>&
           committed_flush_jobs_info,
       autovector<ReadOnlyMemTable*>* to_delete, FSDirectory* db_directory,
-      LogBuffer* log_buffer);
+      LogBuffer* log_buffer,
+      const std::function<void(const Status&)>& manifest_write_callback);
 
   // DB mutex held
   void InstallNewVersion();
@@ -687,5 +707,6 @@ Status InstallMemtableAtomicFlushResults(
     const autovector<std::list<std::unique_ptr<FlushJobInfo>>*>&
         committed_flush_jobs_info,
     autovector<ReadOnlyMemTable*>* to_delete, FSDirectory* db_directory,
-    LogBuffer* log_buffer);
+    LogBuffer* log_buffer,
+    const std::function<void(const Status&)>& manifest_write_callback);
 }  // namespace ROCKSDB_NAMESPACE

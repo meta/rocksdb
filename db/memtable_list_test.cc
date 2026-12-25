@@ -226,7 +226,7 @@ class MemTableListTest : public testing::Test {
     return InstallMemtableAtomicFlushResults(
         &lists, cfds, mems_list, &versions, nullptr /* prep_tracker */, &mutex,
         file_meta_ptrs, committed_flush_jobs_info, to_delete, nullptr,
-        &log_buffer);
+        &log_buffer, /*manifest_write_callback=*/{});
   }
 
  protected:

@@ -668,6 +668,29 @@ Status VersionEditHandler::ExtractInfoFromVersionEdit(ColumnFamilyData* cfd,
       version_set_->ApplyCommittedOptionsFileNumber(
           edit.GetCommittedOptionsFileNumber());
     }
+    if (edit.HasFenceToken()) {
+      const uint64_t ordinal = edit.GetFenceOrdinal();
+      const bool may_repeat =
+          fence_ordinal_may_repeat_ || !fence_token_seen_in_file_;
+      if (fence_ordinal_.has_value() &&
+          (ordinal < *fence_ordinal_ ||
+           (ordinal == *fence_ordinal_ && !may_repeat))) {
+        return Status::Corruption(
+            "MANIFEST fence token ordinals are not strictly increasing");
+      }
+      fence_ordinal_ = ordinal;
+      fence_token_seen_in_file_ = true;
+      version_set_->ApplyFenceToken(edit);
+    }
+    // Only the later edits of the same atomic group may repeat the ordinal.
+    // An edit outside a group (for example the untokened WAL edit that follows
+    // a flush group), or the last edit of a group, ends that.
+    if (edit.HasFenceToken() && edit.IsInAtomicGroup() &&
+        edit.GetRemainingEntries() > 0) {
+      fence_ordinal_may_repeat_ = true;
+    } else if (!edit.IsInAtomicGroup() || edit.GetRemainingEntries() == 0) {
+      fence_ordinal_may_repeat_ = false;
+    }
     if (!version_edit_params_.HasPrevLogNumber()) {
       version_edit_params_.SetPrevLogNumber(0);
     }
