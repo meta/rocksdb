@@ -280,6 +280,12 @@ default_params = {
     # writes stopped for much of the run. The crash test draws only intervals
     # long enough for the flushes to keep up.
     "fence_one_in": lambda: random.choice([10000, 100000]),
+    # A tail reader in the same process, in about half of the fence-mode runs.
+    "tail_reader": lambda: random.randint(0, 1),
+    # The draws go from a heavy check (a reader read every 2 operations) to a
+    # light one (every 100 operations). Each check also reads the writer, so a
+    # small value slows the other operations (coverage choices, not measured).
+    "tail_reader_read_one_in": lambda: random.choice([2, 10, 100]),
     "allow_concurrent_memtable_write": lambda: random.randint(0, 1),
     # Runs with disable_wal=1 get atomic flush from finalize_and_sanitize(),
     # except some best-efforts recovery runs; this draw adds it to runs with
@@ -1982,6 +1988,19 @@ def finalize_and_sanitize(src_params):
         or dest_params.get("user_timestamp_size", 0) > 0
     ):
         dest_params["ingest_external_file_one_in"] = 0
+    # The tail reader copies only the plain writes of the non-batched test, so
+    # it is off for the column family consistency profile, instead of changing
+    # the profile. The batched test is checked at the end: the rules for runs
+    # without the WAL turn it off in every fence run.
+    if dest_params.get("test_cf_consistency", 0) == 1:
+        dest_params["tail_reader"] = 0
+    # Remote DB runs accept I/O errors that fault injection did not make
+    # (tolerate_non_injected_io_errors_for_remote_dbs). The reader's in-run
+    # and end-of-run compares accept them too, but such an error ends the run
+    # in the reader open, a reader seal or the bulk-install check, or stops the
+    # reader's catch-up.
+    if is_remote_db:
+        dest_params["tail_reader"] = 0
     # Fence mode is fixed for the whole series (see resolve_fence_mode()). The
     # fence rules run before the rules for runs without the WAL, so those rules
     # (for example the one that turns off the compaction filter) also apply to
@@ -2056,6 +2075,34 @@ def finalize_and_sanitize(src_params):
         # write_fault_one_in also injects faults into the fence-token MANIFEST
         # writes of the flush thread.
         dest_params["write_fault_one_in"] = 0
+        # db_stress refuses the tail reader with fence_one_in 0 (the mode in
+        # which the writer seals only at fence-step ingestions), because the
+        # reader check needs the seals that fence_one_in draws.
+        if dest_params.get("fence_one_in", 0) <= 0:
+            dest_params["tail_reader"] = 0
+        if dest_params.get("tail_reader", 0) == 1:
+            # The reader copies only the plain writes of the non-batched test.
+            dest_params["ingest_wbwi_one_in"] = 0
+            dest_params["use_timed_put_one_in"] = 0
+            dest_params["use_attribute_group"] = 0
+            # After a failed read of the writer's MANIFEST, the reader reopens
+            # it and skips to the end of the last record it applied. The
+            # sequential file of the fault-injection file system does not
+            # track Skip(), so with sync_fault_injection the unsynced bytes
+            # come from the wrong offset.
+            dest_params["sync_fault_injection"] = 0
+            # A small max_manifest_file_size with amp 0 makes the writer start
+            # a new MANIFEST at almost every MANIFEST write, and then the
+            # reader can miss most fence tokens (see DB::OpenAsTailReader()),
+            # so its in-run progress check could fail a correct reader. Keep
+            # MANIFEST switches, but not one per MANIFEST write: with amp 100,
+            # a MANIFEST grows to about twice the size of its full state
+            # before the next switch. 1 MB covers the small sizes that the
+            # crash test draws (2 to 8 KB) to force switches.
+            if dest_params.get("max_manifest_file_size", 1 << 30) < (1 << 20):
+                dest_params["max_manifest_space_amp_pct"] = max(
+                    100, dest_params.get("max_manifest_space_amp_pct", 0)
+                )
     else:
         dest_params["fence_one_in"] = 0
     if (
@@ -2102,6 +2149,8 @@ def finalize_and_sanitize(src_params):
             dest_params["allow_concurrent_memtable_write"] = 1
         else:
             dest_params["unordered_write"] = 0
+    if dest_params.get("fence_mode", 0) != 1:
+        dest_params["tail_reader"] = 0
     if dest_params.get("disable_wal", 0) == 1:
         # Without the WAL, RocksDB guarantees that a crash recovers a prefix of
         # the writes across column families only with atomic flush.
@@ -2618,6 +2667,9 @@ def finalize_and_sanitize(src_params):
         if dest_params.get("read_index", -1) > 0:
             dest_params["read_index"] = -1
 
+    # The tail reader copies only the plain writes of the non-batched test.
+    if dest_params.get("test_batches_snapshots", 0) == 1:
+        dest_params["tail_reader"] = 0
     # `db_stress` rejects either verification knob when `skip_verifydb` is set.
     # Must stay last: sanitization above can turn a verification knob back on
     # after `skip_verifydb` was decided.
@@ -3267,7 +3319,7 @@ def sanitize_known_stderr(stdout, stderr, hit_timeout, finalized_params):
     return stdout, stderr
 
 
-def cleanup_after_success(finalized_params, unknown_args):
+def cleanup_after_success(finalized_params, unknown_args, tail_reader=0):
     # Delegates to db_stress --destroy_db_and_exit so cleanup uses the same
     # Env (local or remote) and DB as the workload. `finalized_params` are the
     # parameters of the last workload command, and `unknown_args` its
@@ -3283,7 +3335,16 @@ def cleanup_after_success(finalized_params, unknown_args):
         stress_cmd,
         "--db=%s" % finalized_params["db"],
         "--num_dbs=%s" % finalized_params.get("num_dbs", 1),
-    ] + stress_cmd_tail(finalized_params, unknown_args, destroy_db_and_exit=1)
+    ]
+    # db_stress deletes the tail reader directory next to the DB only with
+    # --tail_reader (see that flag), so pass it unless the series turned the
+    # reader off explicitly; the directory may also be left from an earlier
+    # run.
+    if tail_reader:
+        cleanup_cmd_parts.append("--tail_reader=1")
+    cleanup_cmd_parts += stress_cmd_tail(
+        finalized_params, unknown_args, destroy_db_and_exit=1
+    )
     print("Running DB cleanup command - %s\n" % shlex.join(cleanup_cmd_parts))
     ret = subprocess.call(cleanup_cmd_parts, env=stress_cmd_env())
     if ret != 0:
@@ -3376,13 +3437,17 @@ def liveness_main(args, unknown_args):
             print("TEST FAILED. db_stress ignored SIGTERM on wrapper timeout\n")
             sys.exit(1)
         print("db_stress reached liveness wrapper duration\n")
-        cleanup_after_success(finalized_params, unknown_args)
+        cleanup_after_success(
+            finalized_params, unknown_args, cmd_params.get("tail_reader", 0)
+        )
         return
     if retcode != 0:
         print("TEST FAILED. db_stress exited with code %d\n" % retcode)
         sys.exit(1)
 
-    cleanup_after_success(finalized_params, unknown_args)
+    cleanup_after_success(
+        finalized_params, unknown_args, cmd_params.get("tail_reader", 0)
+    )
 
 
 def cf_lifecycle_iteration_overrides(iteration):
@@ -3551,7 +3616,9 @@ def blackbox_crash_main(args, unknown_args):
         sys.exit(2)
 
     # we need to clean up after ourselves -- only do this on test success
-    cleanup_after_success(finalized_params, unknown_args)
+    cleanup_after_success(
+        finalized_params, unknown_args, cmd_params.get("tail_reader", 0)
+    )
 
 
 # This python script runs db_stress multiple times. Some runs with
@@ -3750,7 +3817,9 @@ def whitebox_crash_main(args, unknown_args):
     if finalized_params is None:
         print("No db_stress command ran, so there is no DB to clean up\n")
     elif succeeded or hit_timeout:
-        cleanup_after_success(finalized_params, unknown_args)
+        cleanup_after_success(
+            finalized_params, unknown_args, cmd_params.get("tail_reader", 0)
+        )
 
 
 def main():

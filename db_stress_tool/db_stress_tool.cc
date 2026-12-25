@@ -274,6 +274,14 @@ int DestroyAllDbs() {
   };
   if (num_dbs == 1) {
     destroy_one(FLAGS_db);
+    // A tail reader (--tail_reader) keeps its directory next to the DB (see
+    // the flag). Without the flag, a directory with that name does not belong
+    // to db_stress, so it is left alone. With several DBs the directory is
+    // inside FLAGS_db, which DestroyDir() removes below.
+    const std::string reader_path = FLAGS_db + "_tail_reader";
+    if (FLAGS_tail_reader && raw_env->FileExists(reader_path).ok()) {
+      destroy_one(reader_path);
+    }
   } else {
     for (int i = 0; i < num_dbs; i++) {
       destroy_one(FLAGS_db + "/db_" + std::to_string(i));
@@ -696,6 +704,46 @@ int db_stress_tool(int argc, char** argv) {
   // SealAtFence() returns NotSupported on a read-only DB.
   if (FLAGS_fence_mode && FLAGS_read_only) {
     fprintf(stderr, "Error: fence_mode does not support read_only\n");
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
+  }
+  // Without seals the reader would keep every write in its memtables until the
+  // end of the run.
+  if (FLAGS_tail_reader && FLAGS_fence_one_in <= 0) {
+    fprintf(stderr, "Error: tail_reader requires fence_one_in > 0\n");
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
+  }
+  if (FLAGS_tail_reader_kill_before_restore && !FLAGS_tail_reader) {
+    fprintf(stderr,
+            "Error: tail_reader_kill_before_restore requires tail_reader\n");
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
+  }
+  // The reader open rejects inplace_update_support and manual_wal_flush, and
+  // the reader links the writer's files, so it needs the local file system.
+  if (FLAGS_tail_reader &&
+      (FLAGS_inplace_update_support || FLAGS_manual_wal_flush_one_in > 0 ||
+       !FLAGS_env_uri.empty() || !FLAGS_fs_uri.empty())) {
+    fprintf(stderr,
+            "Error: tail_reader does not support inplace_update_support, "
+            "manual_wal_flush_one_in, env_uri and fs_uri\n");
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
+  }
+  // The reasons for each condition:
+  // - fence_mode: the reader follows the fence tokens of a fence-mode writer.
+  // - The batched, cf consistency and multi-ops tests and transactions: the
+  //   reader copies only the plain writes of the non-batched test.
+  // - sync_fault_injection: after a failed read of the writer's MANIFEST, the
+  //   reader reopens it and skips to the end of the last record it applied.
+  //   The sequential file of the fault-injection file system does not track
+  //   Skip(), so the unsynced bytes would come from the wrong offset.
+  // - ttl: a writer opened with a TTL adds a timestamp to each value, and the
+  //   reader gets the plain write, so their reads would differ.
+  if (FLAGS_tail_reader &&
+      (!FLAGS_fence_mode || FLAGS_test_batches_snapshots ||
+       FLAGS_test_cf_consistency || FLAGS_test_multi_ops_txns ||
+       FLAGS_use_txn || FLAGS_sync_fault_injection || FLAGS_ttl != -1)) {
+    fprintf(stderr,
+            "Error: tail_reader requires fence_mode and the non-batched test "
+            "without transactions, sync_fault_injection and ttl\n");
     exit(1);  // NOLINT(concurrency-mt-unsafe)
   }
 

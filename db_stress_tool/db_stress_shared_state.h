@@ -219,11 +219,12 @@ struct RemoteCompactionQueueItem {
 // reader-writer lock that lets a waiting writer go first, and whose write side
 // can give up after a time limit. port::RWMutex has neither: with the default
 // pthread attributes, new readers get in while a writer waits, and it has no
-// timed acquire. The writer is a fence step (a fence-step ingestion). It goes
-// first because it holds the fence mutex while it waits, so every other thread
-// that reaches a seal or an ingestion waits behind it. If new readers could
-// pass a waiting writer, the run would seal, and test fence-step ingestion,
-// only when the busy readers happen to leave the lock free all at once.
+// timed acquire. The writer is a stream writer (see
+// SharedState::GetStreamLock()). It goes first because it holds the fence mutex
+// while it waits, so every other thread that reaches a seal or an ingestion
+// waits behind it. If new readers could pass a waiting writer, the run would
+// seal, and test fence-step ingestion, only when the busy readers happen to
+// leave the lock free all at once.
 class StreamLock {
  public:
   // Waits while a writer holds the lock or waits for it.
@@ -401,57 +402,66 @@ class SharedState {
     next_fence_ordinal_ = ordinal;
   }
 
-  // Stream lock (fence mode with fence-step ingestion only, see
-  // StressTest::UsesStreamLock()). In db_stress, the stream is the ordered
-  // sequence of writes that db_stress traces and, after a crash, replays onto
-  // the saved expected state.
+  // Stream lock (see StressTest::UsesStreamLock() for when it is used). In
+  // db_stress, the stream is the ordered sequence of writes that db_stress
+  // traces and, after a crash, replays onto the saved expected state.
   //
   // Why: a fence-step ingestion (see
   // NonBatchedOpsStressTest::TestIngestExternalFile()) must come right after
   // its seal, with no write in between. After it commits, db_stress ends and
-  // restarts the write trace (DB::EndTrace(), DB::StartTrace()) and saves a
-  // new expected state.
+  // restarts the write trace (DB::EndTrace(), DB::StartTrace()) and saves a new
+  // expected state. With a tail reader, a write to the writer and its copy to
+  // the reader hold the read side, and a seal of both holds the write side, so
+  // every record is in the same fence interval on both DBs.
   //
   // Who holds it:
-  // - Write side: only the fence-step ingestion. It takes the write side under
-  //   the fence mutex, before its key locks, and holds it until the new
-  //   expected state is saved. It waits at most kStreamWriteLockTimeoutMicros
-  //   and then skips the step (see StressTest::LockStreamForFenceStep()).
+  // - Write side: a stream writer, which is a fence-step ingestion or, with a
+  //   tail reader, a seal of the writer and the tail reader
+  //   (StressTest::TestSealAtFence()). A stream writer takes the write side
+  //   under the fence mutex, before its key locks. The ingestion holds it until
+  //   TestIngestExternalFile() returns, through the save of the new expected
+  //   state and, with a tail reader, the bulk install check. A stream writer
+  //   waits at most kStreamWriteLockTimeoutMicros and then skips the step (see
+  //   StressTest::LockStreamForFenceStep()).
   // - Read side: every write and read of the non-batched test, also the
   //   GetRangeHash() reads of the CompactRange() check, but not the compaction
-  //   itself. Reads need it because DBImpl reads its tracer without a lock in
-  //   Get(), MultiGet() and iterator seeks, so a read would race with the
-  //   trace restart.
-  // - Not held: the DB verification step, which reads only the secondary DB
-  //   (it has no tracer), and the snapshot release step when no snapshot is
-  //   due.
+  //   itself. With a tail reader, a write to the writer and its copy to the
+  //   reader hold it together. Reads need it because DBImpl reads its tracer
+  //   without a lock in Get(), MultiGet() and iterator seeks, so a read would
+  //   race with the trace restart.
+  // - Not held: the DB verification step, which reads only the secondary DB (it
+  //   has no tracer), and the snapshot release step when no snapshot is due.
   //
   // Lock order: the fence mutex, then this lock, then the key locks. A thread
   // must not take the read side while it holds a key lock, the read side or a
   // LockWAL(): a waiting writer holds back new readers, so the writer and that
   // thread can wait for each other until the writer's time is up, or without
   // end when the writer gets the write side first and then needs that key lock
-  // or LockWAL(). The fence-step ingestion must not take the read side: it is
-  // the only thread that can hold the write side, so it would wait for itself.
+  // or LockWAL(). A stream writer must not take the read side: only the fence
+  // mutex holder can hold the write side, so it would wait for itself.
   StreamLock* GetStreamLock() { return &stream_lock_; }
 
-  // How long a fence step waits for the write side of the stream lock before it
-  // skips its work. 60 s is an estimate. It is far longer than one read or
-  // write operation holds the read side in a run without a write stall. It is
-  // also far shorter than the time that the liveness watchdog allows a read or
-  // write operation (--liveness_no_progress_timeout_sec, 300 s in the crash
-  // test). Such an operation waits up to this long while the fence step waits,
-  // and then for the whole fence step if the step gets the lock. The step has
-  // no time limit of its own; its flush and commit hold back writes the same
-  // way as a base ingestion. A read side that a base write stall or a long scan
-  // keeps held makes the fence step skip; without the limit, the whole run
-  // would stop behind the fence mutex until the stall ends.
+  // How long a stream writer (a fence step, or a seal with a tail reader) waits
+  // for the write side of the stream lock before it skips its work. 60 s is an
+  // estimate. It is far longer than one read or write operation holds the read
+  // side in a run without a write stall. It is also far shorter than the time
+  // that the liveness watchdog allows a read or write operation
+  // (--liveness_no_progress_timeout_sec, 300 s in the crash test). Such an
+  // operation waits up to this long while the fence step waits, and then for
+  // the whole fence step if the step gets the lock. The step has no time limit
+  // of its own, except the tail reader bulk install check (see the time bound
+  // in StressTest::CheckTailReaderBulkInstall()). The flush and commit hold
+  // back writes the same way as a base ingestion. A read side that a base write
+  // stall or a long scan keeps held makes the fence step skip; without the
+  // limit, the whole run would stop behind the fence mutex until the stall
+  // ends.
   static constexpr uint64_t kStreamWriteLockTimeoutMicros = 60 * 1000 * 1000;
 
   // Counts of this run, for the per-attempt lines and the end-of-run line:
   // fence-step ingestion attempts, committed fence-step ingestions, and
-  // fence-step ingestions that skipped their work because the stream lock
-  // wait timed out.
+  // fence-step ingestions that skipped their work because the stream lock wait
+  // timed out; the same three counts for seals that take the stream lock (with
+  // a tail reader).
   std::atomic<uint64_t>* FenceIngestionAttempts() {
     return &fence_ingestion_attempts_;
   }
@@ -460,6 +470,28 @@ class SharedState {
   }
   std::atomic<uint64_t>* FenceIngestionSkips() {
     return &fence_ingestion_skips_;
+  }
+  std::atomic<uint64_t>* FenceSealAttempts() { return &fence_seal_attempts_; }
+  std::atomic<uint64_t>* FenceSealCommits() { return &fence_seal_commits_; }
+  std::atomic<uint64_t>* FenceSealSkips() { return &fence_seal_skips_; }
+
+  // The state of the in-run progress check of the tail reader (see
+  // StressTest::CheckTailReaderProgress()), kept across seals.
+  struct TailReaderProgress {
+    // The ordinal of the reader's installed token at the last check.
+    uint64_t reader_ordinal = 0;
+    // The ordinal of the writer's newest token at the last check.
+    uint64_t writer_ordinal = 0;
+    // How often the writer's token moved since the reader's token last
+    // changed.
+    uint64_t writer_advances = 0;
+    // When the reader's token last changed, in microseconds. It is 0 until
+    // the first check.
+    uint64_t reader_change_micros = 0;
+  };
+  TailReaderProgress* GetTailReaderProgress() {
+    fence_mu_.AssertHeld();
+    return &tail_reader_progress_;
   }
 
   Env* GetEnv() const { return env_; }
@@ -852,6 +884,10 @@ class SharedState {
   std::atomic<uint64_t> fence_ingestion_attempts_{0};
   std::atomic<uint64_t> fence_ingestion_commits_{0};
   std::atomic<uint64_t> fence_ingestion_skips_{0};
+  std::atomic<uint64_t> fence_seal_attempts_{0};
+  std::atomic<uint64_t> fence_seal_commits_{0};
+  std::atomic<uint64_t> fence_seal_skips_{0};
+  TailReaderProgress tail_reader_progress_;
   port::CondVar cv_;
   Env* env_;
   // Held by `SetPersistedSeqno()`, `GetPersistedSeqno()` and `Restore()`,

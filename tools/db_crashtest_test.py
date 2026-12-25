@@ -1698,6 +1698,63 @@ class DBCrashTestTest(unittest.TestCase):
         self.assertEqual(0, params["fence_mode"])
         self.assertEqual(1, params["inplace_update_support"])
 
+    def test_tail_reader_raises_manifest_space_amp_for_small_manifests(self):
+        # With a small MANIFEST and amp 0, almost every writer MANIFEST write
+        # would start a new MANIFEST, and the reader could miss most tokens.
+        cases = ((2048, 0, 100), (2048, 1000, 1000), (1 << 30, 0, 0))
+        for size, amp, want in cases:
+            with self.subTest(size=size, amp=amp):
+                db_crashtest = self.load_db_crashtest()
+                db_crashtest.default_params["fence_mode"] = 1
+                db_crashtest.default_params["inplace_update_support"] = 0
+                args = self.build_mode_args(test_type="blackbox")
+                params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+                params.update(
+                    {
+                        "tail_reader": 1,
+                        "max_manifest_file_size": size,
+                        "max_manifest_space_amp_pct": amp,
+                    }
+                )
+                _, finalized = db_crashtest.gen_cmd(dict(params), [])
+                self.assertEqual(1, finalized["tail_reader"])
+                self.assertEqual(want, finalized["max_manifest_space_amp_pct"])
+
+    def test_tail_reader_stays_on_with_explicit_batched_test(self):
+        # A fence series runs the batched test only with an explicit
+        # --test_batches_snapshots=1. Every fence run has the WAL off, which
+        # turns the batched test off, so such a series still runs the tail
+        # reader.
+        db_crashtest = self.load_db_crashtest()
+        db_crashtest.default_params["fence_mode"] = 1
+        db_crashtest.default_params["inplace_update_support"] = 0
+        args = self.build_mode_args(
+            test_type="blackbox", test_batches_snapshots=1, tail_reader=1
+        )
+        params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+        _, finalized = db_crashtest.gen_cmd(dict(params), [])
+        self.assertEqual(1, finalized["fence_mode"])
+        self.assertEqual(0, finalized["test_batches_snapshots"])
+        self.assertEqual(1, finalized["tail_reader"])
+
+    def test_tail_reader_turns_off_with_fence_one_in_zero(self):
+        # db_stress refuses the tail reader when fence_one_in is 0 (the writer
+        # then seals only at fence-step ingestions), so a fence series with
+        # an explicit --fence_one_in=0 runs without it.
+        for fence_one_in, want in ((0, 0), (10000, 1)):
+            with self.subTest(fence_one_in=fence_one_in):
+                db_crashtest = self.load_db_crashtest()
+                db_crashtest.default_params["fence_mode"] = 1
+                db_crashtest.default_params["inplace_update_support"] = 0
+                args = self.build_mode_args(
+                    test_type="blackbox", fence_one_in=fence_one_in, tail_reader=1
+                )
+                params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+                _, finalized = db_crashtest.gen_cmd(dict(params), [])
+                self.assertEqual(1, finalized["fence_mode"])
+                self.assertEqual(fence_one_in, finalized["fence_one_in"])
+                self.assertEqual(want, finalized["tail_reader"])
+
     def test_dedicated_profiles_turn_fence_mode_off(self):
         # Without build_params(), which pins fence_mode = 0.
         cases = (
@@ -2823,7 +2880,7 @@ class DBCrashTestTest(unittest.TestCase):
         db_crashtest.execute_cmd = fake_execute_cmd
         db_crashtest.print_fault_injection_log = lambda pid: None
         db_crashtest.cleanup_after_success = (
-            lambda finalized_params, unknown_args: cleanups.append(
+            lambda finalized_params, unknown_args, tail_reader=0: cleanups.append(
                 finalized_params["db"]
             )
         )
@@ -2868,7 +2925,9 @@ class DBCrashTestTest(unittest.TestCase):
 
         db_crashtest.execute_cmd = fake_execute_cmd
         db_crashtest.print_fault_injection_log = lambda pid: None
-        db_crashtest.cleanup_after_success = lambda finalized_params, unknown_args: None
+        db_crashtest.cleanup_after_success = (
+            lambda finalized_params, unknown_args, tail_reader=0: None
+        )
 
         db_crashtest.liveness_main(self.build_mode_args(duration=17), [])
 
@@ -2988,8 +3047,15 @@ class DBCrashTestTest(unittest.TestCase):
             "--remote_env_tenant=tenant1",
             "--logtostderr=false",
         ]
+        # --tail_reader=0 keeps the drawn tail reader out of the cleanup command
+        # (cleanup_after_success() adds --tail_reader=1 when it can be drawn).
         db_crashtest = self.load_db_crashtest(
-            ["liveness", "--duration=17", "--stress_cmd=/bin/db_stress"]
+            [
+                "liveness",
+                "--duration=17",
+                "--stress_cmd=/bin/db_stress",
+                "--tail_reader=0",
+            ]
             + stress_args
         )
         self.register_expected_values_dir_cleanup(db_crashtest)
@@ -3117,6 +3183,27 @@ class DBCrashTestTest(unittest.TestCase):
 
         printed = output.getvalue().split("Running DB cleanup command - ", 1)[1]
         self.assertEqual(cleanup_call.call_args.args[0], shlex.split(printed))
+
+    def test_cleanup_passes_tail_reader_only_when_on(self):
+        # db_stress deletes <db>_tail_reader only with --tail_reader, so the
+        # cleanup of a run with the reader must pass the flag, and the cleanup
+        # of any other run must not.
+        db_crashtest = self.load_db_crashtest()
+        db_crashtest.stress_cmd = "/bin/db_stress"
+        for tail_reader, expected in ((0, False), (1, True)):
+            with self.subTest(tail_reader=tail_reader):
+                with mock.patch.object(
+                    db_crashtest.subprocess,
+                    "call",
+                    return_value=0,
+                ) as cleanup_call:
+                    db_crashtest.cleanup_after_success(
+                        {"db": "/db"}, [], tail_reader=tail_reader
+                    )
+                self.assertEqual(
+                    expected,
+                    "--tail_reader=1" in cleanup_call.call_args.args[0],
+                )
 
     def test_liveness_can_target_transaction_lock_manager(self):
         db_crashtest = self.load_db_crashtest()

@@ -916,6 +916,35 @@ DEFINE_bool(fence_mode, false,
             "Open the DB with DBOptions::fence_mode (see SealAtFence()). "
             "Requires disable_wal and atomic_flush; not with read_only.");
 
+DEFINE_bool(
+    tail_reader, false,
+    "With fence_mode, also open a tail reader (DB::OpenAsTailReader()) "
+    "of the DB in this process, feed it the same writes and seals, and "
+    "check that its reads match the writer's reads. Non-batched test only. "
+    "The reader's directory is the DB path plus the suffix _tail_reader, next "
+    "to --db (inside --db with num_dbs > 1). While this flag is on, db_stress "
+    "owns that directory: it deletes it when the reader starts and with "
+    "--destroy_db_and_exit.");
+
+DEFINE_int32(tail_reader_read_one_in, 10,
+             "With tail_reader, read one key from the reader and check it once "
+             "for every N operations on average. Half of the reads use a key "
+             "that the thread wrote recently, the others a random key.");
+
+DEFINE_uint64(
+    tail_reader_refresh_ms, 100,
+    "With tail_reader, the reader's follower_refresh_catchup_period_ms. The "
+    "default is far below the base default (10 s), so that catch-up passes "
+    "run often in a short crash run.");
+
+DEFINE_bool(tail_reader_kill_before_restore, false,
+            "Test only, for a manual check of the open order in "
+            "FinishInitDb(): with --tail_reader and --kill_random_test > 0, "
+            "kill the process right before the expected-state restore at "
+            "startup, after the DB open. Checks that the tail reader open, "
+            "whose writer seal would change the DB's newest fence token, "
+            "runs after the restore. No crash test sets it.");
+
 DEFINE_int32(fence_one_in, 0,
              "If non-zero and fence_mode is set, a thread calls "
              "DB::SealAtFence() with the next fence ordinal once for every N "
