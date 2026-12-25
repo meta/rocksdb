@@ -4473,6 +4473,12 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
 
   assert(sv_from_thread_local);
   *sv_from_thread_local = true;
+  // This path reads the current SuperVersions, so it cannot use a tail reader
+  // snapshot. Nothing is referenced at this point.
+  if (tail_reader_mode_ && read_options.snapshot != nullptr) {
+    return Status::NotSupported(
+        "Tail reader: this multi-key read does not support a snapshot");
+  }
   Status s = Status::OK();
   const bool check_read_ts =
       read_options.timestamp && read_options.timestamp->size() > 0;
