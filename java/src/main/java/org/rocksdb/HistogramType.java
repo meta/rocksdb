@@ -291,6 +291,20 @@ public enum HistogramType {
    */
   IO_DISPATCHER_ASYNC_READ_PREFETCH_LEAD_MICROS((byte) 0x4E),
 
+  /**
+   * Tail reader (opened with DB::OpenAsTailReader() in C++): the time in
+   * microseconds of the DB mutex hold in which one catch-up pass reads and
+   * applies the writer MANIFEST, installs, and deletes the file links that the
+   * reader no longer uses. A second hold of the pass is not counted.
+   */
+  TAIL_READER_CATCH_UP_MUTEX_MICROS((byte) 0x4F),
+
+  /**
+   * Tail reader: the time in microseconds of one seal call (DB::SealAtFence()
+   * in C++), from the call until it returns, also for calls that fail.
+   */
+  TAIL_READER_SEAL_MICROS((byte) 0x50),
+
   // 0x3E is reserved for backwards compatibility on current minor version.
   HISTOGRAM_ENUM_MAX((byte) 0x3E);
 

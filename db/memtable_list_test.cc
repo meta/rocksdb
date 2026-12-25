@@ -226,7 +226,7 @@ class MemTableListTest : public testing::Test {
     return InstallMemtableAtomicFlushResults(
         &lists, cfds, mems_list, &versions, nullptr /* prep_tracker */, &mutex,
         file_meta_ptrs, committed_flush_jobs_info, to_delete, nullptr,
-        &log_buffer);
+        &log_buffer, /*manifest_write_callback=*/{});
   }
 
  protected:
@@ -1040,6 +1040,70 @@ TEST_F(MemTableListTest, RemoveOldMemTablesTest) {
   ASSERT_EQ(0, list.NumNotFlushed());
   ASSERT_FALSE(
       list.HasOldMemTablesToRemove(std::numeric_limits<uint64_t>::max()));
+
+  list.current()->Unref(&to_delete);
+  for (ReadOnlyMemTable* m : to_delete) {
+    delete m;
+  }
+}
+
+TEST_F(MemTableListTest, RemoveMemTablesThroughIdTest) {
+  // Fence groups drop memtables by ID without a flush. The removal must stop
+  // at the first memtable above the given ID, and a running flush of the list
+  // must be reported, so that the caller removes nothing.
+  auto factory = std::make_shared<SkipListFactory>();
+  options.memtable_factory = factory;
+  ImmutableOptions ioptions(options);
+  InternalKeyComparator cmp(BytewiseComparator());
+  WriteBufferManager wb(options.db_write_buffer_size);
+  MutableCFOptions mutable_cf_options(options);
+  autovector<ReadOnlyMemTable*> to_delete;
+
+  MemTableList list(/*min_write_buffer_number_to_merge=*/1,
+                    /*max_write_buffer_size_to_maintain=*/0);
+
+  // Three sealed memtables with IDs 3, 5 and 7 (example values; IDs only need
+  // to grow from the oldest to the newest).
+  SequenceNumber seq = 1;
+  for (uint64_t id : {3, 5, 7}) {
+    MemTable* mem =
+        new MemTable(cmp, ioptions, mutable_cf_options, &wb, kMaxSequenceNumber,
+                     0 /* column_family_id */, nullptr /* flush_initiator */);
+    mem->Ref();
+    mem->SetID(id);
+    ASSERT_OK(mem->Add(++seq, kTypeValue, "key", "value",
+                       nullptr /* kv_prot_info */));
+    mem->ConstructFragmentedRangeTombstones();
+    list.Add(mem, &to_delete);
+  }
+  ASSERT_EQ(3, list.NumNotFlushed());
+
+  // An ID below the oldest memtable removes nothing.
+  ASSERT_FALSE(list.HasMemTablesThroughId(2));
+  list.RemoveMemTablesThroughId(2, &to_delete);
+  ASSERT_EQ(3, list.NumNotFlushed());
+
+  // An ID between two memtables removes only the older ones.
+  ASSERT_TRUE(list.HasMemTablesThroughId(4));
+  list.RemoveMemTablesThroughId(4, &to_delete);
+  ASSERT_EQ(2, list.NumNotFlushed());
+  ASSERT_EQ(5, list.GetEarliestMemTableID());
+  ASSERT_FALSE(list.HasMemTablesThroughId(4));
+
+  // A picked flush counts as a running flush of the list.
+  ASSERT_FALSE(list.IsFlushRunning());
+  autovector<ReadOnlyMemTable*> picked;
+  list.PickMemtablesToFlush(7 /* max_memtable_id */, &picked);
+  ASSERT_EQ(2, picked.size());
+  ASSERT_TRUE(list.IsFlushRunning());
+  list.RollbackMemtableFlush(picked, /*rollback_succeeding_memtables=*/false);
+  ASSERT_FALSE(list.IsFlushRunning());
+
+  // An ID above the newest memtable removes all of them.
+  list.RemoveMemTablesThroughId(100, &to_delete);
+  ASSERT_EQ(0, list.NumNotFlushed());
+  ASSERT_FALSE(list.HasMemTablesThroughId(100));
+  ASSERT_FALSE(list.imm_flush_needed.load(std::memory_order_acquire));
 
   list.current()->Unref(&to_delete);
   for (ReadOnlyMemTable* m : to_delete) {
