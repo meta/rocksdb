@@ -4728,13 +4728,14 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
       // two loads sees the odd value or a later one. If the first load already
       // sees the even value after the ingestion, the ingestion had installed
       // every SuperVersion and published its sequence numbers before it.
-      // A tail reader's bulk install follows the same argument with
-      // tail_pub_mu_ in place of the DB mutex: it makes the counter odd, stores
-      // its SuperVersions and marks the cached ones obsolete in one publish
-      // window that holds tail_pub_mu_ (PublishTailSuperVersions()), and a
-      // reference refills an obsolete slot under tail_pub_mu_
-      // (ColumnFamilyData::GetThreadLocalSuperVersion()). It publishes no
-      // sequence number.
+      // A tail reader's ingestion-marked install (a bulk load or a full
+      // state, see DBImplTailReader::install_marks_ingestion_) follows the same
+      // argument with tail_pub_mu_ in place of the DB mutex: it makes the
+      // counter odd, stores its SuperVersions and marks the cached ones
+      // obsolete in one publish window that holds tail_pub_mu_
+      // (PublishTailSuperVersions()), and a reference refills an obsolete slot
+      // under tail_pub_mu_ (ColumnFamilyData::GetThreadLocalSuperVersion()). It
+      // publishes no sequence number.
       if (!retry && s.ok() && check_ingestion) {
         const uint64_t ingestion_state_after =
             ingestion_state_counter_.load(std::memory_order_acquire);

@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <set>
@@ -87,6 +88,14 @@ namespace ROCKSDB_NAMESPACE {
 //   - A write that sees the bulk write stop end runs an acquire fence
 //     (DBImpl::PreprocessTailReaderWrite()), so a read at its sequence number
 //     sees the stores of the publish window.
+// - New writer MANIFEST. When the writer starts a new MANIFEST, the catch-up
+//   switches to it once the old one is read to its end (or its tail is lost),
+//   and applies the full state of the new MANIFEST as one gated unit. See
+//   "New writer MANIFEST" at DB::OpenAsTailReader().
+// - Catch-up statistics, for sizing. catch_up_passes_ counts the passes,
+//   TAIL_READER_CATCH_UP_MUTEX_MICROS measures the first DB mutex hold of each
+//   pass (seals and GetLatestFence() wait for it), and TAIL_READER_SEAL_MICROS
+//   measures each SealAtFence() call.
 // - Reads never take the DB mutex, which a catch-up pass holds during its I/O.
 //   Seals and installs publish their SuperVersions under a second mutex
 //   (DBImpl::tail_pub_mu_), and a read that drops the last reference to a
@@ -113,13 +122,16 @@ namespace ROCKSDB_NAMESPACE {
 //   position has not reached.
 // - Apply: add a unit to the catch-up Version builders. Reads do not see it
 //   yet. The check of a tokened unit moves applied_token_.
-// - Hold: keep a unit in memory, in order, instead of applying it. Every
-//   later unit is held behind it. A hold with Status::Incomplete can end:
-//   the writer is ahead of the reader position, or the unit waits for its
-//   token. Then the unit applies later in the same pass, when a later unit
-//   ends its run, or in a later pass. Any other status is a permanent hold
-//   that lasts until a reopen. It is logged, the reader serves its last
-//   installed state, and its writes stop once memory fills.
+// - Hold: keep a unit in memory, in order, instead of applying it. Every later
+//   unit is held behind it. A hold with Status::Incomplete can end: the writer
+//   is ahead of the reader position, or the unit waits for its token. Then the
+//   unit applies later in the same pass, when a later unit ends its run, or in
+//   a later pass. Any other status is a permanent hold. It lasts until a
+//   reopen or until a MANIFEST switch drops it: a lost tail always drops it,
+//   and a normal switch drops it when no held unit other than a full state
+//   carries a token (HasHeldTokenedUnit()). A permanent hold is logged, the
+//   reader serves its last installed state, and its writes stop once memory
+//   fills.
 // - Run: a writer flush without a token holds data after the newest fence,
 //   so it waits for the next unit with a token. The run is every held unit
 //   up to and including the first held unit with a token, so it can include
@@ -157,6 +169,12 @@ class DBImplTailReader : public DBImplFollower, private ManifestUnitGate {
   // Stops the refresh thread before the members it uses are destroyed.
   ~DBImplTailReader() override {
     StopCatchUpThread();
+    // An open that fails before the reader finishes opening (FinishOpen()) logs
+    // nothing, so that an application that retries an open after TryAgain does
+    // not write one line per attempt.
+    if (open_finished_) {
+      LogCatchUpStats();
+    }
     // A failed open can end right after a gate hold, before anything reads
     // the gate status.
     if (last_gate_status_.has_value()) {
@@ -278,6 +296,15 @@ class DBImplTailReader : public DBImplFollower, private ManifestUnitGate {
   // Stops the refresh thread, so that only TEST_CatchUp() catches up.
   void TEST_StopCatchUpThread() { StopCatchUpThread(); }
 
+  // See catch_up_passes_.
+  void GetCatchUpStats(uint64_t* passes, uint64_t* mutex_micros,
+                       uint64_t* max_mutex_micros) const {
+    *passes = catch_up_passes_.load(std::memory_order_relaxed);
+    *mutex_micros = catch_up_mutex_micros_.load(std::memory_order_relaxed);
+    *max_mutex_micros =
+        catch_up_max_mutex_micros_.load(std::memory_order_relaxed);
+  }
+
   // Checks the options of DB::OpenAsTailReader(), before the open.
   static Status ValidateOptions(
       const DBOptions& db_options,
@@ -318,30 +345,63 @@ class DBImplTailReader : public DBImplFollower, private ManifestUnitGate {
   // only together with the next tokened unit, and installs at that token.
   // During the open (before FinishOpen()), every tokened unit applies, so
   // the open ends at the newest token, and the units after it stay held for
-  // the first catch-up. REQUIRES: mutex held.
-  Status CheckUnit(const std::vector<VersionEdit>& unit, bool in_run) override;
+  // the first catch-up. The ordered rules for a full state and the bulk rule
+  // are in CheckUnitImpl(). REQUIRES: mutex held.
+  Status CheckUnit(const std::vector<VersionEdit>& unit, bool is_full_state,
+                   bool in_run) override;
   bool HoldWaitsForToken() const override { return hold_waits_for_token_; }
 
   // ManifestUnitGate. Links the new table files of `unit` into the reader
   // directory and protects them (VersionSet::protected_table_files()), before
   // the gate holds or applies the unit. REQUIRES: mutex held.
   void OnUnitRead(const std::vector<VersionEdit>& unit) override;
-  Status CheckUnitImpl(const std::vector<VersionEdit>& unit, bool in_run);
+  Status CheckUnitImpl(const std::vector<VersionEdit>& unit, bool is_full_state,
+                       bool in_run);
 
-  // After a complete catch-up pass: retires the fence groups through the
-  // newest applied token, installs SuperVersions for the changed column
-  // families (an ingestion-marked install for a bulk load, see
-  // install_marks_ingestion_) and publishes the read view. REQUIRES: mutex
-  // held.
+  // Returns true when the full state `unit` of a new writer MANIFEST, with
+  // `token`, restates the reader's applied state. All three must hold:
+  // 1. `token` equals the last applied token.
+  // 2. The last sequence number of `unit` equals that of the last applied
+  //    tokened edit (VersionSet::latest_fence_token_last_sequence()). A
+  //    writer flush without a token raises the last sequence number, so an
+  //    equal number means no writer data after the token.
+  // 3. Every file that `unit` names is in the installed Version of its column
+  //    family.
+  // Condition 3 fails when an earlier pass applied the token but installed
+  // nothing, unless the full state names only installed files. The full state
+  // then waits for the next token. REQUIRES: mutex held.
+  bool FullStateRestatesAppliedState(const std::vector<VersionEdit>& unit,
+                                     const FenceToken& token) const;
+
+  // After a complete catch-up pass: retires the fence groups through the newest
+  // applied token, installs SuperVersions for the changed column families (an
+  // ingestion-marked install for a bulk load or for a full state that moves the
+  // reader forward, see install_marks_ingestion_) and publishes the read view.
+  // REQUIRES: mutex held.
   Status InstallAndRetire(
       const std::unordered_set<ColumnFamilyData*>& cfds_changed,
       JobContext* job_context);
+
+  // Writes the catch-up statistics (catch_up_passes_) to the info log.
+  void LogCatchUpStats() const;
 
   // The token of the installed writer state, and the newest token applied to
   // the catch-up builders, which is installed with the next complete pass.
   // Protected by mutex_.
   std::optional<FenceToken> installed_token_;
   std::optional<FenceToken> applied_token_;
+  // Catch-up statistics for sizing and benchmarks: the number of passes, and
+  // the total and the longest time of the DB mutex hold in which one pass
+  // reads and applies the writer MANIFEST, installs, and deletes the file
+  // links that the reader no longer uses. A second hold of the pass, for the
+  // write stop and finding obsolete files, is not counted. Seals,
+  // GetLatestFence(), and writes that seal a full memtable or wait on a write
+  // stop wait for that time; reads do not (see the class comment). The
+  // destructor writes them to the info log. Written by passes, which run under
+  // the DB mutex (the catch-up thread and TEST_CatchUp()).
+  std::atomic<uint64_t> catch_up_passes_{0};
+  std::atomic<uint64_t> catch_up_mutex_micros_{0};
+  std::atomic<uint64_t> catch_up_max_mutex_micros_{0};
   // The bulk write stop (see "Bulk loads" in the class comment). In the tail
   // reader, "hold" means only that the catch-up gate holds a unit; the stop
   // of reader writes after a bulk seal is the bulk write stop.
@@ -352,11 +412,15 @@ class DBImplTailReader : public DBImplFollower, private ManifestUnitGate {
   // Protected by mutex_.
   std::set<uint64_t> bulk_fence_ordinals_;
   // Marks an ingestion-marked install: true from the time CheckUnitImpl()
-  // applies a writer unit with ingested files until the install of that unit.
-  // The install then makes ingestion_state_counter_ odd and records the last
-  // ingestion Version of each changed column family in its publish window
-  // (see "Reads during a bulk install" in the class comment). Protected by
-  // mutex_.
+  // applies a writer unit with ingested files, or the full state of a new
+  // writer MANIFEST (or a run that holds one) that moves the reader forward,
+  // until the install of that unit. A full state at the installed token
+  // restates the installed state and is not marked. A full state is marked
+  // because it can hold a bulk load of an old MANIFEST tail that the reader
+  // could not read (see CheckUnitImpl()). The install then makes
+  // ingestion_state_counter_ odd and records the last ingestion Version of each
+  // changed column family in its publish window (see "Reads during a bulk
+  // install" in the class comment). Protected by mutex_.
   bool install_marks_ingestion_ = false;
   // Set at the end of the open. The refresh thread does nothing before.
   bool open_finished_ = false;
@@ -366,6 +430,13 @@ class DBImplTailReader : public DBImplFollower, private ManifestUnitGate {
   // Whether the last gate hold is a unit that waits for its token (see
   // CheckUnit()). Protected by mutex_.
   bool hold_waits_for_token_ = false;
+  // The checks of a run (`in_run` = true) set full_state_seen_in_run_ when the
+  // run holds a full state. The check of the run's tokened unit moves it to
+  // checking_run_end_with_full_state_, so that this unit marks the install as
+  // an ingestion (install_marks_ingestion_). See CheckUnit(). Protected by
+  // mutex_.
+  bool full_state_seen_in_run_ = false;
+  bool checking_run_end_with_full_state_ = false;
 };
 
 }  // namespace ROCKSDB_NAMESPACE
