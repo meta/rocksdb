@@ -55,6 +55,7 @@
 #include "options/offpeak_time_info.h"
 #include "port/port.h"
 #include "rocksdb/env.h"
+#include "rocksdb/fence.h"
 #include "rocksdb/file_checksum.h"
 #include "table/get_context.h"
 #include "table/multiget_context.h"
@@ -1698,6 +1699,91 @@ class VersionSet {
   virtual void ApplyCommittedOptionsFileNumber(uint64_t number);
   void ApplyLegacyOptionsFileNumber(uint64_t number);
 
+  // The newest fence token in the MANIFEST (DBOptions::fence_mode), or empty
+  // if the MANIFEST has none. Recovery sets it from the edits it reads, and
+  // LogAndApply() from the edits it writes. REQUIRES: DB mutex held.
+  const std::optional<FenceToken>& latest_fence_token() const {
+    return latest_fence_token_;
+  }
+
+  // Records the token of `edit` as the newest token, and updates L(T) (see
+  // latest_fence_token_last_sequence()). `restates_token` is true for the
+  // tokened edits of the full state that starts a MANIFEST file.
+  void ApplyFenceToken(const VersionEdit& edit, bool restates_token) {
+    assert(edit.HasFenceToken());
+    const bool same_token =
+        latest_fence_token_.has_value() &&
+        latest_fence_token_->ordinal == edit.GetFenceOrdinal();
+    if (!latest_fence_token_.has_value()) {
+      latest_fence_token_.emplace();
+    }
+    latest_fence_token_->ordinal = edit.GetFenceOrdinal();
+    latest_fence_token_->payload = edit.GetFencePayload();
+    if (restates_token) {
+      latest_fence_token_last_sequence_.reset();
+    } else if (edit.HasLastSequence()) {
+      latest_fence_token_last_sequence_ =
+          same_token && latest_fence_token_last_sequence_.has_value()
+              ? std::max(*latest_fence_token_last_sequence_,
+                         edit.GetLastSequence())
+              : edit.GetLastSequence();
+    }
+  }
+
+  // L(T): the largest last sequence number of the edits that carry the newest
+  // token T (DBOptions::fence_mode). DBImpl::Open() compares it with
+  // LastSequence() to tell if the DB has data after T: a fence-mode writer can
+  // persist such data without a token, and that flush raises the last sequence
+  // number above L(T). The open is a fence step only when L(T) is set and
+  // equals LastSequence() (see "Fence step" in include/rocksdb/fence.h). An
+  // edit's last sequence number is the largest sequence number in the MANIFEST
+  // so far, which an added file raises to its largest sequence number
+  // (VersionEdit::AddFile()); writes still in memtables do not count.
+  //
+  // Example: one MANIFEST file in fence mode. The ordinals and sequence
+  // numbers are an example.
+  //
+  //   Record                             Last seq  Effect
+  //   WAL deletion record, CF info       none      may be the full state
+  //   records
+  //   Atomic group of file records, one  500       restates token 10, so
+  //   per CF, each with token 10                   L(10) is empty
+  //   (last record of that group)                  the full state ends
+  //   Flush edits of fence 20, each      530       L(20) = 530
+  //   with token 20
+  //   Flush edit without a token         600       L(20) stays 530
+  //
+  // An open of this file reads LastSequence() = 600, which is above L(20), so
+  // the DB has data after token 20, and the open is not a fence step. If the
+  // file ended after the full state, the newest token would be 10 with L(10)
+  // empty. The full state restates the token together with any later data, so
+  // the open cannot tell where token 10 ends, and it is not a fence step
+  // either.
+  //
+  // VersionEditHandler finds the part of a file that can be the full state
+  // (may_be_full_state_). That part ends at the last record of the first
+  // atomic group, or at the first edit outside a group that has a last
+  // sequence number (an untokened full state has such file records, and
+  // LogAndApply() sets one on every edit). A new MANIFEST that this process
+  // writes does not reset L(T), so the open's own first MANIFEST write keeps
+  // the value read from the old file. REQUIRES: DB mutex held.
+  const std::optional<SequenceNumber>& latest_fence_token_last_sequence()
+      const {
+    return latest_fence_token_last_sequence_;
+  }
+
+  // Whether the batch that LogAndApply() is finishing failed in its own
+  // MANIFEST I/O: opening a new MANIFEST, appending or syncing its records, or
+  // updating CURRENT. An error before that I/O, for example a table file that
+  // fails to open, does not count. A fence-mode commit uses it to tell if its
+  // token may be in the MANIFEST. Valid only inside a manifest write callback
+  // of LogAndApply() or LogAndApplyFlushResults() (fence flushes commit
+  // through the latter), which runs under the DB mutex while the batch
+  // finishes.
+  bool FinishingBatchManifestIOFailed() const {
+    return finishing_batch_manifest_io_failed_;
+  }
+
   uint64_t pending_manifest_file_number() const {
     return pending_manifest_file_number_;
   }
@@ -1976,6 +2062,17 @@ class VersionSet {
   // This function doesn't support leveldb SST filenames
   void GetLiveFilesMetaData(std::vector<LiveFileMetaData>* metadata);
 
+  // Table files whose links the tail reader's catch-up keeps: every table file
+  // of its newest catch-up state, installed or not, and the new files of the
+  // held units. Every purge path keeps them (DBImpl::FindObsoleteFiles()).
+  // Empty on every other DB. REQUIRES: DB mutex held.
+  const UnorderedSet<uint64_t>& protected_table_files() const {
+    return protected_table_files_;
+  }
+  void AddProtectedTableFile(uint64_t number) {
+    protected_table_files_.insert(number);
+  }
+
   void AddObsoleteBlobFile(uint64_t blob_file_number, std::string path) {
     obsolete_blob_files_.emplace_back(blob_file_number, std::move(path));
   }
@@ -2142,7 +2239,8 @@ class VersionSet {
       const std::unordered_map<uint32_t, MutableCFState>& curr_state,
       const VersionEdit& wal_additions,
       const OptionsFileManifestState& options_file_manifest_state,
-      log::Writer* log, IOStatus& io_s);
+      const std::optional<FenceToken>& fence_token, log::Writer* log,
+      IOStatus& io_s);
 
   // Reopen the existing MANIFEST file for append at the end of Recover()
   // when reuse_manifest_on_open is set, so the next LogAndApply appends
@@ -2222,6 +2320,12 @@ class VersionSet {
   uint64_t options_file_number_;
   uint64_t options_file_size_;
   bool has_committed_options_file_number_;
+  // See latest_fence_token().
+  std::optional<FenceToken> latest_fence_token_;
+  // See latest_fence_token_last_sequence().
+  std::optional<SequenceNumber> latest_fence_token_last_sequence_;
+  // See FinishingBatchManifestIOFailed(). Protected by the DB mutex.
+  bool finishing_batch_manifest_io_failed_ = false;
   uint64_t pending_manifest_file_number_;
   // The last seq visible to reads. It normally indicates the last sequence in
   // the memtable but when using two write queues it could also indicate the
@@ -2309,6 +2413,8 @@ class VersionSet {
   // Obsolete files, or during DB shutdown any files not referenced by what's
   // left of the in-memory LSM state.
   std::vector<ObsoleteFileInfo> obsolete_files_;
+  // See protected_table_files(). Protected by the DB mutex.
+  UnorderedSet<uint64_t> protected_table_files_;
   std::vector<ObsoleteBlobFileInfo> obsolete_blob_files_;
   std::vector<std::string> obsolete_manifests_;
 
@@ -2406,6 +2512,8 @@ class VersionSet {
   bool closed_;
 };
 
+class ManifestUnitGate;
+
 // ReactiveVersionSet represents a collection of versions of the column
 // families of the database. Users of ReactiveVersionSet, e.g. DBImplSecondary,
 // need to replay the MANIFEST (description log in older terms) in order to
@@ -2432,17 +2540,67 @@ class ReactiveVersionSet : public VersionSet {
   // They do not publish an OPTIONS file selected from primary MANIFEST state.
   void ApplyCommittedOptionsFileNumber(uint64_t /*number*/) override {}
 
+  // Reads the new MANIFEST records and applies them.
+  //
+  // A tail reader (DB::OpenAsTailReader()) passes `gate`. Then each unit is
+  // applied only when the gate allows it, and no Version is installed unless
+  // every column family is complete (`*incomplete` tells). With a gate, one
+  // thread opens the table files of a new Version.
+  //
+  // With a gate, the switch to the MANIFEST that CURRENT names happens at the
+  // start of a call, in one of two cases. Normal switch: an earlier call that
+  // started while CURRENT already named another MANIFEST read the old one to
+  // its end, and no held unit other than a full state carries a fence token.
+  // A later failed read at the end of the old MANIFEST does not block it.
+  // Lost tail: an earlier call failed to read the old MANIFEST, and opening
+  // the old file again returns NotFound or PathNotFound (for example, the
+  // writer deleted it). Any other open error returns, and the next call tries
+  // again. At the switch, all held units are dropped, because the full state of
+  // the new MANIFEST holds their data. The full state is one gated unit (see
+  // VersionEditHandlerBase::StartFullStateUnit()). The comment at the switch in
+  // the function body gives the steps and an example.
   Status ReadAndApply(
       InstrumentedMutex* mu,
       std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
       Status* manifest_read_status,
       std::unordered_set<ColumnFamilyData*>* cfds_changed,
-      std::vector<std::string>* files_to_delete);
+      std::vector<std::string>* files_to_delete, ManifestUnitGate* gate,
+      bool* incomplete);
 
+  // ReadAndApply() without a gate, for secondary and follower DBs.
+  Status ReadAndApply(
+      InstrumentedMutex* mu,
+      std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
+      Status* manifest_read_status,
+      std::unordered_set<ColumnFamilyData*>* cfds_changed,
+      std::vector<std::string>* files_to_delete) {
+    return ReadAndApply(mu, manifest_reader, manifest_read_status, cfds_changed,
+                        files_to_delete, /*gate=*/nullptr,
+                        /*incomplete=*/nullptr);
+  }
+
+  // Sets protected_table_files() to the table files that the catch-up still
+  // needs: those that the builders hold and the new files of the held units.
+  // REQUIRES: DB mutex held.
+  void RebuildProtectedTableFiles();
+
+  // With `gate`, the recovery asks it before it applies each unit, and the
+  // units it holds stay in the tailer for the first ReadAndApply() (see
+  // ManifestUnitGate).
   Status Recover(const std::vector<ColumnFamilyDescriptor>& column_families,
                  std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
                  std::unique_ptr<log::Reader::Reporter>* manifest_reporter,
-                 std::unique_ptr<Status>* manifest_reader_status);
+                 std::unique_ptr<Status>* manifest_reader_status,
+                 ManifestUnitGate* gate);
+
+  // Recover() without a gate, for secondary DBs and tests.
+  Status Recover(const std::vector<ColumnFamilyDescriptor>& column_families,
+                 std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
+                 std::unique_ptr<log::Reader::Reporter>* manifest_reporter,
+                 std::unique_ptr<Status>* manifest_reader_status) {
+    return Recover(column_families, manifest_reader, manifest_reporter,
+                   manifest_reader_status, /*gate=*/nullptr);
+  }
 
   // Must be called before Recover(). When set, Recover() trusts the MANIFEST
   // and reconstructs the version from FileMetaData without stat-ing/opening SST
@@ -2493,6 +2651,15 @@ class ReactiveVersionSet : public VersionSet {
       const std::string& manifest_path, log::Reader::Reporter* reporter,
       std::unique_ptr<log::FragmentBufferedReader>* manifest_reader);
 
+  // Returns Corruption if the MANIFEST at `manifest_path` has a DB ID other
+  // than the one this instance opened, for example after the DB was destroyed
+  // and created again at the same path. RocksDB writes the DB ID in the first
+  // record of each MANIFEST while write_dbid_to_manifest is true, so the check
+  // reads one record when the DB ID is there; without one, it reads the whole
+  // file. There is no check when either MANIFEST has no DB ID. It returns the
+  // read error, other than NotFound, when the file cannot be read.
+  Status CheckManifestDbId(const std::string& manifest_path);
+
   // Replaces `*manifest_reader`, which a failed read stopped, with a new reader
   // of the same MANIFEST that starts at
   // ManifestTailer::GetLastValidRecordEnd(). Returns Corruption if the file
@@ -2513,16 +2680,27 @@ class ReactiveVersionSet : public VersionSet {
   // ReadAndApply() returns it without reading more records. A log reader never
   // reads again after a failed read, so:
   // 1. A catch-up that stopped at a failed read sets this flag and returns
-  //    IOError. The tailer has applied every record and every complete atomic
-  //    group before ManifestTailer::GetLastValidRecordEnd(), and none of an
-  //    atomic group that the failed read cut.
-  // 2. The next catch-up uses the reader from MaybeSwitchManifest() if CURRENT
-  //    names another MANIFEST. Otherwise ReopenManifestAfterReadError() makes
-  //    a new reader that starts at that offset. If that fails, the call returns
-  //    the error and keeps this flag.
+  //    IOError. The tailer has applied, held or kept in a pending full state
+  //    every record and every complete atomic group before
+  //    ManifestTailer::GetLastValidRecordEnd(), and none of an atomic group
+  //    that the failed read cut.
+  // 2. Without a gate, the next catch-up uses the reader of the new MANIFEST
+  //    if CURRENT names another one (MaybeSwitchManifest()). Otherwise, and
+  //    always with a gate, ReopenManifestAfterReadError() makes a new reader
+  //    that starts at that offset. If that fails, the call returns the error
+  //    and keeps this flag. Two exceptions with a gate, when CURRENT names
+  //    another MANIFEST: if a normal switch is due (the old MANIFEST was
+  //    drained, see old_manifest_drained_, and no held unit other than a full
+  //    state carries a fence token), ReadAndApply() moves to the new MANIFEST
+  //    without a reopen; if the old file is gone (NotFound or PathNotFound),
+  //    the switch moves to it as a lost tail.
   // 3. ManifestTailer::PrepareToResumeAfterReadError() clears the read error
   //    and the cut atomic group, which the new reader reads again.
   bool resume_after_manifest_read_error_ = false;
+  // Gated ReadAndApply() only: an earlier call that saw CURRENT name another
+  // MANIFEST read the old one to its end without a read error, so nothing
+  // more can come from it.
+  bool old_manifest_drained_ = false;
   // Defers initial SecondaryDB SST validation and opening until after
   // OpenAsSecondary returns. Catch-up remains synchronous.
   const bool defer_sst_file_opening_;

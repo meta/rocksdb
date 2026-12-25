@@ -446,6 +446,9 @@ const std::vector<std::pair<Histograms, std::string>> HistogramsNameMap = {
      "rocksdb.flush.write_buffer_manager.memtable.memory.bytes"},
     {OPEN_AND_COMPACT_DB_OPEN_MICROS,
      "rocksdb.open.and.compact.db.open.micros"},
+    {TAIL_READER_CATCH_UP_MUTEX_MICROS,
+     "rocksdb.tail.reader.catch.up.mutex.micros"},
+    {TAIL_READER_SEAL_MICROS, "rocksdb.tail.reader.seal.micros"},
 };
 
 std::shared_ptr<Statistics> CreateDBStatistics() {
