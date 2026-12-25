@@ -62,6 +62,7 @@ LIB_SOURCES =                                                   \
   db/db_impl/db_impl_open.cc                                    \
   db/db_impl/db_impl_readonly.cc                                \
   db/db_impl/db_impl_secondary.cc                               \
+  db/db_impl/db_impl_tail_reader.cc                             \
   db/db_impl/db_impl_write.cc                                   \
   db/db_info_dumper.cc                                          \
   db/db_iter.cc                                                 \
@@ -554,6 +555,7 @@ TEST_MAIN_SOURCES =                                                     \
   db/db_sst_test.cc                                                     \
   db/db_statistics_test.cc                                              \
   db/db_table_properties_test.cc                                        \
+  db/db_tail_reader_test.cc                                             \
   db/db_tailing_iter_test.cc                                            \
   db/db_test.cc                                                         \
   db/db_logical_block_size_cache_test.cc                                \
