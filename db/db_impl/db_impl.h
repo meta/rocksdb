@@ -1673,6 +1673,10 @@ class DBImpl : public DB
   // group with `payload` as the payload of its fence token.
   // RetireFenceGroupsThrough() drops the memtables of a group without a flush.
   //
+  // A tail reader (DBImplTailReader) overrides SwitchMemtableForSeal() and
+  // never flushes, so the flush, write stall and error recovery notes below do
+  // not apply to it (see DB::OpenAsTailReader()).
+  //
   // Errors. Returns Aborted if the calling thread holds LockWAL(), because the
   // seal waits until every LockWAL() is released. Returns InvalidArgument if
   // `fence_ordinal` is not larger than the ordinal of the previous successful
@@ -2764,6 +2768,7 @@ class DBImpl : public DB
   friend struct SuperVersion;
   friend class CompactedDBImpl;
   friend class DBImplFollower;
+  friend class DBImplTailReader;
 #ifndef NDEBUG
   friend class DedicatedCompactionPoolTest;
   friend class DBTest_ConcurrentFlushWAL_Test;
@@ -3959,6 +3964,40 @@ class DBImpl : public DB
   // example a table file that fails to open, keeps the base error handling.
   std::function<void(const Status&)> FencedCommitCallback(
       bool* manifest_io_failed);
+
+  // Seals the mutable memtable of `cfd` for SealAtFenceImpl() and
+  // PreprocessTailReaderWrite(): makes it immutable and gives the column
+  // family a new mutable memtable. The default switches the memtable like a
+  // flush does (SwitchMemtable()). A tail reader overrides it, because it has
+  // no WAL and never writes the MANIFEST.
+  //
+  // `finish_now` says when the finishing work of the seal runs:
+  // - true: this switch does its own finishing work now. The default then
+  //   refreshes the write buffer manager accounting. The tail reader override
+  //   updates only its write stop. DBImplTailReader::SwitchMemtableForSeal()
+  //   says why it skips the refresh.
+  // - false: the caller calls FinishSealSwitches() once after its loop.
+  // SealAtFenceImpl() passes false when it seals more than one column family.
+  // PreprocessTailReaderWrite() always passes false. REQUIRES: mutex held, in
+  // the write thread.
+  virtual Status SwitchMemtableForSeal(ColumnFamilyData* cfd,
+                                       WriteContext* write_context,
+                                       bool finish_now);
+
+  // The work that SwitchMemtableForSeal() skips when `finish_now` is false,
+  // done once after the switches of a seal. The default refreshes the write
+  // buffer manager accounting. A tail reader does that and also updates its
+  // write stop. REQUIRES: mutex held, in the write thread.
+  virtual void FinishSealSwitches();
+
+  // The write preprocessing of a tail reader (see tail_reader_mode_), in
+  // place of the WAL and flush steps of PreprocessWrite(): a column family
+  // whose memtable is full is sealed through SwitchMemtableForSeal(), and a
+  // write waits like a normal write stop while the write stop of
+  // UpdateWriteStop() is held (the memtable budget or the immutable memtable
+  // cap). REQUIRES: mutex not held.
+  Status PreprocessTailReaderWrite(const WriteOptions& write_options,
+                                   WriteContext* write_context);
 
   // Queues a fence-mode flush request (ScheduleFenceFlush()) when the newest
   // fence group needs a token-only commit (NewestFenceNeedsTokenOnlyCommit())
@@ -5298,6 +5337,18 @@ class DBImpl : public DB
   // that the DB has written nothing since (CheckFenceStepIngestion()). Empty
   // until the first fence step. Protected by mutex_.
   std::optional<SequenceNumber> newest_fence_step_sequence_;
+
+  // True for a tail reader (DB::OpenAsTailReader()): a follower that the
+  // application writes to, with memtables only. Set before the open recovers
+  // the DB, and never changed afterwards.
+  bool tail_reader_mode_ = false;
+
+  // A tail reader holds this write stop while its memtables use
+  // tail_reader_memtable_budget_bytes or more, or a column family has
+  // tail_reader_max_immutable_memtables immutable memtables. One token covers
+  // both limits (see "Write stops" in DB::OpenAsTailReader()). Protected by
+  // mutex_.
+  std::unique_ptr<WriteControllerToken> tail_reader_write_stop_token_;
 };
 
 class GetWithTimestampReadCallback : public ReadCallback {

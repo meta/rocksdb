@@ -61,8 +61,9 @@ struct FenceToken {
 
 // Options for DB::SealAtFence().
 struct SealAtFenceOptions {
-  // Reserved. Must be false: a DB in fence mode returns InvalidArgument when
-  // it is true.
+  // Reserved; must be false. A DB in fence mode returns InvalidArgument when
+  // it is true, and a tail reader (DB::OpenAsTailReader()) returns
+  // NotSupported.
   bool wait_for_install = false;
 };
 
