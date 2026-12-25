@@ -21,7 +21,8 @@ struct FileMetaData;
 
 // Decides, for a tail reader (DB::OpenAsTailReader()), whether a MANIFEST
 // unit may be applied now. A unit is one VersionEdit outside an atomic group,
-// or one complete atomic group.
+// one complete atomic group, or the full state that starts a new writer
+// MANIFEST (from its first record through its first complete atomic group).
 class ManifestUnitGate {
  public:
   virtual ~ManifestUnitGate() = default;
@@ -31,6 +32,8 @@ class ManifestUnitGate {
   // the unit can be applied later (in this Iterate(), when a later unit ends
   // its run, or in a later Iterate()), and an error when it cannot. The gate
   // keeps its own record of the reason.
+  // `is_full_state` marks the unit that starts a new MANIFEST (see
+  // StartFullStateUnit()).
   //
   // Runs: a unit can wait for a later unit (HoldWaitsForToken()), for example
   // a writer flush without a fence token, which may apply only together with
@@ -38,15 +41,18 @@ class ManifestUnitGate {
   // to and including that tokened unit, the earlier ones with `in_run` =
   // true, and applies them all in one go once all checks pass.
   //
-  // `in_run` = true means that the unit is part of a run, and the tokened
-  // unit that ends the run is checked right after it. The gate then must not
-  // hold the unit only because it waits for a token, but it must still
-  // return an error for a unit that it can never apply. Only the check of
-  // the tokened unit (with `in_run` = false) may change the gate's token
-  // state, so a failed check leaves the token state as it was. The record of
-  // the hold reason still changes.
+  // `in_run` = true means that the unit is part of a run, and the tokened unit
+  // that ends the run is checked right after it. The gate then must not hold
+  // the unit only because it waits for a token, but it must still return an
+  // error for a unit that it can never apply. Only the check of the tokened
+  // unit (with `in_run` = false) may change the gate's token state, so a failed
+  // check leaves the token state as it was. The record of the hold reason still
+  // changes. A check with `in_run` = true may note that the run holds a full
+  // state, so that the check of the run's tokened unit can mark the install as
+  // an ingestion (DBImplTailReader does that for an install that holds a full
+  // state).
   virtual Status CheckUnit(const std::vector<VersionEdit>& unit,
-                           bool in_run) = 0;
+                           bool is_full_state, bool in_run) = 0;
 
   // Whether the last hold that CheckUnit() returned is a unit that waits for
   // the next tokened unit (see CheckUnit()).
@@ -81,6 +87,26 @@ class VersionEditHandlerBase {
 
   size_t NumHeldUnits() const { return held_units_.size(); }
 
+  // Whether a held unit other than a full state carries a fence token. A held
+  // full state does not block a switch: the full state of the next MANIFEST
+  // replaces it, with all its data (in the same files or in files that a
+  // writer compaction made from them) and the same or a newer token (a lower
+  // token, from a restored older copy, is Corruption).
+  bool HasHeldTokenedUnit() const;
+
+  // Drops the held units, for example when a new MANIFEST replaces the
+  // state that they describe.
+  void DropHeldUnits() { held_units_.clear(); }
+
+  // With a gate: the next records start a new MANIFEST. Its full state (the
+  // records before the end of its first atomic group: the DB records, the
+  // column family adds and the atomic group of file records) becomes one
+  // unit, because the state is valid only as a whole.
+  void StartFullStateUnit() {
+    collecting_full_state_ = true;
+    full_state_unit_.clear();
+  }
+
  protected:
   explicit VersionEditHandlerBase(const ReadOptions& read_options,
                                   uint64_t max_read_size)
@@ -109,7 +135,9 @@ class VersionEditHandlerBase {
 
   const ReadOptions& read_options_;
 
-  // File offset at the end of the last fully applied logical unit.
+  // File offset at the end of the last fully applied logical unit, or of the
+  // last record that went into a pending full-state unit (full_state_unit_,
+  // which a resume keeps).
   // For non-atomic edits, this advances after each edit is decoded.
   // For atomic groups, this only advances after the entire group is
   // decoded, so an incomplete atomic group at the tail is excluded.
@@ -121,13 +149,19 @@ class VersionEditHandlerBase {
   void AddHeldUnitFileNumbers(UnorderedSet<uint64_t>* numbers) const;
 
  private:
-  // Applies one unit (see ManifestUnitGate).
+  // Applies one unit (see ManifestUnitGate). A full-state unit has records
+  // outside an atomic group before its atomic group.
   Status ApplyUnit(std::vector<VersionEdit>& unit, size_t* recovered_edits);
 
   // Applies `unit`, or keeps it when the gate says so or an earlier unit of
   // this Iterate() is held (`*held`).
-  Status ProcessUnit(std::vector<VersionEdit>&& unit, bool* held,
-                     size_t* recovered_edits);
+  Status ProcessUnit(std::vector<VersionEdit>&& unit, bool is_full_state,
+                     bool* held, size_t* recovered_edits);
+
+  struct HeldUnit {
+    std::vector<VersionEdit> edits;
+    bool is_full_state;
+  };
 
   // Applies the held units, in order, while the gate allows it; a unit that
   // waits for a token applies together with the run up to the next tokened
@@ -136,7 +170,10 @@ class VersionEditHandlerBase {
   Status DrainHeldUnits(bool* held, size_t* recovered_edits);
 
   ManifestUnitGate* unit_gate_ = nullptr;
-  std::deque<std::vector<VersionEdit>> held_units_;
+  std::deque<HeldUnit> held_units_;
+  // See StartFullStateUnit().
+  bool collecting_full_state_ = false;
+  std::vector<VersionEdit> full_state_unit_;
   AtomicGroupReadBuffer read_buffer_;
   const uint64_t max_manifest_read_size_;
 };
@@ -638,6 +675,11 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
   // applied edits and not deleted again) and the new table files of the held
   // units.
   void AddPendingFileNumbers(UnorderedSet<uint64_t>* numbers) const;
+
+  // Adds the new table files of the held units to `numbers`.
+  void AddHeldFileNumbers(UnorderedSet<uint64_t>* numbers) const {
+    AddHeldUnitFileNumbers(numbers);
+  }
 
  protected:
   Status Initialize() override;
