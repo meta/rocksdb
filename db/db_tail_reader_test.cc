@@ -24,6 +24,7 @@
 #include "db/table_cache.h"
 #include "file/file_util.h"
 #include "port/stack_trace.h"
+#include "rocksdb/lazy_wide_columns.h"
 #include "rocksdb/sst_file_writer.h"
 #include "rocksdb/utilities/backup_engine.h"
 #include "rocksdb/utilities/checkpoint.h"
@@ -4150,8 +4151,8 @@ TEST_F(DBTailReaderTest, CatchUpCountsMutexHold) {
 // A reader snapshot pins one point of the stream in every column family. It
 // keeps its view across a catch-up that installs and retires the fence, and
 // across a writer compaction (the links that the snapshot uses stay until the
-// release). Reads, and iterators created later, use it; multi-key reads and
-// Refresh() with it are not supported. Its release frees the pinned memtables
+// release). Reads, multi-key reads and iterators created later use it;
+// Refresh() with it is not supported. Its release frees the pinned memtables
 // and links.
 TEST_F(DBTailReaderTest, SnapshotPinsOnePointAcrossCatchUp) {
   Options writer_options = WriterOptions();
@@ -4163,6 +4164,8 @@ TEST_F(DBTailReaderTest, SnapshotPinsOnePointAcrossCatchUp) {
   ASSERT_OK(SealWriter(10));
   Options options = ReaderOptions();
   options.merge_operator = writer_options.merge_operator;
+  // MultiGetEntityLazy() needs every table file open.
+  options.max_open_files = -1;
   ASSERT_OK(OpenReader(options, {kDefaultColumnFamilyName, "pikachu"}));
   auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
   reader->TEST_StopCatchUpThread();
@@ -4237,21 +4240,118 @@ TEST_F(DBTailReaderTest, SnapshotPinsOnePointAcrossCatchUp) {
       ASSERT_EQ("v20", cf_it->value().ToString());
     }
   }
-  std::vector<std::string> values;
-  std::vector<Status> statuses =
-      reader_->MultiGet(at_snapshot, {reader_handles_[0]}, {"b"}, &values);
-  ASSERT_EQ(Status::Code::kNotSupported, statuses[0].code());
+  // This block reads column family 1 at the snapshot with MultiGet() and with
+  // MultiGetEntity() for one column family. MultiGet() goes through the multi
+  // column family MultiGetCommon(), and MultiGetEntity() goes through
+  // MultiGetWithCallbackImpl(). Before each call, a plain Get() of column
+  // family 1 on this thread (in the Get() loop after at_snapshot is set, and
+  // between the two calls) leaves the current SuperVersion in this thread's
+  // cache slot for column family 1. If the pinned SuperVersion took the
+  // thread-local return path, ReturnThreadLocalSuperVersion() would fail its
+  // assert in a debug build. A SuperVersion install of column family 1 sets the
+  // slot to kSVObsolete, which that assert accepts, so no such install may run
+  // between that Get() and the call.
+  {
+    std::vector<std::string> values;
+    std::vector<Status> statuses =
+        reader_->MultiGet(at_snapshot, {reader_handles_[1]}, {"b"}, &values);
+    ASSERT_OK(statuses[0]);
+    ASSERT_EQ("v20", values[0]);
+    ASSERT_EQ("v30", ReaderGet(1, "b"));
+    {
+      // MultiGetEntity() for one column family reads through
+      // MultiGetWithCallbackImpl(). The plain read above left the current
+      // SuperVersion in this thread's cache slot.
+      Slice key("b");
+      PinnableWideColumns columns;
+      Status s;
+      reader_->MultiGetEntity(at_snapshot, reader_handles_[1], 1, &key,
+                              &columns, &s);
+      ASSERT_OK(s);
+      ASSERT_EQ("v20", columns.columns().front().value().ToString());
+      ASSERT_EQ("v30", ReaderGet(1, "b"));
+    }
+    values.clear();
+    statuses =
+        reader_->MultiGet(ReadOptions(), {reader_handles_[1]}, {"b"}, &values);
+    ASSERT_OK(statuses[0]);
+    ASSERT_EQ("v30", values[0]);
+  }
+  {
+    std::vector<std::string> values;
+    std::vector<Status> statuses =
+        reader_->MultiGet(at_snapshot, {reader_handles_[0], reader_handles_[1]},
+                          {"b", "m"}, &values);
+    ASSERT_OK(statuses[0]);
+    ASSERT_OK(statuses[1]);
+    ASSERT_EQ("v20", values[0]);
+    ASSERT_EQ("x", values[1]);
+    ColumnFamilyHandle* cfs[2] = {reader_handles_[0], reader_handles_[1]};
+    Slice keys[2] = {"b", "b"};
+    PinnableWideColumns columns[2];
+    Status batched[2];
+    reader_->MultiGetEntity(at_snapshot, 2, cfs, keys, columns, batched);
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_OK(batched[i]);
+      ASSERT_EQ("v20", columns[i].columns().front().value().ToString());
+    }
+    // The next calls read at the snapshot with the attribute group forms of
+    // MultiGetEntity() and GetEntity().
+    PinnableAttributeGroups groups;
+    groups.emplace_back(reader_handles_[1]);
+    Slice key("b");
+    reader_->MultiGetEntity(at_snapshot, 1, &key, &groups);
+    ASSERT_OK(groups[0].status());
+    ASSERT_EQ("v20", groups[0].columns().front().value().ToString());
+    PinnableAttributeGroups entity_groups;
+    entity_groups.emplace_back(reader_handles_[1]);
+    ASSERT_OK(reader_->GetEntity(at_snapshot, key, &entity_groups));
+    ASSERT_OK(entity_groups[0].status());
+    ASSERT_EQ("v20", entity_groups[0].columns().front().value().ToString());
+  }
+  {
+    // The lazy batched read uses the pinned view.
+    Slice key("b");
+    Status s;
+    LazyWideColumnsBatch batch;
+    reader_->MultiGetEntityLazy(at_snapshot, reader_handles_[1], 1, &key,
+                                &batch, &s);
+    ASSERT_OK(s);
+    ASSERT_EQ(1, batch.size());
+    PinnableSlice value;
+    ASSERT_OK(batch[0].ResolveColumn(batch[0][0], &value));
+    ASSERT_EQ("v20", value.ToString());
+  }
+  {
+    // A snapshot that this reader did not create is rejected.
+    const Snapshot* writer_snapshot = db_->GetSnapshot();
+    ReadOptions foreign;
+    foreign.snapshot = writer_snapshot;
+    std::vector<std::string> values;
+    std::vector<Status> statuses =
+        reader_->MultiGet(foreign, {reader_handles_[1]}, {"b"}, &values);
+    db_->ReleaseSnapshot(writer_snapshot);
+    ASSERT_EQ(Status::Code::kNotSupported, statuses[0].code());
+  }
 
   // The release frees the retired memtables that only the snapshot pinned,
   // and the next pass deletes the links of the compacted files.
   std::vector<std::string> files_before;
   ASSERT_OK(env_->GetChildren(reader_name_, &files_before));
-  const size_t imm_bytes_before = ReaderCfd(0)->imm()->ApproximateMemoryUsage();
+  // Both column families: the single column family reads above read column
+  // family 1, so a leaked reference to its pinned SuperVersion shows here.
+  size_t imm_bytes_before[2];
+  for (int cf : {0, 1}) {
+    imm_bytes_before[cf] = ReaderCfd(cf)->imm()->ApproximateMemoryUsage();
+  }
   reader_->ReleaseSnapshot(snapshot);
   // The release queues the last references; the reclaimer thread cleans them
   // up (see DBImplSecondary::EnableSuperVersionCleanupDeferral()).
   reader->TEST_WaitForSuperVersionCleanups();
-  ASSERT_LT(ReaderCfd(0)->imm()->ApproximateMemoryUsage(), imm_bytes_before);
+  for (int cf : {0, 1}) {
+    ASSERT_LT(ReaderCfd(cf)->imm()->ApproximateMemoryUsage(),
+              imm_bytes_before[cf]);
+  }
   ASSERT_OK(reader->TEST_CatchUp());
   std::vector<std::string> files_after;
   ASSERT_OK(env_->GetChildren(reader_name_, &files_after));

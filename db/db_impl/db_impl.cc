@@ -4473,11 +4473,45 @@ Status DBImpl::MultiCFSnapshot(const ReadOptions& read_options,
 
   assert(sv_from_thread_local);
   *sv_from_thread_local = true;
-  // This path reads the current SuperVersions, so it cannot use a tail reader
-  // snapshot. Nothing is referenced at this point.
+  // A tail reader snapshot pins one SuperVersion per column family and one
+  // read sequence number. This branch returns them. The comment of
+  // MultiCFSnapshot() in db_impl.h gives the release rule.
+  //
+  // The branch skips two kinds of steps below:
+  // - The read timestamp check: a tail reader rejects user-defined timestamps
+  //   at open.
+  // - The steps that give one view across column families: the pinned view is
+  //   already one point across column families.
+  //
+  // No supported API passes a ReadCallback with a tail reader snapshot, so the
+  // callback must be null.
   if (tail_reader_mode_ && read_options.snapshot != nullptr) {
-    return Status::NotSupported(
-        "Tail reader: this multi-key read does not support a snapshot");
+    assert(callback == nullptr);
+    *sv_from_thread_local = false;
+    for (typename T::iterator cf_iter = cf_list->begin();
+         cf_iter != cf_list->end(); ++cf_iter) {
+      auto* node = iter_deref_func(cf_iter);
+      SuperVersion* pinned_sv = nullptr;
+      // ResolveSnapshotForRead() returns the one sequence number of the
+      // snapshot for every column family, so writing `*snapshot` in each pass
+      // is safe.
+      Status resolve_status =
+          ResolveSnapshotForRead(read_options, node->cfd, &pinned_sv, snapshot);
+      if (!resolve_status.ok()) {
+        for (typename T::iterator done_iter = cf_list->begin();
+             done_iter != cf_iter; ++done_iter) {
+          auto* done = iter_deref_func(done_iter);
+          CleanupSuperVersion(done->super_version);
+          done->super_version = nullptr;
+        }
+        return resolve_status;
+      }
+      // With a snapshot, ResolveSnapshotForRead() sets pinned_sv when it
+      // returns OK.
+      assert(pinned_sv != nullptr);
+      node->super_version = pinned_sv->Ref();
+    }
+    return Status::OK();
   }
   Status s = Status::OK();
   const bool check_read_ts =

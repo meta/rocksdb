@@ -61,10 +61,14 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImplSecondary::GetImpl)
   auto cfd = cfh->cfd();
   // A tail reader snapshot pins a SuperVersion and a sequence number; the
   // snapshot keeps its reference for the read. Reads without a snapshot do
-  // not call the hook.
+  // not call the hook. A batched lazy read (MultiGetEntityLazy) does not call
+  // it either: the batch resolved the snapshot once, and passes its
+  // SuperVersion and sequence number (see
+  // GetImplOptions::lazy_columns_shared_sv).
   SuperVersion* pinned_sv = nullptr;
   SequenceNumber pinned_seq = kMaxSequenceNumber;
-  if (read_options.snapshot != nullptr) {
+  if (read_options.snapshot != nullptr &&
+      get_impl_options.lazy_columns_shared_sv == nullptr) {
     s = ResolveSnapshotForRead(read_options, cfd, &pinned_sv, &pinned_seq);
     if (!s.ok()) {
       CO_RETURN s;
