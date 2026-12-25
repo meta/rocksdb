@@ -1178,6 +1178,8 @@ Status DBImplSecondary::TryCatchUpWithPrimary() {
       TEST_SYNC_POINT(
           "DBImplSecondary::TryCatchUpWithPrimary:AllowPublishReadView");
       PublishSecondaryReadView();
+      TEST_SYNC_POINT(
+          "DBImplSecondary::TryCatchUpWithPrimary:AfterPublishReadView");
     }
   }
   CleanupRetiredSecondaryReadViews();

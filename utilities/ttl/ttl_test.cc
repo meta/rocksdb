@@ -601,6 +601,21 @@ TEST_F(TtlTest, PresentDuringTTL) {
   CloseTtl();
 }
 
+TEST_F(TtlTest, ReadTimestampAfterY2038) {
+  int64_t now;
+  ASSERT_OK(env_->GetCurrentTime(&now));
+  const int64_t y2038 = int64_t{1} << 31;
+  if (now < y2038) {
+    env_->Sleep(y2038 - now);
+  }
+
+  OpenTtl(3600);
+  ASSERT_OK(db_ttl_->Put(WriteOptions(), "after-y2038", "value"));
+  std::string value;
+  ASSERT_OK(db_ttl_->Get(ReadOptions(), "after-y2038", &value));
+  ASSERT_EQ(value, "value");
+}
+
 // Puts a set of values and checks its absence using Get after ttl
 TEST_F(TtlTest, AbsentAfterTTL) {
   MakeKVMap(kSampleSize_);

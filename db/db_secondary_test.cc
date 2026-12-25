@@ -3457,6 +3457,56 @@ TEST_F(DBSecondaryTest, NewIteratorsConsistentViewDuringCatchUp) {
   VerifySecondaryValue(handles_secondary_[1], "key", "new");
 }
 
+TEST_F(DBSecondaryTest, GetConsistentViewDuringCatchUp) {
+  Options options;
+  options.env = env_;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+
+  ASSERT_OK(Put("key", "old"));
+  ASSERT_OK(Flush());
+
+  Options secondary_options = options;
+  secondary_options.max_open_files = -1;
+  OpenSecondary(secondary_options);
+
+  WriteOptions write_options;
+  write_options.disableWAL = true;
+  ASSERT_OK(db_->Delete(write_options, "key"));
+  ASSERT_OK(Flush());
+  CompactRangeOptions compact_options;
+  compact_options.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(compact_options, nullptr, nullptr));
+
+  Status catch_up_status;
+  SyncPoint::GetInstance()->LoadDependency({
+      {"DBImplSecondary::TryCatchUpWithPrimary:BeforePublishReadView",
+       "DBImplSecondary::GetImpl:BeforeGetSuperVersion"},
+      {"DBImplSecondary::GetImpl:BeforeGetSuperVersion",
+       "DBImplSecondary::TryCatchUpWithPrimary:AllowPublishReadView"},
+      {"DBImplSecondary::TryCatchUpWithPrimary:AfterPublishReadView",
+       "DBImplSecondary::GetImpl:AllowGetSuperVersion"},
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer cleanup_sync_point([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearTrace();
+  });
+
+  port::Thread catch_up_thread(
+      [&]() { catch_up_status = db_secondary_->TryCatchUpWithPrimary(); });
+
+  std::string value;
+  const Status get_status = db_secondary_->Get(ReadOptions(), "key", &value);
+  catch_up_thread.join();
+
+  ASSERT_OK(catch_up_status);
+  ASSERT_OK(get_status);
+  ASSERT_EQ("old", value);
+  ASSERT_EQ(Status::Code::kNotFound,
+            db_secondary_->Get(ReadOptions(), "key", &value).code());
+}
+
 TEST_F(DBSecondaryTest, RetiredReadViewIsNotReclaimedByReader) {
   Options options;
   options.env = env_;
