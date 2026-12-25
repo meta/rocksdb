@@ -1237,11 +1237,17 @@ inline bool DBIter::SaveValueForReverseIteration(ValueType value_type,
 // the user through value().
 // Sets valid_ to false if the value was deleted or no visible entry exists.
 // Sets ikey_ to the last visible entry's internal key.  When found_visible
-// is false, ikey_ is not updated and may contain stale data.
+// is false, ikey_ may contain stale data.
 // Sets found_visible to true if at least one entry passed the IsVisible()
-// check (seqno <= snapshot).  When false, no entry was visible -- the key
-// does not exist at this snapshot and should not be treated as a tombstone.
+// check.  When false, no entry was visible -- the key does not exist at this
+// snapshot and should not be treated as a tombstone.
 // Returns false if an error occurred, and !status().ok() and !valid_.
+//
+// In history mode (iter_start_ts is set), finds the oldest visible version
+// from the position of iter_ on. A version that is not visible (older than
+// iter_start_ts, or newer than the read snapshot) is never returned. A version
+// older than iter_start_ts can still be the base value or an operand of a
+// merge that is returned, as in forward iteration.
 //
 // PRE: iter_ is positioned on the last entry with user key equal to saved_key_.
 // POST: iter_ is positioned on one of the entries equal to saved_key_, or on
@@ -1288,19 +1294,42 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
                  timestamp_size_);
     }
 
-    bool visible = IsVisible(ikey.sequence, ts);
-    if (!visible &&
-        (timestamp_lb_ == nullptr ||
-         user_comparator_.CompareTimestamp(ts, *timestamp_ub_) > 0)) {
-      // Found an invisible version of the current user key, and it must have
-      // a higher sequence number or timestamp. Therefore, we are done with the
-      // current user key.
-      break;
+    bool more_recent = false;
+    const bool visible = IsVisible(ikey.sequence, ts, &more_recent);
+    if (!visible) {
+      if (timestamp_lb_ == nullptr ||
+          user_comparator_.CompareTimestamp(ts, *timestamp_ub_) > 0) {
+        // Found an invisible version of the current user key, and it must
+        // have a higher sequence number or timestamp. Therefore, we are done
+        // with the current user key.
+        break;
+      }
+      if (more_recent) {
+        // History mode: this version is newer than the read snapshot, so it is
+        // not part of the data at the snapshot. It is neither returned nor
+        // used as a merge input. A visible version with a higher timestamp can
+        // still follow.
+        if (TooManyInternalKeysSkipped()) {
+          return false;
+        }
+        PERF_COUNTER_ADD(internal_recent_skipped_count, 1);
+        bool aborted = ROCKSDB_THREAD_YIELD_CHECK_ABORT();
+        if (UNLIKELY(aborted)) {
+          valid_ = false;
+          status_ = Status::Aborted("Query abort.");
+          return false;
+        }
+        iter_.Prev();
+        continue;
+      }
+      // History mode: this version is older than iter_start_ts. It is not
+      // returned (see the check after the loop), but it is kept as a possible
+      // base value or operand of a merge in the timestamp range.
+    } else {
+      // Entry survived the visibility check -- at least one visible version
+      // exists for this user key.
+      found_visible = true;
     }
-
-    // Entry survived the visibility check -- at least one visible version
-    // exists for this user key.
-    found_visible = true;
 
     if (!ts.empty()) {
       saved_timestamp_.assign(ts.data(), ts.size());
@@ -1313,7 +1342,9 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
     // This user key has lots of entries.
     // We're going from old to new, and it's taking too long. Let's do a Seek()
     // and go from new to old. This helps when a key was overwritten many times.
-    if (num_skipped >= max_skip_) {
+    // Not in history mode: there the result is the oldest visible version
+    // from the current position on, which going from new to old does not find.
+    if (timestamp_lb_ == nullptr && num_skipped >= max_skip_) {
       return FindValueForCurrentKeyUsingSeek();
     }
 
@@ -1338,7 +1369,8 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
           !pin_thru_lifetime_ || !iter_.iter()->IsKeyPinned() /* copy */);
     }
 
-    // Ensure ikey_ is only set to VISIBLE keys.
+    // In history mode, ikey_ can be set to a version older than iter_start_ts
+    // here. A visible version that follows replaces it.
     ikey_ = ikey;
     valid_entry_seen = true;
     last_key_entry_type = ikey.type;
@@ -1414,6 +1446,14 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
     // unchanged and the same as its initial value.
     assert(last_key_entry_type == kTypeDeletion);
     assert(last_not_merge_type == kTypeDeletion);
+    valid_ = false;
+    return true;
+  }
+
+  if (!found_visible) {
+    // History mode: only versions older than iter_start_ts were seen. They
+    // are not returned.
+    assert(timestamp_lb_ != nullptr);
     valid_ = false;
     return true;
   }
@@ -1498,7 +1538,7 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
   return true;
 }
 
-// This function is used in FindValueForCurrentKey.
+// This function is used in FindValueForCurrentKey, except in history mode.
 // We use Seek() function instead of Prev() to find necessary value
 // TODO: This is very similar to FindNextUserEntry() and MergeValuesNewToOld().
 //       Would be nice to reuse some code.
@@ -1506,6 +1546,7 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
   // FindValueForCurrentKey will enable pinning before calling
   // FindValueForCurrentKeyUsingSeek()
   assert(pinned_iters_mgr_.PinningEnabled());
+  assert(timestamp_lb_ == nullptr);
   std::string last_key;
   if (0 == timestamp_size_) {
     AppendInternalKey(&last_key,
@@ -1516,7 +1557,7 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
         &last_key,
         ParsedInternalKey(saved_key_.GetUserKey(), sequence_,
                           kValueTypeForSeek),
-        timestamp_lb_ == nullptr ? *timestamp_ub_ : *timestamp_lb_);
+        *timestamp_ub_);
   }
   iter_.Seek(last_key);
   RecordTick(statistics_, NUMBER_OF_RESEEKS_IN_ITERATION);
@@ -1586,12 +1627,7 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
 
   if (ikey.type == kTypeDeletion || ikey.type == kTypeSingleDeletion ||
       kTypeDeletionWithTimestamp == ikey.type) {
-    if (timestamp_lb_ == nullptr) {
-      valid_ = false;
-    } else {
-      valid_ = true;
-      saved_key_.SetInternalKey(ikey);
-    }
+    valid_ = false;
     return true;
   }
   if (!PrepareValueInternal()) {
@@ -1620,13 +1656,9 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
       SetValueAndColumnsFromPlain(pinned_value_);
     }
 
-    if (timestamp_lb_ != nullptr) {
-      saved_key_.SetInternalKey(ikey);
-    } else {
-      saved_key_.SetUserKey(
-          ikey.user_key,
-          !pin_thru_lifetime_ || !iter_.iter()->IsKeyPinned() /* copy */);
-    }
+    saved_key_.SetUserKey(
+        ikey.user_key,
+        !pin_thru_lifetime_ || !iter_.iter()->IsKeyPinned() /* copy */);
 
     valid_ = true;
     return true;

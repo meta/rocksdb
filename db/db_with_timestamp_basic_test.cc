@@ -1504,6 +1504,202 @@ TEST_F(DBBasicTestWithTimestamp, BackwardIterateLowerTsBoundReseek) {
   Close();
 }
 
+namespace {
+// Values of max_sequential_skip_in_iterations for the history iteration tests
+// below. Reverse iteration in history mode used to switch to a seek after that
+// many versions of a user key, and the seek could land on the wrong version.
+const char* const kMaxSkipValues[] = {"0", "2", "8"};
+
+// Returns the versions that a history iterator (iter_start_ts = `lb`,
+// timestamp = `ub`) returns, as "key@ts=value" in iteration order. The DB must
+// use test::BytewiseComparatorWithU64TsWrapper(). Stops after 1000 entries,
+// so that an iterator that does not end fails the test instead of hanging it.
+std::vector<std::string> ReadHistory(DB* db, uint64_t lb, uint64_t ub,
+                                     const Snapshot* snapshot, bool reverse) {
+  const std::string lb_ts = EncodeAsUint64(lb);
+  const std::string ub_ts = EncodeAsUint64(ub);
+  Slice lb_slice = lb_ts;
+  Slice ub_slice = ub_ts;
+  ReadOptions read_opts;
+  read_opts.iter_start_ts = &lb_slice;
+  read_opts.timestamp = &ub_slice;
+  read_opts.snapshot = snapshot;
+  std::unique_ptr<Iterator> it(db->NewIterator(read_opts));
+  std::vector<std::string> versions;
+  constexpr size_t kMaxEntries = 1000;
+  for (reverse ? it->SeekToLast() : it->SeekToFirst();
+       it->Valid() && versions.size() < kMaxEntries;
+       reverse ? it->Prev() : it->Next()) {
+    // In history mode, key() is the internal key.
+    ParsedInternalKey ikey;
+    EXPECT_OK(ParseInternalKey(it->key(), &ikey, true /* log_err_key */));
+    const Slice user_key =
+        StripTimestampFromUserKey(ikey.user_key, sizeof(uint64_t));
+    versions.push_back(user_key.ToString() + "@" +
+                       std::to_string(DecodeFixed64(it->timestamp().data())) +
+                       "=" + it->value().ToString());
+  }
+  EXPECT_OK(it->status());
+  return versions;
+}
+
+// Versions of `key` with timestamps `newest`, `newest` - `step`, ... down to
+// `oldest`, in the format of ReadHistory(). The value of key@ts is key + ts.
+std::vector<std::string> Versions(const std::string& key, uint64_t newest,
+                                  uint64_t oldest, uint64_t step = 1) {
+  std::vector<std::string> versions;
+  for (uint64_t ts = newest; ts >= oldest && ts <= newest; ts -= step) {
+    versions.push_back(key + "@" + std::to_string(ts) + "=" + key +
+                       std::to_string(ts));
+  }
+  return versions;
+}
+
+// Checks that forward history iteration returns `expected`, and reverse
+// history iteration the same versions in the opposite order.
+void VerifyHistory(DB* db, uint64_t lb, uint64_t ub, const Snapshot* snapshot,
+                   const std::vector<std::string>& expected) {
+  SCOPED_TRACE("[" + std::to_string(lb) + ", " + std::to_string(ub) + "]" +
+               (snapshot != nullptr ? " at snapshot" : ""));
+  ASSERT_EQ(expected, ReadHistory(db, lb, ub, snapshot, /*reverse=*/false));
+  const std::vector<std::string> expected_reverse(expected.rbegin(),
+                                                  expected.rend());
+  ASSERT_EQ(expected_reverse,
+            ReadHistory(db, lb, ub, snapshot, /*reverse=*/true));
+}
+}  // namespace
+
+// Reverse iteration in history mode must not return versions that are older
+// than iter_start_ts or newer than the read snapshot.
+TEST_F(DBBasicTestWithTimestamp,
+       BackwardHistoryIterationSkipsInvisibleVersions) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.create_if_missing = true;
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+
+  for (uint64_t ts = 1; ts <= 6; ++ts) {
+    ASSERT_OK(db_->Put(WriteOptions(), "k", EncodeAsUint64(ts),
+                       "k" + std::to_string(ts)));
+  }
+  const Snapshot* snapshot = db_->GetSnapshot();
+  // More versions newer than the snapshot than the default
+  // max_sequential_skip_in_iterations (8).
+  for (uint64_t ts = 7; ts <= 20; ++ts) {
+    ASSERT_OK(db_->Put(WriteOptions(), "k", EncodeAsUint64(ts),
+                       "k" + std::to_string(ts)));
+  }
+  ASSERT_OK(db_->Put(WriteOptions(), "j", EncodeAsUint64(2), "j2"));
+
+  std::vector<std::string> all_versions = Versions("j", 2, 2);
+  for (const std::string& version : Versions("k", 20, 1)) {
+    all_versions.push_back(version);
+  }
+
+  for (bool flushed : {false, true}) {
+    if (flushed) {
+      ASSERT_OK(Flush());
+    }
+    for (const char* max_skip : kMaxSkipValues) {
+      SCOPED_TRACE(std::string(flushed ? "after flush" : "in memtable") +
+                   ", max_sequential_skip_in_iterations=" + max_skip);
+      ASSERT_OK(
+          db_->SetOptions({{"max_sequential_skip_in_iterations", max_skip}}));
+      // j has no version in [3, 8].
+      ASSERT_NO_FATAL_FAILURE(
+          VerifyHistory(db_.get(), 3, 8, nullptr, Versions("k", 8, 3)));
+      // k@7..k@20 and j@2 were written after the snapshot.
+      ASSERT_NO_FATAL_FAILURE(
+          VerifyHistory(db_.get(), 1, 30, snapshot, Versions("k", 6, 1)));
+      // No version in [7, 30] is visible at the snapshot.
+      ASSERT_NO_FATAL_FAILURE(VerifyHistory(db_.get(), 7, 30, snapshot, {}));
+      ASSERT_NO_FATAL_FAILURE(
+          VerifyHistory(db_.get(), 0, 30, nullptr, all_versions));
+    }
+  }
+
+  db_->ReleaseSnapshot(snapshot);
+  Close();
+}
+
+// Reverse iteration in history mode with more versions below iter_start_ts
+// than max_sequential_skip_in_iterations, and with an iter_start_ts that is
+// not the timestamp of any version.
+TEST_F(DBBasicTestWithTimestamp,
+       BackwardHistoryIterationWithVersionsBelowLowerBound) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.create_if_missing = true;
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+
+  // a@0, a@2, ..., a@18, and b@0..b@4.
+  for (uint64_t ts = 0; ts <= 18; ts += 2) {
+    ASSERT_OK(db_->Put(WriteOptions(), "a", EncodeAsUint64(ts),
+                       "a" + std::to_string(ts)));
+  }
+  for (uint64_t ts = 0; ts <= 4; ++ts) {
+    ASSERT_OK(db_->Put(WriteOptions(), "b", EncodeAsUint64(ts),
+                       "b" + std::to_string(ts)));
+  }
+
+  for (bool flushed : {false, true}) {
+    if (flushed) {
+      ASSERT_OK(Flush());
+    }
+    for (const char* max_skip : kMaxSkipValues) {
+      SCOPED_TRACE(std::string(flushed ? "after flush" : "in memtable") +
+                   ", max_sequential_skip_in_iterations=" + max_skip);
+      ASSERT_OK(
+          db_->SetOptions({{"max_sequential_skip_in_iterations", max_skip}}));
+      // b has no version in [5, 13], and no version of a has timestamp 5.
+      ASSERT_NO_FATAL_FAILURE(
+          VerifyHistory(db_.get(), 5, 13, nullptr, Versions("a", 12, 6, 2)));
+      // Every version is older than iter_start_ts.
+      ASSERT_NO_FATAL_FAILURE(VerifyHistory(db_.get(), 19, 30, nullptr, {}));
+    }
+  }
+
+  Close();
+}
+
+// In reverse history iteration, a merge operand that is newer than the read
+// snapshot is not returned, and a base value older than iter_start_ts is still
+// merged into an operand in the range.
+TEST_F(DBBasicTestWithTimestamp, BackwardHistoryIterationWithMerge) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.create_if_missing = true;
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  options.merge_operator = MergeOperators::CreateStringAppendTESTOperator();
+  DestroyAndReopen(options);
+
+  ASSERT_OK(db_->Put(WriteOptions(), "k", EncodeAsUint64(1), "v1"));
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->Merge(WriteOptions(), db_->DefaultColumnFamily(), "k",
+                       EncodeAsUint64(3), "m3"));
+
+  for (bool flushed : {false, true}) {
+    if (flushed) {
+      ASSERT_OK(Flush());
+    }
+    for (const char* max_skip : kMaxSkipValues) {
+      SCOPED_TRACE(std::string(flushed ? "after flush" : "in memtable") +
+                   ", max_sequential_skip_in_iterations=" + max_skip);
+      ASSERT_OK(
+          db_->SetOptions({{"max_sequential_skip_in_iterations", max_skip}}));
+      ASSERT_EQ(std::vector<std::string>({"k@3=v1,m3"}),
+                ReadHistory(db_.get(), 2, 10, nullptr, /*reverse=*/true));
+      ASSERT_EQ(std::vector<std::string>({"k@1=v1"}),
+                ReadHistory(db_.get(), 1, 10, snapshot, /*reverse=*/true));
+    }
+  }
+
+  db_->ReleaseSnapshot(snapshot);
+  Close();
+}
+
 TEST_F(DBBasicTestWithTimestamp, ReseekToTargetTimestamp) {
   Options options = CurrentOptions();
   options.env = env_;
