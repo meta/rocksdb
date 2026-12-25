@@ -460,6 +460,11 @@ class DBImplSecondary : public DBImpl {
   // The number of queued and running deferred cleanups.
   size_t TEST_PendingSuperVersionCleanups();
 
+  // Waits until no deferred cleanup is queued or running. It can wait without
+  // end while reads keep queueing cleanups, so tests call it with no read
+  // running.
+  void TEST_WaitForSuperVersionCleanups();
+
  private:
   friend class DB;
 

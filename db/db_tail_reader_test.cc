@@ -7,6 +7,7 @@
 // fence-mode writer that the application also writes to. Each test runs the
 // writer (the DBTestBase DB, in fence mode) and one reader in one process.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -939,7 +940,18 @@ TEST_F(DBTailReaderTest, UnsupportedOptionsAndCalls) {
   Options atomic_options = ReaderOptions();
   atomic_options.atomic_flush = true;
   ASSERT_OK(OpenReader(atomic_options));
-  ASSERT_EQ(nullptr, reader_->GetSnapshot());
+  // A snapshot from another DB is rejected.
+  const Snapshot* writer_snapshot = db_->GetSnapshot();
+  ReadOptions foreign;
+  foreign.snapshot = writer_snapshot;
+  std::string value;
+  ASSERT_EQ(Status::Code::kNotSupported,
+            reader_->Get(foreign, "a", &value).code());
+  // Also by NewIterators() with no column family.
+  std::vector<Iterator*> no_iterators;
+  ASSERT_EQ(Status::Code::kNotSupported,
+            reader_->NewIterators(foreign, {}, &no_iterators).code());
+  db_->ReleaseSnapshot(writer_snapshot);
   // A low_pri write is not throttled, although the reader always holds a
   // compaction pressure token.
   WriteOptions low_pri = NoWal();
@@ -3013,6 +3025,15 @@ TEST_F(DBTailReaderTest, ReadsFinishWhileCatchUpHoldsDBMutex) {
     EXPECT_TRUE(old_iter->Valid());
     EXPECT_EQ("r1", old_iter->value().ToString());
   }));
+  ASSERT_TRUE(blocker.Finishes([&] {
+    const Snapshot* snapshot = reader_->GetSnapshot();
+    ReadOptions at_snapshot;
+    at_snapshot.snapshot = snapshot;
+    std::string at_value;
+    EXPECT_OK(reader_->Get(at_snapshot, reader_handles_[1], "c", &at_value));
+    EXPECT_EQ("r2", at_value);
+    reader_->ReleaseSnapshot(snapshot);
+  }));
   // The reads refilled their slots.
   ASSERT_GT(options.statistics->getTickerCount(NUMBER_SUPERVERSION_ACQUIRES),
             acquires);
@@ -4124,6 +4145,356 @@ TEST_F(DBTailReaderTest, CatchUpCountsMutexHold) {
   ASSERT_OK(SealReader(11));
   options.statistics->histogramData(TAIL_READER_SEAL_MICROS, &data);
   ASSERT_EQ(1, data.count);
+}
+
+// A reader snapshot pins one point of the stream in every column family. It
+// keeps its view across a catch-up that installs and retires the fence, and
+// across a writer compaction (the links that the snapshot uses stay until the
+// release). Reads, and iterators created later, use it; multi-key reads and
+// Refresh() with it are not supported. Its release frees the pinned memtables
+// and links.
+TEST_F(DBTailReaderTest, SnapshotPinsOnePointAcrossCatchUp) {
+  Options writer_options = WriterOptions();
+  writer_options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  CreateAndReopenWithCF({"pikachu"}, writer_options);
+  for (int cf : {0, 1}) {
+    ASSERT_OK(Put(cf, "b", "v10", NoWal()));
+  }
+  ASSERT_OK(SealWriter(10));
+  Options options = ReaderOptions();
+  options.merge_operator = writer_options.merge_operator;
+  ASSERT_OK(OpenReader(options, {kDefaultColumnFamilyName, "pikachu"}));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  for (int cf : {0, 1}) {
+    ASSERT_OK(db_->Put(NoWal(), handles_[cf], "b", "v20"));
+    ASSERT_OK(db_->Merge(NoWal(), handles_[cf], "m", "x"));
+    ASSERT_OK(reader_->Put(NoWal(), reader_handles_[cf], "b", "v20"));
+    ASSERT_OK(reader_->Merge(NoWal(), reader_handles_[cf], "m", "x"));
+  }
+  ASSERT_OK(SealReader(20));
+  const Snapshot* snapshot = reader_->GetSnapshot();
+  ASSERT_NE(nullptr, snapshot);
+  for (int cf : {0, 1}) {
+    ASSERT_OK(reader_->Put(NoWal(), reader_handles_[cf], "b", "v30"));
+  }
+  // The catch-up installs fence 20 and drops the reader memtables of it;
+  // then a writer compaction installs and the old links can go.
+  ASSERT_OK(SealWriter(20));
+  ASSERT_OK(reader->TEST_CatchUp());
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  for (int cf : {0, 1}) {
+    ASSERT_OK(db_->CompactRange(cro, handles_[cf], nullptr, nullptr));
+  }
+  ASSERT_OK(reader->TEST_CatchUp());
+  FenceToken token;
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(20, token.ordinal);
+  // Fence 30: the writer copy of the newer value is installed too. Its
+  // writer sequence number is below the snapshot's, so only the pinned view
+  // keeps it out.
+  for (int cf : {0, 1}) {
+    ASSERT_OK(db_->Put(NoWal(), handles_[cf], "b", "v30"));
+  }
+  ASSERT_OK(SealWriter(30));
+  ASSERT_OK(SealReader(30));
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_OK(reader_->GetLatestFence(&token));
+  ASSERT_EQ(30, token.ordinal);
+
+  ReadOptions at_snapshot;
+  at_snapshot.snapshot = snapshot;
+  for (int cf : {0, 1}) {
+    std::string value;
+    ASSERT_OK(reader_->Get(at_snapshot, reader_handles_[cf], "b", &value));
+    ASSERT_EQ("v20", value);
+    ASSERT_OK(reader_->Get(at_snapshot, reader_handles_[cf], "m", &value));
+    ASSERT_EQ("x", value);
+    ASSERT_EQ("v30", ReaderGet(cf, "b"));
+  }
+  // An iterator created now with the snapshot sees the snapshot state.
+  {
+    std::unique_ptr<Iterator> it(
+        reader_->NewIterator(at_snapshot, reader_handles_[1]));
+    it->Seek("b");
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ("v20", it->value().ToString());
+    // A refresh to the snapshot is not supported, also for an iterator
+    // created without it.
+    ASSERT_EQ(Status::Code::kNotSupported, it->Refresh(snapshot).code());
+    std::unique_ptr<Iterator> plain(
+        reader_->NewIterator(ReadOptions(), reader_handles_[1]));
+    ASSERT_EQ(Status::Code::kNotSupported, plain->Refresh(snapshot).code());
+    std::vector<Iterator*> raw_iterators;
+    ASSERT_OK(
+        reader_->NewIterators(at_snapshot, reader_handles_, &raw_iterators));
+    std::vector<std::unique_ptr<Iterator>> iterators(raw_iterators.begin(),
+                                                     raw_iterators.end());
+    for (const std::unique_ptr<Iterator>& cf_it : iterators) {
+      cf_it->Seek("b");
+      ASSERT_TRUE(cf_it->Valid());
+      ASSERT_EQ("v20", cf_it->value().ToString());
+    }
+  }
+  std::vector<std::string> values;
+  std::vector<Status> statuses =
+      reader_->MultiGet(at_snapshot, {reader_handles_[0]}, {"b"}, &values);
+  ASSERT_EQ(Status::Code::kNotSupported, statuses[0].code());
+
+  // The release frees the retired memtables that only the snapshot pinned,
+  // and the next pass deletes the links of the compacted files.
+  std::vector<std::string> files_before;
+  ASSERT_OK(env_->GetChildren(reader_name_, &files_before));
+  const size_t imm_bytes_before = ReaderCfd(0)->imm()->ApproximateMemoryUsage();
+  reader_->ReleaseSnapshot(snapshot);
+  // The release queues the last references; the reclaimer thread cleans them
+  // up (see DBImplSecondary::EnableSuperVersionCleanupDeferral()).
+  reader->TEST_WaitForSuperVersionCleanups();
+  ASSERT_LT(ReaderCfd(0)->imm()->ApproximateMemoryUsage(), imm_bytes_before);
+  ASSERT_OK(reader->TEST_CatchUp());
+  std::vector<std::string> files_after;
+  ASSERT_OK(env_->GetChildren(reader_name_, &files_after));
+  auto count_sst = [](const std::vector<std::string>& files) {
+    return std::count_if(files.begin(), files.end(), [](const std::string& f) {
+      return f.size() > 4 && f.substr(f.size() - 4) == ".sst";
+    });
+  };
+  ASSERT_LT(count_sst(files_after), count_sst(files_before));
+}
+
+namespace {
+// Forwards to a skip list, but reports that it does not support snapshots. It
+// stands in for a custom memtable without snapshot support.
+class NoSnapshotMemTableRep : public MemTableRep {
+ public:
+  NoSnapshotMemTableRep(Allocator* allocator, MemTableRep* rep)
+      : MemTableRep(allocator), rep_(rep) {}
+  KeyHandle Allocate(const size_t len, char** buf) override {
+    return rep_->Allocate(len, buf);
+  }
+  void Insert(KeyHandle handle) override { rep_->Insert(handle); }
+  bool Contains(const char* key) const override { return rep_->Contains(key); }
+  void Get(const LookupKey& k, void* callback_args,
+           bool (*callback_func)(void* arg, const char* entry)) override {
+    rep_->Get(k, callback_args, callback_func);
+  }
+  size_t ApproximateMemoryUsage() override {
+    return rep_->ApproximateMemoryUsage();
+  }
+  Iterator* GetIterator(Arena* arena) override {
+    return rep_->GetIterator(arena);
+  }
+  bool IsSnapshotSupported() const override { return false; }
+
+ private:
+  std::unique_ptr<MemTableRep> rep_;
+};
+
+class NoSnapshotMemTableRepFactory : public MemTableRepFactory {
+ public:
+  using MemTableRepFactory::CreateMemTableRep;
+  MemTableRep* CreateMemTableRep(const MemTableRep::KeyComparator& cmp,
+                                 Allocator* allocator,
+                                 const SliceTransform* transform,
+                                 Logger* logger) override {
+    return new NoSnapshotMemTableRep(
+        allocator, skip_list_factory_.CreateMemTableRep(cmp, allocator,
+                                                        transform, logger));
+  }
+  const char* Name() const override { return "NoSnapshotMemTableRepFactory"; }
+
+ private:
+  SkipListFactory skip_list_factory_;
+};
+}  // namespace
+
+// As on other DBs, GetSnapshot() returns nullptr when a memtable does not
+// support snapshots. Reads without a snapshot still work.
+TEST_F(DBTailReaderTest, NoSnapshotWithoutMemtableSupport) {
+  MakeTokenedWriter();
+  Options options = ReaderOptions();
+  options.memtable_factory = std::make_shared<NoSnapshotMemTableRepFactory>();
+  // The factory does not support concurrent inserts.
+  options.allow_concurrent_memtable_write = false;
+  ASSERT_OK(OpenReader(options));
+  ASSERT_OK(reader_->Put(NoWal(), "r", "reader"));
+  ASSERT_EQ(nullptr, reader_->GetSnapshot());
+  ASSERT_EQ("reader", ReaderGet(0, "r"));
+  ASSERT_EQ("writer", ReaderGet(0, "a"));
+}
+
+// Close() returns Aborted while a reader snapshot is unreleased, and the
+// reader stays usable; after the release, Close() succeeds. An iterator
+// created with the snapshot keeps its view after the release.
+TEST_F(DBTailReaderTest, CloseWithLiveSnapshot) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  ASSERT_OK(reader_->Put(NoWal(), "a", "reader"));
+  const Snapshot* snapshot = reader_->GetSnapshot();
+  ASSERT_OK(reader_->Put(NoWal(), "a", "newer"));
+  ASSERT_EQ(Status::Code::kAborted, reader_->Close().code());
+  ReadOptions at_snapshot;
+  at_snapshot.snapshot = snapshot;
+  std::string value;
+  ASSERT_OK(reader_->Get(at_snapshot, "a", &value));
+  ASSERT_EQ("reader", value);
+  std::unique_ptr<Iterator> it(reader_->NewIterator(at_snapshot));
+  reader_->ReleaseSnapshot(snapshot);
+  it->Seek("a");
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ("reader", it->value().ToString());
+  it.reset();
+  // Column family handles go before a successful Close().
+  for (ColumnFamilyHandle* h : reader_handles_) {
+    ASSERT_OK(reader_->DestroyColumnFamilyHandle(h));
+  }
+  reader_handles_.clear();
+  ASSERT_OK(reader_->Close());
+}
+
+// A reader destroyed without Close() while a snapshot is left releases it, so
+// no column family reference outlives the column families.
+TEST_F(DBTailReaderTest, DestroyWithLiveSnapshot) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  ASSERT_OK(reader_->Put(NoWal(), "a", "reader"));
+  ASSERT_NE(nullptr, reader_->GetSnapshot());
+  CloseReader();
+}
+
+// A reader snapshot and a plain iterator taken before an install keep reading
+// the merge operands of the memtables that the install retires. The writer then
+// installs fence 30 with the later operand at a writer sequence number below
+// the snapshot's, so only the pinned view still returns "x,y".
+TEST_F(DBTailReaderTest, SnapshotAndIteratorKeepMergeOperandsAcrossInstall) {
+  Options writer_options = WriterOptions();
+  writer_options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  Reopen(writer_options);
+  ASSERT_OK(Put("a", "writer", NoWal()));
+  ASSERT_OK(SealWriter(10));
+  Options options = ReaderOptions();
+  options.merge_operator = writer_options.merge_operator;
+  ASSERT_OK(OpenReader(options));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  for (DB* db : {db_.get(), reader_.get()}) {
+    ASSERT_OK(db->Merge(NoWal(), "m", "x"));
+    ASSERT_OK(db->Merge(NoWal(), "m", "y"));
+  }
+  ASSERT_OK(SealWriter(20));
+  ASSERT_OK(SealReader(20));
+  const Snapshot* snapshot = reader_->GetSnapshot();
+  std::unique_ptr<Iterator> iter(reader_->NewIterator(ReadOptions()));
+  ASSERT_OK(reader_->Merge(NoWal(), "m", "z"));
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_EQ(0, ReaderCfd(0)->imm()->NumNotFlushed());
+  ASSERT_OK(db_->Merge(NoWal(), "m", "z"));
+  ASSERT_OK(SealWriter(30));
+  ASSERT_OK(SealReader(30));
+  ASSERT_OK(reader->TEST_CatchUp());
+  ASSERT_EQ(0, ReaderCfd(0)->imm()->NumNotFlushed());
+
+  ReadOptions at_snapshot;
+  at_snapshot.snapshot = snapshot;
+  std::string value;
+  ASSERT_OK(reader_->Get(at_snapshot, "m", &value));
+  ASSERT_EQ("x,y", value);
+  iter->Seek("m");
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("x,y", iter->value().ToString());
+  ASSERT_EQ("x,y,z", ReaderGet(0, "m"));
+  reader_->ReleaseSnapshot(snapshot);
+  iter.reset();
+  ASSERT_EQ("x,y,z", ReaderGet(0, "m"));
+}
+
+// GetSnapshot() reads its sequence number inside its tail_pub_mu_ hold, right
+// after the GetSnapshot:Locked sync point. This test writes "k1" at that sync
+// point, so the write finishes inside the hold and before the sequence read,
+// and the snapshot sees it. The seal, the bulk seal and the bulk install that
+// the other thread starts there wait for the hold, so the snapshot sees none
+// of them. The writer's fence 20 file does not have "k1", so the install
+// drops it from the current view: a snapshot that saw the bulk data would
+// miss it.
+TEST_F(DBTailReaderTest, SnapshotSequenceIncludesFinishedWrite) {
+  MakeTokenedWriter();
+  ASSERT_OK(OpenReader(ReaderOptions()));
+  auto* reader = static_cast_with_check<DBImplTailReader>(reader_.get());
+  reader->TEST_StopCatchUpThread();
+  ASSERT_OK(Put("w", "writer", NoWal()));
+  ASSERT_OK(SealWriter(20));
+  IngestExternalFileOptions ifo;
+  ifo.fence_token = FenceToken{21, "w21"};
+  ASSERT_OK(db_->IngestExternalFile({MakeSst("bulk", "v")}, ifo));
+
+  std::mutex mu;
+  std::condition_variable cv;
+  bool other_at_window = false;
+  bool other_done = false;
+  bool started = false;
+  bool window_wait_timed_out = false;
+  port::Thread other;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::PublishTailSuperVersions:BeforeWindow", [&](void*) {
+        std::lock_guard<std::mutex> lock(mu);
+        other_at_window = true;
+        cv.notify_all();
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplTailReader::GetSnapshot:Locked", [&](void*) {
+        {
+          std::lock_guard<std::mutex> lock(mu);
+          if (started) {
+            return;
+          }
+          started = true;
+        }
+        other = port::Thread([&] {
+          EXPECT_OK(reader_->Put(NoWal(), "k1", "reader"));
+          EXPECT_OK(SealReader(20));
+          EXPECT_OK(BulkSealReader(21));
+          EXPECT_OK(reader->TEST_CatchUp());
+          std::lock_guard<std::mutex> lock(mu);
+          other_done = true;
+          cv.notify_all();
+        });
+        // The other thread stops at its first publish window, which waits
+        // for this snapshot, or it finishes. The wait is bounded: this
+        // callback holds tail_pub_mu_, so if the window's sync point is never
+        // reached, the other thread blocks on it, and an unbounded wait would
+        // deadlock. A timeout returns, which lets the other thread go on, and
+        // fails the test below.
+        std::unique_lock<std::mutex> lock(mu);
+        window_wait_timed_out = !WaitUpTo300s(
+            cv, lock, [&] { return other_at_window || other_done; });
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Snapshot* snapshot = reader_->GetSnapshot();
+  other.join();
+  ASSERT_FALSE(window_wait_timed_out);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ReadOptions at_snapshot;
+  at_snapshot.snapshot = snapshot;
+  std::string k1;
+  std::string bulk;
+  const Status k1_status = reader_->Get(at_snapshot, "k1", &k1);
+  const Status bulk_status = reader_->Get(at_snapshot, "bulk", &bulk);
+  ASSERT_TRUE(k1_status.ok() || k1_status.IsNotFound());
+  ASSERT_TRUE(bulk_status.ok() || bulk_status.IsNotFound());
+  if (bulk_status.ok()) {
+    ASSERT_OK(k1_status);
+  }
+  // The other thread writes k1 before the snapshot reads its sequence number.
+  ASSERT_OK(k1_status);
+  ASSERT_EQ("reader", k1);
+  ASSERT_TRUE(bulk_status.IsNotFound());
+  reader_->ReleaseSnapshot(snapshot);
+  ASSERT_EQ("v", ReaderGet(0, "bulk"));
+  // The install dropped the reader-only key, so a view after the install has
+  // the bulk data and not k1.
+  ASSERT_EQ("NOT_FOUND", ReaderGet(0, "k1"));
 }
 
 // Writer flushes without a token in the interval (10, 20] form a run with the

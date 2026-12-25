@@ -96,6 +96,127 @@ Status DBImplTailReader::SealAtFence(const SealAtFenceOptions& options,
   return s;
 }
 
+const Snapshot* DBImplTailReader::GetSnapshot() {
+  auto* snapshot = new TailReaderSnapshot();
+  {
+    // Every SuperVersion store holds tail_pub_mu_ (see DBImpl::tail_pub_mu_),
+    // so no seal and no install publishes between the column families, and
+    // they show one point of the stream. GetSnapshot() does not wait for the
+    // DB mutex. It walks the column family set without the DB mutex. That is
+    // safe because the column family set never changes after the open: the
+    // reader cannot create or drop column families, and the catch-up stops on
+    // a writer column family add or drop.
+    MutexLock l(&tail_pub_mu_);
+    TEST_SYNC_POINT("DBImplTailReader::GetSnapshot:Locked");
+    // As base DBImpl::GetSnapshot() does, return nullptr when a memtable does
+    // not support snapshots. Only a custom MemTableRep can do that, because
+    // the open rejects inplace_update_support. The memtable type of a column
+    // family never changes. The SuperVersion is read inside this hold, the
+    // same as below. Its mutable memtable is always a MemTable.
+    for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+      if (!cfd->IsDropped() && cfd->initialized() &&
+          !static_cast_with_check<MemTable>(cfd->GetSuperVersion()->mem)
+               ->IsSnapshotSupported()) {
+        delete snapshot;
+        return nullptr;
+      }
+    }
+    // The sequence number and the SuperVersions must describe the same point.
+    // The sequence number is read inside this hold, so no seal and no install
+    // can change the SuperVersions between this read and the references
+    // below. A write that finished before this read is visible. Later reader
+    // writes get larger sequence numbers, so the snapshot hides them. Those
+    // writes go into the pinned mutable memtable until the next seal switches
+    // it.
+    snapshot->number_ = versions_->LastSequence();
+    for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+      if (!cfd->IsDropped() && cfd->initialized()) {
+        // Guards later edits of this function: every reference must be taken
+        // inside this hold, or reads at the snapshot can mix column families
+        // from before and after a seal or an install.
+        tail_pub_mu_.AssertHeld();
+        snapshot->super_versions.emplace(cfd->GetID(),
+                                         cfd->GetSuperVersion()->Ref());
+      }
+    }
+  }
+  MutexLock l(&snapshots_mu_);
+  live_snapshots_.insert(snapshot);
+  return snapshot;
+}
+
+void DBImplTailReader::ReleaseSnapshot(const Snapshot* snapshot) {
+  if (snapshot == nullptr) {
+    return;
+  }
+  bool live;
+  {
+    MutexLock l(&snapshots_mu_);
+    live = live_snapshots_.erase(snapshot) > 0;
+  }
+  if (!live) {
+    // Not a live snapshot of this reader. Log after the unlock, so that the
+    // log I/O does not block reads at a snapshot.
+    ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                   "Tail reader: ReleaseSnapshot() of a snapshot that is "
+                   "not a live snapshot of this reader");
+    assert(false);
+    return;
+  }
+  auto* reader_snapshot =
+      static_cast_with_check<const TailReaderSnapshot>(snapshot);
+  for (const auto& [cf_id, sv] : reader_snapshot->super_versions) {
+    CleanupSuperVersion(sv);
+  }
+  delete reader_snapshot;
+}
+
+void DBImplTailReader::ReleaseLeftoverSnapshots() {
+  std::vector<const Snapshot*> leftover;
+  {
+    MutexLock l(&snapshots_mu_);
+    leftover.assign(live_snapshots_.begin(), live_snapshots_.end());
+  }
+  if (!leftover.empty()) {
+    ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                   "Tail reader closes with %" ROCKSDB_PRIszt
+                   " unreleased snapshots",
+                   leftover.size());
+  }
+  for (const Snapshot* snapshot : leftover) {
+    ReleaseSnapshot(snapshot);
+  }
+}
+
+Status DBImplTailReader::ResolveSnapshotForRead(const ReadOptions& read_options,
+                                                ColumnFamilyData* cfd,
+                                                SuperVersion** pinned_sv,
+                                                SequenceNumber* snapshot_seq) {
+  *pinned_sv = nullptr;
+  if (read_options.snapshot == nullptr) {
+    return Status::OK();
+  }
+  {
+    MutexLock l(&snapshots_mu_);
+    if (live_snapshots_.count(read_options.snapshot) == 0) {
+      return Status::NotSupported(
+          "Tail reader: the snapshot is not a live snapshot of this reader");
+    }
+  }
+  // The caller keeps the snapshot alive during the read.
+  auto* reader_snapshot =
+      static_cast_with_check<const TailReaderSnapshot>(read_options.snapshot);
+  UnorderedMap<uint32_t, SuperVersion*>::const_iterator it =
+      reader_snapshot->super_versions.find(cfd->GetID());
+  if (it == reader_snapshot->super_versions.end()) {
+    return Status::InvalidArgument(
+        "Tail reader: the column family is not part of the snapshot");
+  }
+  *pinned_sv = it->second;
+  *snapshot_seq = reader_snapshot->number_;
+  return Status::OK();
+}
+
 Status DBImplTailReader::GetLatestFence(FenceToken* token) {
   if (token == nullptr) {
     return Status::InvalidArgument("token must not be nullptr");
