@@ -1380,13 +1380,14 @@ class DBImpl : public DB
     return sv.current->GetVersionNumber() < cfd.GetLastIngestVersionNumber();
   }
 
-  // Releases `sv` with CleanupSuperVersion() and returns a new reference to
-  // the current SuperVersion of `cfd`. It takes the DB mutex, which the
-  // ingestion holds from before it publishes its sequence numbers until it
-  // installs its SuperVersion, so the new SuperVersion has every ingestion
-  // whose sequence numbers were published before the call. The caller must
-  // read its sequence number again after this call (see
-  // SuperVersionMissesIngestion()).
+  // Releases `sv` with CleanupSuperVersion() and returns a new reference to the
+  // current SuperVersion of `cfd`. It takes the DB mutex, which the ingestion
+  // holds from before it publishes its sequence numbers until it installs its
+  // SuperVersion, so the new SuperVersion has every ingestion whose sequence
+  // numbers were published before the call. A tail reader takes tail_pub_mu_
+  // instead: its bulk install records the Version and stores the SuperVersion
+  // in one publish window. The caller must read its sequence number again after
+  // this call (see SuperVersionMissesIngestion()).
   SuperVersion* ReplaceSuperVersionMissingIngestion(ColumnFamilyData* cfd,
                                                     SuperVersion* sv);
 
@@ -3996,12 +3997,15 @@ class DBImpl : public DB
   // write stop. REQUIRES: mutex held, in the write thread.
   virtual void FinishSealSwitches();
 
-  // The write preprocessing of a tail reader (see tail_reader_mode_), in
-  // place of the WAL and flush steps of PreprocessWrite(): a column family
-  // whose memtable is full is sealed through SwitchMemtableForSeal(), and a
-  // write waits like a normal write stop while the write stop of
-  // UpdateWriteStop() is held (the memtable budget or the immutable memtable
-  // cap). REQUIRES: mutex not held.
+  // The write preprocessing of a tail reader (see tail_reader_mode_), in place
+  // of the WAL and flush steps of PreprocessWrite(): a column family whose
+  // memtable is full is sealed through SwitchMemtableForSeal(), and a write
+  // waits like a normal write stop while the write stop of UpdateWriteStop() is
+  // held (the memtable budget, the immutable memtable cap, or the bulk write
+  // stop from a bulk seal until its install). It ends with an acquire fence, so
+  // that a write that sees the bulk write stop end also sees that install (see
+  // the comment at the fence).
+  // REQUIRES: mutex not held.
   Status PreprocessTailReaderWrite(const WriteOptions& write_options,
                                    WriteContext* write_context);
 
@@ -4010,10 +4014,16 @@ class DBImpl : public DB
   // queues it. PublishTailSuperVersions() makes every queued SuperVersion
   // current in one publish window, then releases the replaced ones into
   // `finish_context` (freed when the caller cleans it after the DB mutex).
-  // REQUIRES: mutex_ held.
+  // With `ingested_cfds` (a bulk install), the window also marks the install
+  // as an ingestion: ingestion_state_counter_ is odd while it stores, and
+  // each queued column family in `ingested_cfds` records its current Version
+  // for SuperVersionMissesIngestion() (see "Reads during a bulk install" in
+  // db_impl_tail_reader.h). REQUIRES: mutex_ held.
   void PrepareTailSuperVersion(ColumnFamilyData* cfd,
                                SuperVersionContext* sv_context);
-  void PublishTailSuperVersions(SuperVersionContext* finish_context);
+  void PublishTailSuperVersions(
+      SuperVersionContext* finish_context,
+      const std::unordered_set<ColumnFamilyData*>* ingested_cfds);
 
   // Tail reader only: hands the SuperVersion whose last reference a read
   // dropped to a background thread, which cleans it up under the DB mutex.
@@ -4697,7 +4707,9 @@ class DBImpl : public DB
   // (i.e. whenever a flush is done, even if it didn't make any progress)
   // * whenever there is an error in background purge, flush or compaction
   // * whenever num_running_ingest_file_ goes to 0.
-  // * whenever ingestion_state_counter_ becomes even.
+  // * whenever ingestion_state_counter_ becomes even (a tail reader's bulk
+  //   install signals nobody: no tail reader read waits for it, see
+  //   ingestion_state_counter_).
   // * whenever pending_purge_obsolete_files_ goes to 0.
   // * whenever disable_delete_obsolete_files_ goes to 0.
   // * whenever SetOptions successfully updates options.
@@ -5163,10 +5175,14 @@ class DBImpl : public DB
   // leads the MANIFEST write group and installs its own column family's
   // SuperVersion first. The install ends under the DB mutex, after the
   // ingestion has published its sequence numbers and installed the
-  // SuperVersions of all its column families; then bg_cv_ is signaled. Only
-  // the ingestion that holds the write thread changes it, so at most one
-  // ingestion is installed at a time. MultiCFSnapshot() explains why a read
-  // needs it and how it uses it.
+  // SuperVersions of all its column families; then bg_cv_ is signaled. On a
+  // DB that is not a tail reader, only the ingestion that holds the write
+  // thread changes it, so at most one ingestion is installed at a time. A tail
+  // reader rejects IngestExternalFile(). Its catch-up changes the counter only
+  // inside the publish window of a bulk install (see "Reads during a bulk
+  // install" in db_impl_tail_reader.h). That install signals nobody, because
+  // no tail reader read waits for the counter. MultiCFSnapshot() explains why
+  // a read needs it and how it uses it.
   std::atomic<uint64_t> ingestion_state_counter_{0};
 
   // Total number of replaced Version entries in the column families of the
@@ -5356,7 +5372,9 @@ class DBImpl : public DB
 
   // In fence mode, the last sequence number at the newest fence step (see
   // "Fence step" in include/rocksdb/fence.h). A fence-step ingestion requires
-  // that the DB has written nothing since (CheckFenceStepIngestion()). Empty
+  // that the DB has written nothing since (CheckFenceStepIngestion()). A tail
+  // reader sets it at each successful seal and at the end of its open, and its
+  // bulk seal uses the same rule (DBImplTailReader::SealAtFence()). Empty
   // until the first fence step. Protected by mutex_.
   std::optional<SequenceNumber> newest_fence_step_sequence_;
 
@@ -5399,10 +5417,11 @@ class DBImpl : public DB
 #endif  // NDEBUG
 
   // A tail reader holds this write stop while its memtables use
-  // tail_reader_memtable_budget_bytes or more, or a column family has
-  // tail_reader_max_immutable_memtables immutable memtables. One token covers
-  // both limits (see "Write stops" in DB::OpenAsTailReader()). Protected by
-  // mutex_.
+  // tail_reader_memtable_budget_bytes or more, while a column family has
+  // tail_reader_max_immutable_memtables immutable memtables, or while a bulk
+  // seal waits for its install (the bulk write stop, see
+  // DBImplTailReader::bulk_fence_ordinals_). One token covers all three (see
+  // "Write stops" in DB::OpenAsTailReader()). Protected by mutex_.
   std::unique_ptr<WriteControllerToken> tail_reader_write_stop_token_;
 };
 
