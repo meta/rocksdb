@@ -2062,6 +2062,17 @@ class VersionSet {
   // This function doesn't support leveldb SST filenames
   void GetLiveFilesMetaData(std::vector<LiveFileMetaData>* metadata);
 
+  // Table files whose links the tail reader's catch-up keeps: every table file
+  // of its newest catch-up state, installed or not, and the new files of the
+  // held units. Every purge path keeps them (DBImpl::FindObsoleteFiles()).
+  // Empty on every other DB. REQUIRES: DB mutex held.
+  const UnorderedSet<uint64_t>& protected_table_files() const {
+    return protected_table_files_;
+  }
+  void AddProtectedTableFile(uint64_t number) {
+    protected_table_files_.insert(number);
+  }
+
   void AddObsoleteBlobFile(uint64_t blob_file_number, std::string path) {
     obsolete_blob_files_.emplace_back(blob_file_number, std::move(path));
   }
@@ -2402,6 +2413,8 @@ class VersionSet {
   // Obsolete files, or during DB shutdown any files not referenced by what's
   // left of the in-memory LSM state.
   std::vector<ObsoleteFileInfo> obsolete_files_;
+  // See protected_table_files(). Protected by the DB mutex.
+  UnorderedSet<uint64_t> protected_table_files_;
   std::vector<ObsoleteBlobFileInfo> obsolete_blob_files_;
   std::vector<std::string> obsolete_manifests_;
 
@@ -2499,6 +2512,8 @@ class VersionSet {
   bool closed_;
 };
 
+class ManifestUnitGate;
+
 // ReactiveVersionSet represents a collection of versions of the column
 // families of the database. Users of ReactiveVersionSet, e.g. DBImplSecondary,
 // need to replay the MANIFEST (description log in older terms) in order to
@@ -2525,17 +2540,59 @@ class ReactiveVersionSet : public VersionSet {
   // They do not publish an OPTIONS file selected from primary MANIFEST state.
   void ApplyCommittedOptionsFileNumber(uint64_t /*number*/) override {}
 
+  // Reads the new MANIFEST records and applies them.
+  //
+  // A tail reader (DB::OpenAsTailReader()) passes `gate`. Then each unit is
+  // applied only when the gate allows it, no Version is installed unless
+  // every column family is complete (`*incomplete` tells), and the reader
+  // never switches to a new MANIFEST: `*manifest_switched` tells whether
+  // CURRENT names another MANIFEST than the one being read. With a gate, one
+  // thread opens the table files of a new Version.
   Status ReadAndApply(
       InstrumentedMutex* mu,
       std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
       Status* manifest_read_status,
       std::unordered_set<ColumnFamilyData*>* cfds_changed,
-      std::vector<std::string>* files_to_delete);
+      std::vector<std::string>* files_to_delete, ManifestUnitGate* gate,
+      bool* manifest_switched, bool* incomplete);
 
+  // ReadAndApply() without a gate, for secondary and follower DBs.
+  Status ReadAndApply(
+      InstrumentedMutex* mu,
+      std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
+      Status* manifest_read_status,
+      std::unordered_set<ColumnFamilyData*>* cfds_changed,
+      std::vector<std::string>* files_to_delete) {
+    return ReadAndApply(mu, manifest_reader, manifest_read_status, cfds_changed,
+                        files_to_delete, /*gate=*/nullptr,
+                        /*manifest_switched=*/nullptr, /*incomplete=*/nullptr);
+  }
+
+  // The number of units that the gate of ReadAndApply() is holding.
+  size_t NumHeldManifestUnits() const;
+
+  // Sets protected_table_files() to the table files that the catch-up still
+  // needs: those that the builders hold and the new files of the held units.
+  // REQUIRES: DB mutex held.
+  void RebuildProtectedTableFiles();
+
+  // With `gate`, the recovery asks it before it applies each unit, and the
+  // units it holds stay in the tailer for the first ReadAndApply() (see
+  // ManifestUnitGate).
   Status Recover(const std::vector<ColumnFamilyDescriptor>& column_families,
                  std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
                  std::unique_ptr<log::Reader::Reporter>* manifest_reporter,
-                 std::unique_ptr<Status>* manifest_reader_status);
+                 std::unique_ptr<Status>* manifest_reader_status,
+                 ManifestUnitGate* gate);
+
+  // Recover() without a gate, for secondary DBs and tests.
+  Status Recover(const std::vector<ColumnFamilyDescriptor>& column_families,
+                 std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
+                 std::unique_ptr<log::Reader::Reporter>* manifest_reporter,
+                 std::unique_ptr<Status>* manifest_reader_status) {
+    return Recover(column_families, manifest_reader, manifest_reporter,
+                   manifest_reader_status, /*gate=*/nullptr);
+  }
 
   // Must be called before Recover(). When set, Recover() trusts the MANIFEST
   // and reconstructs the version from FileMetaData without stat-ing/opening SST

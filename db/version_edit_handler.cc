@@ -17,9 +17,22 @@
 #include "db/version_edit.h"
 #include "logging/logging.h"
 #include "monitoring/persistent_stats_history.h"
+#include "test_util/sync_point.h"
 #include "util/udt_util.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+// Whether any edit of a MANIFEST unit carries a fence token.
+bool UnitHasFenceToken(const std::vector<VersionEdit>& unit) {
+  for (const VersionEdit& e : unit) {
+    if (e.HasFenceToken()) {
+      return true;
+    }
+  }
+  return false;
+}
+}  // namespace
 
 void VersionEditHandlerBase::Iterate(log::Reader& reader,
                                      Status* log_read_status) {
@@ -28,8 +41,13 @@ void VersionEditHandlerBase::Iterate(log::Reader& reader,
   assert(log_read_status);
   assert(log_read_status->ok());
 
-  [[maybe_unused]] size_t recovered_edits = 0;
+  size_t recovered_edits = 0;
   Status s = Initialize();
+  // Units that a gate held in an earlier Iterate() come first, in order.
+  bool held = false;
+  if (s.ok()) {
+    s = DrainHeldUnits(&held, &recovered_edits);
+  }
   while (reader.LastRecordEnd() < max_manifest_read_size_ && s.ok() &&
          reader.ReadRecord(&record, &scratch) && log_read_status->ok()) {
     VersionEdit edit;
@@ -38,29 +56,28 @@ void VersionEditHandlerBase::Iterate(log::Reader& reader,
       s = read_buffer_.AddEdit(&edit);
     }
     if (s.ok()) {
-      ColumnFamilyData* cfd = nullptr;
       if (edit.IsInAtomicGroup()) {
         if (read_buffer_.IsFull()) {
           last_valid_record_end_ = reader.LastRecordEnd();
-          s = OnAtomicGroupReplayBegin();
-          for (size_t i = 0; s.ok() && i < read_buffer_.replay_buffer().size();
-               i++) {
-            auto& e = read_buffer_.replay_buffer()[i];
-            s = ApplyVersionEdit(e, &cfd);
-            if (s.ok()) {
-              recovered_edits++;
-            }
-          }
-          if (s.ok()) {
-            read_buffer_.Clear();
-            s = OnAtomicGroupReplayEnd();
-          }
+          std::vector<VersionEdit> unit =
+              std::move(read_buffer_.replay_buffer());
+          read_buffer_.Clear();
+          s = ProcessUnit(std::move(unit), &held, &recovered_edits);
         }
       } else {
         last_valid_record_end_ = reader.LastRecordEnd();
-        s = ApplyVersionEdit(edit, &cfd);
-        if (s.ok()) {
-          recovered_edits++;
+        if (unit_gate_ == nullptr) {
+          // A reader without a gate (recovery, secondary, follower) applies
+          // the edit in place, so that it builds no unit per record.
+          ColumnFamilyData* cfd = nullptr;
+          s = ApplyVersionEdit(edit, &cfd);
+          if (s.ok()) {
+            ++recovered_edits;
+          }
+        } else {
+          std::vector<VersionEdit> unit;
+          unit.push_back(std::move(edit));
+          s = ProcessUnit(std::move(unit), &held, &recovered_edits);
         }
       }
     }
@@ -97,6 +114,108 @@ void VersionEditHandlerBase::Iterate(log::Reader& reader,
   }
   TEST_SYNC_POINT_CALLBACK("VersionEditHandlerBase::Iterate:Finish",
                            &recovered_edits);
+}
+
+Status VersionEditHandlerBase::ApplyUnit(std::vector<VersionEdit>& unit,
+                                         size_t* recovered_edits) {
+  assert(!unit.empty());
+  ColumnFamilyData* cfd = nullptr;
+  if (!unit.front().IsInAtomicGroup()) {
+    assert(unit.size() == 1);
+    Status s = ApplyVersionEdit(unit.front(), &cfd);
+    if (s.ok()) {
+      ++*recovered_edits;
+    }
+    return s;
+  }
+  Status s = OnAtomicGroupReplayBegin();
+  for (size_t i = 0; s.ok() && i < unit.size(); i++) {
+    s = ApplyVersionEdit(unit[i], &cfd);
+    if (s.ok()) {
+      ++*recovered_edits;
+    }
+  }
+  if (s.ok()) {
+    s = OnAtomicGroupReplayEnd();
+  }
+  return s;
+}
+
+Status VersionEditHandlerBase::ProcessUnit(std::vector<VersionEdit>&& unit,
+                                           bool* held,
+                                           size_t* recovered_edits) {
+  if (unit_gate_ != nullptr) {
+    unit_gate_->OnUnitRead(unit);
+    if (!*held) {
+      const Status gate_status = unit_gate_->CheckUnit(unit, /*in_run=*/false);
+      if (!gate_status.ok()) {
+        *held = true;
+      }
+    }
+    if (*held) {
+      const bool has_token = UnitHasFenceToken(unit);
+      OnUnitHeld(unit);
+      held_units_.push_back(std::move(unit));
+      // A tokened unit can end the run that the held units wait for, so that
+      // the run applies in this Iterate().
+      return has_token ? DrainHeldUnits(held, recovered_edits) : Status::OK();
+    }
+  }
+  return ApplyUnit(unit, recovered_edits);
+}
+
+Status VersionEditHandlerBase::DrainHeldUnits(bool* held,
+                                              size_t* recovered_edits) {
+  // Only a pass with a gate holds units, and the gate stays for the life of
+  // the tailer.
+  assert(held_units_.empty() || unit_gate_ != nullptr);
+  *held = false;
+  Status s;
+  while (s.ok() && unit_gate_ != nullptr && !held_units_.empty()) {
+    Status gate_status =
+        unit_gate_->CheckUnit(held_units_.front(), /*in_run=*/false);
+    if (gate_status.ok()) {
+      s = ApplyUnit(held_units_.front(), recovered_edits);
+      held_units_.pop_front();
+      continue;
+    }
+    if (!unit_gate_->HoldWaitsForToken()) {
+      *held = true;
+      break;
+    }
+    // Run release. The front unit is held because it waits for a token. Find
+    // the first held unit with a token: it ends the run. Then check the units
+    // before it again, with `in_run` = true, check the tokened unit, and apply
+    // them all only if every check passes. The front unit is checked twice:
+    // once above, and once here as part of the run.
+    size_t end = 0;
+    while (end < held_units_.size() && !UnitHasFenceToken(held_units_[end])) {
+      ++end;
+    }
+    if (end == held_units_.size()) {
+      *held = true;
+      break;
+    }
+    // Check every unit of the run before any of them applies: the check of
+    // the tokened unit changes the gate's state, and a failure in the middle
+    // must leave nothing applied.
+    gate_status = Status::OK();
+    for (size_t i = 0; gate_status.ok() && i < end; ++i) {
+      gate_status = unit_gate_->CheckUnit(held_units_[i], /*in_run=*/true);
+    }
+    if (gate_status.ok()) {
+      gate_status = unit_gate_->CheckUnit(held_units_[end], /*in_run=*/false);
+    }
+    if (!gate_status.ok()) {
+      *held = true;
+      break;
+    }
+    for (size_t i = 0; s.ok() && i <= end; ++i) {
+      s = ApplyUnit(held_units_.front(), recovered_edits);
+      held_units_.pop_front();
+    }
+  }
+  return s;
 }
 
 Status ListColumnFamiliesHandler::ApplyVersionEdit(
@@ -370,6 +489,21 @@ void VersionEditHandler::CheckColumnFamilyId(const VersionEdit& edit,
   *cf_in_builders = in_builders;
 }
 
+void VersionEditHandler::OnUnitHeld(const std::vector<VersionEdit>& unit) {
+  // A held unit is not applied, but its next file number is DB-wide and
+  // changes no Version and no read. Keep the largest one, so that a MANIFEST
+  // whose only regular edit is held still gives a next file number: for
+  // example, a full state (which carries none) followed by a held writer
+  // flush.
+  for (const VersionEdit& e : unit) {
+    if (e.HasNextFile() &&
+        (!version_edit_params_.HasNextFile() ||
+         e.GetNextFile() > version_edit_params_.GetNextFile())) {
+      version_edit_params_.SetNextFile(e.GetNextFile());
+    }
+  }
+}
+
 void VersionEditHandler::CheckIterationResult(const log::Reader& reader,
                                               Status* s) {
   assert(s != nullptr);
@@ -579,8 +713,7 @@ Status VersionEditHandler::LoadTables(ColumnFamilyData* cfd,
   assert(builder);
   const auto& moptions = cfd->GetLatestMutableCFOptions();
   Status s = builder->LoadTableHandlers(
-      cfd->internal_stats(),
-      version_set_->db_options_->max_file_opening_threads,
+      cfd->internal_stats(), FileOpeningThreads(),
       prefetch_index_and_filter_in_cache, is_initial_load, moptions,
       MaxFileSizeForL0MetaPin(moptions), read_options_);
   if ((s.IsPathNotFound() || s.IsCorruption()) && no_error_if_files_missing_) {
@@ -865,8 +998,53 @@ Status VersionEditHandlerPointInTime::OnAtomicGroupReplayEnd() {
 
 void VersionEditHandlerPointInTime::CheckIterationResult(
     const log::Reader& reader, Status* s) {
+  // Every Version that the end of this pass builds gets a number at or above
+  // this one. A smaller number in versions_ is a Version saved earlier in the
+  // pass (see SetRequireAllColumnFamiliesComplete()).
+  const uint64_t first_end_of_pass_version_number =
+      version_set_->current_version_number_;
+  TEST_SYNC_POINT(
+      "VersionEditHandlerPointInTime::CheckIterationResult:BeforeBuild");
   VersionEditHandler::CheckIterationResult(reader, s);
   assert(s != nullptr);
+  last_pass_appended_versions_ = false;
+  if (s->ok() && require_all_cfs_complete_) {
+    bool incomplete = false;
+    for (auto* cfd : *(version_set_->column_family_set_)) {
+      if (cfd->IsDropped()) {
+        continue;
+      }
+      std::unordered_map<uint32_t, VersionBuilderUPtr>::const_iterator
+          builder_iter = builders_.find(cfd->GetID());
+      // Conditions 2 and 3 of a complete pass (see
+      // SetRequireAllColumnFamiliesComplete()).
+      if ((builder_iter != builders_.end() &&
+           !builder_iter->second->version_builder()->ValidVersionAvailable()) ||
+          versions_.find(cfd->GetID()) == versions_.end()) {
+        incomplete = true;
+        break;
+      }
+    }
+    // An atomic group whose end-of-pass Versions are not all built leaves the
+    // pre-group Versions (see SetRequireAllColumnFamiliesComplete()).
+    if (!atomic_update_versions_.empty()) {
+      incomplete = true;
+    }
+    // A Version from earlier in the pass is not the newest decoded state.
+    for (const auto& elem : versions_) {
+      if (elem.second.version->GetVersionNumber() <
+          first_end_of_pass_version_number) {
+        incomplete = true;
+      }
+    }
+    if (incomplete) {
+      for (const auto& elem : versions_) {
+        delete elem.second.version;
+      }
+      versions_.clear();
+      return;
+    }
+  }
   if (s->ok()) {
     for (auto* cfd : *(version_set_->column_family_set_)) {
       if (cfd->IsDropped()) {
@@ -889,6 +1067,7 @@ void VersionEditHandlerPointInTime::CheckIterationResult(
         builder_iter->second->version_builder()->ClearFoundFiles();
       }
     }
+    last_pass_appended_versions_ = true;
   } else {
     for (const auto& elem : versions_) {
       delete elem.second.version;
@@ -1004,9 +1183,8 @@ Status VersionEditHandlerPointInTime::MaybeCreateVersionBeforeApplyEdit(
         version_set_->current_version_number_++, epoch_number_requirement_);
     if (!trust_manifest_recovery_ && !defer_sst_file_opening_) {
       s = builder->LoadTableHandlers(
-          cfd->internal_stats(),
-          version_set_->db_options_->max_file_opening_threads, false, true,
-          mopts, MaxFileSizeForL0MetaPin(mopts), read_options_);
+          cfd->internal_stats(), FileOpeningThreads(), false, true, mopts,
+          MaxFileSizeForL0MetaPin(mopts), read_options_);
       if (!s.ok()) {
         delete version;
         if (negative_edge) {
@@ -1336,6 +1514,25 @@ void ManifestTailer::CheckIterationResult(const log::Reader& reader,
       mode_ = Mode::kCatchUp;
     } else {
       assert(Mode::kCatchUp == mode_);
+    }
+  }
+}
+
+void ManifestTailer::AddPendingFileNumbers(
+    UnorderedSet<uint64_t>* numbers) const {
+  for (const auto& builder : builders_) {
+    builder.second->version_builder()->AddAddedFileNumbers(numbers);
+  }
+  AddHeldUnitFileNumbers(numbers);
+}
+
+void VersionEditHandlerBase::AddHeldUnitFileNumbers(
+    UnorderedSet<uint64_t>* numbers) const {
+  for (const std::vector<VersionEdit>& unit : held_units_) {
+    for (const VersionEdit& edit : unit) {
+      for (const auto& level_and_file : edit.GetNewFiles()) {
+        numbers->insert(level_and_file.second.fd.GetNumber());
+      }
     }
   }
 }
