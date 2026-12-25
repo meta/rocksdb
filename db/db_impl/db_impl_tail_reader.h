@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -36,11 +37,56 @@ namespace ROCKSDB_NAMESPACE {
 // - Write stops. A write waits like a normal write stop while the memtables
 //   use tail_reader_memtable_budget_bytes or more, or while a column family
 //   has tail_reader_max_immutable_memtables immutable memtables (the open sets
-//   max_write_buffer_number from it). See "Write stops" in
+//   max_write_buffer_number from it), and from a bulk seal until its install
+//   (the bulk write stop, see "Bulk loads" below). See "Write stops" in
 //   DB::OpenAsTailReader() for the full rule.
 // - Catch-up (CatchUp(), on the follower's refresh thread). Each pass reads
 //   the new writer MANIFEST records and installs the writer state up to the
 //   reader position. The terms and an example follow below.
+// - Bulk loads. A writer ingestion with a fence token is a bulk load at fence
+//   F_b (see "Bulk load" at DB::OpenAsTailReader(), include/rocksdb/db.h). No
+//   reader memtable has its data. The reader installs it only after it seals
+//   F_b with SealAtFenceOptions::wait_for_install (the bulk seal). One bulk
+//   fence F_b goes through these steps:
+//   1. SealAtFence() checks that the reader wrote nothing since its newest
+//      fence step (newest_fence_step_sequence_), and that F_b is larger than
+//      the newest fence. It adds F_b to bulk_fence_ordinals_, then seals F_b.
+//      A failed seal removes F_b again.
+//   2. UpdateWriteStop() takes the bulk write stop while bulk_fence_ordinals_
+//      has a fence at or below the reader position (last_fence_ordinal_). F_b
+//      is added before the seal moves the position to it, so a catch-up pass
+//      that runs in between takes no stop.
+//   3. CheckUnitImpl() applies a writer unit with ingested files only at a
+//      fence in bulk_fence_ordinals_, and only after the position check. It
+//      then sets install_marks_ingestion_.
+//   4. InstallAndRetire() marks the install as an ingestion in its publish
+//      window (see "Reads during a bulk install" below), then erases every
+//      bulk fence at or below the installed fence.
+//   5. The UpdateWriteStop() after the catch-up pass ends the bulk write stop,
+//      unless the memtable budget or the immutable memtable cap still holds
+//      the write stop.
+// - Reads during a bulk install. A bulk install adds SST data but no new
+//   reader sequence number, so a read cannot use its sequence number to tell
+//   whether it has the bulk data. Each read path is safe for its own reason:
+//   - Get() and NewIterator() read the sequence number before the
+//     SuperVersion. Writes stop from the bulk seal until the install, so a
+//     write that such a read can see was released after the install, and the
+//     SuperVersion that the read takes after it has the bulk files.
+//   - NewIterators() references every column family and reads the sequence
+//     number under tail_pub_mu_, so a publish window is atomic for it.
+//   - A MultiGet of several column families first tries without tail_pub_mu_
+//     (DBImpl::MultiCFSnapshot()). That try loads ingestion_state_counter_
+//     before and after its references and retries when the value changed.
+//     The install makes the counter odd, then even again, inside its publish
+//     window, so a try under tail_pub_mu_ never sees it odd.
+//   - A MultiGet of one column family and Iterator::Refresh() compare the
+//     SuperVersion with the last ingestion Version of the column family
+//     (DBImpl::SuperVersionMissesIngestion()). The install records that
+//     Version in its publish window. On a miss, the read takes a new reference
+//     under tail_pub_mu_ (DBImpl::ReplaceSuperVersionMissingIngestion()).
+//   - A write that sees the bulk write stop end runs an acquire fence
+//     (DBImpl::PreprocessTailReaderWrite()), so a read at its sequence number
+//     sees the stores of the publish window.
 // - Reads never take the DB mutex, which a catch-up pass holds during its I/O.
 //   Seals and installs publish their SuperVersions under a second mutex
 //   (DBImpl::tail_pub_mu_), and a read that drops the last reference to a
@@ -178,8 +224,11 @@ class DBImplTailReader : public DBImplFollower, private ManifestUnitGate {
     return DBImplFollower::WaitForCompact(wait_for_compact_options);
   }
 
-  // Seals at a fence like the writer, but never flushes. wait_for_install
-  // returns NotSupported.
+  // Seals at a fence like the writer, but never flushes. With wait_for_install
+  // (a bulk seal), it returns InvalidArgument when the reader wrote a record
+  // after its newest fence step (newest_fence_step_sequence_), and after the
+  // seal, writes stop until the writer state of this fence is installed
+  // (bulk_fence_ordinals_).
   Status SealAtFence(const SealAtFenceOptions& options,
                      const FenceToken& token) override;
 
@@ -256,9 +305,11 @@ class DBImplTailReader : public DBImplFollower, private ManifestUnitGate {
 
  private:
   // Takes the write stop when a column family has
-  // tail_reader_max_immutable_memtables immutable memtables or the memtables
-  // use tail_reader_memtable_budget_bytes or more, and releases it otherwise.
-  // Runs at each seal and after each catch-up pass. REQUIRES: mutex held.
+  // tail_reader_max_immutable_memtables immutable memtables, when the
+  // memtables use tail_reader_memtable_budget_bytes or more, or while a bulk
+  // seal waits for its install (the bulk write stop, see
+  // bulk_fence_ordinals_), and releases it otherwise. Runs at each seal and
+  // after each catch-up pass. REQUIRES: mutex held.
   void UpdateWriteStop();
 
   // ManifestUnitGate. A writer flush without a fence token (it adds files
@@ -279,7 +330,9 @@ class DBImplTailReader : public DBImplFollower, private ManifestUnitGate {
 
   // After a complete catch-up pass: retires the fence groups through the
   // newest applied token, installs SuperVersions for the changed column
-  // families and publishes the read view. REQUIRES: mutex held.
+  // families (an ingestion-marked install for a bulk load, see
+  // install_marks_ingestion_) and publishes the read view. REQUIRES: mutex
+  // held.
   Status InstallAndRetire(
       const std::unordered_set<ColumnFamilyData*>& cfds_changed,
       JobContext* job_context);
@@ -289,6 +342,22 @@ class DBImplTailReader : public DBImplFollower, private ManifestUnitGate {
   // Protected by mutex_.
   std::optional<FenceToken> installed_token_;
   std::optional<FenceToken> applied_token_;
+  // The bulk write stop (see "Bulk loads" in the class comment). In the tail
+  // reader, "hold" means only that the catch-up gate holds a unit; the stop
+  // of reader writes after a bulk seal is the bulk write stop.
+  // bulk_fence_ordinals_ has the fences that the reader sealed (or is
+  // sealing) with wait_for_install and has not installed yet. Writes stop
+  // while it has a fence at or below the reader position (UpdateWriteStop()).
+  // A writer unit with ingested files applies only at one of these fences.
+  // Protected by mutex_.
+  std::set<uint64_t> bulk_fence_ordinals_;
+  // Marks an ingestion-marked install: true from the time CheckUnitImpl()
+  // applies a writer unit with ingested files until the install of that unit.
+  // The install then makes ingestion_state_counter_ odd and records the last
+  // ingestion Version of each changed column family in its publish window
+  // (see "Reads during a bulk install" in the class comment). Protected by
+  // mutex_.
+  bool install_marks_ingestion_ = false;
   // Set at the end of the open. The refresh thread does nothing before.
   bool open_finished_ = false;
   // The reason of the last gate hold in the running pass (none outside a

@@ -527,7 +527,8 @@ class DB {
   // tail_reader_max_immutable_memtables immutable memtables. A stopped write
   // waits like a normal write stop: "rocksdb.is-write-stopped" is 1, and a
   // no_slowdown write gets Incomplete. A catch-up pass ends the stop once the
-  // memtables are below both limits. A dropped memtable counts until the last
+  // memtables are below both limits (a bulk seal also stops writes until its
+  // install, see "Bulk load" below). A dropped memtable counts until the last
   // read that uses it releases it, so the stop can end only at a later pass.
   // When no SealAtFence() runs (a seal waits behind a stopped write), that is
   // the next periodic pass, up to follower_refresh_catchup_period_ms later. To
@@ -578,8 +579,7 @@ class DB {
   //   flushes without a token (for example, the shutdown flush of a writer that
   //   wrote after its last seal), the passes return OK and the hold is not
   //   logged.
-  // - The writer ingests files (bulk load), or adds or drops a column family.
-  //   The catch-up logs the reason.
+  // - The writer adds or drops a column family. The catch-up logs the reason.
   // - The application skipped a seal that the writer made. Once the reader
   //   seals a later fence, the catch-up holds with Corruption at that writer
   //   token.
@@ -591,10 +591,78 @@ class DB {
   // While it holds, the reader keeps the writer's MANIFEST records that it
   // reads in memory, up to the end of the current writer MANIFEST.
   // tail_reader_memtable_budget_bytes does not count them. GetLatestFence()
-  // stops moving, and writes stop once memory fills. The application has no
-  // status that says a reopen is needed: an application that sees
-  // GetLatestFence() stay behind the writer's newest token for longer than it
-  // expects, or sees "rocksdb.is-write-stopped" stay 1, reopens the reader.
+  // stops moving, and writes stop once memory fills (at once while a bulk seal
+  // waits for its install). The application has no status that says a reopen is
+  // needed: an application that sees GetLatestFence() stay behind the writer's
+  // newest token for longer than it expects, or sees "rocksdb.is-write-stopped"
+  // stay 1, reopens the reader.
+  //
+  // Bulk load: the writer ingests files at fence F_b, right after a seal at
+  // fence F_a (the fences A and B of IngestExternalFileOptions::fence_token).
+  // The reader seals F_a, then F_b with SealAtFenceOptions::wait_for_install,
+  // at the same point of the stream; a reader that opened at F_a seals only
+  // F_b. Writes then stop until the catch-up installs F_b (the bulk write
+  // stop), so a read never sees a record after the bulk load without the bulk
+  // data. The writer's ingestion of F_b must not wait for reader writes after
+  // F_b.
+  // - Sealed without wait_for_install: the catch-up holds at F_b. Writes do not
+  //   stop then, so reads show records after the bulk load without the bulk
+  //   data (for example, a merge applies to the value before the bulk load),
+  //   and GetLatestFence() stops moving, until the reader is reopened.
+  // - Install cost: the catch-up pass that installs F_b checks and opens every
+  //   bulk file one at a time while it holds the DB mutex (the reader links
+  //   each file when it reads the record, see the limits below).
+  // - How long writes stop: with one bulk load, the bulk write stop ends at the
+  //   first catch-up pass that installs F_b. When the application feeds both
+  //   DBs at about the same stream position, the reader usually bulk seals F_b
+  //   before the writer publishes it, because the writer's ingestion first
+  //   flushes through F_a. The bulk seal wakes one catch-up pass, which usually
+  //   does not find F_b yet. The next pass runs
+  //   follower_refresh_catchup_period_ms later, so the stop usually lasts about
+  //   that long from the bulk seal. If the writer publishes F_b later than
+  //   that, the stop lasts until the first periodic pass after the publish. A
+  //   smaller value shortens the stop.
+  // - Missing bulk file: the reader links each bulk file only when a catch-up
+  //   pass first reads the bulk load. Before that pass, the writer can seal a
+  //   later fence, then compact a bulk file away and delete it. The catch-up
+  //   then needs that compaction, at the later fence, to heal the missing
+  //   file. It reaches the compaction only after the reader seals the later
+  //   fence, and the application cannot reach that seal while the bulk seal
+  //   stops reader writes. So the stop lasts until the reader is reopened (see
+  //   the missing-file case above). A smaller
+  //   follower_refresh_catchup_period_ms makes this window shorter. In general,
+  //   if the catch-up holds for a reason that needs a reopen (this case, or a
+  //   reason listed under Holds), the stop lasts until the reopen.
+  // - Two bulk loads in a row: when the writer bulk loads F_b, then F_c, the
+  //   reader bulk seals F_b, then F_c, with no plain seal in between. Writes
+  //   then stay stopped until the catch-up installs F_c, also when an earlier
+  //   pass installs F_b.
+  // - Writer never publishes F_b (for example, its ingestion failed for good):
+  //   call CancelAllBackgroundWork(db, /*wait=*/false), wait until the
+  //   application's threads that use the reader return (a stopped write returns
+  //   ShutdownInProgress), then call Close() and open the reader again. After
+  //   the reopen, the application resumes at GetLatestFence(). If that is F_a,
+  //   a bulk seal of F_b stops writes again until the catch-up installs F_b, so
+  //   the application bulk seals F_b again only if the writer still publishes
+  //   F_b (for example, it retries the ingestion).
+  // - Writer restart with data after its newest token T (for example, data
+  //   that the writer's shutdown flush persisted): the writer's open is not a
+  //   fence step (see IngestExternalFileOptions::fence_token), so the writer
+  //   refuses a bulk load at T+1. The reader refuses the bulk seal of T+1 when
+  //   it wrote that data, by the same rule (nothing written since the newest
+  //   fence step). The application seals T+1 on both DBs and bulk loads at
+  //   T+2, so both keep the same ordinals. After a writer restart, the reader
+  //   also needs a reopen (see Holds).
+  // - Writer open that is not a fence step because its MANIFEST does not show
+  //   where T ends (see IngestExternalFileOptions::fence_token): the writer
+  //   refuses a bulk load at T+1. A reader that has not been reopened since
+  //   the writer restart, and wrote no record since its newest fence step,
+  //   accepts the bulk seal of T+1. When the application then seals T+1 on
+  //   the reader as in the case above, that seal returns InvalidArgument,
+  //   because the reader already sealed T+1. The reader's writes stop until
+  //   the reopen. To avoid this case, seal both DBs after every writer open,
+  //   as the fence_token comment advises.
+  // - Seals of one reader must not run at the same time.
   //
   // Not supported:
   // - Options (InvalidArgument or NotSupported): fence_mode, unordered_write,
@@ -650,9 +718,8 @@ class DB {
   //   stream from it only right after an open.
   // - The writer's reader_seqno_base guard does not check ingested files (see
   //   DBOptions::reader_seqno_base).
-  // - A bulk load in the stream (IngestExternalFileOptions::fence_token) cannot
-  //   be applied to a tail reader. Close the reader and open it again after the
-  //   writer has committed the bulk load.
+  // - A bulk load in the stream (IngestExternalFileOptions::fence_token)
+  //   needs a bulk seal; see "Bulk load" above.
   // - Reader seals send no EventListener::OnMemTableSealed() event. The seal of
   //   a secondary's catch-up sends none either.
   static Status OpenAsTailReader(
@@ -2665,7 +2732,8 @@ class DB {
   //
   // Requires DBOptions::fence_mode, except on a tail reader. A tail reader
   // (OpenAsTailReader()) does not use fence mode. On a tail reader, this call
-  // seals the same way but schedules no flush.
+  // seals the same way but schedules no flush, and `options.wait_for_install`
+  // marks the seal after a bulk load (see SealAtFenceOptions).
   //
   // Returns:
   // - InvalidArgument if fence mode is off (except on a tail reader), if
@@ -2673,8 +2741,7 @@ class DB {
   //   not larger than the ordinal of the previous fence (including the latest
   //   token in the MANIFEST at open), or if `token.payload` is 4 GiB or larger
   //   in fence mode. The MANIFEST record stores the payload size in 32 bits.
-  // - NotSupported on a read-only or secondary DB in fence mode, and on a tail
-  //   reader when `options.wait_for_install` is true.
+  // - NotSupported on a read-only or secondary DB in fence mode.
   // - Aborted if the calling thread holds LockWAL().
   // - The background error if the DB is stopped.
   virtual Status SealAtFence(const SealAtFenceOptions& /*options*/,
