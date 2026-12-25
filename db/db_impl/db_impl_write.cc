@@ -6,7 +6,10 @@
 // Copyright (c) 2011 The LevelDB Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
+#include <algorithm>
 #include <cinttypes>
+#include <iterator>
+#include <limits>
 #include <optional>
 #include <unordered_map>
 
@@ -967,6 +970,13 @@ Status DBImpl::WriteImpl(
   }
   if (write_options.sync && write_options.disableWAL) {
     return Status::InvalidArgument("Sync writes has to enable WAL.");
+  }
+  if (immutable_db_options_.fence_mode && !write_options.disableWAL) {
+    // A record in the WAL would be replayed and flushed at the next open,
+    // outside any fence.
+    return Status::InvalidArgument(
+        "fence_mode requires disableWAL = true: a WAL record would be "
+        "replayed and flushed outside any fence");
   }
   if (two_write_queues_ && immutable_db_options_.enable_pipelined_write) {
     return Status::NotSupported(
@@ -3566,6 +3576,7 @@ Status DBImpl::SwitchMemtableImpl(ColumnFamilyData* cfd, WriteContext* context,
   cfd->mem()->MarkImmutable();
   cfd->mem()->ConstructFragmentedRangeTombstones();
 
+  TEST_SYNC_POINT_CALLBACK("DBImpl::SwitchMemtable:BeforeRelock", cfd);
   mutex_.Lock();
   if (recycle_log_number != 0) {
     // Since renaming the file is done outside DB mutex, we need to ensure
@@ -3818,6 +3829,421 @@ size_t DBImpl::GetWalPreallocateBlockSize(uint64_t write_buffer_size) const {
   }
 
   return bsize;
+}
+
+Status DBImpl::SealAtFence(const SealAtFenceOptions& options,
+                           const FenceToken& token) {
+  if (!immutable_db_options_.fence_mode) {
+    return Status::InvalidArgument("SealAtFence() requires fence_mode");
+  }
+  // A read-only, secondary or compacted DB never flushes, so a seal there
+  // would record a fence that no flush writes.
+  if (read_only_) {
+    return Status::NotSupported("SealAtFence() needs a read-write DB");
+  }
+  if (options.wait_for_install) {
+    return Status::InvalidArgument(
+        "SealAtFenceOptions::wait_for_install must be false in fence_mode");
+  }
+  // The MANIFEST record stores the payload size in 32 bits
+  // (PutLengthPrefixedSlice()), as WriteBatch limits keys and values.
+  if (token.payload.size() > std::numeric_limits<uint32_t>::max()) {
+    return Status::InvalidArgument("FenceToken::payload is too large");
+  }
+  return SealAtFenceImpl(token.ordinal, token.payload);
+}
+
+Status DBImpl::GetLatestFence(FenceToken* token) {
+  if (token == nullptr) {
+    return Status::InvalidArgument("token must not be nullptr");
+  }
+  InstrumentedMutexLock l(&mutex_);
+  const std::optional<FenceToken>& latest = versions_->latest_fence_token();
+  if (!latest.has_value()) {
+    return Status::NotFound("The MANIFEST has no fence token");
+  }
+  *token = *latest;
+  return Status::OK();
+}
+
+bool DBImpl::FenceRulesActive() const {
+  mutex_.AssertHeld();
+  return immutable_db_options_.fence_mode &&
+         (!fence_groups_.empty() ||
+          versions_->latest_fence_token().has_value());
+}
+
+uint64_t DBImpl::FenceFlushLimitId(const ColumnFamilyData* cfd) const {
+  mutex_.AssertHeld();
+  if (fence_groups_.empty()) {
+    return 0;
+  }
+  return fence_groups_.back().LastMemTableId(cfd->GetID());
+}
+
+std::function<void(const Status&)> DBImpl::FencedCommitCallback(
+    bool* manifest_io_failed) {
+  return [this, manifest_io_failed](const Status& s) {
+    mutex_.AssertHeld();
+    *manifest_io_failed =
+        !s.ok() && versions_->FinishingBatchManifestIOFailed();
+  };
+}
+
+void DBImpl::SetUnrecoverableFenceManifestError(const Status& s) {
+  mutex_.AssertHeld();
+  IOStatus fence_error = status_to_io_status(Status(s));
+  fence_error.SetScope(IOStatus::IOErrorScope::kIOErrorScopeFileSystem);
+  fence_error.SetDataLoss(true);
+  error_handler_.SetBGError(fence_error,
+                            BackgroundErrorReason::kManifestWriteNoWAL);
+}
+
+void DBImpl::ScheduleFenceFlush(FlushReason flush_reason) {
+  mutex_.AssertHeld();
+  assert(FenceRulesActive());
+  // The fence branch of BackgroundFlush() builds the job from the DB state,
+  // so the request only lists the column families. It is needed when the
+  // newest group needs its token alone, or when a column family has an
+  // immutable memtable up to its newest atomic flush cut.
+  bool needed = NewestFenceNeedsTokenOnlyCommit();
+  autovector<ColumnFamilyData*> cfds;
+  for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+    if (cfd->IsDropped() || !cfd->initialized()) {
+      continue;
+    }
+    cfds.push_back(cfd);
+    needed = needed ||
+             cfd->imm()->HasMemTablesThroughId(
+                 cfd->imm()->GetLatestMemTableID(true /* for_atomic_flush */));
+  }
+  if (!needed || cfds.empty()) {
+    return;
+  }
+  for (ColumnFamilyData* cfd : cfds) {
+    cfd->imm()->FlushRequested();
+  }
+  FlushRequest flush_req;
+  flush_req.atomic_flush = true;
+  GenerateFlushRequest(cfds, flush_reason, &flush_req);
+  EnqueuePendingFlush(flush_req);
+  MaybeScheduleFlushOrCompaction();
+}
+
+bool DBImpl::NewestFenceNeedsTokenOnlyCommit() const {
+  mutex_.AssertHeld();
+  if (!immutable_db_options_.fence_mode || fence_groups_.empty()) {
+    return false;
+  }
+  const FenceGroup& group = fence_groups_.back();
+  if (versions_->latest_fence_token().has_value() &&
+      group.ordinal <= versions_->latest_fence_token()->ordinal) {
+    return false;
+  }
+  // A memtable through the group means that a flush writes the token. Such a
+  // memtable stays in the list until its flush is installed.
+  for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+    if (!cfd->IsDropped() && cfd->initialized() &&
+        cfd->imm()->HasMemTablesThroughId(FenceFlushLimitId(cfd))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Status DBImpl::CommitFenceTokenOnly() {
+  mutex_.AssertHeld();
+  assert(NewestFenceNeedsTokenOnlyCommit());
+  const FenceGroup& group = fence_groups_.back();
+  VersionEdit edit;
+  edit.SetColumnFamily(0);
+  edit.SetFenceToken(group.ordinal, group.payload);
+  // Commit alone, so that another writer of a shared MANIFEST batch never
+  // passes its error to this edit: every failure of this write is its own.
+  edit.MarkNoGroupCommit();
+  TEST_SYNC_POINT("DBImpl::CommitFenceTokenOnly:BeforeLogAndApply");
+  bool manifest_io_failed = false;
+  Status s = versions_->LogAndApply(
+      versions_->GetColumnFamilySet()->GetDefault(),
+      ReadOptions(Env::IOActivity::kFlush),
+      WriteOptions(Env::IOActivity::kFlush), &edit, &mutex_,
+      directories_.GetDbDir(), /*new_descriptor_log=*/false,
+      /*column_family_options=*/nullptr,
+      FencedCommitCallback(&manifest_io_failed));
+  if (manifest_io_failed) {
+    // A failed MANIFEST I/O of this tokened edit is unrecoverable; see
+    // SetUnrecoverableFenceManifestError() for the reason.
+    SetUnrecoverableFenceManifestError(s);
+  } else if (!s.ok()) {
+    error_handler_.SetBGError(s, BackgroundErrorReason::kManifestWriteNoWAL);
+  }
+  return s;
+}
+
+std::optional<FenceToken> DBImpl::FenceTokenForCommit(
+    const autovector<ColumnFamilyData*>& cfds,
+    const autovector<const autovector<ReadOnlyMemTable*>*>& mems_list) const {
+  mutex_.AssertHeld();
+  assert(cfds.size() == mems_list.size());
+  if (!immutable_db_options_.fence_mode) {
+    return std::nullopt;
+  }
+  if (!fence_groups_.empty() &&
+      FenceJobCompletesGroup(fence_groups_.back(), cfds, mems_list)) {
+    return FenceToken{fence_groups_.back().ordinal,
+                      fence_groups_.back().payload};
+  }
+  // One flush job runs at a time, so no earlier job persisted data after the
+  // job's own group, and the token keeps the MANIFEST order.
+  if (running_fence_job_group_.has_value() &&
+      FenceJobCompletesGroup(*running_fence_job_group_, cfds, mems_list)) {
+    return FenceToken{running_fence_job_group_->ordinal,
+                      running_fence_job_group_->payload};
+  }
+  return std::nullopt;
+}
+
+bool DBImpl::FenceJobCompletesGroup(
+    const FenceGroup& group, const autovector<ColumnFamilyData*>& cfds,
+    const autovector<const autovector<ReadOnlyMemTable*>*>& mems_list) const {
+  mutex_.AssertHeld();
+  if (versions_->latest_fence_token().has_value() &&
+      group.ordinal <= versions_->latest_fence_token()->ordinal) {
+    return false;
+  }
+  // The job's own memtables stay in the list until the install, so the
+  // count of memtables through the group includes them. The job's memtables
+  // are counted once per column family first, so that the check stays
+  // O(N log N) in the number of column families.
+  UnorderedMap<const ColumnFamilyData*, int> in_job;
+  for (size_t i = 0; i < cfds.size(); ++i) {
+    const uint64_t cap = group.LastMemTableId(cfds[i]->GetID());
+    for (const ReadOnlyMemTable* m : *mems_list[i]) {
+      if (m->GetID() > cap) {
+        return false;
+      }
+      ++in_job[cfds[i]];
+    }
+  }
+  for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+    if (cfd->IsDropped() || !cfd->initialized()) {
+      continue;
+    }
+    UnorderedMap<const ColumnFamilyData*, int>::const_iterator it =
+        in_job.find(cfd);
+    if (cfd->imm()->NumMemTablesThroughId(group.LastMemTableId(cfd->GetID())) !=
+        (it == in_job.end() ? 0 : it->second)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Status DBImpl::SealAtFenceImpl(uint64_t fence_ordinal, const Slice& payload) {
+  // Declared before the lock, so that the replaced SuperVersions are freed
+  // after the mutex is released.
+  WriteContext write_context;
+  InstrumentedMutexLock guard_lock(&mutex_);
+  // WaitForPendingWrites() below waits until every LockWAL() is released. If
+  // this thread holds one, only this thread can release it, so the wait would
+  // never end. FlushMemTableImpl() checks the same case.
+  if (lock_wal_owner_thread_id_counts_.count(env_->GetThreadID()) > 0) {
+    return Status::Aborted(
+        "Likely deadlock as the same thread called LockWAL()");
+  }
+  // The seal runs as the only writer, like AtomicFlushMemTables(). So every
+  // record that the write path inserted before this call is in a memtable
+  // that the seal covers (or already flushed), and every later record goes to
+  // a new memtable.
+  WriteThread::Writer w;
+  write_thread_.EnterUnbatched(&w, &mutex_);
+  WriteThread::Writer nonmem_w;
+  if (two_write_queues_) {
+    nonmem_write_thread_.EnterUnbatched(&nonmem_w, &mutex_);
+  }
+  WaitForPendingWrites();
+
+  Status s;
+  const std::optional<FenceToken>& latest_token =
+      versions_->latest_fence_token();
+  if ((last_fence_ordinal_.has_value() &&
+       fence_ordinal <= *last_fence_ordinal_) ||
+      (latest_token.has_value() && fence_ordinal <= latest_token->ordinal)) {
+    s = Status::InvalidArgument(
+        "Fence ordinal must be larger than the previous fence ordinal");
+  } else if (error_handler_.IsDBStopped()) {
+    s = error_handler_.GetBGError();
+  }
+
+  autovector<ColumnFamilyData*> cfds;
+  if (s.ok()) {
+    for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+      if (!cfd->IsDropped() && cfd->initialized()) {
+        cfd->Ref();
+        cfds.push_back(cfd);
+      }
+    }
+  }
+  // With more than one column family, refresh the write buffer manager
+  // accounting once after all switches, instead of once per switch.
+  const bool defer_wbm_accounting_refresh = cfds.size() > 1;
+  bool switch_attempted = false;
+  for (ColumnFamilyData* cfd : cfds) {
+    if (!s.ok()) {
+      break;
+    }
+    if (cfd->mem()->IsEmpty()) {
+      continue;
+    }
+    switch_attempted = true;
+    s = defer_wbm_accounting_refresh
+            ? SwitchMemtableImpl(cfd, &write_context, nullptr, 0,
+                                 false /* refresh_wbm_accounting */)
+            : SwitchMemtable(cfd, &write_context);
+  }
+  if (switch_attempted && defer_wbm_accounting_refresh) {
+    UpdateWBMAccountingAfterMemtableSwitch(true /* refresh_now */);
+  }
+
+  if (s.ok()) {
+    // With atomic_flush, mark the sealed memtables for the next atomic flush,
+    // as the atomic flush paths that switch memtables do.
+    // RetryFlushesForErrorRecovery() does not mark memtables; it flushes
+    // each column family only up to its newest marked memtable, so it would
+    // skip unmarked sealed memtables.
+    if (immutable_db_options_.atomic_flush) {
+      AssignAtomicFlushSeq(cfds);
+    }
+    FenceGroup group;
+    group.ordinal = fence_ordinal;
+    group.payload.assign(payload.data(), payload.size());
+    group.last_memtable_ids.reserve(cfds.size());
+    for (ColumnFamilyData* cfd : cfds) {
+      group.last_memtable_ids.emplace_back(
+          cfd->GetID(),
+          cfd->imm()->GetLatestMemTableID(false /* for_atomic_flush */));
+    }
+    std::sort(group.last_memtable_ids.begin(), group.last_memtable_ids.end());
+    fence_groups_.push_back(std::move(group));
+    last_fence_ordinal_ = fence_ordinal;
+    if (immutable_db_options_.fence_mode) {
+      // Fence mode reads only the newest group (the flush limits and the
+      // token of the next flush; see FenceRulesActive()). Memtable IDs only
+      // grow, so its memtable IDs cover the older groups, and keeping only it
+      // bounds the memory of seals that switch no memtable. A running fence
+      // flush job through an older group keeps its own copy of that group
+      // (running_fence_job_group_).
+      while (fence_groups_.size() > 1) {
+        fence_groups_.pop_front();
+      }
+      // While a background error stops background work, EnqueuePendingFlush()
+      // drops this request. A Resume() that then clears the error without a
+      // flush leaves these memtables until the next flush trigger (see
+      // DB::SealAtFence()).
+      ScheduleFenceFlush(FlushReason::kFence);
+    }
+  }
+  for (ColumnFamilyData* cfd : cfds) {
+    cfd->UnrefAndTryDelete();
+  }
+
+  if (two_write_queues_) {
+    nonmem_write_thread_.ExitUnbatched(&nonmem_w);
+  }
+  write_thread_.ExitUnbatched(&w);
+  return s;
+}
+
+Status DBImpl::RetireFenceGroupsThrough(uint64_t fence_ordinal,
+                                        JobContext* job_context) {
+  mutex_.AssertHeld();
+  assert(job_context != nullptr);
+  std::deque<FenceGroup>::iterator group_it =
+      std::find_if(fence_groups_.begin(), fence_groups_.end(),
+                   [fence_ordinal](const FenceGroup& g) {
+                     return g.ordinal == fence_ordinal;
+                   });
+  if (group_it == fence_groups_.end()) {
+    return Status::NotFound("No fence group with this fence ordinal");
+  }
+
+  // Why removing through this group's IDs also removes the memtables of the
+  // older groups: memtable IDs never go down within a column family, so an
+  // older group stores an ID at or below this group's ID. A group stores 0
+  // only when the column family had no immutable memtable after the seal. The
+  // seal switches every non-empty mutable memtable, so a stored 0 means that
+  // every memtable of an older group was already flushed or retired. MemPurge
+  // is an exception: it can move records into a later group (see the Limits
+  // part of the comment in db_impl.h).
+  //
+  // A column family is skipped if it is gone or dropped now, or has no
+  // memtable to drop, so that it keeps its SuperVersion. A column family
+  // created after the seal is not in the group at all.
+  autovector<std::pair<ColumnFamilyData*, uint64_t>> targets;
+  ColumnFamilySet* cf_set = versions_->GetColumnFamilySet();
+  for (const auto& [cf_id, last_memtable_id] : group_it->last_memtable_ids) {
+    ColumnFamilyData* cfd = cf_set->GetColumnFamily(cf_id);
+    if (cfd == nullptr || cfd->IsDropped() ||
+        !cfd->imm()->HasMemTablesThroughId(last_memtable_id)) {
+      continue;
+    }
+    // Check every column family before changing any, so that an error
+    // changes nothing.
+    //
+    // Why a flush of newer memtables also blocks the retire: without
+    // atomic_flush, flush results commit in memtable order, oldest first (see
+    // MemTableList::TryInstallMemtableFlushResults()). A flush of newer
+    // memtables may have written its SST file already and wait until the
+    // older memtables commit. If the retire dropped the older memtables, no
+    // commit would start for that SST file until a later flush of this column
+    // family commits. Until then the file is in no Version, and its flush job
+    // has released its pending_outputs_ entry (BackgroundCallFlush()). So a
+    // full scan in FindObsoleteFiles() can delete the file as obsolete.
+    // IsFlushRunning() cannot tell such a finished flush from a running one,
+    // so any flush counts.
+    if (cfd->imm()->IsFlushRunning()) {
+      return Status::Busy("A flush of the column family is running");
+    }
+    targets.emplace_back(cfd, last_memtable_id);
+  }
+
+  auto& sv_contexts = job_context->superversion_contexts;
+  size_t next_sv_context = 0;
+  for (const auto& [cfd, last_memtable_id] : targets) {
+    // Remove first, then install the new SuperVersion, so that the new
+    // SuperVersion no longer references the dropped memtables.
+    cfd->imm()->RemoveMemTablesThroughId(last_memtable_id,
+                                         &job_context->memtables_to_free);
+    // Use a SuperVersion that the caller created before it took the mutex.
+    // Allocate one here only when the caller created too few.
+    while (next_sv_context < sv_contexts.size() &&
+           sv_contexts[next_sv_context].new_superversion == nullptr) {
+      ++next_sv_context;
+    }
+    if (next_sv_context == sv_contexts.size()) {
+      sv_contexts.emplace_back(true /* create_superversion */);
+    }
+    cfd->InstallSuperVersion(&sv_contexts[next_sv_context], &mutex_);
+  }
+  fence_groups_.erase(fence_groups_.begin(), std::next(group_it));
+  ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                 "Retired fence groups through ordinal %" PRIu64
+                 ": %zu column families dropped memtables",
+                 fence_ordinal, targets.size());
+
+  if (!targets.empty()) {
+    // At least one column family dropped a memtable. The SuperVersion installs
+    // above recompute the write stall conditions, and a smaller immutable
+    // memtable count can end a write stop. Wake the writers that wait in
+    // DelayWrite(), as the end of a flush does. Also refresh the flushable
+    // memory that the write buffer manager sees, which otherwise only a flush
+    // or a memtable switch refreshes.
+    if (write_buffer_manager_->ShouldTrackFlushInitiator()) {
+      RefreshFlushableMemAccounting();
+    }
+    bg_cv_.SignalAll();
+  }
+  return Status::OK();
 }
 
 // Default implementations of convenience methods that subclasses of DB
