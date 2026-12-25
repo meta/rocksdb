@@ -6,18 +6,30 @@
 // Tests for fence groups on a primary DB: DBImpl::SealAtFenceImpl() seals all
 // column families at a fence and records the newest immutable memtable of
 // each, and DBImpl::RetireFenceGroupsThrough() drops those memtables without a
-// flush. See DBImpl::FenceGroup.
+// flush. See DBImpl::FenceGroup. DBFenceModeTest tests writer fence mode
+// (DBOptions::fence_mode).
 
+#include <algorithm>
+#include <atomic>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "db/db_test_util.h"
+#include "db/log_reader.h"
+#include "db/log_writer.h"
+#include "file/filename.h"
+#include "file/writable_file_writer.h"
 #include "memtable/flush_initiator.h"
 #include "port/stack_trace.h"
+#include "rocksdb/utilities/checkpoint.h"
+#include "rocksdb/utilities/transaction_db.h"
 #include "test_util/sync_point.h"
 #include "util/defer.h"
+#include "utilities/fault_injection_fs.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -80,7 +92,7 @@ TEST_F(DBFenceTest, SealRecordsNewestImmutableMemtablePerColumnFamily) {
   // column family is not switched and has no immutable memtable.
   ASSERT_OK(Put(0, "a", "v1", NoWal()));
   const uint64_t default_mem_at_10 = MutableMemId(0);
-  ASSERT_OK(dbfull()->SealAtFenceImpl(10));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(10, Slice()));
   ASSERT_EQ(1, NumImm(0));
   ASSERT_EQ(0, NumImm(1));
 
@@ -93,7 +105,7 @@ TEST_F(DBFenceTest, SealRecordsNewestImmutableMemtablePerColumnFamily) {
   ASSERT_OK(Put(1, "d", "v1", NoWal()));
   const uint64_t default_mem_at_20 = MutableMemId(0);
   const uint64_t pikachu_mem_at_20 = MutableMemId(1);
-  ASSERT_OK(dbfull()->SealAtFenceImpl(20));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(20, Slice()));
   ASSERT_EQ(3, NumImm(0));
   ASSERT_EQ(1, NumImm(1));
 
@@ -104,7 +116,7 @@ TEST_F(DBFenceTest, SealRecordsNewestImmutableMemtablePerColumnFamily) {
 
   // An empty fence (no write since the last seal) switches nothing and
   // repeats the newest memtable IDs.
-  ASSERT_OK(dbfull()->SealAtFenceImpl(30));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(30, Slice()));
   ASSERT_EQ(3, NumImm(0));
   ASSERT_EQ(1, NumImm(1));
   ASSERT_EQ(3, Groups().size());
@@ -114,26 +126,26 @@ TEST_F(DBFenceTest, SealRecordsNewestImmutableMemtablePerColumnFamily) {
 TEST_F(DBFenceTest, SealRejectsNonIncreasingOrdinal) {
   Reopen(FenceOptions());
   ASSERT_OK(Put("a", "v1", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(5));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(5, Slice()));
 
   ASSERT_OK(Put("b", "v1", NoWal()));
   ASSERT_EQ(Status::Code::kInvalidArgument,
-            dbfull()->SealAtFenceImpl(5).code());
+            dbfull()->SealAtFenceImpl(5, Slice()).code());
   ASSERT_EQ(Status::Code::kInvalidArgument,
-            dbfull()->SealAtFenceImpl(3).code());
+            dbfull()->SealAtFenceImpl(3, Slice()).code());
   // A rejected seal switches nothing and records no group.
   ASSERT_EQ(1, NumImm(0));
   ASSERT_EQ(1, Groups().size());
 
-  ASSERT_OK(dbfull()->SealAtFenceImpl(6));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(6, Slice()));
   ASSERT_EQ(2, NumImm(0));
   ASSERT_EQ(2, Groups().size());
 
   // The ordinal must keep growing after its groups are retired.
   ASSERT_OK(dbfull()->TEST_RetireFenceGroupsThrough(6));
   ASSERT_EQ(Status::Code::kInvalidArgument,
-            dbfull()->SealAtFenceImpl(6).code());
-  ASSERT_OK(dbfull()->SealAtFenceImpl(7));
+            dbfull()->SealAtFenceImpl(6, Slice()).code());
+  ASSERT_OK(dbfull()->SealAtFenceImpl(7, Slice()));
 }
 
 TEST_F(DBFenceTest, RetireDropsMemtablesThroughGroupWithoutFlush) {
@@ -142,10 +154,10 @@ TEST_F(DBFenceTest, RetireDropsMemtablesThroughGroupWithoutFlush) {
   // Records before fence 10, between fences 10 and 20, and after fence 20.
   ASSERT_OK(Put(0, "k10", "v", NoWal()));
   ASSERT_OK(Put(1, "k10", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(10));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(10, Slice()));
   ASSERT_OK(Put(0, "k20", "v", NoWal()));
   ASSERT_OK(Put(1, "k20", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(20));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(20, Slice()));
   ASSERT_OK(Put(0, "k30", "v", NoWal()));
   ASSERT_OK(Put(1, "k30", "v", NoWal()));
 
@@ -188,7 +200,7 @@ TEST_F(DBFenceTest, RetireCoversOlderGroups) {
   Reopen(FenceOptions());
   for (uint64_t fence : {10, 20, 30}) {
     ASSERT_OK(Put("k" + std::to_string(fence), "v", NoWal()));
-    ASSERT_OK(dbfull()->SealAtFenceImpl(fence));
+    ASSERT_OK(dbfull()->SealAtFenceImpl(fence, Slice()));
   }
 
   // Retiring fence 20 also retires the older fence 10.
@@ -204,9 +216,9 @@ TEST_F(DBFenceTest, RetireCoversOlderGroups) {
 TEST_F(DBFenceTest, RetireUnknownOrdinalChangesNothing) {
   Reopen(FenceOptions());
   ASSERT_OK(Put("k10", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(10));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(10, Slice()));
   ASSERT_OK(Put("k20", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(20));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(20, Slice()));
 
   // Only an exact ordinal matches; a nearby ordinal does not.
   ASSERT_EQ(Status::Code::kNotFound,
@@ -227,7 +239,7 @@ TEST_F(DBFenceTest, RetireSkipsDroppedColumnFamily) {
   CreateAndReopenWithCF({"pikachu"}, FenceOptions());
   ASSERT_OK(Put(0, "k10", "v", NoWal()));
   ASSERT_OK(Put(1, "k10", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(10));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(10, Slice()));
 
   ASSERT_OK(db_->DropColumnFamily(handles_[1]));
   ASSERT_OK(dbfull()->TEST_RetireFenceGroupsThrough(10));
@@ -243,7 +255,7 @@ TEST_F(DBFenceTest, RetireKeepsSuperVersionOfColumnFamilyWithNothingToDrop) {
 
   // Fence 10: "pikachu" has no data, so its group entry is 0.
   ASSERT_OK(Put(0, "k10", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(10));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(10, Slice()));
   uint64_t pikachu_sv = Cfd(1)->GetSuperVersionNumber();
   uint64_t default_sv = Cfd(0)->GetSuperVersionNumber();
   ASSERT_OK(dbfull()->TEST_RetireFenceGroupsThrough(10));
@@ -254,7 +266,7 @@ TEST_F(DBFenceTest, RetireKeepsSuperVersionOfColumnFamilyWithNothingToDrop) {
   // Fence 20: a flush already removed the sealed memtable of "pikachu".
   ASSERT_OK(Put(0, "k20", "v", NoWal()));
   ASSERT_OK(Put(1, "k20", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(20));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(20, Slice()));
   ASSERT_OK(Flush(1));
   ASSERT_EQ(0, NumImm(1));
   pikachu_sv = Cfd(1)->GetSuperVersionNumber();
@@ -273,13 +285,14 @@ TEST_F(DBFenceTest, SealReturnsAbortedWhenThreadHoldsLockWAL) {
 
   // The seal would wait for this thread's own LockWAL() forever.
   ASSERT_OK(db_->LockWAL());
-  ASSERT_EQ(Status::Code::kAborted, dbfull()->SealAtFenceImpl(10).code());
+  ASSERT_EQ(Status::Code::kAborted,
+            dbfull()->SealAtFenceImpl(10, Slice()).code());
   ASSERT_EQ(0, NumImm(0));
   ASSERT_TRUE(Groups().empty());
   ASSERT_OK(db_->UnlockWAL());
 
   // The rejected seal did not use the ordinal.
-  ASSERT_OK(dbfull()->SealAtFenceImpl(10));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(10, Slice()));
   ASSERT_EQ(1, NumImm(0));
   ASSERT_EQ(1, Groups().size());
 }
@@ -287,7 +300,7 @@ TEST_F(DBFenceTest, SealReturnsAbortedWhenThreadHoldsLockWAL) {
 TEST_F(DBFenceTest, RetireReturnsBusyWhileFlushRuns) {
   Reopen(FenceOptions());
   ASSERT_OK(Put("k10", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(10));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(10, Slice()));
 
   // Hold a flush of the sealed memtable inside the flush job.
   SyncPoint::GetInstance()->LoadDependency(
@@ -324,7 +337,7 @@ TEST_F(DBFenceTest, RetireBusyInSecondColumnFamilyChangesNothing) {
   CreateAndReopenWithCF({"pikachu"}, FenceOptions());
   ASSERT_OK(Put(0, "k10", "v", NoWal()));
   ASSERT_OK(Put(1, "k10", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(10));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(10, Slice()));
 
   SyncPoint::GetInstance()->LoadDependency(
       {{"FlushJob::Start",
@@ -369,7 +382,7 @@ TEST_F(DBFenceTest, SealWithTwoWriteQueuesAndAtomicFlush) {
   CreateAndReopenWithCF({"pikachu"}, options);
   ASSERT_OK(Put(0, "k10", "v", NoWal()));
   ASSERT_OK(Put(1, "k10", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(10));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(10, Slice()));
   for (int cf : {0, 1}) {
     SCOPED_TRACE("cf " + std::to_string(cf));
     ASSERT_EQ(Groups()[0].second[cf].second,
@@ -414,9 +427,9 @@ TEST_F(DBFenceTest, RetireWakesWriterStoppedByImmutableMemtableCount) {
     }
   });
   ASSERT_OK(Put("k10", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(10));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(10, Slice()));
   ASSERT_OK(Put("k20", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(20));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(20, Slice()));
   ASSERT_EQ(2, NumImm(0));
 
   // Retire only after the writer waits in DelayWrite().
@@ -455,7 +468,7 @@ TEST_F(DBFenceTest, RetireRefreshesWriteBufferManagerFlushableMemory) {
       false /* allow_stall */, WriteBufferFlushPolicy::kFlushLargestAcrossDBs);
   Reopen(options);
   ASSERT_OK(Put("k10", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(10));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(10, Slice()));
   ASSERT_OK(Put("k20", "v", NoWal()));
   // Rebuild the accounting now, and let the manager's refresh thread finish
   // the refresh that the first write to each memtable requested. After this,
@@ -480,9 +493,9 @@ TEST_F(DBFenceTest, RetireRefreshesWriteBufferManagerFlushableMemory) {
 TEST_F(DBFenceTest, RetireReturnsBusyWhileNewerFlushRuns) {
   Reopen(FenceOptions());
   ASSERT_OK(Put("k10", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(10));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(10, Slice()));
   ASSERT_OK(Put("k20", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(20));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(20, Slice()));
   ASSERT_EQ(2, NumImm(0));
 
   // No flush job runs behind this pick, so every assert below comes after
@@ -536,7 +549,7 @@ TEST_F(DBFenceTest, RetireBeforeQueuedFlushStarts) {
   sleeping_task.WaitUntilSleeping();
 
   ASSERT_OK(Put("k10", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(10));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(10, Slice()));
   FlushOptions fo;
   fo.wait = false;
   ASSERT_OK(db_->Flush(fo));
@@ -560,12 +573,1430 @@ TEST_F(DBFenceTest, RetireMovesMemtablesToHistory) {
   options.max_write_buffer_size_to_maintain = 64 << 20;
   Reopen(options);
   ASSERT_OK(Put("k10", "v", NoWal()));
-  ASSERT_OK(dbfull()->SealAtFenceImpl(10));
+  ASSERT_OK(dbfull()->SealAtFenceImpl(10, Slice()));
 
   ASSERT_OK(dbfull()->TEST_RetireFenceGroupsThrough(10));
   ASSERT_EQ("NOT_FOUND", Get("k10"));
   ASSERT_EQ(0, NumImm(0));
   ASSERT_EQ(1, Cfd(0)->imm()->NumFlushed());
+}
+
+// Tests for writer fence mode (DBOptions::fence_mode): after DB::SealAtFence(),
+// the flush job that completes a fence group, or a token-only commit, writes a
+// fence token to the MANIFEST (DBImpl::FenceTokenForCommit()).
+class DBFenceModeTest : public DBFenceTest {
+ protected:
+  Options FenceModeOptions() {
+    Options options = FenceOptions();
+    options.fence_mode = true;
+    options.atomic_flush = true;
+    return options;
+  }
+
+  Status Seal(uint64_t ordinal) {
+    FenceToken token;
+    token.ordinal = ordinal;
+    token.payload = "p" + std::to_string(ordinal);
+    return db_->SealAtFence(SealAtFenceOptions(), token);
+  }
+
+  // Returns the latest fence ordinal in the MANIFEST, or 0 if none, and
+  // checks that its payload matches Seal().
+  uint64_t LatestFence() {
+    FenceToken token;
+    Status s = db_->GetLatestFence(&token);
+    if (s.IsNotFound()) {
+      return 0;
+    }
+    EXPECT_OK(s);
+    EXPECT_EQ("p" + std::to_string(token.ordinal), token.payload);
+    return token.ordinal;
+  }
+
+  // One MANIFEST record, as the fence tests check it.
+  struct ManifestRecord {
+    uint64_t fence_ordinal = 0;  // 0 if the record has no fence token
+    size_t new_files = 0;
+    SequenceNumber last_sequence = 0;
+  };
+
+  // Reads the records of the current MANIFEST of the open DB, in order.
+  std::vector<ManifestRecord> ReadManifest() {
+    std::vector<ManifestRecord> records;
+    std::string current;
+    EXPECT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current));
+    if (current.empty()) {
+      return records;
+    }
+    current.resize(current.size() - 1);  // Remove the trailing newline.
+    std::unique_ptr<SequentialFileReader> file_reader;
+    EXPECT_OK(SequentialFileReader::Create(
+        env_->GetFileSystem(), dbname_ + "/" + current, FileOptions(),
+        &file_reader, nullptr, nullptr));
+    log::Reader reader(nullptr, std::move(file_reader), nullptr,
+                       true /* checksum */, 0 /* log_number */);
+    std::string scratch;
+    Slice record;
+    while (reader.ReadRecord(&record, &scratch)) {
+      VersionEdit edit;
+      EXPECT_OK(edit.DecodeFrom(record));
+      ManifestRecord r;
+      r.fence_ordinal = edit.HasFenceToken() ? edit.GetFenceOrdinal() : 0;
+      r.new_files = edit.GetNewFiles().size();
+      r.last_sequence = edit.HasLastSequence() ? edit.GetLastSequence() : 0;
+      records.push_back(r);
+    }
+    return records;
+  }
+
+  // Returns the order of the token and file records in the current MANIFEST:
+  // the token ordinal for a record with a token, or 0 for a file edit.
+  std::vector<uint64_t> TokenAndFileOrder() {
+    std::vector<uint64_t> order;
+    for (const ManifestRecord& r : ReadManifest()) {
+      if (r.fence_ordinal > 0) {
+        order.push_back(r.fence_ordinal);
+      } else if (r.new_files > 0) {
+        order.push_back(0);
+      }
+    }
+    return order;
+  }
+};
+
+// Collects the largest sequence number of each flushed file.
+class FlushSeqnoListener : public EventListener {
+ public:
+  void OnFlushCompleted(DB* /*db*/, const FlushJobInfo& info) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    largest_seqnos_.push_back(info.largest_seqno);
+  }
+  std::vector<SequenceNumber> LargestSeqnos() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return largest_seqnos_;
+  }
+
+ private:
+  std::mutex mu_;
+  std::vector<SequenceNumber> largest_seqnos_;
+};
+
+TEST_F(DBFenceModeTest, SealFlushesThroughFenceAndWritesToken) {
+  CreateAndReopenWithCF({"pikachu"}, FenceModeOptions());
+  ASSERT_EQ(0, LatestFence());
+
+  ASSERT_OK(Put(0, "a", "v", NoWal()));
+  ASSERT_OK(Put(1, "a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  // Written after fence 10, so the job through fence 10 does not persist it.
+  ASSERT_OK(Put(0, "b", "v", NoWal()));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  ASSERT_EQ(10, LatestFence());
+  ASSERT_EQ(1, NumTableFilesAtLevel(0, 0));
+  ASSERT_EQ(1, NumTableFilesAtLevel(0, 1));
+  ASSERT_EQ(0, NumImm(0));
+  ASSERT_FALSE(Cfd(0)->mem()->IsEmpty());
+
+  // The shutdown flush of Close() also persists the data after the fence,
+  // with no token. The reopen recovers token 10 plus that later data
+  // (DBOptions::fence_mode).
+  ReopenWithColumnFamilies({"default", "pikachu"}, FenceModeOptions());
+  ASSERT_EQ(10, LatestFence());
+  ASSERT_EQ("v", Get(0, "a"));
+  ASSERT_EQ("v", Get(1, "a"));
+  ASSERT_EQ("v", Get(0, "b"));
+}
+
+// A Flush() persists everything, also the data after the newest fence: first
+// one job through the fence, which writes the token, then one job for the
+// later data, which writes no token.
+TEST_F(DBFenceModeTest, FlushPersistsDataAfterFenceWithoutToken) {
+  for (bool wait : {true, false}) {
+    SCOPED_TRACE("wait " + std::to_string(wait));
+    Options options = FenceModeOptions();
+    auto listener = std::make_shared<FlushSeqnoListener>();
+    options.listeners.push_back(listener);
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", "v", NoWal()));
+    ASSERT_OK(Seal(10));
+    const SequenceNumber seal_seq = db_->GetLatestSequenceNumber();
+    ASSERT_OK(Put("b", "v", NoWal()));
+    FlushOptions fo;
+    fo.wait = wait;
+    // With wait = true, this also checks that the job for the later data is
+    // queued after the job through the fence.
+    ASSERT_OK(db_->Flush(fo));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+    ASSERT_EQ(10, LatestFence());
+    ASSERT_EQ(2, NumTableFilesAtLevel(0));
+    ASSERT_EQ(0, NumImm(0));
+    ASSERT_TRUE(Cfd(0)->mem()->IsEmpty());
+    const std::vector<SequenceNumber> largest = listener->LargestSeqnos();
+    ASSERT_EQ(2, largest.size());
+    ASSERT_LE(largest[0], seal_seq);
+    ASSERT_GT(largest[1], seal_seq);
+
+    // MANIFEST: the token edit comes first, and the edit of the later data
+    // has no token. Its last sequence number is above the token edit's.
+    std::vector<ManifestRecord> records;
+    for (const ManifestRecord& r : ReadManifest()) {
+      if (r.new_files > 0) {
+        records.push_back(r);
+      }
+    }
+    ASSERT_EQ(2, records.size());
+    ASSERT_EQ(10, records[0].fence_ordinal);
+    ASSERT_EQ(0, records[1].fence_ordinal);
+    ASSERT_GT(records[1].last_sequence, records[0].last_sequence);
+
+    // The seal of an interval with no memtable left writes its token alone,
+    // at once.
+    ASSERT_OK(Seal(20));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    ASSERT_EQ(20, LatestFence());
+    ASSERT_EQ(2, NumTableFilesAtLevel(0));
+  }
+}
+
+// A memtable flush of data after the fence never commits before the token of
+// a fence whose interval a flush persisted before the seal.
+TEST_F(DBFenceModeTest, TokenOfFlushedIntervalCommitsBeforeLaterData) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(Put("b", "v", NoWal()));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  // Interval (10, 20] is already persisted, so the seal switches nothing.
+  ASSERT_OK(Seal(20));
+  ASSERT_OK(Put("c", "v", NoWal()));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(20, LatestFence());
+  ASSERT_EQ((std::vector<uint64_t>{10, 0, 20, 0}), TokenAndFileOrder());
+}
+
+// The token is decided at the commit: a seal that comes after an untokened
+// job picked its memtables gives that job the token, if nothing was written
+// between the pick and the seal. With a write in that window, in either of
+// two column families, the job gets no token, and the next job writes it.
+TEST_F(DBFenceModeTest, SealAfterJobPickedMemtables) {
+  for (int write_before_seal : {-1, 0, 1}) {
+    SCOPED_TRACE("write_before_seal " + std::to_string(write_before_seal));
+    DestroyAndReopen(FenceModeOptions());
+    CreateAndReopenWithCF({"pikachu"}, FenceModeOptions());
+    ASSERT_OK(Put(0, "a", "v", NoWal()));
+    ASSERT_OK(Put(1, "a", "v", NoWal()));
+    ASSERT_OK(Seal(10));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    ASSERT_EQ(10, LatestFence());
+
+    // Only column family 0 has data in (10, 20].
+    ASSERT_OK(Put(0, "b", "v", NoWal()));
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"FlushJob::Start", "DBFenceModeTest::SealAfterJobPicked:Seal"},
+         {"DBFenceModeTest::SealAfterJobPicked:Sealed",
+          "FlushJob::WriteLevel0Table"}});
+    SyncPoint::GetInstance()->EnableProcessing();
+    FlushOptions fo;
+    fo.wait = false;
+    ASSERT_OK(db_->Flush(fo));
+    TEST_SYNC_POINT("DBFenceModeTest::SealAfterJobPicked:Seal");
+    if (write_before_seal >= 0) {
+      ASSERT_OK(Put(write_before_seal, "c", "v", NoWal()));
+    }
+    ASSERT_OK(Seal(20));
+    TEST_SYNC_POINT("DBFenceModeTest::SealAfterJobPicked:Sealed");
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    SyncPoint::GetInstance()->ClearTrace();
+
+    ASSERT_EQ(20, LatestFence());
+    // One entry per flush job: a job over two column families writes one
+    // edit per column family, with the same token.
+    std::vector<uint64_t> tokens_of_file_edits;
+    for (const ManifestRecord& r : ReadManifest()) {
+      if (r.new_files > 0 && (tokens_of_file_edits.empty() ||
+                              tokens_of_file_edits.back() != r.fence_ordinal)) {
+        tokens_of_file_edits.push_back(r.fence_ordinal);
+      }
+    }
+    if (write_before_seal < 0) {
+      // The job of "b" holds the rest of fence group 20.
+      ASSERT_EQ((std::vector<uint64_t>{10, 20}), tokens_of_file_edits);
+    } else {
+      // The job of "b" misses "c", so the job of "c" writes the token.
+      ASSERT_EQ((std::vector<uint64_t>{10, 0, 20}), tokens_of_file_edits);
+    }
+    ASSERT_EQ("v", Get(0, "b"));
+  }
+}
+
+// The token-only commit releases the DB mutex for its MANIFEST write. A seal
+// that switches no memtable, then a write and a memtable switch, can land in
+// that window. The job then commits the newer token alone before it flushes
+// the later write, so the MANIFEST keeps each token before the data after its
+// fence.
+TEST_F(DBFenceModeTest, SealDuringTokenOnlyCommitKeepsOrder) {
+  Options options = FenceModeOptions();
+  // A compaction edit must not add a file record to the asserted order.
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  // Persist "a" before the first seal, so that the seal at 10 switches
+  // nothing and needs a token-only commit.
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+
+  // Only the first token-only commit (token 10) runs the window.
+  std::atomic<int> token_commits{0};
+  std::atomic<bool> in_token_commit{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::CommitFenceTokenOnly:BeforeLogAndApply", [&](void*) {
+        if (token_commits.fetch_add(1) == 0) {
+          in_token_commit = true;
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifestStart", [&](void*) {
+        if (!in_token_commit.exchange(false)) {
+          return;
+        }
+        // The DB mutex is released here. Group 20 has no memtable, and "x"
+        // is after fence 20.
+        port::Thread t([&]() {
+          EXPECT_OK(Seal(20));
+          EXPECT_OK(Put("x", "v", NoWal()));
+          FlushOptions fo;
+          fo.wait = false;
+          EXPECT_OK(db_->Flush(fo));
+        });
+        t.join();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(20, LatestFence());
+  // The file of "a", token 10, token 20, then the file of "x".
+  ASSERT_EQ((std::vector<uint64_t>{0, 10, 20, 0}), TokenAndFileOrder());
+  ASSERT_EQ("v", Get("x"));
+}
+
+// A job that persists the memtables through a fence group still writes that
+// group's token when a newer seal drops the group while the job runs. So
+// tokens keep growing when each job takes longer than the time between two
+// seals.
+TEST_F(DBFenceModeTest, NewerSealKeepsTokenOfRunningJob) {
+  Options options = FenceModeOptions();
+  // A compaction edit would add files with no token.
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  for (uint64_t round = 1; round <= 3; ++round) {
+    SCOPED_TRACE("round " + std::to_string(round));
+    const uint64_t job_fence = round * 10;
+    const uint64_t newer_fence = job_fence + 5;
+    // The job through job_fence waits after it picked its memtables, until
+    // the test sealed the newer fence.
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"FlushJob::Start", "DBFenceModeTest::NewerSealKeepsToken:Seal"},
+         {"DBFenceModeTest::NewerSealKeepsToken:Sealed",
+          "FlushJob::WriteLevel0Table"}});
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_OK(Put("a" + std::to_string(round), "v", NoWal()));
+    ASSERT_OK(Seal(job_fence));
+    TEST_SYNC_POINT("DBFenceModeTest::NewerSealKeepsToken:Seal");
+    ASSERT_OK(Put("b" + std::to_string(round), "v", NoWal()));
+    ASSERT_OK(Seal(newer_fence));
+    TEST_SYNC_POINT("DBFenceModeTest::NewerSealKeepsToken:Sealed");
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearTrace();
+
+    ASSERT_EQ(newer_fence, LatestFence());
+    // Each file edit carries the token of the group that its job completed.
+    std::vector<uint64_t> tokens_of_file_edits;
+    for (const ManifestRecord& r : ReadManifest()) {
+      if (r.new_files > 0) {
+        tokens_of_file_edits.push_back(r.fence_ordinal);
+      }
+    }
+    ASSERT_GE(tokens_of_file_edits.size(), 2);
+    ASSERT_EQ(job_fence, tokens_of_file_edits[tokens_of_file_edits.size() - 2]);
+    ASSERT_EQ(newer_fence, tokens_of_file_edits.back());
+  }
+}
+
+// A memtable switch over several column families releases the DB mutex
+// between them. A flush that runs in that window persists nothing of the
+// partial switch, so that every flush is a consistent cut across column
+// families.
+TEST_F(DBFenceModeTest, FlushDuringMultiColumnFamilySwitchTakesNoPartialCut) {
+  CreateAndReopenWithCF({"pikachu"}, FenceModeOptions());
+  ASSERT_OK(Put(0, "a", "v", NoWal()));
+  ASSERT_OK(Put(1, "a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(Put(0, "b", "v", NoWal()));
+  ASSERT_OK(Put(1, "b", "v", NoWal()));
+
+  std::atomic<bool> in_seal{false};
+  std::atomic<int> switches{0};
+  int files_in_window = -1;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SwitchMemtable:BeforeRelock", [&](void*) {
+        // The second switch of the seal: column family 0 is switched, column
+        // family 1 is not yet.
+        if (in_seal && switches.fetch_add(1) == 1) {
+          dbfull()->TEST_ScheduleFenceFlush();
+          EXPECT_OK(dbfull()->TEST_WaitForBackgroundWork());
+          files_in_window =
+              NumTableFilesAtLevel(0, 0) + NumTableFilesAtLevel(0, 1);
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  in_seal = true;
+  ASSERT_OK(Seal(20));
+  in_seal = false;
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(2, files_in_window);
+  ASSERT_EQ(20, LatestFence());
+  ASSERT_EQ(2, NumTableFilesAtLevel(0, 0));
+  ASSERT_EQ(2, NumTableFilesAtLevel(0, 1));
+}
+
+// CompactRange() flushes the data after the fence too, and compacts it.
+TEST_F(DBFenceModeTest, CompactRangeCompactsDataAfterFence) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(Put("b", "v", NoWal()));
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ(10, LatestFence());
+  ASSERT_EQ(0, NumTableFilesAtLevel(0));
+  ASSERT_TRUE(Cfd(0)->mem()->IsEmpty());
+  ASSERT_EQ(0, NumImm(0));
+  ASSERT_EQ("v", Get("a"));
+  ASSERT_EQ("v", Get("b"));
+}
+
+// A checkpoint flushes the data after the fence too. Opened as a writer, it
+// holds token 10 plus that later data.
+TEST_F(DBFenceModeTest, CheckpointHoldsDataAfterFence) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(Put("b", "v", NoWal()));
+  Checkpoint* checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint_guard(checkpoint);
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  ASSERT_OK(DestroyDir(env_, checkpoint_dir));
+  ASSERT_OK(
+      checkpoint->CreateCheckpoint(checkpoint_dir, 0 /* log_size_for_flush */));
+  Close();
+  std::unique_ptr<DB> copy;
+  ASSERT_OK(DB::Open(FenceModeOptions(), checkpoint_dir, &copy));
+  FenceToken token;
+  ASSERT_OK(copy->GetLatestFence(&token));
+  ASSERT_EQ(10, token.ordinal);
+  std::string value;
+  ASSERT_OK(copy->Get(ReadOptions(), "b", &value));
+  ASSERT_EQ("v", value);
+  copy.reset();
+  ASSERT_OK(DestroyDir(env_, checkpoint_dir));
+}
+
+TEST_F(DBFenceModeTest, TokenSurvivesManifestRollAndReopen) {
+  Options options = FenceModeOptions();
+  // A tiny limit makes every MANIFEST write start a new MANIFEST file, which
+  // restates the token in its full state.
+  options.max_manifest_file_size = 1;
+  // max_manifest_file_size is only a lower bound; with a space
+  // amplification limit of 0, every MANIFEST write starts a new MANIFEST.
+  options.max_manifest_space_amp_pct = 0;
+  CreateAndReopenWithCF({"pikachu", "eevee"}, options);
+  for (uint64_t fence : {10, 20, 30}) {
+    for (int cf : {0, 1, 2}) {
+      ASSERT_OK(Put(cf, "k" + std::to_string(fence), "v", NoWal()));
+    }
+    const uint64_t manifest_before = dbfull()->TEST_Current_Manifest_FileNo();
+    ASSERT_OK(Seal(fence));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    ASSERT_EQ(fence, LatestFence());
+    // The fence flush started a new MANIFEST.
+    ASSERT_NE(manifest_before, dbfull()->TEST_Current_Manifest_FileNo());
+  }
+  // Each open writes a new MANIFEST from the full state of the previous one.
+  for (int i = 0; i < 3; ++i) {
+    ReopenWithColumnFamilies({"default", "pikachu", "eevee"}, options);
+    ASSERT_EQ(30, LatestFence());
+    for (int cf : {0, 1, 2}) {
+      ASSERT_EQ("v", Get(cf, "k30"));
+    }
+  }
+  ASSERT_OK(Put(0, "k40", "v", NoWal()));
+  ASSERT_OK(Seal(40));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ReopenWithColumnFamilies({"default", "pikachu", "eevee"}, options);
+  ASSERT_EQ(40, LatestFence());
+}
+
+TEST_F(DBFenceModeTest, TokenedDbRejectsReadWriteOpenWithoutFenceMode) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  Close();
+
+  Options options = FenceModeOptions();
+  options.fence_mode = false;
+  ASSERT_EQ(Status::Code::kInvalidArgument, TryReopen(options).code());
+  // A read-only open never flushes, so it is allowed.
+  ASSERT_OK(ReadOnlyReopen(options));
+  ASSERT_EQ("v", Get("a"));
+  Close();
+  ASSERT_OK(TryReopen(FenceModeOptions()));
+  ASSERT_EQ(10, LatestFence());
+}
+
+// A failed MANIFEST write of a fence token is unrecoverable, for the commit of
+// a flush and for a token-only commit (a seal with no write after the previous
+// fence).
+TEST_F(DBFenceModeTest, FailedTokenedManifestWriteIsUnrecoverable) {
+  auto fault_fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> fault_env = NewCompositeEnv(fault_fs);
+  // Close before fault_env goes away, also after a failed assert.
+  Defer close_before_env([this]() { Close(); });
+  for (bool token_only : {false, true}) {
+    SCOPED_TRACE("token_only " + std::to_string(token_only));
+    Options options = FenceModeOptions();
+    options.env = fault_env.get();
+    // Automatic recovery is on, and must not run for this error.
+    options.max_bgerror_resume_count = 2;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", "v", NoWal()));
+    ASSERT_OK(Seal(10));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    ASSERT_EQ(10, LatestFence());
+
+    IOStatus error = IOStatus::IOError("Retryable IO Error");
+    error.SetRetryable(true);
+    int token_only_commits = 0;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::CommitFenceTokenOnly:BeforeLogAndApply",
+        [&](void*) { ++token_only_commits; });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::ProcessManifestWrites:AddRecord",
+        [&](void*) { fault_fs->SetFilesystemActive(false, error); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    if (!token_only) {
+      ASSERT_OK(Put("b", "v", NoWal()));
+    }
+    ASSERT_OK(Seal(20));
+    ASSERT_NOK(dbfull()->TEST_WaitForBackgroundWork());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    fault_fs->SetFilesystemActive(true);
+
+    ASSERT_EQ(token_only ? 1 : 0, token_only_commits);
+    ASSERT_EQ(Status::Severity::kUnrecoverableError,
+              dbfull()->TEST_GetBGError().severity());
+    ASSERT_NOK(dbfull()->Resume());
+    ASSERT_EQ(10, LatestFence());
+
+    // A reopen recovers from what the MANIFEST holds.
+    Close();
+    Reopen(options);
+    ASSERT_EQ(10, LatestFence());
+    ASSERT_EQ("v", Get("a"));
+    ASSERT_OK(Put("b", "v", NoWal()));
+    ASSERT_OK(Seal(20));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    ASSERT_EQ(20, LatestFence());
+    Close();
+  }
+}
+
+TEST_F(DBFenceModeTest, OfflineToolsKeepOrRejectToken) {
+  Options options = FenceModeOptions();
+  Reopen(options);
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  Close();
+
+  // RepairDB would write a MANIFEST without the token.
+  ASSERT_EQ(Status::Code::kNotSupported, RepairDB(dbname_, options).code());
+
+  // ldb reduce_levels writes a new MANIFEST from the full state, which keeps
+  // the token. Like ldb, pass options with the DB path set.
+  options.db_paths.emplace_back(dbname_, std::numeric_limits<uint64_t>::max());
+  ASSERT_OK(VersionSet::ReduceNumberOfLevels(dbname_, &options, FileOptions(),
+                                             3 /* new_levels */));
+  options.num_levels = 3;
+  options.db_paths.clear();
+  Reopen(options);
+  ASSERT_EQ(10, LatestFence());
+  ASSERT_EQ("v", Get("a"));
+}
+
+// With fence_mode set, RepairDB fails when it cannot open a MANIFEST, because
+// it cannot tell whether that MANIFEST holds a token. The DB keeps its MANIFEST
+// and token, so a retry gets the usual rejection.
+TEST_F(DBFenceModeTest, RepairFailsOnManifestOpenError) {
+  auto fault_fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> fault_env = NewCompositeEnv(fault_fs);
+  // Close before fault_env goes away, also after a failed assert.
+  Defer close_before_env([this]() { Close(); });
+  Options options = FenceModeOptions();
+  options.env = fault_env.get();
+  Reopen(options);
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  Close();
+
+  // RepairDB runs on this thread, so a thread-local read error hits its first
+  // read: the open of the MANIFEST in the token scan.
+  fault_fs->SetThreadLocalErrorContext(FaultInjectionIOType::kRead, 7,
+                                       1 /* one_in */, true /* retryable */,
+                                       false /* has_data_loss */);
+  fault_fs->EnableThreadLocalErrorInjection(FaultInjectionIOType::kRead);
+  const Status repair_status = RepairDB(dbname_, options);
+  fault_fs->DisableThreadLocalErrorInjection(FaultInjectionIOType::kRead);
+  ASSERT_EQ(Status::Code::kIOError, repair_status.code())
+      << repair_status.ToString();
+
+  ASSERT_EQ(Status::Code::kNotSupported, RepairDB(dbname_, options).code());
+  Reopen(options);
+  ASSERT_EQ(10, LatestFence());
+  ASSERT_EQ("v", Get("a"));
+}
+
+// The token scan of RepairDB finds the MANIFEST in the DB directory also when
+// db_paths does not include that directory.
+TEST_F(DBFenceModeTest, RepairSeesTokenWhenDbPathsSkipDbDir) {
+  Options options = FenceModeOptions();
+  options.db_paths = {{dbname_ + "/sst", std::numeric_limits<uint64_t>::max()}};
+  Reopen(options);
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  Close();
+
+  ASSERT_EQ(Status::Code::kNotSupported, RepairDB(dbname_, options).code());
+  Reopen(options);
+  ASSERT_EQ(10, LatestFence());
+  ASSERT_EQ("v", Get("a"));
+}
+
+// With fence_mode set, RepairDB also fails on a read error after the MANIFEST
+// open, because the unread part may hold a token.
+TEST_F(DBFenceModeTest, RepairFailsOnManifestReadError) {
+  Options options = FenceModeOptions();
+  Reopen(options);
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  Close();
+
+  // The first log read of RepairDB is the read of the MANIFEST in the token
+  // scan. Fail only that read.
+  int reads = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "LogReader::ReadMore:AfterReadFile", [&](void* arg) {
+        if (reads++ == 0) {
+          *static_cast<Status*>(arg) = Status::IOError("injected read error");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Status repair_status = RepairDB(dbname_, options);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(Status::Code::kIOError, repair_status.code())
+      << repair_status.ToString();
+
+  ASSERT_EQ(Status::Code::kNotSupported, RepairDB(dbname_, options).code());
+  Reopen(options);
+  ASSERT_EQ(10, LatestFence());
+  ASSERT_EQ("v", Get("a"));
+}
+
+// Without fence_mode, RepairDB skips a MANIFEST that it cannot open and
+// repairs the DB, as it does without the token scan.
+TEST_F(DBFenceModeTest, PlainRepairSkipsManifestOpenError) {
+  Options options = CurrentOptions();
+  Reopen(options);
+  ASSERT_OK(Put("a", "v"));
+  ASSERT_OK(Flush());
+  Close();
+
+  int opens = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "Repairer::CheckNoFenceToken:AfterOpen", [&](void* arg) {
+        ++opens;
+        *static_cast<Status*>(arg) = Status::IOError("injected open error");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Status repair_status = RepairDB(dbname_, options);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(repair_status);
+  ASSERT_GE(opens, 1);
+
+  Reopen(options);
+  ASSERT_EQ("v", Get("a"));
+}
+
+TEST_F(DBFenceModeTest, FlushOfOneColumnFamilyFlushesAllColumnFamilies) {
+  CreateAndReopenWithCF({"pikachu"}, FenceModeOptions());
+  ASSERT_OK(Put(0, "a", "v", NoWal()));
+  ASSERT_OK(Put(1, "a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  // Only the default column family has data after the fence. A flush of the
+  // other column family still persists it, because a fence-mode flush covers
+  // every column family.
+  ASSERT_OK(Put(0, "b", "v", NoWal()));
+  ASSERT_OK(db_->Flush(FlushOptions(), handles_[1]));
+  ASSERT_EQ(2, NumTableFilesAtLevel(0, 0));
+  ASSERT_OK(Put(0, "c", "v", NoWal()));
+  ASSERT_OK(db_->Flush(FlushOptions(),
+                       std::vector<ColumnFamilyHandle*>{handles_[1]}));
+  ASSERT_EQ(3, NumTableFilesAtLevel(0, 0));
+  ASSERT_EQ(1, NumTableFilesAtLevel(0, 1));
+  ASSERT_TRUE(Cfd(0)->mem()->IsEmpty());
+  ASSERT_EQ(10, LatestFence());
+}
+
+// With several flush threads and several flush requests, fence mode runs only
+// one flush job at a time, in the HIGH pool and in the LOW pool fallback.
+TEST_F(DBFenceModeTest, OneFlushJobAtATime) {
+  // Restore the shared Env pools even when an assert fails.
+  Defer restore_pools([this]() {
+    env_->SetBackgroundThreads(1, Env::Priority::HIGH);
+    env_->SetBackgroundThreads(1, Env::Priority::LOW);
+  });
+  for (bool use_low_pool : {false, true}) {
+    SCOPED_TRACE("use_low_pool " + std::to_string(use_low_pool));
+    Options options = FenceModeOptions();
+    options.max_background_flushes = 4;
+    options.max_background_jobs = 8;
+    env_->SetBackgroundThreads(use_low_pool ? 0 : 4, Env::Priority::HIGH);
+    env_->SetBackgroundThreads(4, Env::Priority::LOW);
+    DestroyAndReopen(options);
+
+    // The first flush job takes its request before the test makes more flush
+    // requests, and then waits inside the job until the test has made them.
+    // So a second job would start at once without the one-job rule.
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"FlushJob::Start", "DBFenceModeTest::OneFlushJobAtATime:JobStarted"},
+         {"DBFenceModeTest::OneFlushJobAtATime:Queued",
+          "FlushJob::WriteLevel0Table"}});
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_OK(Put("a", "v", NoWal()));
+    ASSERT_OK(Seal(10));
+    TEST_SYNC_POINT("DBFenceModeTest::OneFlushJobAtATime:JobStarted");
+    ASSERT_OK(Put("b", "v", NoWal()));
+    ASSERT_OK(Seal(20));
+    FlushOptions fo;
+    fo.wait = false;
+    ASSERT_OK(Put("c", "v", NoWal()));
+    ASSERT_OK(Seal(30));
+    ASSERT_OK(db_->Flush(fo));
+    ASSERT_EQ(1, dbfull()->TEST_BGFlushScheduled());
+    TEST_SYNC_POINT("DBFenceModeTest::OneFlushJobAtATime:Queued");
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    SyncPoint::GetInstance()->ClearTrace();
+    ASSERT_EQ(30, LatestFence());
+    ASSERT_EQ("v", Get("c"));
+  }
+  env_->SetBackgroundThreads(1, Env::Priority::HIGH);
+}
+
+// A seal that switches no memtable while a job through the previous fence runs
+// replaces that fence's token: the job completes both groups and writes only
+// the newer token, so token 10 is never written.
+TEST_F(DBFenceModeTest, SealWithoutSwitchDuringJobSkipsOlderToken) {
+  Reopen(FenceModeOptions());
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"FlushJob::Start", "DBFenceModeTest::SealWithoutSwitch:JobStarted"},
+       {"DBFenceModeTest::SealWithoutSwitch:Sealed",
+        "FlushJob::WriteLevel0Table"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  TEST_SYNC_POINT("DBFenceModeTest::SealWithoutSwitch:JobStarted");
+  ASSERT_OK(Seal(20));
+  TEST_SYNC_POINT("DBFenceModeTest::SealWithoutSwitch:Sealed");
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(20, LatestFence());
+  std::vector<uint64_t> tokens;
+  for (const ManifestRecord& r : ReadManifest()) {
+    if (r.fence_ordinal != 0) {
+      tokens.push_back(r.fence_ordinal);
+    }
+  }
+  ASSERT_EQ(std::vector<uint64_t>({20}), tokens);
+}
+
+// A writer whose memtables fill while each flush runs keeps at most one flush
+// request queued. A memtable switch during a job queues a request, and the end
+// of the job finds the switched memtable and asks for one more flush. The
+// queued request covers the second one (FenceFlushQueueCovers()).
+TEST_F(DBFenceModeTest, FlushBoundWriterKeepsOneQueuedRequest) {
+  Options options = FenceModeOptions();
+  // A memtable is full after one entry, so the next write switches it.
+  options.memtable_factory.reset(test::NewSpecialSkipListFactory(1));
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  // Each of the first 5 jobs writes two keys while it builds its file. Each
+  // Put switches the memtable that holds the key before it, except the first
+  // Put of the first job, because Flush() already switched that memtable.
+  // Without the rule the queue holds about one more request after each job, so
+  // 5 jobs show the growth. The callback runs without the DB mutex.
+  constexpr int kJobsWithWrites = 5;
+  int jobs_with_writes = 0;
+  size_t max_queued = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::WriteLevel0Table", [&](void* /*arg*/) {
+        if (jobs_with_writes < kJobsWithWrites) {
+          ++jobs_with_writes;
+          const std::string key = "k" + std::to_string(jobs_with_writes);
+          EXPECT_OK(Put(key + "a", "v", NoWal()));
+          EXPECT_OK(Put(key + "b", "v", NoWal()));
+        }
+        max_queued = std::max(max_queued, dbfull()->TEST_FlushQueueSize());
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Put("b", "v", NoWal()));
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  ASSERT_OK(db_->Flush(flush_options));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(kJobsWithWrites, jobs_with_writes);
+  ASSERT_LE(max_queued, 1);
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_EQ("v", Get("k" + std::to_string(kJobsWithWrites) + "b"));
+}
+
+// An interval larger than the memtable budget does not stop writes for good:
+// full memtables are flushed without a token, as without fence mode.
+TEST_F(DBFenceModeTest, IntervalLargerThanMemtableBudgetIsFlushed) {
+  Options options = FenceModeOptions();
+  options.write_buffer_size = 64 << 10;
+  options.max_write_buffer_number = 3;
+  auto listener = std::make_shared<FlushSeqnoListener>();
+  options.listeners.push_back(listener);
+  Reopen(options);
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  // About 1 MB, which is more than 3 memtables of 64 KB.
+  const std::string value(4 << 10, 'x');
+  for (int i = 0; i < 256; ++i) {
+    ASSERT_OK(db_->Put(NoWal(), "k" + std::to_string(i), value));
+  }
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(10, LatestFence());
+  uint64_t stopped = 0;
+  ASSERT_TRUE(db_->GetIntProperty("rocksdb.is-write-stopped", &stopped));
+  ASSERT_EQ(0, stopped);
+  // The flush of "a" and at least three flushes after the fence. Compactions
+  // can merge the files, so count flushes, not files.
+  ASSERT_GE(listener->LargestSeqnos().size(), 4);
+  ASSERT_OK(Seal(20));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_EQ(20, LatestFence());
+  ASSERT_EQ(value, Get("k0"));
+  ASSERT_EQ(value, Get("k255"));
+}
+
+// A DB that an open without fence mode left with blob files cannot be opened
+// in fence mode, also with enable_blob_files off.
+TEST_F(DBFenceModeTest, OpenRejectsExistingBlobFiles) {
+  Options options = CurrentOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k", "blob value"));
+  ASSERT_OK(Flush());
+  Close();
+  Options fence = FenceModeOptions();
+  fence.enable_blob_files = false;
+  ASSERT_EQ(Status::Code::kNotSupported, TryReopen(fence).code());
+}
+
+TEST_F(DBFenceModeTest, OpenRejectsIncompatibleOptions) {
+  struct Case {
+    const char* name;
+    std::function<void(Options*)> change;
+    Status::Code code;
+  };
+  const std::vector<Case> cases = {
+      {"atomic_flush", [](Options* o) { o->atomic_flush = false; },
+       Status::Code::kInvalidArgument},
+      {"unordered_write", [](Options* o) { o->unordered_write = true; },
+       Status::Code::kNotSupported},
+      {"two_write_queues", [](Options* o) { o->two_write_queues = true; },
+       Status::Code::kNotSupported},
+      {"best_efforts_recovery",
+       [](Options* o) { o->best_efforts_recovery = true; },
+       Status::Code::kInvalidArgument},
+      {"min_write_buffer_number_to_merge",
+       [](Options* o) { o->min_write_buffer_number_to_merge = 2; },
+       Status::Code::kInvalidArgument},
+      {"mempurge", [](Options* o) { o->experimental_mempurge_threshold = 1.0; },
+       Status::Code::kInvalidArgument},
+      // FIFO needs max_open_files = -1 here, so the older FIFO check with a
+      // TTL does not reject the open first.
+      {"fifo",
+       [](Options* o) {
+         o->compaction_style = kCompactionStyleFIFO;
+         o->max_open_files = -1;
+       },
+       Status::Code::kNotSupported},
+      // Blob direct write needs allow_concurrent_memtable_write = false here,
+      // so the older blob direct write check does not reject the open first.
+      {"blob_direct_write",
+       [](Options* o) {
+         o->enable_blob_direct_write = true;
+         o->allow_concurrent_memtable_write = false;
+       },
+       Status::Code::kNotSupported},
+      {"best_efforts_blob_db_repair",
+       [](Options* o) { o->best_efforts_blob_db_repair = true; },
+       Status::Code::kInvalidArgument},
+      {"blob_files", [](Options* o) { o->enable_blob_files = true; },
+       Status::Code::kNotSupported},
+      {"persist_stats_to_disk",
+       [](Options* o) { o->persist_stats_to_disk = true; },
+       Status::Code::kNotSupported},
+      {"user_defined_timestamps",
+       [](Options* o) {
+         o->comparator = test::BytewiseComparatorWithU64TsWrapper();
+       },
+       Status::Code::kNotSupported},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    Options options = FenceModeOptions();
+    c.change(&options);
+    Destroy(options);
+    Status s = TryReopen(options);
+    ASSERT_EQ(c.code, s.code());
+    // Every fence check names fence_mode in its message, which proves that the
+    // fence check fired and not an older option check. The fence half of the
+    // best_efforts_blob_db_repair check cannot be reached: the older check
+    // rejects the open first when no column family has blob files.
+    if (std::string(c.name) != "best_efforts_blob_db_repair") {
+      ASSERT_NE(std::string::npos, s.ToString().find("fence_mode"))
+          << s.ToString();
+    }
+  }
+
+  Options options = FenceModeOptions();
+  DestroyAndReopen(options);
+  // Blob files cannot be turned on later either, also not in a new column
+  // family before the first fence.
+  ASSERT_EQ(Status::Code::kNotSupported,
+            db_->SetOptions({{"enable_blob_files", "true"}}).code());
+  {
+    ColumnFamilyOptions cf_opts(options);
+    cf_opts.enable_blob_files = true;
+    ColumnFamilyHandle* handle = nullptr;
+    ASSERT_EQ(Status::Code::kNotSupported,
+              db_->CreateColumnFamily(cf_opts, "blob_cf", &handle).code());
+    ASSERT_EQ(nullptr, handle);
+  }
+  Close();
+  TransactionDB* txn_db = nullptr;
+  ASSERT_EQ(
+      Status::Code::kNotSupported,
+      TransactionDB::Open(options, TransactionDBOptions(), dbname_, &txn_db)
+          .code());
+  ASSERT_EQ(nullptr, txn_db);
+  // WrapDB() rejects it too, and deletes the DB, which releases its lock.
+  DB* raw_db = nullptr;
+  {
+    std::unique_ptr<DB> opened;
+    ASSERT_OK(DB::Open(options, dbname_, &opened));
+    raw_db = opened.release();
+  }
+  ASSERT_EQ(
+      Status::Code::kNotSupported,
+      TransactionDB::WrapDB(raw_db, TransactionDBOptions(), {}, {}, &txn_db)
+          .code());
+  ASSERT_EQ(nullptr, txn_db);
+  ASSERT_OK(TryReopen(options));
+}
+
+TEST_F(DBFenceModeTest, RejectsWalWritesAndOperationsWithoutFence) {
+  CreateAndReopenWithCF({"pikachu"}, FenceModeOptions());
+  ASSERT_EQ(Status::Code::kInvalidArgument,
+            db_->Put(WriteOptions(), "a", "v").code());
+  ASSERT_OK(Put(0, "a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  ColumnFamilyHandle* handle = nullptr;
+  ASSERT_EQ(
+      Status::Code::kNotSupported,
+      db_->CreateColumnFamily(ColumnFamilyOptions(), "eevee", &handle).code());
+  ASSERT_EQ(nullptr, handle);
+  ASSERT_EQ(Status::Code::kNotSupported,
+            db_->DropColumnFamily(handles_[1]).code());
+  ASSERT_EQ(
+      Status::Code::kNotSupported,
+      db_->IngestExternalFile({"/nonexistent.sst"}, IngestExternalFileOptions())
+          .code());
+  Slice begin("a");
+  Slice end("z");
+  ASSERT_EQ(
+      Status::Code::kNotSupported,
+      DeleteFilesInRange(db_.get(), db_->DefaultColumnFamily(), &begin, &end)
+          .code());
+  ASSERT_EQ(
+      Status::Code::kNotSupported,
+      db_->ClipColumnFamily(db_->DefaultColumnFamily(), begin, end).code());
+  ASSERT_EQ(Status::Code::kNotSupported,
+            db_->CreateColumnFamilyWithImport(
+                   ColumnFamilyOptions(), "eevee", ImportColumnFamilyOptions(),
+                   ExportImportFilesMetaData(), &handle)
+                .code());
+  ASSERT_EQ("v", Get(0, "a"));
+}
+
+// Recovery checks that tokens in the MANIFEST strictly grow. The test appends
+// one edit to the MANIFEST of a closed DB and reopens it.
+class DBFenceModeManifestTest : public DBFenceModeTest {
+ protected:
+  void AppendToManifest(const VersionEdit& extra) {
+    std::string current;
+    ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current));
+    ASSERT_FALSE(current.empty());
+    current.resize(current.size() - 1);  // Remove the trailing newline.
+    const std::string manifest = dbname_ + "/" + current;
+
+    // Copy the records into a new file, add `extra`, and replace the file.
+    const std::shared_ptr<FileSystem>& fs = env_->GetFileSystem();
+    std::unique_ptr<SequentialFileReader> file_reader;
+    ASSERT_OK(SequentialFileReader::Create(fs, manifest, FileOptions(),
+                                           &file_reader, nullptr, nullptr));
+    log::Reader reader(nullptr, std::move(file_reader), nullptr,
+                       true /* checksum */, 0 /* log_number */);
+    const std::string tmp = manifest + ".tmp";
+    std::unique_ptr<WritableFileWriter> file_writer;
+    ASSERT_OK(WritableFileWriter::Create(fs, tmp, FileOptions(), &file_writer,
+                                         nullptr));
+    log::Writer writer(std::move(file_writer), 0 /* log_number */,
+                       false /* recycle_log_files */);
+    std::string scratch;
+    Slice record;
+    while (reader.ReadRecord(&record, &scratch)) {
+      ASSERT_OK(writer.AddRecord(WriteOptions(), record));
+    }
+    std::string encoded;
+    ASSERT_TRUE(extra.EncodeTo(&encoded, 0 /* ts_sz */));
+    ASSERT_OK(writer.AddRecord(WriteOptions(), encoded));
+    ASSERT_OK(writer.Close(WriteOptions()));
+    ASSERT_OK(env_->RenameFile(tmp, manifest));
+  }
+
+  void MakeTokenedDb() {
+    Reopen(FenceModeOptions());
+    ASSERT_OK(Put("a", "v", NoWal()));
+    ASSERT_OK(Seal(10));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    Close();
+  }
+};
+
+// With two column families a flush writes an atomic group of one tokened edit
+// per column family, followed by an untokened WAL edit outside the group
+// (VersionSet::LogAndApplyFlushResults()). An edit after them must not repeat
+// the ordinal.
+TEST_F(DBFenceModeManifestTest, RecoveryRejectsRepeatAfterMultiCfFlush) {
+  CreateAndReopenWithCF({"pikachu"}, FenceModeOptions());
+  ASSERT_OK(Put(0, "a", "v", NoWal()));
+  ASSERT_OK(Put(1, "a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  Close();
+  VersionEdit extra;
+  extra.SetColumnFamily(0);
+  extra.SetFenceToken(10, "p10");
+  AppendToManifest(extra);
+  ASSERT_EQ(
+      Status::Code::kCorruption,
+      TryReopenWithColumnFamilies({"default", "pikachu"}, FenceModeOptions())
+          .code());
+}
+
+TEST_F(DBFenceModeManifestTest, RecoveryRejectsTokenThatDoesNotGrow) {
+  for (uint64_t ordinal : {10, 5}) {
+    SCOPED_TRACE("ordinal " + std::to_string(ordinal));
+    Destroy(FenceModeOptions());
+    MakeTokenedDb();
+    VersionEdit extra;
+    extra.SetColumnFamily(0);
+    extra.SetFenceToken(ordinal, "p" + std::to_string(ordinal));
+    AppendToManifest(extra);
+    ASSERT_EQ(Status::Code::kCorruption, TryReopen(FenceModeOptions()).code());
+  }
+
+  Destroy(FenceModeOptions());
+  MakeTokenedDb();
+  VersionEdit extra;
+  extra.SetColumnFamily(0);
+  extra.SetFenceToken(11, "p11");
+  AppendToManifest(extra);
+  ASSERT_OK(TryReopen(FenceModeOptions()));
+  ASSERT_EQ(11, LatestFence());
+}
+
+// Seals that switch no memtable write no file. Seals that land before the next
+// flush job merge, and only the newest token is written. Fence mode keeps only
+// the newest fence group, so they do not grow memory.
+TEST_F(DBFenceModeTest, EmptySealsKeepOneGroup) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(1));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  for (uint64_t ordinal = 2; ordinal <= 100; ++ordinal) {
+    ASSERT_OK(Seal(ordinal));
+  }
+  ASSERT_EQ(1, dbfull()->TEST_GetFenceGroups().size());
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(100, LatestFence());
+  ASSERT_EQ(1, NumTableFilesAtLevel(0));
+  ASSERT_OK(Put("b", "v", NoWal()));
+  ASSERT_OK(Seal(101));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(101, LatestFence());
+  ASSERT_EQ(1, dbfull()->TEST_GetFenceGroups().size());
+}
+
+// A secondary instance reads the MANIFEST of a fence-mode DB, including the
+// full state that a MANIFEST roll writes with the token in an atomic group.
+TEST_F(DBFenceModeTest, SecondaryReadsTokenedManifest) {
+  Options options = FenceModeOptions();
+  options.max_manifest_file_size = 1;
+  // max_manifest_file_size is only a lower bound; with a space
+  // amplification limit of 0, every MANIFEST write starts a new MANIFEST.
+  options.max_manifest_space_amp_pct = 0;
+  CreateAndReopenWithCF({"pikachu"}, options);
+  // A new MANIFEST holds the state from before the write that starts it. So
+  // the first tokened full state (token 10) is in the MANIFEST that the flush
+  // of fence 20 starts.
+  for (uint64_t ordinal : {10, 20}) {
+    const std::string key = "k" + std::to_string(ordinal);
+    ASSERT_OK(Put(0, key, "v", NoWal()));
+    ASSERT_OK(Put(1, key, "v", NoWal()));
+    ASSERT_OK(Seal(ordinal));
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  }
+
+  Options secondary_options = options;
+  secondary_options.fence_mode = false;
+  secondary_options.max_open_files = -1;
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      {kDefaultColumnFamilyName, secondary_options},
+      {"pikachu", secondary_options}};
+  std::vector<ColumnFamilyHandle*> secondary_handles;
+  std::unique_ptr<DB> secondary;
+  ASSERT_OK(DB::OpenAsSecondary(secondary_options, dbname_,
+                                dbname_ + "/secondary", cf_descs,
+                                &secondary_handles, &secondary));
+  std::string value;
+  for (const char* key : {"k10", "k20"}) {
+    ASSERT_OK(secondary->Get(ReadOptions(), secondary_handles[0], key, &value));
+    ASSERT_OK(secondary->Get(ReadOptions(), secondary_handles[1], key, &value));
+  }
+  FenceToken token;
+  ASSERT_OK(secondary->GetLatestFence(&token));
+  ASSERT_EQ(20, token.ordinal);
+
+  // Catch up across another MANIFEST roll.
+  ASSERT_OK(Put(0, "k30", "v", NoWal()));
+  ASSERT_OK(Put(1, "k30", "v", NoWal()));
+  ASSERT_OK(Seal(30));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(secondary->TryCatchUpWithPrimary());
+  ASSERT_OK(secondary->Get(ReadOptions(), secondary_handles[0], "k30", &value));
+  ASSERT_OK(secondary->Get(ReadOptions(), secondary_handles[1], "k30", &value));
+  ASSERT_OK(secondary->GetLatestFence(&token));
+  ASSERT_EQ(30, token.ordinal);
+  for (ColumnFamilyHandle* h : secondary_handles) {
+    ASSERT_OK(secondary->DestroyColumnFamilyHandle(h));
+  }
+  secondary.reset();
+}
+
+// A flush job that starts while background work is stopped returns early and
+// leaves its request in the flush queue, with no job for it (base behavior).
+// With two data paths, a soft error starts no auto recovery, and DB::Resume()
+// clears it directly, so that request stays queued. A later seal must still
+// get a flush job and write its token.
+TEST_F(DBFenceModeTest, OrphanFlushRequestDoesNotBlockLaterFenceFlushes) {
+  Options options = FenceModeOptions();
+  // More than one data path turns off auto recovery (DB::Open()).
+  options.db_paths = {{dbname_, std::numeric_limits<uint64_t>::max()},
+                      {dbname_ + "_p2", std::numeric_limits<uint64_t>::max()}};
+  // Without a flush job, the shutdown flush of the close would wait without
+  // end; skip it, so that a failure ends the test.
+  options.avoid_flush_during_shutdown = true;
+  DestroyAndReopen(options);
+  env_->SetBackgroundThreads(1, Env::Priority::HIGH);
+  test::SleepingBackgroundTask sleeping_task;
+  env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask, &sleeping_task,
+                 Env::Priority::HIGH);
+  sleeping_task.WaitUntilSleeping();
+
+  // The seal queues a fence flush request and schedules its job, which waits
+  // behind the sleeping task for the only flush thread.
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  dbfull()->TEST_SetBGError(IOStatus::NoSpace("injected compaction error"),
+                            BackgroundErrorReason::kCompaction);
+  ASSERT_EQ(Status::Severity::kSoftError,
+            dbfull()->TEST_GetBGError().severity());
+  // The job starts while background work is stopped and returns early. The
+  // wait returns the background error.
+  sleeping_task.WakeUp();
+  sleeping_task.WaitUntilDone();
+  ASSERT_EQ(Status::Code::kIOError,
+            dbfull()->TEST_WaitForBackgroundWork().code());
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+
+  // The new seal must schedule a flush job. Without one, the wait returns at
+  // once and the token check fails.
+  ASSERT_OK(Put("b", "v", NoWal()));
+  ASSERT_OK(Seal(20));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(20, LatestFence());
+  ASSERT_EQ("v", Get("a"));
+  ASSERT_EQ("v", Get("b"));
+}
+
+// A MANIFEST write error of another operation leaves VersionSet::io_status()
+// set. A later fence flush that fails before its own MANIFEST write (after it
+// writes its SST file, at the directory sync, or while its commit opens the new
+// file) keeps the base error mapping and stays recoverable; only a failed
+// MANIFEST write of the fence token itself is unrecoverable.
+TEST_F(DBFenceModeTest, OtherManifestErrorKeepsFenceFlushRecoverable) {
+  auto fault_fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> fault_env = NewCompositeEnv(fault_fs);
+  // Close before fault_env goes away, also after a failed assert.
+  Defer close_before_env([this]() { Close(); });
+  Options options = FenceModeOptions();
+  options.env = fault_env.get();
+  options.max_bgerror_resume_count = 0;
+  Reopen(options);
+  IOStatus error = IOStatus::IOError("Retryable IO Error");
+  error.SetRetryable(true);
+
+  // A column family create (allowed before the first fence) fails in its
+  // MANIFEST write.
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest",
+      [&](void*) { fault_fs->SetFilesystemActive(false, error); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ColumnFamilyHandle* handle = nullptr;
+  ASSERT_NOK(db_->CreateColumnFamily(ColumnFamilyOptions(), "eevee", &handle));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_fs->SetFilesystemActive(true);
+
+  // The fence flush fails after it writes its SST file, at the directory
+  // sync.
+  SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::WriteLevel0Table",
+      [&](void*) { fault_fs->SetFilesystemActive(false, error); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_NOK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_fs->SetFilesystemActive(true);
+
+  ASSERT_LT(dbfull()->TEST_GetBGError().severity(),
+            Status::Severity::kUnrecoverableError);
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_EQ(10, LatestFence());
+
+  // The commit of the next fence flush fails before its MANIFEST write: the
+  // new table file fails to open. Its token cannot be in the MANIFEST.
+  bool fail_table_open = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifestStart", [&](void*) {
+        // The flush job opened the new file to check it; drop that reader
+        // so that the commit opens the file again.
+        dbfull()->TEST_table_cache()->EraseUnRefEntries();
+        fail_table_open = true;
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "TableCache::GetTableReader:BeforeOpenFile", [&](void* arg) {
+        if (fail_table_open) {
+          *static_cast<Status*>(arg) = error;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Put("b", "v", NoWal()));
+  ASSERT_OK(Seal(20));
+  ASSERT_NOK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(fail_table_open);
+  ASSERT_LT(dbfull()->TEST_GetBGError().severity(),
+            Status::Severity::kUnrecoverableError);
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_EQ(20, LatestFence());
+  Close();
+}
+
+// Column family changes in fence mode: a create before the first fence gets
+// the fence-mode option checks, and DropColumnFamilies() is rejected after
+// the first fence like DropColumnFamily().
+TEST_F(DBFenceModeTest, ColumnFamilyChangesFollowFenceRules) {
+  CreateAndReopenWithCF({"pikachu"}, FenceModeOptions());
+  ColumnFamilyOptions merge_two;
+  merge_two.min_write_buffer_number_to_merge = 2;
+  ColumnFamilyHandle* handle = nullptr;
+  ASSERT_EQ(Status::Code::kInvalidArgument,
+            db_->CreateColumnFamily(merge_two, "eevee", &handle).code());
+  ASSERT_EQ(nullptr, handle);
+  ASSERT_OK(Put(0, "a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_EQ(Status::Code::kNotSupported,
+            db_->DropColumnFamilies({handles_[1]}).code());
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(10, LatestFence());
+}
+
+// The early fence check of a column family create or drop releases the DB
+// mutex, so a first seal can run before the column family set changes. The
+// step that writes the MANIFEST checks again, so the create or drop still
+// fails and the column family set stays the same. The sync point callback
+// seals once, from the thread of the create or drop.
+TEST_F(DBFenceModeTest, FirstSealAfterEarlyCheckRejectsColumnFamilyChange) {
+  for (const bool create : {true, false}) {
+    SCOPED_TRACE(create ? "create" : "drop");
+    DestroyAndReopen(FenceModeOptions());
+    CreateAndReopenWithCF({"pikachu"}, FenceModeOptions());
+    ASSERT_OK(Put(0, "a", "v", NoWal()));
+    int seals = 0;
+    Status seal_status;
+    SyncPoint::GetInstance()->SetCallBack(
+        create ? "DBImpl::CreateColumnFamilyImpl:AfterPersistOptions"
+               : "DBImpl::DropColumnFamilyWithOptionsFile:BeforeLock",
+        [&](void* /*arg*/) {
+          if (seals++ == 0) {
+            seal_status = Seal(10);
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    if (create) {
+      ColumnFamilyHandle* handle = nullptr;
+      ASSERT_EQ(Status::Code::kNotSupported,
+                db_->CreateColumnFamily(ColumnFamilyOptions(), "eevee", &handle)
+                    .code());
+      ASSERT_EQ(nullptr, handle);
+    } else {
+      ASSERT_EQ(Status::Code::kNotSupported,
+                db_->DropColumnFamily(handles_[1]).code());
+    }
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_EQ(1, seals);
+    ASSERT_OK(seal_status);
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    ASSERT_EQ(10, LatestFence());
+
+    // The column family set in the MANIFEST is unchanged, and the column
+    // family that the drop named still takes writes.
+    std::vector<std::string> names;
+    ASSERT_OK(DB::ListColumnFamilies(CurrentOptions(), dbname_, &names));
+    std::sort(names.begin(), names.end());
+    ASSERT_EQ((std::vector<std::string>{"default", "pikachu"}), names);
+    ASSERT_OK(Put(1, "b", "v", NoWal()));
+    ASSERT_EQ("v", Get(1, "b"));
+  }
+}
+
+// Checkpoint::ExportColumnFamily() flushes and exports the data after the
+// newest fence too.
+TEST_F(DBFenceModeTest, ExportColumnFamilyFlushesDataAfterFence) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(Put("b", "v", NoWal()));
+  Checkpoint* checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint_guard(checkpoint);
+  ExportImportFilesMetaData* metadata = nullptr;
+  const std::string export_dir = dbname_ + "_export";
+  ASSERT_OK(DestroyDir(env_, export_dir));
+  ASSERT_OK(checkpoint->ExportColumnFamily(db_->DefaultColumnFamily(),
+                                           export_dir, &metadata));
+  ASSERT_EQ(2, metadata->files.size());
+  delete metadata;
+  ASSERT_OK(DestroyDir(env_, export_dir));
+}
+
+// SealAtFence() on a read-only DB, which never flushes, returns NotSupported.
+TEST_F(DBFenceModeTest, SealOnReadOnlyDbIsNotSupported) {
+  Reopen(FenceModeOptions());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  Close();
+  ASSERT_OK(ReadOnlyReopen(FenceModeOptions()));
+  ASSERT_EQ(Status::Code::kNotSupported, Seal(20).code());
+}
+
+TEST_F(DBFenceModeTest, SealRequiresFenceModeAndLargerOrdinal) {
+  Reopen(FenceOptions());
+  ASSERT_EQ(Status::Code::kInvalidArgument, Seal(10).code());
+
+  Reopen(FenceModeOptions());
+  SealAtFenceOptions seal_options;
+  seal_options.wait_for_install = true;
+  ASSERT_EQ(Status::Code::kInvalidArgument,
+            db_->SealAtFence(seal_options, FenceToken{10, "p10"}).code());
+  ASSERT_OK(Put("a", "v", NoWal()));
+  ASSERT_OK(Seal(10));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(10, LatestFence());
+
+  // After a reopen, the ordinal must be larger than the token in the MANIFEST.
+  Reopen(FenceModeOptions());
+  ASSERT_EQ(Status::Code::kInvalidArgument, Seal(10).code());
+  ASSERT_EQ(Status::Code::kInvalidArgument, Seal(5).code());
+  ASSERT_OK(Seal(11));
 }
 
 }  // namespace ROCKSDB_NAMESPACE

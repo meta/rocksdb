@@ -232,7 +232,102 @@ Status DBImpl::ValidateOptions(
         "one column family");
   }
   s = ValidateOptions(db_options);
+  if (s.ok()) {
+    s = ValidateFenceModeOptions(db_options, column_families);
+  }
   return s;
+}
+
+Status DBImpl::ValidateFenceModeOptions(
+    const DBOptions& db_options,
+    const std::vector<ColumnFamilyDescriptor>& column_families) {
+  if (!db_options.fence_mode) {
+    return Status::OK();
+  }
+  // All column families of one fence must land in one MANIFEST write.
+  if (!db_options.atomic_flush) {
+    return Status::InvalidArgument(
+        "fence_mode requires atomic_flush, so that all column families of "
+        "a fence land in one MANIFEST write");
+  }
+  // unordered_write and two_write_queues are not supported, because the fence
+  // protocol was not checked with them (unordered_write also publishes a
+  // sequence number before its memtable insert ends). A later change could
+  // add them, so the error is NotSupported. enable_pipelined_write is listed
+  // for completeness: ValidateOptions() already rejects it with atomic_flush,
+  // before this check.
+  if (db_options.unordered_write || db_options.two_write_queues ||
+      db_options.enable_pipelined_write) {
+    return Status::NotSupported(
+        "fence_mode is incompatible with unordered_write, two_write_queues "
+        "and enable_pipelined_write: the fence protocol is not checked with "
+        "them");
+  }
+  // A point-in-time recovery can pick a state older than the newest token.
+  // best_efforts_blob_db_repair recovers missing files the same way. The
+  // general option checks already require enable_blob_files for
+  // best_efforts_blob_db_repair, and fence mode rejects blob files, so that
+  // half of this check is only defensive.
+  if (db_options.best_efforts_recovery ||
+      db_options.best_efforts_blob_db_repair) {
+    return Status::InvalidArgument(
+        "fence_mode is incompatible with best_efforts_recovery and "
+        "best_efforts_blob_db_repair: they can recover a state older than "
+        "the newest fence token");
+  }
+  // The stats column family is written through the WAL, which fence mode
+  // does not allow.
+  if (db_options.persist_stats_to_disk) {
+    return Status::NotSupported(
+        "fence_mode is incompatible with persist_stats_to_disk: the stats "
+        "column family is written through the WAL");
+  }
+  for (const auto& cf : column_families) {
+    Status s = ValidateFenceModeCfOptions(cf.options);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return Status::OK();
+}
+
+Status DBImpl::ValidateFenceModeCfOptions(
+    const ColumnFamilyOptions& cf_options) {
+  // atomic_flush already forces 1 (SanitizeCfOptions(), which also turns 0
+  // into 1); this check gives a clear error instead of a silent change.
+  if (cf_options.min_write_buffer_number_to_merge > 1) {
+    return Status::InvalidArgument(
+        "fence_mode requires min_write_buffer_number_to_merge = 1, as "
+        "atomic_flush does");
+  }
+  // MemPurge would merge memtables of different fence groups. It never runs
+  // with atomic_flush, so this check only gives a clear message.
+  if (cf_options.experimental_mempurge_threshold > 0.0) {
+    return Status::InvalidArgument(
+        "fence_mode is incompatible with MemPurge: it would merge memtables "
+        "of different fences");
+  }
+  // FIFO compaction deletes files without a fence token.
+  if (cf_options.compaction_style == kCompactionStyleFIFO) {
+    return Status::NotSupported(
+        "fence_mode is incompatible with FIFO compaction: it deletes files "
+        "without writing a fence token");
+  }
+  // Blob direct write writes blob files on the write path, outside the
+  // fence flushes.
+  if (cf_options.enable_blob_direct_write) {
+    return Status::NotSupported(
+        "fence_mode is incompatible with enable_blob_direct_write: it writes "
+        "blob files outside the fence flushes");
+  }
+  // The fence protocol was not checked with user-defined timestamps.
+  if (cf_options.comparator != nullptr &&
+      cf_options.comparator->timestamp_size() > 0) {
+    return Status::NotSupported(
+        "fence_mode is incompatible with user-defined timestamps: the fence "
+        "protocol is not checked with them");
+  }
+  return Status::OK();
 }
 
 Status DBImpl::ValidateOptions(const DBOptions& db_options) {
@@ -609,6 +704,27 @@ Status DBImpl::Recover(
   }
   if (!s.ok()) {
     return s;
+  }
+
+  if (!read_only && !immutable_db_options_.fence_mode &&
+      versions_->latest_fence_token().has_value()) {
+    // A read-write open without fence mode would flush without fences, and
+    // the next fence token would no longer describe the persisted data.
+    return Status::InvalidArgument(
+        "The MANIFEST holds a fence token, so a read-write open requires "
+        "fence_mode");
+  }
+
+  if (!read_only && immutable_db_options_.fence_mode) {
+    // Fence mode does not support blob files (see DBOptions::fence_mode), also
+    // not those that an earlier open without fence mode left in the DB.
+    for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+      if (!cfd->IsDropped() &&
+          !cfd->current()->storage_info()->GetBlobFiles().empty()) {
+        return Status::NotSupported(
+            "fence_mode is incompatible with a DB that has blob files");
+      }
+    }
   }
 
   if (s.ok() && !read_only) {
