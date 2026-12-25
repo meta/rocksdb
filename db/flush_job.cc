@@ -86,6 +86,8 @@ const char* GetFlushReasonString(FlushReason flush_reason) {
       return "Catch Up After Error Recovery";
     case FlushReason::kMemtableMaxRangeDeletions:
       return "Memtable Max Range Deletions";
+    case FlushReason::kFence:
+      return "Fence";
     default:
       return "Invalid";
   }

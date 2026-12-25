@@ -29,6 +29,7 @@
 #include "rocksdb/customizable.h"
 #include "rocksdb/data_structure.h"
 #include "rocksdb/env.h"
+#include "rocksdb/fence.h"
 #include "rocksdb/file_checksum.h"
 #include "rocksdb/listener.h"
 #include "rocksdb/rocksdb_namespace.h"
@@ -2145,6 +2146,211 @@ struct DBOptions {
   // Default 100ms
   uint64_t follower_catchup_retry_wait_ms = 100;
 
+  // EXPERIMENTAL: fence mode. See FenceToken (include/rocksdb/fence.h) for the
+  // background. In fence mode, the application calls DB::SealAtFence() at
+  // each fence of its input stream. A flush that persists the data through a
+  // fence writes the token of that fence, or of a newer fence (see below), to
+  // the MANIFEST together with the SST files, and DB::GetLatestFence()
+  // returns the newest token after a restart.
+  //
+  // From open, every flush covers all column families, also a Flush() or
+  // CompactRange() of one column family, and only one flush job runs at a
+  // time, so flushes commit in stream order. So flushes do not build SST
+  // files in parallel, as atomic_flush otherwise can, and a write load that
+  // needs more than one flush thread stalls earlier (estimate, not measured).
+  // Until the first SealAtFence(), and only while the MANIFEST holds no fence
+  // token, a flush writes no token. Once a fence is sealed, or the MANIFEST
+  // holds a token:
+  // - Flushes run for the same reasons as without fence mode: a full memtable,
+  //   the write buffer manager, Flush(), CompactRange(), shutdown, error
+  //   recovery and checkpoints. Flush() persists all data written before the
+  //   call, in every column family. It skips a dropped column family, so it
+  //   never returns ColumnFamilyDropped. CompactRange() flushes in the same
+  //   cases as without fence mode (its range is unbounded, or it overlaps a
+  //   memtable of its column family). Such a flush also persists all data
+  //   written before the call, in every column family.
+  // - A flush job that writes a token holds no data written after the fence of
+  //   that token. One job can cover several fences whose seals came before it
+  //   picked its memtables, and then writes only the newest token. The flush
+  //   job that persists the last memtable through a fence writes the token of
+  //   that fence with its SST files. If no memtable through a fence is left at
+  //   its seal (earlier flushes persisted all data up to the fence), the next
+  //   flush job writes the token alone (Flush() does not wait for that job; see
+  //   DB::SealAtFence()). A job that persists data written after the newest
+  //   fence writes no token. So the MANIFEST holds each token before any record
+  //   of the data after its fence. Tokens can be skipped. A seal that comes
+  //   before a flush job commits can replace the token that the job would
+  //   write. So when seals come faster than flush jobs, the tokens of some
+  //   fences are never written, also of fences whose interval holds data.
+  //   Applications wait for a token at or above the one they need, not for an
+  //   exact token. An error recovery that retries flushes, a fence-step
+  //   ingestion with a newer token, or a Close(), before the next job can also
+  //   skip the token of a fence with no memtable through it left (see
+  //   DB::SealAtFence()).
+  // - Recovery (no WAL): a reopen, after a crash or after Close(), recovers
+  //   the newest token plus the data after it that flushes without a token
+  //   persisted. DB::GetLatestFence() returns that token. The application
+  //   must not apply that later data twice. It can store its own stream
+  //   position in the DB with each write batch and resume after it, or it can
+  //   make the replay from the token idempotent (no Merge or SingleDelete in
+  //   the replayed records). A DB with the WAL off and without fence mode
+  //   recovers in the same way, and gives no stream position.
+  // - Errors: if a flush that carries a fence token, the MANIFEST write of a
+  //   token alone (see above), or a fence-step ingestion
+  //   (IngestExternalFileOptions::fence_token) fails in its own MANIFEST I/O
+  //   (opening a new MANIFEST, appending or syncing its records, or updating
+  //   CURRENT), the record may already be in the MANIFEST, so the background
+  //   error is unrecoverable: there is no automatic recovery, Resume() fails,
+  //   and the DB must be reopened. Reopen a secondary or follower that already
+  //   read the failed record too. If the writer's next MANIFEST restates a
+  //   lower token, the catch-up of that secondary or follower returns
+  //   Corruption until it is reopened. If that MANIFEST has no token, the
+  //   catch-up returns OK, and DB::GetLatestFence() keeps returning the token
+  //   of the failed record. Other failures keep the usual error handling.
+  // - Limit (base behavior): with universal compaction and num_levels = 1, a
+  //   file that holds only a range tombstone and is marked for compaction (an
+  //   ingested file, or one that a table properties collector marks) is a
+  //   barrier that automatic compactions do not cross. Several such files can
+  //   stop all compaction, and then writes stop too. Fence seals flush small
+  //   memtables, so such flush files are more common in fence mode.
+  //
+  // Requirements, checked at open (InvalidArgument or NotSupported):
+  // atomic_flush = true; min_write_buffer_number_to_merge = 1 and no MemPurge
+  // in every column family; no unordered_write, two_write_queues,
+  // enable_pipelined_write, best_efforts_recovery, best_efforts_blob_db_repair,
+  // persist_stats_to_disk, enable_blob_direct_write, user-defined timestamps,
+  // FIFO compaction or TransactionDB; reader_seqno_base in range (see
+  // reader_seqno_base). Every write must set WriteOptions::disableWAL = true,
+  // otherwise it returns InvalidArgument. IngestExternalFile(s) and
+  // PrepareFileIngestion() require IngestExternalFileOptions::fence_token and
+  // return InvalidArgument without it. These return NotSupported:
+  // CreateColumnFamily(ies) and DropColumnFamily(ies) after the first fence
+  // (including a missing column family that DB::Open() would create),
+  // CreateColumnFamilyWithImport, DeleteFilesInRange and ClipColumnFamily. A
+  // column family create or drop that runs at the same time as the first
+  // SealAtFence() either completes before the seal or returns NotSupported.
+  // Blob files (enable_blob_files, also through SetOptions(), and a DB that
+  // still has blob files from an earlier open) return NotSupported: a process
+  // that follows this DB's MANIFEST and links only its table files would not
+  // keep a blob file alive when a writer purge deletes it (a follower does not
+  // protect blob files either). The stacked BlobDB (utilities/blob_db) is not
+  // supported: it writes and deletes blob files outside the fence flushes.
+  //
+  // Fence mode is one-way. Once the MANIFEST holds a fence token, an older
+  // RocksDB binary cannot open the DB, and a read-write open with
+  // fence_mode = false fails with InvalidArgument. One case is not rejected:
+  // an open with fence_mode = false and best_efforts_recovery can fall back
+  // to an older MANIFEST file, if one is still present, that was written
+  // before the first token. best_efforts_recovery already says that it can
+  // recover an older point in time. RepairDB rejects a DB whose MANIFEST
+  // holds a readable fence token; a DB whose MANIFEST is lost or corrupt can
+  // be repaired into a DB with no token. If the options passed to RepairDB
+  // set fence_mode, RepairDB returns the error when it cannot open or read a
+  // MANIFEST, so the user can retry; without fence_mode, it skips such a
+  // MANIFEST. If the error does not go away (for example, an old MANIFEST file
+  // that cannot be read), only a repair without fence_mode completes, and it
+  // drops a token that only the unreadable file holds. Read-only and secondary
+  // opens are allowed.
+  //
+  // Default: false
+  bool fence_mode = false;
+
+  // EXPERIMENTAL: in fence mode, how often RocksDB checks for the token of a
+  // fence that has no memtable left and is not in the MANIFEST yet. A fence has
+  // no memtable left when nothing was written since the previous fence, or when
+  // flushes persisted all data up to the fence before the seal. The seal of
+  // such a fence queues a flush request that writes the token alone (see
+  // fence_mode). This task is a backstop for the cases where that request is
+  // lost:
+  // - A background error stopped background work when the seal ran, so the
+  //   flush queue dropped the request.
+  // - An error recovery cleared the flush queue, and no flush runs after the
+  //   recovery.
+  // - A fence-step ingestion with a newer token made the flush thread skip the
+  //   token, and then failed before its MANIFEST I/O.
+  // The task does not cover a fence whose memtables are not flushed yet. If a
+  // background error stopped background work at the seal of a fence with data,
+  // and Resume() then clears the error without a flush, those memtables and
+  // the token wait for the next flush (see DB::SealAtFence()).
+  //
+  // Every `fence_publish_interval_sec` seconds, the task queues a flush request
+  // when all of these hold:
+  // - Every memtable through the newest fence is flushed.
+  // - The token of that fence is newer than the MANIFEST's token, and newer
+  //   than the token of any queued MANIFEST write.
+  // - No flush request waits to be scheduled.
+  // - No background error stops background work.
+  // The flush thread then writes the token. The task itself writes nothing, so
+  // its run on the process-wide timer thread of periodic tasks is cheap. 0
+  // disables it. Values above 4294967295 (about 136 years) return
+  // InvalidArgument at open.
+  //
+  // The default of 60 seconds is a trade-off. The task costs one short DB mutex
+  // hold per interval, and such a token stays at most about one interval behind
+  // after the recovery. The first run comes one to two intervals after the
+  // open, because the scheduler spreads the first runs of different DBs. So a
+  // recovery in the first interval after the open can leave the token up to two
+  // intervals behind.
+  //
+  // Default: 60
+  uint64_t fence_publish_interval_sec = 60;
+
+  // EXPERIMENTAL: the first sequence number of a tail reader (see
+  // DB::OpenAsTailReader()). A tail reader writes the stream into its own
+  // memtables with sequence numbers from this value on, and reads them together
+  // with the SST files of its writer, whose sequence numbers must stay below
+  // it. So a reader record always wins over the writer's copy of an older
+  // record. A tail reader open fails with InvalidArgument if the writer state
+  // has a sequence number at or above this value. In fence mode (fence_mode), a
+  // write that would get a sequence number at or above this value fails with
+  // InvalidArgument. Each DB checks its own value, so set the same value on the
+  // writer and on its tail readers; then the error shows on the writer, not at
+  // a later reader open. Ingested files are not checked. A fence-mode open and
+  // a tail reader open fail with InvalidArgument if this value is 0 or at least
+  // kMaxSequenceNumber. A tail reader uses the sequence numbers from
+  // reader_seqno_base up to kMaxSequenceNumber (2^56 - 1) in each session. A
+  // reader write that would reach kMaxSequenceNumber fails with
+  // InvalidArgument, so leave the reader enough room. The default 2^55 leaves
+  // half of the sequence number space to each side. The reader starts again at
+  // this value at each open, so one session must fit in the room. As an
+  // estimate, the default room of about 2^55 (3.6e16) sequence numbers lasts
+  // about 114 years at 10 million sequence numbers (keys) per second.
+  //
+  // Default: 1 << 55
+  uint64_t reader_seqno_base = uint64_t{1} << 55;
+
+  // EXPERIMENTAL: the memtable memory budget of a tail reader, in bytes. It
+  // counts every memtable of the reader until no read, iterator or snapshot
+  // uses it, also a memtable that a catch-up dropped. When the memtables use
+  // this much or more, writes to the reader stop. See "Write stops" in
+  // DB::OpenAsTailReader() for how the stop works and when it ends. The stop is
+  // checked at each seal and at the end of each catch-up pass. So before writes
+  // stop, the memtables can pass the budget by up to about one full memtable
+  // (write_buffer_size) per column family, plus the rest of the write group
+  // that filled the last memtable. The budget uses the same measure as
+  // rocksdb.size-all-mem-tables. An immutable memtable counts its used bytes,
+  // so the allocated memory can be larger by up to about one arena block per
+  // memtable, plus unused per-core arena space when memtables are written
+  // concurrently. 0 means no budget. Other DBs ignore it.
+  //
+  // Default: 0
+  uint64_t tail_reader_memtable_budget_bytes = 0;
+
+  // EXPERIMENTAL: the number of immutable memtables of one column family at
+  // which writes to a tail reader stop (see "Write stops" in
+  // DB::OpenAsTailReader()). The stop is checked at each seal and at the end of
+  // each catch-up pass. A read checks every immutable memtable, and the reader
+  // keeps each memtable until it installs the writer state of its fence, so
+  // this bounds the read cost and the memtable count. It must be at least 1;
+  // INT_MAX means no cap. A tail reader ignores max_write_buffer_number for
+  // this. Other DBs ignore it. The default, 64, is an estimate, not a measured
+  // value: a read then checks at most 65 memtables per column family (64
+  // immutable ones and the mutable one), and the reader can still seal many
+  // times before writes stop.
+  //
+  // Default: 64
+  int tail_reader_max_immutable_memtables = 64;
+
   // When DB files other than SST, blob and WAL files are created, use this
   // filesystem temperature. (See also `wal_write_temperature` and various
   // `*_temperature` CF options.) When not `kUnknown`, this overrides any
@@ -3469,6 +3675,99 @@ struct IngestExternalFileOptions {
   // out of the levels above the last level, where an ingested file is then
   // compacted down soon after ingestion.
   bool reject_too_old_file = false;
+
+  // EXPERIMENTAL: the fence token of a bulk load in fence mode (see
+  // DBOptions::fence_mode). A DB in fence mode requires it, and it must be the
+  // same in every argument of one IngestExternalFiles() call and in every
+  // handle that one CommitFileIngestionHandles() call commits. A DB without
+  // fence mode returns InvalidArgument when it is set, as SealAtFence() does,
+  // so that a token is never dropped silently. As in SealAtFence(), a `payload`
+  // of 4 GiB or larger returns InvalidArgument (the MANIFEST record stores its
+  // size in 32 bits).
+  //
+  // A bulk load is one record of the input stream that sits alone between two
+  // fences, A and then B. The application seals A right before the ingestion
+  // and passes B here. Such an ingestion is a fence-step ingestion: it must
+  // start at a fence step (see "Fence step" in include/rocksdb/fence.h). It
+  // fails with InvalidArgument if no fence step happened at or after the open,
+  // if a record was written since the newest fence step, or if B is not larger
+  // than the newest fence. It first flushes every memtable through A, also with
+  // allow_blocking_flush = false, then writes the files and the token of B to
+  // the MANIFEST in one write. As in other ingestions, allow_blocking_flush =
+  // false still returns InvalidArgument when the files overlap a memtable that
+  // is not flushed yet. After it, B is the newest fence, and the next seal
+  // needs a larger ordinal. Two bulk loads can follow each other with no seal
+  // in between, each with a larger token. A commit while the DB is stopped by a
+  // background error returns that error, as SealAtFence() does. The commit
+  // checks this again when its MANIFEST write reaches the head of the MANIFEST
+  // write queue. If an earlier queued MANIFEST write (for example of a
+  // compaction) takes the commit into its own batch, this second check does not
+  // run, and the commit can still succeed after the DB stops.
+  //
+  // Restart rule (the token numbers in this part are an example): the open of
+  // a DB whose newest token is 10 is a fence step only when no SST file holds
+  // data after token 10 and the MANIFEST shows where token 10 ends (see
+  // fence.h). In the two other cases the open is not a fence step, and a bulk
+  // load right after the open fails with InvalidArgument:
+  // - A flush without a token persisted data after token 10.
+  // - Token 10 is only in the full state at the start of the MANIFEST file.
+  //   This happens, for example, after two restarts with no seal in between,
+  //   when each open starts a new MANIFEST file, which is the default.
+  // In these cases the application seals the next fence first and passes the
+  // fence after it here, on this DB and on every process that applies the same
+  // stream with the same ordinals. A write after the open also needs a seal
+  // before the next bulk load.
+  //
+  // Restart example: GetLatestFence() returns token 10 after the open. When
+  // the open is a fence step, the bulk load between fence 10 and the next fence
+  // may follow at once, with token 11. With data after token 10, the open is
+  // not a fence step, so the application seals 11 and bulk loads with token 12
+  // instead of bulk loading with 11.
+  //
+  // Restart limits: the open checks only records that are in SST files. So the
+  // open can be a fence step although the stream had records after token 10,
+  // when no SST file holds any of them:
+  // - The records were lost in a crash, or in a Close() that skips its flush
+  //   (avoid_flush_during_shutdown) or whose flush fails.
+  // - Flushes dropped all of them, for example a Put and a later SingleDelete
+  //   of the same key, or records that a compaction filter removes at flush.
+  // Another process that applies the same stream and still holds those records
+  // is not at a fence step. The recovery rule of fence_mode avoids this
+  // difference. If the application writes its stream position with each write
+  // batch, a flush keeps that position record, or the application resumes from
+  // an older position and writes again. If it replays from token 10, it writes
+  // again after the open. In both ways this DB then rejects the bulk load with
+  // token 11 as well. With more than one fence-mode DB on the same stream, the
+  // opens can also disagree when their MANIFEST histories differ (for example,
+  // only one of them restarted twice with no seal in between). Such an
+  // application seals after every open.
+  //
+  // With PrepareFileIngestion(), the fence-step checks and the flush through
+  // A run in CommitFileIngestionHandles(), so the application can prepare
+  // (copy) the files before it seals A. The commit can then include that
+  // flush, so in fence mode it is not always much shorter than the prepare.
+  // Writes wait behind the ingestion while it flushes through A, as behind a
+  // base ingestion whose files overlap a memtable. While background work is
+  // paused (PauseBackgroundWork()), that flush waits until
+  // ContinueBackgroundWork().
+  //
+  // If the ingestion fails before its MANIFEST I/O (also with an I/O error,
+  // for example a new file that fails to open), B stays free for a retry; the
+  // flush through A may already have run. If the MANIFEST I/O fails, the error
+  // is unrecoverable (see fence_mode): the DB must be reopened, and the staged
+  // files are kept, because the record may be in the MANIFEST. So after the
+  // reopen, the bulk load can be in the DB although the call failed.
+  // GetLatestFence() returns B when it is, and an older token when it is not.
+  //
+  // In fence mode these return NotSupported:
+  // - ingest_behind: it loads data below existing data, out of stream order.
+  // - allow_db_generated_files: its files keep their own sequence numbers,
+  //   which can be below data already in the DB, out of stream order, and
+  //   which can fall in a tail reader's range (see reader_seqno_base).
+  // - atomic_replace_range: its record deletes files. In fence mode only
+  //   compactions delete files, so a process that follows this DB's MANIFEST
+  //   sees flush and ingestion records add files only.
+  std::optional<FenceToken> fence_token;
 
   bool operator==(const IngestExternalFileOptions& rhs) const = default;
 };

@@ -2741,6 +2741,8 @@ void StressTest::OperateDb(ThreadState* thread) {
 
       if (thread->tid == 0 && FLAGS_verify_db_one_in > 0 &&
           thread->rand.OneIn(FLAGS_verify_db_one_in)) {
+        // No stream lock: ContinuouslyVerifyDb() reads only the secondary DB,
+        // which has no tracer (see SharedState::GetStreamLock()).
         ScopedThreadOperation op(thread, StressOperationType::kVerifyDb);
         //  Temporarily disable error injection for verification
         if (db_fault_injection_fs_) {
@@ -2873,6 +2875,10 @@ void StressTest::OperateDb(ThreadState* thread) {
 
       if (thread->rand.OneInOpt(FLAGS_promote_l0_one_in)) {
         TestPromoteL0(thread, column_family);
+      }
+
+      if (FLAGS_fence_mode && thread->rand.OneInOpt(FLAGS_fence_one_in)) {
+        TestSealAtFence(thread);
       }
 
       std::vector<int> rand_column_families =
@@ -3054,6 +3060,8 @@ void StressTest::OperateDb(ThreadState* thread) {
       }
       if (thread->rand.OneInOpt(FLAGS_acquire_snapshot_one_in)) {
         ScopedThreadOperation op(thread, StressOperationType::kSnapshot);
+        std::unique_ptr<StreamReadLock> stream_read =
+            MaybeStreamReadLock(thread);
         MaybeRecordOperationContext(thread, StressOperationType::kSnapshot,
                                     {rand_column_family}, {rand_key});
         TestAcquireSnapshot(thread, rand_column_family, keystr, i);
@@ -3061,6 +3069,14 @@ void StressTest::OperateDb(ThreadState* thread) {
 
       /*always*/ {
         ScopedThreadOperation op(thread, StressOperationType::kSnapshot);
+        // MaybeReleaseSnapshots() reads the DB only when a snapshot is due.
+        // Taking the read side only then keeps a waiting fence step from
+        // holding back every thread at this block.
+        std::unique_ptr<StreamReadLock> stream_read;
+        if (!thread->snapshot_queue.empty() &&
+            i >= thread->snapshot_queue.front().first) {
+          stream_read = MaybeStreamReadLock(thread);
+        }
         Status s = MaybeReleaseSnapshots(thread, i);
         ProcessStatus(shared, "Snapshot", s);
       }
@@ -3076,6 +3092,8 @@ void StressTest::OperateDb(ThreadState* thread) {
 
       if (thread->rand.OneInOpt(FLAGS_key_may_exist_one_in)) {
         ScopedThreadOperation op(thread, StressOperationType::kKeyMayExist);
+        std::unique_ptr<StreamReadLock> stream_read =
+            MaybeStreamReadLock(thread);
         MaybeRecordOperationContext(thread, StressOperationType::kKeyMayExist,
                                     rand_column_families, rand_keys);
         TestKeyMayExist(thread, read_opts, rand_column_families, rand_keys);
@@ -3094,6 +3112,8 @@ void StressTest::OperateDb(ThreadState* thread) {
         ScopedThreadOperation op(
             thread, StressOperationType::kRead,
             ScopedThreadOperation::FinishAction::kFinishSingleOp);
+        std::unique_ptr<StreamReadLock> stream_read =
+            MaybeStreamReadLock(thread);
         ThreadStatusUtil::SetEnableTracking(FLAGS_enable_thread_tracking);
         if (FLAGS_use_multi_get_entity) {
           constexpr uint64_t max_batch_size = 64;
@@ -3148,6 +3168,8 @@ void StressTest::OperateDb(ThreadState* thread) {
         ScopedThreadOperation op(
             thread, StressOperationType::kPrefixScan,
             ScopedThreadOperation::FinishAction::kFinishSingleOp);
+        std::unique_ptr<StreamReadLock> stream_read =
+            MaybeStreamReadLock(thread);
         MaybeRecordOperationContext(thread, StressOperationType::kPrefixScan,
                                     rand_column_families, rand_keys);
         // keys are 8 bytes long, prefix size is FLAGS_prefix_size. There are
@@ -3207,6 +3229,8 @@ void StressTest::OperateDb(ThreadState* thread) {
         ScopedThreadOperation op(
             thread, StressOperationType::kIterate,
             ScopedThreadOperation::FinishAction::kFinishSingleOp);
+        std::unique_ptr<StreamReadLock> stream_read =
+            MaybeStreamReadLock(thread);
         if (FLAGS_use_multiscan) {
           int num_seeks = static_cast<int>(
               std::min(static_cast<uint64_t>(thread->rand.Uniform(64)),
@@ -5323,6 +5347,211 @@ void StressTest::TestCompactFiles(ThreadState* thread,
   }
 }
 
+bool StressTest::UsesStreamLock() const {
+  return FLAGS_fence_mode && FLAGS_ingest_external_file_one_in > 0;
+}
+
+std::unique_ptr<StreamReadLock> StressTest::MaybeStreamReadLock(
+    ThreadState* thread) const {
+  if (!UsesStreamLock()) {
+    return nullptr;
+  }
+  return std::make_unique<StreamReadLock>(thread->shared->GetStreamLock());
+}
+
+bool StressTest::LockStreamForFenceStep(ThreadState* thread,
+                                        uint64_t* wait_micros) {
+  thread->shared->GetFenceMutex()->AssertHeld();
+  // The deadline uses the clock of port::CondVar::TimedWait().
+  SystemClock* clock = SystemClock::Default().get();
+  const uint64_t start = clock->NowMicros();
+  const bool locked = thread->shared->GetStreamLock()->WriteLockUntil(
+      start + SharedState::kStreamWriteLockTimeoutMicros);
+  *wait_micros = clock->NowMicros() - start;
+  return locked;
+}
+
+void StressTest::LogFenceIngestionAttempt(FenceStep* fence,
+                                          const std::string& outcome) const {
+  fprintf(stdout,
+          "Fence-step ingestion attempt %" PRIu64
+          ": %s (stream lock wait %" PRIu64 " us)\n",
+          fence->attempt, outcome.c_str(), fence->lock_wait_micros);
+  // stdout is block-buffered when it is a pipe (as in the crash test). Flush
+  // it, so the line is not lost if the process is killed later.
+  fflush(stdout);
+  fence->logged = true;
+}
+
+uint64_t StressTest::NextFenceOrdinal(ThreadState* thread) {
+  // After a restart the next ordinal starts above the DB's newest token.
+  uint64_t ordinal = thread->shared->GetNextFenceOrdinal();
+  FenceToken latest;
+  Status s = db_->GetLatestFence(&latest);
+  if (s.ok()) {
+    ordinal = std::max(ordinal, latest.ordinal + 1);
+  } else if (!s.IsNotFound()) {
+    fprintf(stderr, "GetLatestFence() failed: %s\n", s.ToString().c_str());
+    thread->shared->SafeTerminate();
+  }
+  return ordinal;
+}
+
+void StressTest::TestSealAtFence(ThreadState* thread) {
+  // Fence ordinals must grow, so one thread at a time takes the next one and
+  // seals.
+  MutexLock l(thread->shared->GetFenceMutex());
+  const uint64_t ordinal = NextFenceOrdinal(thread);
+  Status s = db_->SealAtFence(
+      SealAtFenceOptions(), FenceToken{ordinal, "s" + std::to_string(ordinal)});
+  if (s.ok()) {
+    thread->shared->SetNextFenceOrdinal(ordinal + 1);
+  } else if (!IsErrorInjectedAndRetryable(s) && !s.IsShutdownInProgress()) {
+    // Injected retryable errors are accepted as for other operations.
+    fprintf(stderr, "SealAtFence(%" PRIu64 ") failed: %s\n", ordinal,
+            s.ToString().c_str());
+    thread->shared->SafeTerminate();
+  }
+}
+
+Status StressTest::FenceStepBeforeIngest(
+    ThreadState* thread, int cf, const std::vector<int64_t>& keys,
+    std::vector<PendingExpectedValue>& pending_values, size_t num_files,
+    FenceStep* fence) {
+  if (!FLAGS_fence_mode) {
+    return Status::OK();
+  }
+  SharedState* shared = thread->shared;
+  fence->seqno_before = db_->GetLatestSequenceNumber();
+  if (shared->HasHistory()) {
+    // Step 1 of the marker protocol (see FenceIngestMarker).
+    if (keys.size() != pending_values.size()) {
+      fprintf(stderr, "Fence-step ingestion: %zu keys but %zu pending values\n",
+              keys.size(), pending_values.size());
+      shared->SafeTerminate();
+    }
+    FenceIngestMarker marker;
+    marker.fence_ordinal = fence->b;
+    marker.seqno_before = fence->seqno_before;
+    marker.max_seqnos = num_files;
+    marker.values.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+      marker.values.push_back(FenceIngestMarker::Value{
+          cf, keys[i], pending_values[i].GetFinalValue()});
+    }
+    Status ms = shared->WriteFenceIngestMarker(marker);
+    if (!ms.ok()) {
+      fprintf(stderr, "Writing the fence-step ingestion marker failed: %s\n",
+              ms.ToString().c_str());
+      shared->SafeTerminate();
+    }
+    fence->marker = true;
+  }
+  Status s =
+      db_->SealAtFence(SealAtFenceOptions(),
+                       FenceToken{fence->a, "s" + std::to_string(fence->a)});
+  if (s.ok()) {
+    fence->sealed = true;
+  }
+  return s;
+}
+
+void StressTest::FenceStepAfterFailure(ThreadState* thread, const Status& s,
+                                       FenceStep* fence) {
+  if (!FLAGS_fence_mode) {
+    return;
+  }
+  SharedState* shared = thread->shared;
+  LogFenceIngestionAttempt(
+      fence, s.ok() ? "dropped without a commit" : "failed: " + s.ToString());
+  if (fence->sealed) {
+    // B is free again when the ingestion failed before its MANIFEST I/O, but
+    // skipping it is always safe.
+    shared->SetNextFenceOrdinal(fence->b + 1);
+    // Seqno gap: a failed ingestion can still raise the last seqno (to the
+    // files' global seqno) in memory only. Nothing persists it until a later
+    // flush writes a file. An expected state saved at that seqno would fail
+    // Restore() if the process dies before such a flush, and the next writes
+    // would take seqnos that the trace does not count. So this stops the test
+    // and keeps the marker. Every write and ingestion checks ShouldStopTest()
+    // after it takes the stream lock and then skips its operation, so no write
+    // takes a seqno after the gap. The worker threads keep running reads until
+    // the run ends, and the next run restores the expected state at the old
+    // seqno. The thread turns off its read error injection from the
+    // preparation through the commit, so this needs a fault on another thread
+    // (expected to be rare).
+    if (db_->GetLatestSequenceNumber() != fence->seqno_before) {
+      fprintf(
+          stdout,
+          "The fence-step ingestion at fence %" PRIu64
+          " failed after it took sequence numbers (%s); no write runs for the "
+          "rest of this run\n",
+          fence->b, s.ToString().c_str());
+      // stdout is block-buffered when it is a pipe (as in the crash test).
+      fflush(stdout);
+      shared->SetShouldStopTest();
+      return;
+    }
+  }
+  // Marker: the stop above and an error that ends the run keep the marker.
+  // After a failed MANIFEST write the ingestion can still be in the DB when it
+  // is reopened, and the marker then restores its values (see
+  // FenceIngestMarker).
+  if (fence->marker && (s.ok() || IsErrorInjectedAndRetryable(s))) {
+    Status ds = shared->DeleteFenceIngestMarker();
+    if (!ds.ok()) {
+      fprintf(stderr, "Deleting the fence-step ingestion marker failed: %s\n",
+              ds.ToString().c_str());
+      shared->SafeTerminate();
+    }
+  }
+}
+
+void StressTest::FenceStepAfterCommit(ThreadState* thread, FenceStep* fence) {
+  if (!FLAGS_fence_mode) {
+    return;
+  }
+  SharedState* shared = thread->shared;
+  shared->SetNextFenceOrdinal(fence->b + 1);
+  const uint64_t count =
+      shared->FenceIngestionCommits()->fetch_add(1, std::memory_order_relaxed) +
+      1;
+  LogFenceIngestionAttempt(fence, "ingestion " + std::to_string(count) +
+                                      " committed at fence " +
+                                      std::to_string(fence->b));
+  // A crash in the window that the marker covers (see the kill flag).
+  if (FLAGS_kill_random_test > 0 &&
+      thread->rand.OneInOpt(FLAGS_fence_ingest_kill_after_commit_one_in)) {
+    fprintf(
+        stdout,
+        "Killing after the commit of the fence-step ingestion at fence %" PRIu64
+        "\n",
+        fence->b);
+    fflush(stdout);
+    port::Crash(__FILE__, __LINE__);
+  }
+  if (!fence->marker) {
+    return;
+  }
+  // Step 4 of the marker protocol (see FenceIngestMarker): a new expected
+  // state at the seqno after the ingestion, then the marker is no longer
+  // needed.
+  Status s = db_->EndTrace();
+  if (s.ok()) {
+    s = shared->SaveAtAndAfter(db_);
+  }
+  if (s.ok()) {
+    s = shared->DeleteFenceIngestMarker();
+  }
+  if (!s.ok()) {
+    fprintf(stderr,
+            "Saving the expected state after a fence-step "
+            "ingestion failed: %s\n",
+            s.ToString().c_str());
+    shared->SafeTerminate();
+  }
+}
+
 void StressTest::TestPromoteL0(ThreadState* thread,
                                ColumnFamilyHandle* column_family) {
   int target_level = thread->rand.Next() % options_.num_levels;
@@ -5741,6 +5970,11 @@ uint32_t StressTest::GetRangeHash(ThreadState* thread, const Snapshot* snapshot,
                                   ColumnFamilyHandle* column_family,
                                   const Slice& start_key,
                                   const Slice& end_key) {
+  // The hash check reads the DB, and DBImpl reads its tracer without a lock in
+  // iterator seeks, while a fence-step ingestion restarts the trace (see
+  // SharedState::GetStreamLock()). The caller does not hold the lock across
+  // CompactRange(), so an ingestion never waits for a whole compaction.
+  std::unique_ptr<StreamReadLock> stream_read = MaybeStreamReadLock(thread);
   // This `ReadOptions` is for validation purposes. Ignore
   // `FLAGS_rate_limit_user_ops` to avoid slowing any validation.
   ReadOptions ro;
@@ -6459,6 +6693,23 @@ void StressTest::Open(SharedState* shared, bool reopen) {
 
   if (db_stress_listener_) {
     db_stress_listener_->SetPrimaryDb(db_->GetRootDB());
+  }
+
+  if (FLAGS_fence_mode) {
+    // The token that the open recovered, read before anything can seal the DB
+    // again. Restore() uses it to tell whether a fence-step ingestion whose
+    // new expected state was not saved is in the DB (see FenceIngestMarker).
+    FenceToken token;
+    Status token_s = db_->GetLatestFence(&token);
+    if (token_s.ok()) {
+      shared->SetRecoveredFenceOrdinal(token.ordinal);
+    } else if (token_s.IsNotFound()) {
+      shared->SetRecoveredFenceOrdinal(std::nullopt);
+    } else {
+      fprintf(stderr, "GetLatestFence() after open failed: %s\n",
+              token_s.ToString().c_str());
+      port::ImmediateExit(1);
+    }
   }
 
   if (db_->GetLatestSequenceNumber() < shared->GetPersistedSeqno()) {
@@ -7460,6 +7711,7 @@ void InitializeOptionsFromFlags(
   options.compaction_options_universal.max_read_amp =
       FLAGS_universal_max_read_amp;
   options.atomic_flush = FLAGS_atomic_flush;
+  options.fence_mode = FLAGS_fence_mode;
   options.manual_wal_flush = FLAGS_manual_wal_flush_one_in > 0 ? true : false;
   options.avoid_unnecessary_blocking_io = FLAGS_avoid_unnecessary_blocking_io;
   options.write_dbid_to_manifest = FLAGS_write_dbid_to_manifest;

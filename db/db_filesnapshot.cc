@@ -345,6 +345,13 @@ Status DBImpl::GetLiveFilesStorageInfoForSubsetCheckpoint(
     std::vector<LiveFileStorageInfo>* files,
     std::vector<uint32_t>* excluded_cf_ids,
     SubsetCheckpointOptionsSnapshot* options_snapshot) {
+  // A subset checkpoint does not go through the virtual
+  // GetLiveFilesStorageInfo(); see DBImplTailReader::GetLiveFiles().
+  if (tail_reader_mode_) {
+    return Status::NotSupported(
+        "Not supported in tail reader mode; take checkpoints and backups on "
+        "the writer");
+  }
   // Internal contract: caller must coalesce ids and always include the default
   // CF (it cannot be dropped, so a subset checkpoint without it would produce
   // an unopenable DB). CheckpointImpl enforces this before calling here.

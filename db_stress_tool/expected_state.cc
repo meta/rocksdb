@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #ifdef GFLAGS
@@ -241,6 +242,10 @@ const std::string FileExpectedStateManager::kPersistedSeqnoFilenameSuffix =
 const std::string FileExpectedStateManager::kTempFilenamePrefix = ".";
 const std::string FileExpectedStateManager::kTempFilenameSuffix = ".tmp";
 
+namespace {
+const std::string kFenceIngestMarkerFilename = "FENCE_INGEST.marker";
+}  // namespace
+
 FileExpectedStateManager::FileExpectedStateManager(
     size_t max_key, size_t num_column_families,
     std::string expected_state_dir_path)
@@ -298,6 +303,9 @@ Status FileExpectedStateManager::Open() {
 
   if (s.ok()) {
     s = Clean();
+  }
+  if (s.ok()) {
+    s = LoadFenceIngestMarker();
   }
 
   std::string expected_state_file_path =
@@ -789,7 +797,27 @@ Status FileExpectedStateManager::Restore(DB* db) {
   if (seqno < saved_seqno_) {
     return Status::Corruption("DB is older than any restorable expected state");
   }
-  const uint64_t replay_write_ops = seqno - saved_seqno_;
+  uint64_t replay_write_ops = seqno - saved_seqno_;
+  // A fence-step ingestion that committed but whose new state was not saved
+  // (see FenceIngestMarker). The marker applies only when the reopened DB holds
+  // the ingestion's own token: no seal can pass it before the new state is
+  // saved, and a different token means that the ingestion is not in the DB.
+  const bool apply_marker = marker_.has_value() &&
+                            recovered_fence_ordinal_.has_value() &&
+                            *recovered_fence_ordinal_ == marker_->fence_ordinal;
+  if (apply_marker) {
+    // Nothing is written after the ingestion before the new state is saved,
+    // so the DB is at S plus the seqnos that the ingestion took.
+    if (seqno < marker_->seqno_before ||
+        seqno > marker_->seqno_before + marker_->max_seqnos) {
+      return Status::Corruption(
+          "DB seqno does not fit the fence-step ingestion marker",
+          std::to_string(seqno) + " vs " +
+              std::to_string(marker_->seqno_before) + " + " +
+              std::to_string(marker_->max_seqnos));
+    }
+    replay_write_ops = marker_->seqno_before - saved_seqno_;
+  }
 
   std::string state_filename =
       std::to_string(saved_seqno_) + kStateFilenameSuffix;
@@ -877,6 +905,16 @@ Status FileExpectedStateManager::Restore(DB* db) {
           std::to_string(handler->NumWriteOps()) + " < " +
               std::to_string(replay_write_ops));
     }
+    if (s.ok() && apply_marker) {
+      for (const FenceIngestMarker::Value& v : marker_->values) {
+        state->SetRawValue(v.cf, v.key, v.value);
+      }
+      fprintf(
+          stdout,
+          "Restored the values of the fence-step ingestion at fence %" PRIu64
+          " from its marker\n",
+          marker_->fence_ordinal);
+    }
   }
 
   if (s.ok()) {
@@ -927,7 +965,83 @@ Status FileExpectedStateManager::Restore(DB* db) {
       saved_seqno_ = kMaxSequenceNumber;
     }
   }
+  // LATEST.state now holds the restored values, so the marker is used up. It
+  // goes after the old state and trace files. A crash before the old state
+  // file is deleted restores again with the marker; after that, the next open
+  // deletes the marker, whose saved seqno no longer matches
+  // (LoadFenceIngestMarker()).
+  if (s.ok() && marker_.has_value()) {
+    s = DeleteFenceIngestMarker();
+  }
   return s;
+}
+
+Status FileExpectedStateManager::WriteFenceIngestMarker(
+    const FenceIngestMarker& marker) {
+  std::ostringstream out;
+  out << marker.fence_ordinal << " " << marker.seqno_before << " "
+      << marker.max_seqnos << " " << saved_seqno_ << " " << marker.values.size()
+      << "\n";
+  for (const FenceIngestMarker::Value& v : marker.values) {
+    out << v.cf << " " << v.key << " " << v.value << "\n";
+  }
+  const std::string temp_path =
+      GetTempPathForFilename(kFenceIngestMarkerFilename);
+  Status s = WriteStringToFile(Env::Default(), out.str(), temp_path,
+                               true /* should_sync */);
+  if (s.ok()) {
+    s = Env::Default()->RenameFile(
+        temp_path, GetPathForFilename(kFenceIngestMarkerFilename));
+  }
+  if (s.ok()) {
+    marker_ = marker;
+    marker_->saved_seqno = saved_seqno_;
+  }
+  return s;
+}
+
+Status FileExpectedStateManager::DeleteFenceIngestMarker() {
+  Status s = Env::Default()->DeleteFile(
+      GetPathForFilename(kFenceIngestMarkerFilename));
+  if (s.IsNotFound() || s.IsPathNotFound()) {
+    s = Status::OK();
+  }
+  if (s.ok()) {
+    marker_.reset();
+  }
+  return s;
+}
+
+Status FileExpectedStateManager::LoadFenceIngestMarker() {
+  marker_.reset();
+  std::string data;
+  Status s = ReadFileToString(
+      Env::Default(), GetPathForFilename(kFenceIngestMarkerFilename), &data);
+  if (s.IsNotFound() || s.IsPathNotFound()) {
+    return Status::OK();
+  }
+  if (!s.ok()) {
+    return s;
+  }
+  std::istringstream in(data);
+  FenceIngestMarker marker;
+  size_t count = 0;
+  in >> marker.fence_ordinal >> marker.seqno_before >> marker.max_seqnos >>
+      marker.saved_seqno >> count;
+  for (size_t i = 0; in && i < count; ++i) {
+    FenceIngestMarker::Value v{};
+    in >> v.cf >> v.key >> v.value;
+    marker.values.push_back(v);
+  }
+  if (!in) {
+    // The rename makes the file appear complete, so this is a real error.
+    return Status::Corruption("Cannot parse the fence-step ingestion marker");
+  }
+  if (marker.saved_seqno != saved_seqno_) {
+    return DeleteFenceIngestMarker();
+  }
+  marker_ = std::move(marker);
+  return Status::OK();
 }
 
 Status FileExpectedStateManager::Clean() {
