@@ -9416,11 +9416,14 @@ void VersionSet::GetObsoleteFiles(std::vector<ObsoleteFileInfo>* files,
   assert(blob_files->empty());
   assert(manifest_filenames->empty());
 
-  // Every SST in obsolete_files_ was part of an installed Version (see
-  // ~Version()), so none is an unfinished output of a running job and none
-  // needs min_pending_output protection. Those at or above
-  // min_listener_pending_output might still be reported to event listeners,
-  // so they stay for a later call (see DBImpl::listener_pending_outputs_).
+  // Every SST in obsolete_files_ was part of a Version (see ~Version()): an
+  // installed one, or on a tail reader one that a failed catch-up pass built
+  // and dropped. So none is an unfinished output of a running job and none
+  // needs min_pending_output protection (a tail reader keeps the links that its
+  // catch-up still needs, see VersionSet::protected_table_files()). Those at or
+  // above min_listener_pending_output might still be reported to event
+  // listeners, so they stay for a later call (see
+  // DBImpl::listener_pending_outputs_).
   std::vector<ObsoleteFileInfo> pending_files;
   for (auto& f : obsolete_files_) {
     if (f.metadata->fd.GetNumber() < min_listener_pending_output) {
@@ -9607,7 +9610,7 @@ Status ReactiveVersionSet::Recover(
     const std::vector<ColumnFamilyDescriptor>& column_families,
     std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
     std::unique_ptr<log::Reader::Reporter>* manifest_reporter,
-    std::unique_ptr<Status>* manifest_reader_status) {
+    std::unique_ptr<Status>* manifest_reader_status, ManifestUnitGate* gate) {
   assert(manifest_reader != nullptr);
   assert(manifest_reporter != nullptr);
   assert(manifest_reader_status != nullptr);
@@ -9627,6 +9630,7 @@ Status ReactiveVersionSet::Recover(
       column_families, const_cast<ReactiveVersionSet*>(this), io_tracer_,
       read_options_, trust_manifest_recovery_, defer_sst_file_opening_,
       EpochNumberRequirement::kMightMissing));
+  manifest_tailer_->SetUnitGate(gate);
 
   manifest_tailer_->Iterate(*reader, manifest_reader_status->get());
 
@@ -9662,9 +9666,12 @@ Status ReactiveVersionSet::ReadAndApply(
     std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
     Status* manifest_read_status,
     std::unordered_set<ColumnFamilyData*>* cfds_changed,
-    std::vector<std::string>* files_to_delete) {
+    std::vector<std::string>* files_to_delete, ManifestUnitGate* gate,
+    bool* manifest_switched, bool* incomplete) {
   assert(manifest_reader != nullptr);
   assert(cfds_changed != nullptr);
+  assert(gate == nullptr ||
+         (manifest_switched != nullptr && incomplete != nullptr));
   mu->AssertHeld();
 
   // An error from applying a MANIFEST record is final. The tailer can have
@@ -9677,7 +9684,20 @@ Status ReactiveVersionSet::ReadAndApply(
   Status s;
   log::Reader* reader = manifest_reader->get();
   assert(reader);
-  s = MaybeSwitchManifest(reader->GetReporter(), manifest_reader);
+  if (gate == nullptr) {
+    s = MaybeSwitchManifest(reader->GetReporter(), manifest_reader);
+  } else {
+    // A tail reader keeps reading the MANIFEST it has. It only notes that
+    // CURRENT names another one. GetCurrentManifestPath() writes the number
+    // it reads, so pass a local, not manifest_file_number_.
+    std::string current_path;
+    uint64_t current_number = 0;
+    s = GetCurrentManifestPath(dbname_, fs_.get(), /*is_retry=*/false,
+                               &current_path, &current_number);
+    if (s.ok()) {
+      *manifest_switched = current_path != reader->file()->file_name();
+    }
+  }
   if (!s.ok()) {
     return s;
   }
@@ -9699,8 +9719,20 @@ Status ReactiveVersionSet::ReadAndApply(
     resume_after_manifest_read_error_ = false;
   }
   assert(manifest_tailer_->status().ok());
+  manifest_tailer_->SetUnitGate(gate);
+  manifest_tailer_->SetRequireAllColumnFamiliesComplete(gate != nullptr);
+  // A tail reader catches up at every seal, and a pass adds few files per
+  // column family, so it opens them on this thread (see
+  // SetFileOpeningThreads()). Seals and writes that seal a full memtable wait
+  // for the DB mutex during the pass; reads do not (see DBImpl::tail_pub_mu_).
+  manifest_tailer_->SetFileOpeningThreads(gate != nullptr ? 1 : 0);
   manifest_tailer_->Iterate(*(manifest_reader->get()), manifest_read_status);
   s = manifest_tailer_->status();
+  if (incomplete != nullptr) {
+    // A pass that appended its Versions counts as complete, also when the
+    // read then reports an error: the caller must install and retire it.
+    *incomplete = !manifest_tailer_->LastPassAppendedVersions();
+  }
   if (manifest_reader->get()->hasReadError()) {
     resume_after_manifest_read_error_ = true;
     if (s.ok()) {
@@ -9712,7 +9744,10 @@ Status ReactiveVersionSet::ReadAndApply(
                           manifest_reader->get()->file()->file_name());
     }
   }
-  if (s.ok()) {
+  // A gated pass that installs nothing (incomplete) keeps the changed column
+  // families in the tailer, so that the pass that installs gets all of them,
+  // also when that pass then reports a read error.
+  if (gate == nullptr ? s.ok() : manifest_tailer_->LastPassAppendedVersions()) {
     *cfds_changed = std::move(manifest_tailer_->GetUpdatedColumnFamilies());
   }
   if (files_to_delete) {
@@ -9720,6 +9755,17 @@ Status ReactiveVersionSet::ReadAndApply(
   }
 
   return s;
+}
+
+void ReactiveVersionSet::RebuildProtectedTableFiles() {
+  protected_table_files_.clear();
+  if (manifest_tailer_) {
+    manifest_tailer_->AddPendingFileNumbers(&protected_table_files_);
+  }
+}
+
+size_t ReactiveVersionSet::NumHeldManifestUnits() const {
+  return manifest_tailer_ ? manifest_tailer_->NumHeldUnits() : 0;
 }
 
 Status ReactiveVersionSet::NewManifestReader(
