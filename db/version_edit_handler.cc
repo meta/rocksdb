@@ -56,14 +56,26 @@ void VersionEditHandlerBase::Iterate(log::Reader& reader,
       s = read_buffer_.AddEdit(&edit);
     }
     if (s.ok()) {
+      const bool full_state = collecting_full_state_ && unit_gate_ != nullptr;
       if (edit.IsInAtomicGroup()) {
         if (read_buffer_.IsFull()) {
           last_valid_record_end_ = reader.LastRecordEnd();
           std::vector<VersionEdit> unit =
               std::move(read_buffer_.replay_buffer());
           read_buffer_.Clear();
-          s = ProcessUnit(std::move(unit), &held, &recovered_edits);
+          if (full_state) {
+            for (VersionEdit& e : unit) {
+              full_state_unit_.push_back(std::move(e));
+            }
+            unit = std::move(full_state_unit_);
+            full_state_unit_.clear();
+            collecting_full_state_ = false;
+          }
+          s = ProcessUnit(std::move(unit), full_state, &held, &recovered_edits);
         }
+      } else if (full_state) {
+        last_valid_record_end_ = reader.LastRecordEnd();
+        full_state_unit_.push_back(std::move(edit));
       } else {
         last_valid_record_end_ = reader.LastRecordEnd();
         if (unit_gate_ == nullptr) {
@@ -77,7 +89,8 @@ void VersionEditHandlerBase::Iterate(log::Reader& reader,
         } else {
           std::vector<VersionEdit> unit;
           unit.push_back(std::move(edit));
-          s = ProcessUnit(std::move(unit), &held, &recovered_edits);
+          s = ProcessUnit(std::move(unit), /*is_full_state=*/false, &held,
+                          &recovered_edits);
         }
       }
     }
@@ -120,34 +133,36 @@ Status VersionEditHandlerBase::ApplyUnit(std::vector<VersionEdit>& unit,
                                          size_t* recovered_edits) {
   assert(!unit.empty());
   ColumnFamilyData* cfd = nullptr;
-  if (!unit.front().IsInAtomicGroup()) {
-    assert(unit.size() == 1);
-    Status s = ApplyVersionEdit(unit.front(), &cfd);
-    if (s.ok()) {
-      ++*recovered_edits;
-    }
-    return s;
-  }
-  Status s = OnAtomicGroupReplayBegin();
+  Status s;
+  bool in_group = false;
   for (size_t i = 0; s.ok() && i < unit.size(); i++) {
+    // Only a full-state unit has records before its atomic group.
+    if (unit[i].IsInAtomicGroup() && !in_group) {
+      in_group = true;
+      s = OnAtomicGroupReplayBegin();
+      if (!s.ok()) {
+        break;
+      }
+    }
     s = ApplyVersionEdit(unit[i], &cfd);
     if (s.ok()) {
       ++*recovered_edits;
     }
   }
-  if (s.ok()) {
+  if (s.ok() && in_group) {
     s = OnAtomicGroupReplayEnd();
   }
   return s;
 }
 
 Status VersionEditHandlerBase::ProcessUnit(std::vector<VersionEdit>&& unit,
-                                           bool* held,
+                                           bool is_full_state, bool* held,
                                            size_t* recovered_edits) {
   if (unit_gate_ != nullptr) {
     unit_gate_->OnUnitRead(unit);
     if (!*held) {
-      const Status gate_status = unit_gate_->CheckUnit(unit, /*in_run=*/false);
+      const Status gate_status =
+          unit_gate_->CheckUnit(unit, is_full_state, /*in_run=*/false);
       if (!gate_status.ok()) {
         *held = true;
       }
@@ -155,13 +170,30 @@ Status VersionEditHandlerBase::ProcessUnit(std::vector<VersionEdit>&& unit,
     if (*held) {
       const bool has_token = UnitHasFenceToken(unit);
       OnUnitHeld(unit);
-      held_units_.push_back(std::move(unit));
+      held_units_.push_back(HeldUnit{std::move(unit), is_full_state});
       // A tokened unit can end the run that the held units wait for, so that
       // the run applies in this Iterate().
+      // Cost: each drain checks a waiting full state again. So while the
+      // reader is behind, the first pass after a switch checks the full state
+      // once for each tokened unit that it reads, under the DB mutex.
       return has_token ? DrainHeldUnits(held, recovered_edits) : Status::OK();
     }
   }
   return ApplyUnit(unit, recovered_edits);
+}
+
+bool VersionEditHandlerBase::HasHeldTokenedUnit() const {
+  for (const HeldUnit& unit : held_units_) {
+    if (unit.is_full_state) {
+      continue;
+    }
+    for (const VersionEdit& e : unit.edits) {
+      if (e.HasFenceToken()) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 Status VersionEditHandlerBase::DrainHeldUnits(bool* held,
@@ -172,10 +204,11 @@ Status VersionEditHandlerBase::DrainHeldUnits(bool* held,
   *held = false;
   Status s;
   while (s.ok() && unit_gate_ != nullptr && !held_units_.empty()) {
-    Status gate_status =
-        unit_gate_->CheckUnit(held_units_.front(), /*in_run=*/false);
+    HeldUnit& front = held_units_.front();
+    Status gate_status = unit_gate_->CheckUnit(front.edits, front.is_full_state,
+                                               /*in_run=*/false);
     if (gate_status.ok()) {
-      s = ApplyUnit(held_units_.front(), recovered_edits);
+      s = ApplyUnit(front.edits, recovered_edits);
       held_units_.pop_front();
       continue;
     }
@@ -183,13 +216,15 @@ Status VersionEditHandlerBase::DrainHeldUnits(bool* held,
       *held = true;
       break;
     }
-    // Run release. The front unit is held because it waits for a token. Find
-    // the first held unit with a token: it ends the run. Then check the units
-    // before it again, with `in_run` = true, check the tokened unit, and apply
-    // them all only if every check passes. The front unit is checked twice:
-    // once above, and once here as part of the run.
-    size_t end = 0;
-    while (end < held_units_.size() && !UnitHasFenceToken(held_units_[end])) {
+    // Run release. The front unit is held because it waits for a token. The
+    // run ends at the first later held unit with a token (the front unit can
+    // carry a token itself: the full state of a new MANIFEST). Then check the
+    // units before it again, with `in_run` = true, check the tokened unit, and
+    // apply them all only if every check passes. The front unit is checked
+    // twice: once above, and once here as part of the run.
+    size_t end = 1;
+    while (end < held_units_.size() &&
+           !UnitHasFenceToken(held_units_[end].edits)) {
       ++end;
     }
     if (end == held_units_.size()) {
@@ -201,17 +236,20 @@ Status VersionEditHandlerBase::DrainHeldUnits(bool* held,
     // must leave nothing applied.
     gate_status = Status::OK();
     for (size_t i = 0; gate_status.ok() && i < end; ++i) {
-      gate_status = unit_gate_->CheckUnit(held_units_[i], /*in_run=*/true);
+      gate_status = unit_gate_->CheckUnit(
+          held_units_[i].edits, held_units_[i].is_full_state, /*in_run=*/true);
     }
     if (gate_status.ok()) {
-      gate_status = unit_gate_->CheckUnit(held_units_[end], /*in_run=*/false);
+      gate_status = unit_gate_->CheckUnit(held_units_[end].edits,
+                                          held_units_[end].is_full_state,
+                                          /*in_run=*/false);
     }
     if (!gate_status.ok()) {
       *held = true;
       break;
     }
     for (size_t i = 0; s.ok() && i <= end; ++i) {
-      s = ApplyUnit(held_units_.front(), recovered_edits);
+      s = ApplyUnit(held_units_.front().edits, recovered_edits);
       held_units_.pop_front();
     }
   }
@@ -1528,8 +1566,8 @@ void ManifestTailer::AddPendingFileNumbers(
 
 void VersionEditHandlerBase::AddHeldUnitFileNumbers(
     UnorderedSet<uint64_t>* numbers) const {
-  for (const std::vector<VersionEdit>& unit : held_units_) {
-    for (const VersionEdit& edit : unit) {
+  for (const HeldUnit& unit : held_units_) {
+    for (const VersionEdit& edit : unit.edits) {
       for (const auto& level_and_file : edit.GetNewFiles()) {
         numbers->insert(level_and_file.second.fd.GetNumber());
       }

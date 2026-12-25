@@ -571,31 +571,26 @@ class DB {
   // needs the same margin.
   //
   // Holds. In these cases the catch-up stops at its last installed state and
-  // keeps serving it until the application closes and opens the reader again:
-  // - The writer starts a new MANIFEST (at a writer restart, or when its
-  //   MANIFEST reaches max_manifest_file_size). The catch-up logs the reason.
-  //   If the writer already deleted its old MANIFEST, the logged reason is a
-  //   read error of that file. If the old writer MANIFEST ends with writer
-  //   flushes without a token (for example, the shutdown flush of a writer that
-  //   wrote after its last seal), the passes return OK and the hold is not
-  //   logged.
+  // keeps serving it until the application closes and opens the reader again,
+  // or, where noted, a lost tail ends the hold:
   // - The writer adds or drops a column family. The catch-up logs the reason.
   // - The application skipped a seal that the writer made. Once the reader
   //   seals a later fence, the catch-up holds with Corruption at that writer
-  //   token.
+  //   token. A lost tail (see "New writer MANIFEST") also ends this hold. A
+  //   skipped seal in a lost tail is not reported.
   // - Applying a MANIFEST record fails, or a table file fails to open with an
   //   error other than a missing or corrupt file (for example, an I/O error).
   //   As on a plain follower, these errors stop the catch-up.
   // - The catch-up holds on a missing file while writes are stopped. The reader
   //   cannot reach the fence that would heal the hold.
   // While it holds, the reader keeps the writer's MANIFEST records that it
-  // reads in memory, up to the end of the current writer MANIFEST.
-  // tail_reader_memtable_budget_bytes does not count them. GetLatestFence()
-  // stops moving, and writes stop once memory fills (at once while a bulk seal
-  // waits for its install). The application has no status that says a reopen is
-  // needed: an application that sees GetLatestFence() stay behind the writer's
-  // newest token for longer than it expects, or sees "rocksdb.is-write-stopped"
-  // stay 1, reopens the reader.
+  // reads in memory, up to the end of the current writer MANIFEST. A lost tail
+  // also drops them. tail_reader_memtable_budget_bytes does not count them.
+  // GetLatestFence() stops moving, and writes stop once memory fills (at once
+  // while a bulk seal waits for its install). The application has no status
+  // that says a reopen is needed: an application that sees GetLatestFence()
+  // stay behind the writer's newest token for longer than it expects, or sees
+  // "rocksdb.is-write-stopped" stay 1, reopens the reader.
   //
   // Bulk load: the writer ingests files at fence F_b, right after a seal at
   // fence F_a (the fences A and B of IngestExternalFileOptions::fence_token).
@@ -608,7 +603,8 @@ class DB {
   // - Sealed without wait_for_install: the catch-up holds at F_b. Writes do not
   //   stop then, so reads show records after the bulk load without the bulk
   //   data (for example, a merge applies to the value before the bulk load),
-  //   and GetLatestFence() stops moving, until the reader is reopened.
+  //   and GetLatestFence() stops moving, until the reader is reopened or a lost
+  //   tail drops the held unit (see "New writer MANIFEST" below).
   // - Install cost: the catch-up pass that installs F_b checks and opens every
   //   bulk file one at a time while it holds the DB mutex (the reader links
   //   each file when it reads the record, see the limits below).
@@ -645,24 +641,95 @@ class DB {
   //   a bulk seal of F_b stops writes again until the catch-up installs F_b, so
   //   the application bulk seals F_b again only if the writer still publishes
   //   F_b (for example, it retries the ingestion).
-  // - Writer restart with data after its newest token T (for example, data
-  //   that the writer's shutdown flush persisted): the writer's open is not a
-  //   fence step (see IngestExternalFileOptions::fence_token), so the writer
-  //   refuses a bulk load at T+1. The reader refuses the bulk seal of T+1 when
-  //   it wrote that data, by the same rule (nothing written since the newest
-  //   fence step). The application seals T+1 on both DBs and bulk loads at
-  //   T+2, so both keep the same ordinals. After a writer restart, the reader
-  //   also needs a reopen (see Holds).
+  // - Writer restart with data after its newest token T (for example, data that
+  //   the writer's shutdown flush persisted): the writer's open is not a fence
+  //   step (see IngestExternalFileOptions::fence_token), so the writer refuses
+  //   a bulk load at T+1. The reader refuses the bulk seal of T+1 when it wrote
+  //   that data, by the same rule (nothing written since the newest fence
+  //   step). The application seals T+1 on both DBs and bulk loads at T+2, so
+  //   both keep the same ordinals.
   // - Writer open that is not a fence step because its MANIFEST does not show
   //   where T ends (see IngestExternalFileOptions::fence_token): the writer
-  //   refuses a bulk load at T+1. A reader that has not been reopened since
-  //   the writer restart, and wrote no record since its newest fence step,
-  //   accepts the bulk seal of T+1. When the application then seals T+1 on
-  //   the reader as in the case above, that seal returns InvalidArgument,
-  //   because the reader already sealed T+1. The reader's writes stop until
-  //   the reopen. To avoid this case, seal both DBs after every writer open,
-  //   as the fence_token comment advises.
+  //   refuses a bulk load at T+1. A reader that has not been reopened since the
+  //   writer restart, and wrote no record since its newest fence step, accepts
+  //   the bulk seal of T+1. When the application then seals T+1 on the reader
+  //   as in the case above, that seal returns InvalidArgument, because the
+  //   reader already sealed T+1. The reader's writes stop until the catch-up
+  //   installs the writer's T+1. To avoid this case, seal both DBs after every
+  //   writer open, as the fence_token comment advises.
   // - Seals of one reader must not run at the same time.
+  //
+  // New writer MANIFEST: the writer starts a new MANIFEST, for example at a
+  // writer open, or when the MANIFEST reaches its size limit (see
+  // max_manifest_file_size). The new MANIFEST starts with the full state: the
+  // writer's complete state at its newest fence, plus any later data that
+  // flushes without a token persisted. The writer deletes the old MANIFEST
+  // soon after, unless its file deletions are disabled. The reader follows the
+  // writer to the new MANIFEST without a reopen; in the usual case the
+  // application needs to do nothing other than follow the sizing guidance
+  // below. A switch happens at the start of a catch-up pass, in one of two
+  // cases: a normal switch or a lost tail.
+  // - Normal switch: the reader has read the old MANIFEST to its end. It
+  //   installs every held fence of the old MANIFEST, drops what it still holds
+  //   without a newer token (writer flushes after the newest token, and a full
+  //   state that waits), and then switches. If a held fence of the old
+  //   MANIFEST never installs (for example, the reader never seals it), the
+  //   reader stays on the old MANIFEST until a lost tail happens.
+  // - Lost tail: a read of the old MANIFEST failed, CURRENT names the new one,
+  //   and the reopen of the old MANIFEST returns NotFound or PathNotFound (for
+  //   example, the writer deleted the old file). Any other reopen error keeps
+  //   what the reader holds, and a later pass tries again. On a lost tail, the
+  //   reader cannot read the rest of the old MANIFEST. It drops every writer
+  //   change from the old MANIFEST that it still holds, and switches. A
+  //   dropped change also ends its hold (for example, a bulk fence that the
+  //   reader sealed without wait_for_install).
+  // - Full state: the reader applies the full state at once only when it
+  //   restates the reader's state: the same newest token, no writer data after
+  //   it, and only files that the reader has installed. Otherwise the reader
+  //   holds the full state, like a writer flush without a token, until the
+  //   first fence that the writer publishes after the switch, and installs at
+  //   that fence once the reader has sealed it. This is the usual case after a
+  //   writer restart that wrote after its last seal (its shutdown flush
+  //   persists data after the newest token), and also after a second new writer
+  //   MANIFEST (a restart or a roll) before a new fence. If the writer
+  //   publishes no new fence (for example, it stays idle after a restart), the
+  //   catch-up keeps holding, and a reopen also waits for that fence.
+  // - Cost: a switch checks every writer file under the DB mutex, as a
+  //   follower switch does.
+  // - Memory: after a switch with a held full state, the reader frees
+  //   memtables again only at the first fence that the writer publishes after
+  //   the switch, and keeps every memtable from its installed fence through
+  //   that fence. If the writer starts a new MANIFEST more than once while the
+  //   reader is behind, the reader can also miss the tokens of a MANIFEST that
+  //   it never opened. It then frees memtables only at the first fence after
+  //   the full state of the newest MANIFEST. The held records stay in memory,
+  //   and tail_reader_memtable_budget_bytes does not count them. As an
+  //   estimate, a held full state uses about 464 bytes per writer file (the
+  //   sizeof of one decoded file record on x86-64, which can change between
+  //   releases), plus the file's smallest and largest keys when they do not
+  //   fit in the string's inline buffer: about 46 MB plus the keys for 100,000
+  //   files. The pass that applies it needs about twice that for a short time.
+  // - Write stops: writes stop until the reader is reopened in two cases. The
+  //   memtables do not fit in tail_reader_memtable_budget_bytes or
+  //   tail_reader_max_immutable_memtables, or the reader seals a bulk-load
+  //   fence at or below the full state's fence with wait_for_install and the
+  //   stream has records after that fence.
+  // - Restored or repaired writer: after the writer is restored from a backup
+  //   or an older copy, or repaired, close the reader, delete the reader
+  //   directory and open it again (see Known limits). A running reader does
+  //   not always detect such a writer. A full state with a token below the
+  //   token that the reader applied returns Corruption, and a full state
+  //   without a token holds the catch-up, but each lasts only until the writer
+  //   starts another MANIFEST, which drops the held full state. In other
+  //   cases, and after such a switch, the reader can follow the restored
+  //   writer, whose new files can reuse the numbers of files that the reader
+  //   still uses, so the reader can hold with an error or return data of the
+  //   old files. DB::OpenAsTailReader() returns TryAgain until the writer,
+  //   opened with fence_mode, publishes its first token.
+  // - Sizing guidance: use a large max_manifest_file_size on the writer, avoid
+  //   writer restarts while the writer is ahead of the reader, and size the
+  //   reader budget for the writer's lead at a restart plus one writer fence
+  //   interval.
   //
   // Not supported:
   // - Options (InvalidArgument or NotSupported): fence_mode, unordered_write,
