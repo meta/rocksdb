@@ -2485,6 +2485,11 @@ int DBImpl::Level0StopWriteTrigger(ColumnFamilyHandle* column_family) {
 Status DBImpl::FlushAllColumnFamilies(const FlushOptions& flush_options,
                                       FlushReason flush_reason) {
   mutex_.AssertHeld();
+  // A tail reader never flushes its memtables (DB::OpenAsTailReader()).
+  assert(!tail_reader_mode_);
+  if (tail_reader_mode_) {
+    return Status::NotSupported("A tail reader never flushes");
+  }
   Status status;
   if (immutable_db_options_.atomic_flush || flush_options.force_atomic_flush) {
     mutex_.Unlock();
