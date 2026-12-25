@@ -170,6 +170,26 @@ std::vector<DBImpl::FenceGroup> DBImpl::TEST_GetFenceGroups() {
   return {fence_groups_.begin(), fence_groups_.end()};
 }
 
+void DBImpl::TEST_ScheduleFenceFlush() {
+  InstrumentedMutexLock l(&mutex_);
+  autovector<ColumnFamilyData*> cfds;
+  for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+    if (!cfd->IsDropped() && cfd->initialized()) {
+      cfds.push_back(cfd);
+    }
+  }
+  FlushRequest flush_req;
+  flush_req.atomic_flush = true;
+  GenerateFlushRequest(cfds, FlushReason::kFence, &flush_req);
+  EnqueuePendingFlush(flush_req);
+  MaybeScheduleFlushOrCompaction();
+}
+
+size_t DBImpl::TEST_FlushQueueSize() {
+  InstrumentedMutexLock l(&mutex_);
+  return flush_queue_.size();
+}
+
 size_t DBImpl::TEST_GetWBMFlushableMemUsage() {
   InstrumentedMutexLock l(&mutex_);
   assert(wbm_flush_initiator_ != nullptr);
@@ -387,6 +407,11 @@ int DBImpl::TEST_BGCompactionsAllowed() const {
 int DBImpl::TEST_BGFlushesAllowed() const {
   InstrumentedMutexLock l(&mutex_);
   return GetBGJobLimits().max_flushes;
+}
+
+int DBImpl::TEST_BGFlushScheduled() const {
+  InstrumentedMutexLock l(&mutex_);
+  return bg_flush_scheduled_;
 }
 
 int DBImpl::TEST_NumRunningBottomCompactions() const {
