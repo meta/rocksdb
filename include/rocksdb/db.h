@@ -528,11 +528,15 @@ class DB {
   // waits like a normal write stop: "rocksdb.is-write-stopped" is 1, and a
   // no_slowdown write gets Incomplete. A catch-up pass ends the stop once the
   // memtables are below both limits (a bulk seal also stops writes until its
-  // install, see "Bulk load" below). A dropped memtable counts until the last
-  // read that uses it releases it, so the stop can end only at a later pass.
-  // When no SealAtFence() runs (a seal waits behind a stopped write), that is
-  // the next periodic pass, up to follower_refresh_catchup_period_ms later. To
-  // close the reader while a write waits:
+  // install, see "Bulk load" below). A dropped memtable counts until no read,
+  // iterator or snapshot uses it (see "Snapshots" below), so the stop can end
+  // only at a pass after the last use ends. When no SealAtFence() runs (a seal
+  // waits behind a stopped write), that pass is the next periodic pass, up to
+  // follower_refresh_catchup_period_ms later. A snapshot keeps its memtables in
+  // memory until it is released, so the stop may not end while the snapshot
+  // lives. So a thread that holds a snapshot of this reader must not make a
+  // reader write that can wait for the stop. To close the reader while a write
+  // waits:
   // 1. Call CancelAllBackgroundWork(db, /*wait=*/false) from
   //    rocksdb/convenience.h. A blocked write then returns ShutdownInProgress.
   // 2. Wait until the other threads that use the reader return. Do not call
@@ -551,24 +555,27 @@ class DB {
   // catch-up pass holds the DB mutex; that hold includes MANIFEST and table
   // file I/O. A write that seals a full memtable and GetLatestFence() also wait
   // for a running pass. Data reads (Get(), GetEntity(), MultiGet(),
-  // MultiGetEntity(), GetMergeOperands(), iterators and NewIterators()) never
-  // wait for a pass: a seal or an install makes its new state visible to reads
-  // in one short step that does no I/O, and a read waits at most for that step.
-  // Property calls (also "rocksdb.is-write-stopped"), metadata calls and
-  // GetLatestFence() take the DB mutex, so they wait for a running pass. A pass
-  // runs at each SealAtFence(), at each follower_refresh_catchup_period_ms, and
-  // up to follower_catchup_retry_count times while passes fail.
+  // MultiGetEntity(), GetMergeOperands(), iterators, NewIterators(),
+  // GetSnapshot() and ReleaseSnapshot()) never wait for a pass: a seal or an
+  // install makes its new state visible to reads in one short step that does no
+  // I/O, and a read waits at most for that step. Property calls (also
+  // "rocksdb.is-write-stopped"), metadata calls and GetLatestFence() take the
+  // DB mutex, so they wait for a running pass. A pass runs at each
+  // SealAtFence(), at each follower_refresh_catchup_period_ms, and up to
+  // follower_catchup_retry_count times while passes fail.
   //
   // Sizing guidance (RocksDB does not check it; outside it, writes can stop for
   // good, and the application fixes the configuration and reopens the reader):
   // tail_reader_memtable_budget_bytes must hold the records between two fences,
   // plus the records that the reader applies in one catch-up period
   // (follower_refresh_catchup_period_ms), plus one write_buffer_size per column
-  // family, plus the memory that long-lived iterators pin. The reader frees
-  // memory only at the tokens that the writer publishes. Writer flushes without
-  // a token (DBOptions::fence_mode) free writer memory, not reader memory: the
-  // reader holds them until the next token. tail_reader_max_immutable_memtables
-  // needs the same margin.
+  // family, plus the memory that long-lived snapshots and iterators pin. The
+  // reader frees memory only at the tokens that the writer publishes. Writer
+  // flushes without a token (DBOptions::fence_mode) free writer memory, not
+  // reader memory: the reader holds them until the next token.
+  // tail_reader_max_immutable_memtables needs the same margin for the records.
+  // It does not count the memtables that only snapshots and iterators pin;
+  // only the budget counts them.
   //
   // Holds. In these cases the catch-up stops at its last installed state and
   // keeps serving it until the application closes and opens the reader again,
@@ -731,6 +738,47 @@ class DB {
   //   reader budget for the writer's lead at a restart plus one writer fence
   //   interval.
   //
+  // Snapshots: GetSnapshot() pins, in one step, the current state of every
+  // column family (the writer files and the reader memtables) and the reader
+  // sequence number. As on other DBs, it returns nullptr when the memtable of
+  // a column family does not support snapshots (a custom MemTableRep).
+  // - Reads at a snapshot: when ReadOptions::snapshot names it, these calls
+  //   read that state, also after a catch-up that drops the memtables or a
+  //   writer compaction that removes the files: Get(), GetAsync(),
+  //   GetEntity() with a column family, GetEntityLazy(), GetMergeOperands(),
+  //   KeyMayExist(), NewIterator(), NewIterators(), and the iterators built
+  //   on them (NewMultiScan(), NewCoalescingIterator(),
+  //   NewAttributeGroupIterator()). An iterator from NewIterator(),
+  //   NewIterators(), NewCoalescingIterator() or NewAttributeGroupIterator()
+  //   that was created with a snapshot keeps its view after
+  //   ReleaseSnapshot(). NewMultiScan() can create a new iterator from its
+  //   ReadOptions while it runs, so keep the snapshot until the MultiScan is
+  //   destroyed.
+  // - Not supported: these return NotSupported with a snapshot: MultiGet()
+  //   (all forms), MultiGetEntity(), MultiGetEntityLazy(), GetEntity() with
+  //   attribute groups (in each group's status), Iterator::Refresh(snapshot),
+  //   Refresh() of an iterator created with a snapshot
+  //   (auto_refresh_iterator_with_snapshot has no effect), and, as on other
+  //   secondary DBs, GetWithMetadata() and GetEntityWithMetadata() that ask
+  //   for newer_version_present. A snapshot that this reader did not create
+  //   also returns NotSupported (KeyMayExist() returns false).
+  //   GetApproximateSizes() and the properties take no snapshot, and the
+  //   snapshot properties (rocksdb.num-snapshots,
+  //   rocksdb.oldest-snapshot-time and rocksdb.oldest-snapshot-sequence) do
+  //   not count reader snapshots. GetUnixTime() and GetTimestamp() of a
+  //   reader snapshot return 0.
+  // - Lifetime: until ReleaseSnapshot(), and until the iterators and results
+  //   created with the snapshot (GetEntityLazy() and large GetMergeOperands()
+  //   results) are destroyed, the pinned memtables stay in memory and count
+  //   toward tail_reader_memtable_budget_bytes, and the links to the pinned
+  //   files stay. After that, a background thread frees the pinned memtables,
+  //   and the next catch-up pass deletes the links of files that no Version
+  //   uses. A ReleaseSnapshot() that races with a read at the same snapshot
+  //   is a misuse: it frees the SuperVersion that the read uses. Close()
+  //   returns Aborted while a snapshot is unreleased, as on other DBs:
+  //   release the snapshots and call Close() again. The destructor releases
+  //   the snapshots that are left.
+  //
   // Not supported:
   // - Options (InvalidArgument or NotSupported): fence_mode, unordered_write,
   //   two_write_queues, enable_pipelined_write, manual_wal_flush,
@@ -738,8 +786,6 @@ class DB {
   //   and max_successive_merges > 0.
   // - Calls (NotSupported): IngestExternalFile(s), IngestWriteBatchWithIndex(),
   //   Flush(), WaitForCompact() with a flush and TryCatchUpWithPrimary().
-  // - Snapshots: GetSnapshot() returns nullptr, and ReadOptions::snapshot must
-  //   be nullptr.
   // - Checkpoints and backups (Checkpoint, BackupEngine, GetLiveFiles(),
   //   GetLiveFilesStorageInfo(), GetLiveFilesChecksumInfo()) return
   //   NotSupported: the reader's own data is only in memtables, so take

@@ -181,6 +181,15 @@ size_t DBImplSecondary::TEST_PendingSuperVersionCleanups() {
   return deferred_sv_cleanups_.size() + deferred_sv_cleanups_in_flight_;
 }
 
+void DBImplSecondary::TEST_WaitForSuperVersionCleanups() {
+  CleanupDeferredSuperVersions();
+  std::unique_lock<std::mutex> lock(retired_secondary_read_views_mutex_);
+  retired_secondary_read_views_cv_.wait(lock, [this]() {
+    return deferred_sv_cleanups_.empty() &&
+           deferred_sv_cleanups_in_flight_ == 0;
+  });
+}
+
 bool DBImplSecondary::HasReclaimableSecondaryReadView() const {
   if (!deferred_sv_cleanups_.empty()) {
     return true;
@@ -953,7 +962,26 @@ Iterator* DBImplSecondary::NewIterator(const ReadOptions& _read_options,
   if (read_options.tailing) {
     return NewErrorIterator(Status::NotSupported(
         "tailing iterator not supported in secondary mode"));
+  }
+  SuperVersion* pinned_sv = nullptr;
+  SequenceNumber pinned_seq = kMaxSequenceNumber;
+  if (read_options.snapshot != nullptr) {
+    const Status resolve_status =
+        ResolveSnapshotForRead(read_options, cfd, &pinned_sv, &pinned_seq);
+    if (!resolve_status.ok()) {
+      return NewErrorIterator(resolve_status);
+    }
+  }
+  if (pinned_sv != nullptr) {
+    // A tail reader snapshot: the iterator takes its own reference to the
+    // pinned SuperVersion, so it can outlive the snapshot.
+    return NewIteratorImpl(read_options, cfh, pinned_sv->Ref(), pinned_seq,
+                           nullptr /*read_callback*/,
+                           false /*expose_blob_index*/,
+                           false /*allow_refresh*/);
   } else if (read_options.snapshot != nullptr) {
+    // Only a DB that is not a tail reader gets here with a snapshot: on a tail
+    // reader, the hook above returns a pinned view or an error.
     // TODO (yanqin) support snapshot.
     return NewErrorIterator(
         Status::NotSupported("snapshot not supported in secondary mode"));
@@ -1020,7 +1048,19 @@ Status DBImplSecondary::NewIterators(
           "tailing iterator not supported in secondary mode");
     }
     if (_read_options.snapshot != nullptr) {
-      return Status::NotSupported("snapshot not supported in secondary mode");
+      if (!tail_reader_mode_) {
+        return Status::NotSupported("snapshot not supported in secondary mode");
+      }
+      // With no column family, NewIteratorsImpl() reads no snapshot, so a
+      // tail reader checks here that the snapshot is one of its live
+      // snapshots. Every reader snapshot pins the default column family.
+      SuperVersion* pinned_sv = nullptr;
+      SequenceNumber snapshot_seq = kMaxSequenceNumber;
+      Status s = ResolveSnapshotForRead(
+          _read_options, default_cf_handle_->cfd(), &pinned_sv, &snapshot_seq);
+      if (!s.ok()) {
+        return s;
+      }
     }
   }
   return NewIteratorsImpl(
@@ -1087,7 +1127,7 @@ Status DBImplSecondary::NewIteratorsImpl(
       return Status::NotSupported(
           "tailing iterator not supported in secondary mode");
     }
-    if (options.snapshot != nullptr) {
+    if (options.snapshot != nullptr && !tail_reader_mode_) {
       return Status::NotSupported("snapshot not supported in secondary mode");
     }
 
@@ -1121,7 +1161,27 @@ Status DBImplSecondary::NewIteratorsImpl(
       CleanupSuperVersion(cf_sv_pair.super_version);
     }
   };
-  if (tail_reader_mode_) {
+  if (tail_reader_mode_ && snapshot != nullptr) {
+    // A tail reader snapshot: each iterator takes its own reference to the
+    // SuperVersion that the snapshot pinned for its column family. Every
+    // column family of one snapshot returns the same sequence number, so
+    // read_seq is the same after each call.
+    for (ColumnFamilyHandle* cf : column_families) {
+      ColumnFamilyHandleImpl* cfh =
+          static_cast_with_check<ColumnFamilyHandleImpl>(cf);
+      SuperVersion* pinned_sv = nullptr;
+      const Status s = ResolveSnapshotForRead(read_options.front(), cfh->cfd(),
+                                              &pinned_sv, &read_seq);
+      if (!s.ok()) {
+        cleanup_super_versions();
+        return s;
+      }
+      // With a snapshot, ResolveSnapshotForRead() sets pinned_sv when it
+      // returns OK.
+      assert(pinned_sv != nullptr);
+      cf_sv_pairs.emplace_back(cfh, pinned_sv->Ref());
+    }
+  } else if (tail_reader_mode_) {
     // A tail reader writes to its memtables, and the follower read view is
     // published only at open and at catch-up, so the view would hide reader
     // writes. Take the current SuperVersions and the read sequence number

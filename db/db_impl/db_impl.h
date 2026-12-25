@@ -532,6 +532,9 @@ class DBImpl : public DB
   const Snapshot* GetSnapshot() override;
   void ReleaseSnapshot(const Snapshot* snapshot) override;
 
+  // Whether this is a tail reader (DB::OpenAsTailReader()).
+  bool tail_reader_mode() const { return tail_reader_mode_; }
+
   std::unique_ptr<Iterator> NewCoalescingIterator(
       const ReadOptions& options,
       const std::vector<ColumnFamilyHandle*>& column_families) override;
@@ -1759,15 +1762,20 @@ class DBImpl : public DB
   // entries.
   //
   // What readers see. Readers that still hold an older SuperVersion keep the
-  // dropped memtables alive until they release it. A snapshot does not keep
-  // memtables, so a read at a snapshot taken before the retire finds the
-  // dropped records before the retire and does not find them after it. The
-  // dropped memtables also take their point and range tombstones with them, so
-  // an older value in an SST file can become visible again, unless a scan with
-  // min_tombstones_for_range_conversion > 0 already copied them into a newer
-  // memtable as a range tombstone. A read of several column families that
-  // does not hold the DB mutex can see one column family before the retire
-  // and another one after it.
+  // dropped memtables alive until they release it. A sequence number snapshot
+  // does not keep memtables, so a read at such a snapshot taken before the
+  // retire finds the dropped records before the retire and does not find them
+  // after it. A tail reader snapshot holds a SuperVersion per column family
+  // (see DBImplTailReader::GetSnapshot()), so reads at it keep finding them.
+  // The dropped memtables also take their point and range tombstones with
+  // them, so an older value in an SST file can become visible again, unless a
+  // scan with min_tombstones_for_range_conversion > 0 already copied them into
+  // a newer memtable as a range tombstone. A read of several column families
+  // that holds neither the DB mutex nor, on a tail reader, tail_pub_mu_ can
+  // see one column family before the retire and another one after it. A tail
+  // reader snapshot references all its SuperVersions in one hold of
+  // tail_pub_mu_, which every SuperVersion store of a tail reader also holds,
+  // so reads at it do not mix.
   //
   // Limits:
   // - A memtable that a queued flush request covers is dropped too. A Flush()
@@ -4482,6 +4490,21 @@ class DBImpl : public DB
 
     ColumnFamilySuperVersionPair() = default;
   };
+
+  // Resolves ReadOptions::snapshot for a read of `cfd`. A tail reader returns
+  // the SuperVersion and the sequence number that its snapshot pinned in
+  // `*pinned_sv` and `*snapshot_seq` (no new reference), or NotSupported for
+  // a snapshot it did not create, or InvalidArgument for a column family that
+  // is not part of the snapshot. The returned SuperVersion and sequence number
+  // stay valid while the caller keeps ReadOptions::snapshot alive. Every other
+  // DB returns OK with `*pinned_sv` nullptr.
+  virtual Status ResolveSnapshotForRead(const ReadOptions& /*read_options*/,
+                                        ColumnFamilyData* /*cfd*/,
+                                        SuperVersion** pinned_sv,
+                                        SequenceNumber* /*snapshot_seq*/) {
+    *pinned_sv = nullptr;
+    return Status::OK();
+  }
 
   // A common function to obtain a consistent snapshot, which can be implicit
   // if the user doesn't specify a snapshot in read_options, across
