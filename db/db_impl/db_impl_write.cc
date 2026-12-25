@@ -901,6 +901,31 @@ Status DBImpl::WriteImpl(
     std::shared_ptr<WriteBatchWithIndex> wbwi, WriteBatch* trace_batch_override,
     bool skip_blob_direct_write_transform,
     const DBImpl::DeferredPutEntityBatch* deferred_put_entities) {
+  if (tail_reader_mode_ &&
+      (!write_options.disableWAL || write_options.sync ||
+       write_options.low_pri ||
+       write_options.rate_limiter_priority == Env::IO_USER)) {
+    // A tail reader has no WAL (DB::OpenAsTailReader()), whatever the caller
+    // asks for, so it also drops the rate limiter priority Env::IO_USER, which
+    // only limits WAL writes. Other values are kept, so that they fail the
+    // checks of WriteImpl() as on every DB. It also ignores low_pri: the reader
+    // runs no compaction that a low_pri write could give way to, and its column
+    // families always hold a compaction pressure token (SanitizeCfOptions()
+    // sets soft_pending_compaction_bytes_limit to 0), so low_pri would throttle
+    // every write.
+    WriteOptions reader_write_options(write_options);
+    reader_write_options.disableWAL = true;
+    reader_write_options.sync = false;
+    reader_write_options.low_pri = false;
+    if (reader_write_options.rate_limiter_priority == Env::IO_USER) {
+      reader_write_options.rate_limiter_priority = Env::IO_TOTAL;
+    }
+    return WriteImpl(reader_write_options, my_batch, callback, user_write_cb,
+                     wal_used, log_ref, disable_memtable, seq_used, batch_cnt,
+                     pre_release_callback, post_memtable_callback,
+                     std::move(wbwi), trace_batch_override,
+                     skip_blob_direct_write_transform, deferred_put_entities);
+  }
   assert(!seq_per_batch_ || batch_cnt != 0);
   assert(my_batch == nullptr || my_batch->Count() == 0 ||
          write_options.protection_bytes_per_key == 0 ||
@@ -1213,7 +1238,10 @@ Status DBImpl::WriteImpl(
     // PreprocessWrite does its own perf timing.
     PERF_TIMER_STOP(write_pre_and_post_process_time);
 
-    status = PreprocessWrite(write_options, &wal_context, &write_context);
+    // A tail reader has no WAL and never flushes.
+    status = tail_reader_mode_
+                 ? PreprocessTailReaderWrite(write_options, &write_context)
+                 : PreprocessWrite(write_options, &wal_context, &write_context);
     if (!two_write_queues_) {
       // Assign it after ::PreprocessWrite since the sequence might advance
       // inside it by WriteRecoverableState
@@ -1397,7 +1425,9 @@ Status DBImpl::WriteImpl(
     }
     RecordInHistogram(stats_, BYTES_PER_WRITE, total_byte_size);
 
-    if (write_options.disableWAL) {
+    // A tail reader never persists its memtables, so its close must not
+    // flush them.
+    if (write_options.disableWAL && !tail_reader_mode_) {
       has_unpersisted_data_.store(true, std::memory_order_relaxed);
     }
 
@@ -1433,6 +1463,21 @@ Status DBImpl::WriteImpl(
     }
     status = io_s;
     assert(last_sequence != kMaxSequenceNumber);
+    // In fence mode, writer sequence numbers must stay below the first
+    // sequence number of a tail reader (DBOptions::reader_seqno_base).
+    if (status.ok() && immutable_db_options_.fence_mode &&
+        last_sequence + seq_inc >= immutable_db_options_.reader_seqno_base) {
+      status = Status::InvalidArgument(
+          "fence_mode: the write would reach reader_seqno_base");
+    }
+    // A tail reader writes from reader_seqno_base up, so a base near the
+    // limit leaves little room. Sequence numbers must stay below
+    // kMaxSequenceNumber.
+    if (status.ok() && tail_reader_mode_ &&
+        last_sequence + seq_inc >= kMaxSequenceNumber) {
+      status = Status::InvalidArgument(
+          "tail reader: the write would reach kMaxSequenceNumber");
+    }
     const SequenceNumber current_sequence = last_sequence + 1;
     last_sequence += seq_inc;
     // Seqno assigned to this write are [current_sequence, last_sequence]
@@ -3899,6 +3944,61 @@ void DBImpl::SetUnrecoverableFenceManifestError(const Status& s) {
                             BackgroundErrorReason::kManifestWriteNoWAL);
 }
 
+void DBImpl::FinishSealSwitches() {
+  mutex_.AssertHeld();
+  UpdateWBMAccountingAfterMemtableSwitch(true /* refresh_now */);
+}
+
+Status DBImpl::SwitchMemtableForSeal(ColumnFamilyData* cfd,
+                                     WriteContext* write_context,
+                                     bool finish_now) {
+  mutex_.AssertHeld();
+  return finish_now ? SwitchMemtable(cfd, write_context)
+                    : SwitchMemtableImpl(cfd, write_context, nullptr, 0,
+                                         false /* refresh_wbm_accounting */);
+}
+
+Status DBImpl::PreprocessTailReaderWrite(const WriteOptions& write_options,
+                                         WriteContext* write_context) {
+  assert(tail_reader_mode_);
+  if (error_handler_.IsDBStopped()) {
+    InstrumentedMutexLock l(&mutex_);
+    return error_handler_.GetBGError();
+  }
+  Status status;
+  // The common case takes no DB mutex. A full memtable is sealed here, like a
+  // flush trigger on a primary, but a tail reader never flushes: the sealed
+  // memtable stays in memory until Close. Each switch passes finish_now =
+  // false, and FinishSealSwitches() runs once after the loop, as in
+  // SealAtFenceImpl(). It updates the write stop (see "Write stops" in
+  // DB::OpenAsTailReader()) before the check below. The update walks every
+  // column family, so running it once keeps a write that seals many column
+  // families from walking them once per seal.
+  if (UNLIKELY(!flush_scheduler_.Empty())) {
+    InstrumentedMutexLock l(&mutex_);
+    WaitForPendingWrites();
+    bool switch_attempted = false;
+    ColumnFamilyData* cfd;
+    while ((cfd = flush_scheduler_.TakeNextColumnFamily()) != nullptr) {
+      if (status.ok() && !cfd->IsDropped() && !cfd->mem()->IsEmpty()) {
+        switch_attempted = true;
+        status =
+            SwitchMemtableForSeal(cfd, write_context, false /* finish_now */);
+      }
+      cfd->UnrefAndTryDelete();
+    }
+    if (switch_attempted) {
+      FinishSealSwitches();
+    }
+  }
+  if (status.ok() && UNLIKELY(write_controller_.IsStopped() ||
+                              write_controller_.NeedsDelay())) {
+    InstrumentedMutexLock l(&mutex_);
+    status = DelayWrite(last_batch_group_size_, write_thread_, write_options);
+  }
+  return status;
+}
+
 std::optional<uint64_t> DBImpl::NewestFenceOrdinal() const {
   mutex_.AssertHeld();
   std::optional<uint64_t> newest = last_fence_ordinal_;
@@ -4186,13 +4286,11 @@ Status DBImpl::SealAtFenceImpl(uint64_t fence_ordinal, const Slice& payload) {
       continue;
     }
     switch_attempted = true;
-    s = defer_wbm_accounting_refresh
-            ? SwitchMemtableImpl(cfd, &write_context, nullptr, 0,
-                                 false /* refresh_wbm_accounting */)
-            : SwitchMemtable(cfd, &write_context);
+    s = SwitchMemtableForSeal(cfd, &write_context,
+                              !defer_wbm_accounting_refresh /* finish_now */);
   }
   if (switch_attempted && defer_wbm_accounting_refresh) {
-    UpdateWBMAccountingAfterMemtableSwitch(true /* refresh_now */);
+    FinishSealSwitches();
   }
 
   if (s.ok()) {

@@ -458,6 +458,132 @@ class DB {
       const std::string& leader_path,
       const std::vector<ColumnFamilyDescriptor>& column_families,
       std::vector<ColumnFamilyHandle*>* handles, std::unique_ptr<DB>* dbptr);
+
+  // EXPERIMENTAL: opens a tail reader of the fence-mode writer DB at
+  // `writer_path` (see DBOptions::fence_mode and FenceToken). A tail reader is
+  // a follower (see OpenAsFollower()) that the application also writes to: it
+  // applies the same input stream as the writer, but keeps it only in
+  // memtables, and serves reads from its memtables together with the writer's
+  // SST files. `name` is the reader's own directory.
+  //
+  // Open. The open takes the writer's newest persisted state, and
+  // GetLatestFence() returns its token. The application resumes the stream at
+  // that fence, and calls SealAtFence() at each fence as on the writer. As in
+  // a follower open, the open deletes leftover *.trash files in the reader's
+  // cf_paths and wal_dir.
+  //
+  // Requirements:
+  // - `column_families` must be exactly the column families of the writer
+  //   (InvalidArgument otherwise). If the writer's set changes during the
+  //   open, the open returns TryAgain or InvalidArgument, and a retry returns
+  //   InvalidArgument while `column_families` does not match.
+  // - The writer must have published its first fence token: until then the
+  //   open returns TryAgain. It also returns TryAgain when a file of the
+  //   writer's newest state is gone, and when the writer's newest state holds
+  //   data after its newest token (a flush without a token, see
+  //   DBOptions::fence_mode); retry it. It can also return TryAgain when the
+  //   writer starts a new MANIFEST during the open. After a writer reopen
+  //   that starts a new MANIFEST, or after the writer starts a new MANIFEST,
+  //   the open succeeds only after the writer writes its next token.
+  // - Bound the retries: a writer that never runs in fence mode, or a writer
+  //   file that is lost or corrupt, keeps returning TryAgain.
+  // - The writer's sequence numbers must be below DBOptions::reader_seqno_base
+  //   (InvalidArgument otherwise).
+  //
+  // Writes and seals. A reader write never goes to a WAL or an SST file. Reader
+  // writes get sequence numbers from DBOptions::reader_seqno_base on. Writes
+  // ignore WriteOptions::disableWAL, sync and low_pri, and
+  // rate_limiter_priority = Env::IO_USER: there is no WAL, that priority
+  // limits only WAL writes, and the reader runs no compaction to give way to.
+  // As on every DB, a rate_limiter_priority other than Env::IO_TOTAL and
+  // Env::IO_USER fails with InvalidArgument. A full memtable, and
+  // SealAtFence(), make the mutable memtable immutable without a flush. On
+  // close, the reader's memtables are dropped, and the next open starts again
+  // from the writer's newest token.
+  //
+  // Write stops. The reader does not take newer writer state after open, so
+  // its memtables only grow. At each seal (a full memtable or SealAtFence()),
+  // the reader checks two limits. Writes stop when the memtables of all column
+  // families use tail_reader_memtable_budget_bytes or more, or when a column
+  // family has exactly tail_reader_max_immutable_memtables immutable
+  // memtables. A stopped write waits like a normal write stop:
+  // "rocksdb.is-write-stopped" is 1, and a no_slowdown write gets Incomplete.
+  // In practice the stop lasts until Close. To continue:
+  // 1. Call CancelAllBackgroundWork(db, /*wait=*/false) from
+  //    rocksdb/convenience.h. A blocked write then returns ShutdownInProgress.
+  // 2. Wait until the other threads that use the reader return. Do not call
+  //    Close() while other threads still use the reader.
+  // 3. Call Close(), and open the reader again.
+  //
+  // A stop caused by the budget can end earlier in one rare case. A sealed
+  // memtable counts its used bytes instead of the allocated bytes that it
+  // counted while it was mutable, so a later seal can lower the measured size
+  // below the budget. Such a seal runs only while no write waits on the stop,
+  // for example when every write uses no_slowdown, because SealAtFence() waits
+  // in the write queue behind a stopped write. The stop comes back at the next
+  // seal that finds the budget reached.
+  //
+  // These limits never stop SealAtFence() itself, and it never waits for a
+  // flush, but it waits in the write queue behind a write that the stop holds.
+  // Reader writes never stall on a write buffer manager. Reader memtables stay
+  // in the write buffer manager until they are freed, so do not share a write
+  // buffer manager between a tail reader and other DBs: the other DBs flush
+  // early, and with allow_stall their writes can stall.
+  //
+  // Not supported:
+  // - Options (InvalidArgument or NotSupported): fence_mode, unordered_write,
+  //   two_write_queues, enable_pipelined_write, manual_wal_flush,
+  //   enable_blob_direct_write, user-defined timestamps,
+  //   inplace_update_support and max_successive_merges > 0.
+  // - Calls (NotSupported): IngestExternalFile(s), IngestWriteBatchWithIndex(),
+  //   Flush(), WaitForCompact() with a flush and TryCatchUpWithPrimary().
+  // - Snapshots: GetSnapshot() returns nullptr, and ReadOptions::snapshot must
+  //   be nullptr.
+  // - Checkpoints and backups (Checkpoint, BackupEngine, GetLiveFiles(),
+  //   GetLiveFilesStorageInfo(), GetLiveFilesChecksumInfo()) return
+  //   NotSupported: the reader's own data is only in memtables, so take
+  //   checkpoints and backups on the writer.
+  //
+  // Known limits:
+  // - The reader directory keeps a hard link to each writer SST file that an
+  //   open found, also an open that failed (for example with TryAgain). While
+  //   the links exist, writer compactions do not free that disk space, and
+  //   the reader deletes no link, also not at close or at the next open. To
+  //   free the space, delete the reader directory (after Close(), or after a
+  //   failed open) before the next open. Also delete the reader directory
+  //   before the next open if the writer DB at `writer_path` was created again
+  //   or restored: old links can have the same names as the new writer files.
+  // - The reader links the writer's table files from `writer_path` into its
+  //   own directory. Open the reader with the default db_paths and cf_paths,
+  //   not the writer's: a table file outside the reader directory is opened in
+  //   place without a link, and after the writer deletes it, a Get of a key in
+  //   it can return NotFound when the file must be opened again (a limited
+  //   max_open_files). A writer that keeps table files in other db_paths or
+  //   cf_paths cannot be followed: the open keeps returning TryAgain.
+  // - With verify_sst_unique_id_in_manifest = false, the open checks only the
+  //   size of each writer table file. A file with the right size that fails
+  //   to open is not reported, and the open can keep an older state of that
+  //   column family. Keep the default (true).
+  // - Each SealAtFence() call keeps a fence group of about 64 bytes plus 16
+  //   bytes per column family plus the token payload until Close, also when
+  //   it seals no memtable; the budget does not count it.
+  // - ReadOptions::read_tier = kPersistedTier in Get() and MultiGet() still
+  //   reads the reader's memtables, which are never persisted.
+  // - GetLatestFence() returns the token of the open-time writer state for as
+  //   long as the reader is open; reader seals do not change it. Resume the
+  //   stream from it only right after an open.
+  // - The writer's reader_seqno_base guard does not check ingested files (see
+  //   DBOptions::reader_seqno_base).
+  // - A bulk load in the stream (IngestExternalFileOptions::fence_token)
+  //   cannot be applied to a tail reader. Close the reader and open it again
+  //   after the writer has committed the bulk load.
+  // - Reader seals send no EventListener::OnMemTableSealed() event. The seal
+  //   of a secondary's catch-up sends none either.
+  static Status OpenAsTailReader(
+      const DBOptions& db_options, const std::string& name,
+      const std::string& writer_path,
+      const std::vector<ColumnFamilyDescriptor>& column_families,
+      std::vector<ColumnFamilyHandle*>* handles, std::unique_ptr<DB>* dbptr);
   // End EXPERIMENTAL
 
   static Status OpenAndCompact(
@@ -2461,13 +2587,20 @@ class DB {
   // fence mode, pending immutable memtables wait in the same way after such a
   // Resume().
   //
-  // Requires DBOptions::fence_mode. Returns InvalidArgument if fence mode is
-  // off, if `options.wait_for_install` is true, or if `token.ordinal` is not
-  // larger than the ordinal of the previous fence (including the latest token
-  // in the MANIFEST at open), or if `token.payload` is 4 GiB or larger (the
-  // MANIFEST record stores its size in 32 bits). Returns Aborted if the calling
-  // thread holds LockWAL(), NotSupported on a read-only or secondary DB, and
-  // the background error if the DB is stopped.
+  // Requires DBOptions::fence_mode, except on a tail reader. A tail reader
+  // (OpenAsTailReader()) does not use fence mode. On a tail reader, this call
+  // seals the same way but schedules no flush.
+  //
+  // Returns:
+  // - InvalidArgument if fence mode is off (except on a tail reader), if
+  //   `options.wait_for_install` is true in fence mode, if `token.ordinal` is
+  //   not larger than the ordinal of the previous fence (including the latest
+  //   token in the MANIFEST at open), or if `token.payload` is 4 GiB or larger
+  //   in fence mode. The MANIFEST record stores the payload size in 32 bits.
+  // - NotSupported on a read-only or secondary DB in fence mode, and on a tail
+  //   reader when `options.wait_for_install` is true.
+  // - Aborted if the calling thread holds LockWAL().
+  // - The background error if the DB is stopped.
   virtual Status SealAtFence(const SealAtFenceOptions& /*options*/,
                              const FenceToken& /*token*/) {
     return Status::NotSupported("SealAtFence not implemented");

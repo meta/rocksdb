@@ -313,6 +313,11 @@ void BuildDBOptions(const ImmutableDBOptions& immutable_db_options,
   options.fence_mode = immutable_db_options.fence_mode;
   options.fence_publish_interval_sec =
       immutable_db_options.fence_publish_interval_sec;
+  options.reader_seqno_base = immutable_db_options.reader_seqno_base;
+  options.tail_reader_memtable_budget_bytes =
+      immutable_db_options.tail_reader_memtable_budget_bytes;
+  options.tail_reader_max_immutable_memtables =
+      immutable_db_options.tail_reader_max_immutable_memtables;
   options.metadata_write_temperature =
       immutable_db_options.metadata_write_temperature;
   options.wal_write_temperature = immutable_db_options.wal_write_temperature;
