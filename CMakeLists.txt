@@ -1519,6 +1519,7 @@ if(WITH_TESTS)
         db/db_encryption_test.cc
         db/db_etc2_test.cc
         db/db_etc3_test.cc
+        db/db_fence_test.cc
         db/db_flush_test.cc
         db/db_inplace_update_test.cc
         db/db_io_failure_test.cc
