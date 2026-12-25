@@ -564,6 +564,7 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
       "follower_catchup_retry_count=456;"
       "follower_catchup_retry_wait_ms=789;"
       "fence_mode=true;"
+      "fence_publish_interval_sec=17;"
       "metadata_write_temperature=kCold;"
       "wal_write_temperature=kHot;"
       "background_close_inactive_wals=true;"
