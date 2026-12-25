@@ -571,6 +571,17 @@ Status PessimisticTransactionDB::Put(const WriteOptions& options,
   return s;
 }
 
+Status PessimisticTransactionDB::Put(const WriteOptions& options,
+                                     ColumnFamilyHandle* column_family,
+                                     const Slice& key, const Slice& ts,
+                                     const Slice& value) {
+  Status s = FailIfCfEnablesTs(this, column_family);
+  if (!s.ok()) {
+    return s;
+  }
+  return db_->Put(options, column_family, key, ts, value);
+}
+
 Status PessimisticTransactionDB::PutEntity(const WriteOptions& options,
                                            ColumnFamilyHandle* column_family,
                                            const Slice& key,
@@ -632,6 +643,16 @@ Status PessimisticTransactionDB::Delete(const WriteOptions& wopts,
   return s;
 }
 
+Status PessimisticTransactionDB::Delete(const WriteOptions& wopts,
+                                        ColumnFamilyHandle* column_family,
+                                        const Slice& key, const Slice& ts) {
+  Status s = FailIfCfEnablesTs(this, column_family);
+  if (!s.ok()) {
+    return s;
+  }
+  return db_->Delete(wopts, column_family, key, ts);
+}
+
 Status PessimisticTransactionDB::SingleDelete(const WriteOptions& wopts,
                                               ColumnFamilyHandle* column_family,
                                               const Slice& key) {
@@ -657,6 +678,17 @@ Status PessimisticTransactionDB::SingleDelete(const WriteOptions& wopts,
   return s;
 }
 
+Status PessimisticTransactionDB::SingleDelete(const WriteOptions& wopts,
+                                              ColumnFamilyHandle* column_family,
+                                              const Slice& key,
+                                              const Slice& ts) {
+  Status s = FailIfCfEnablesTs(this, column_family);
+  if (!s.ok()) {
+    return s;
+  }
+  return db_->SingleDelete(wopts, column_family, key, ts);
+}
+
 Status PessimisticTransactionDB::Merge(const WriteOptions& options,
                                        ColumnFamilyHandle* column_family,
                                        const Slice& key, const Slice& value) {
@@ -680,6 +712,17 @@ Status PessimisticTransactionDB::Merge(const WriteOptions& options,
   delete txn;
 
   return s;
+}
+
+Status PessimisticTransactionDB::Merge(const WriteOptions& options,
+                                       ColumnFamilyHandle* column_family,
+                                       const Slice& key, const Slice& ts,
+                                       const Slice& value) {
+  Status s = FailIfCfEnablesTs(this, column_family);
+  if (!s.ok()) {
+    return s;
+  }
+  return db_->Merge(options, column_family, key, ts, value);
 }
 
 Status PessimisticTransactionDB::Write(const WriteOptions& opts,

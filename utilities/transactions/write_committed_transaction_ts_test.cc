@@ -817,6 +817,41 @@ TEST_P(WriteCommittedTxnWithTsTest, TransactionDbLevelApi) {
   ASSERT_OK(db->SingleDelete(WriteOptions(), "foo"));
   ASSERT_OK(db->Put(WriteOptions(), "key", "value"));
   ASSERT_OK(db->Merge(WriteOptions(), "key", "_more"));
+  DB* db_api = db;
+  ASSERT_EQ(
+      Status::kNotSupported,
+      db_api->Put(WriteOptions(), handles_[1], key_str, ts_str, value).code());
+  ASSERT_EQ(
+      Status::kNotSupported,
+      db_api->Delete(WriteOptions(), handles_[1], key_str, ts_str).code());
+  ASSERT_EQ(Status::kNotSupported,
+            db_api->SingleDelete(WriteOptions(), handles_[1], key_str, ts_str)
+                .code());
+  ASSERT_EQ(Status::kNotSupported,
+            db_api->Merge(WriteOptions(), handles_[1], key_str, ts_str, value)
+                .code());
+  for (const Slice& ts : {Slice(), Slice(ts_str)}) {
+    ASSERT_EQ(Status::kInvalidArgument,
+              db_api->Put(WriteOptions(), "key", ts, "other").code());
+    ASSERT_EQ(Status::kInvalidArgument,
+              db_api->Delete(WriteOptions(), "key", ts).code());
+    ASSERT_EQ(Status::kInvalidArgument,
+              db_api->SingleDelete(WriteOptions(), "key", ts).code());
+    ASSERT_EQ(Status::kInvalidArgument,
+              db_api
+                  ->Merge(WriteOptions(), db->DefaultColumnFamily(), "key", ts,
+                          "other")
+                  .code());
+    ASSERT_EQ(Status::kNotSupported,
+              db_api
+                  ->DeleteRange(WriteOptions(), db->DefaultColumnFamily(),
+                                "key", "key_end", ts)
+                  .code());
+    ASSERT_EQ(Status::kNotSupported,
+              db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(), "key",
+                              "key_end", ts)
+                  .code());
+  }
   WriteBatch wb2(/*reserved_bytes=*/0, /*max_bytes=*/0,
                  /*protection_bytes_per_key=*/0, /*default_cf_ts_sz=*/0);
   ASSERT_OK(wb2.Put(key_str, value));
@@ -839,6 +874,89 @@ TEST_P(WriteCommittedTxnWithTsTest, TransactionDbLevelApi) {
   ASSERT_TRUE(pessimistic_txn->CommitBatch(&wb3).IsNotSupported());
 
   txn.reset();
+}
+
+TEST_P(WriteCommittedTxnWithTsTest, TimestampedDbLevelWrites) {
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  ASSERT_OK(ReOpen());
+
+  ColumnFamilyHandle* cfh = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(options, "timestamped", &cfh));
+  handles_.push_back(cfh);
+  DB* db_api = db;
+
+  std::unique_ptr<Transaction> txn(
+      NewTxn(WriteOptions(), TransactionOptions()));
+  ASSERT_OK(txn->Put("key", "default_value"));
+  ASSERT_OK(txn->Put(cfh, "key", "named_value"));
+  ASSERT_OK(txn->SetCommitTimestamp(1));
+  ASSERT_OK(txn->Commit());
+  txn.reset();
+
+  std::string ts;
+  PutFixed64(&ts, 2);
+  ASSERT_EQ(Status::kNotSupported,
+            db_api->Put(WriteOptions(), "new_key", ts, "value").code());
+  ASSERT_EQ(Status::kNotSupported,
+            db_api->Delete(WriteOptions(), "key", ts).code());
+  ASSERT_EQ(Status::kNotSupported,
+            db_api->SingleDelete(WriteOptions(), "key", ts).code());
+  ASSERT_EQ(Status::kNotSupported,
+            db_api
+                ->Merge(WriteOptions(), db->DefaultColumnFamily(), "key", ts,
+                        "operand")
+                .code());
+
+  ASSERT_EQ(Status::kNotSupported,
+            db_api->Put(WriteOptions(), cfh, "new_key", ts, "value").code());
+  ASSERT_EQ(Status::kNotSupported,
+            db_api->Delete(WriteOptions(), cfh, "key", ts).code());
+  ASSERT_EQ(Status::kNotSupported,
+            db_api->SingleDelete(WriteOptions(), cfh, "key", ts).code());
+  ASSERT_EQ(Status::kNotSupported,
+            db_api->Merge(WriteOptions(), cfh, "key", ts, "operand").code());
+
+  ASSERT_EQ(Status::kNotSupported,
+            db->Put(WriteOptions(), "new_key", ts, "value").code());
+  ASSERT_EQ(Status::kNotSupported,
+            db->Delete(WriteOptions(), "key", ts).code());
+  ASSERT_EQ(Status::kNotSupported,
+            db->SingleDelete(WriteOptions(), "key", ts).code());
+  ASSERT_EQ(
+      Status::kNotSupported,
+      db->Merge(WriteOptions(), db->DefaultColumnFamily(), "key", ts, "operand")
+          .code());
+  ASSERT_EQ(Status::kNotSupported,
+            db->Put(WriteOptions(), cfh, "new_key", ts, "value").code());
+  ASSERT_EQ(Status::kNotSupported,
+            db->Delete(WriteOptions(), cfh, "key", ts).code());
+  ASSERT_EQ(Status::kNotSupported,
+            db->SingleDelete(WriteOptions(), cfh, "key", ts).code());
+  ASSERT_EQ(Status::kNotSupported,
+            db->Merge(WriteOptions(), cfh, "key", ts, "operand").code());
+
+  for (auto* cf : {db->DefaultColumnFamily(), cfh}) {
+    SCOPED_TRACE(cf->GetName());
+    ASSERT_EQ(
+        Status::kNotSupported,
+        db_api->DeleteRange(WriteOptions(), cf, "key", "key_end", ts).code());
+    ASSERT_EQ(Status::kNotSupported,
+              db->DeleteRange(WriteOptions(), cf, "key", "key_end", ts).code());
+  }
+
+  std::string value;
+  ASSERT_OK(
+      GetFromDb(ReadOptions(), db->DefaultColumnFamily(), "key", 2, &value));
+  ASSERT_EQ("default_value", value);
+  ASSERT_OK(GetFromDb(ReadOptions(), cfh, "key", 2, &value));
+  ASSERT_EQ("named_value", value);
+  ASSERT_EQ(
+      Status::kNotFound,
+      GetFromDb(ReadOptions(), db->DefaultColumnFamily(), "new_key", 2, &value)
+          .code());
+  ASSERT_EQ(Status::kNotFound,
+            GetFromDb(ReadOptions(), cfh, "new_key", 2, &value).code());
 }
 
 TEST_P(WriteCommittedTxnWithTsTest, Merge) {
