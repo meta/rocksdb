@@ -959,7 +959,18 @@ Iterator* DBImplSecondary::NewIterator(const ReadOptions& _read_options,
         Status::NotSupported("snapshot not supported in secondary mode"));
   } else {
     SequenceNumber snapshot(kMaxSequenceNumber);
+    if (tail_reader_mode_) {
+      // Read the sequence number before the SuperVersion, as Get() does. A
+      // newer SuperVersion usually only moves memtable records into SST
+      // files, so an older sequence number still sees them. A bulk load
+      // install also adds the bulk files and then ends the bulk write stop,
+      // so a sequence number read after the SuperVersion could include a
+      // released write while the SuperVersion lacks the bulk files (see
+      // "Reads during a bulk install" in db_impl_tail_reader.h).
+      snapshot = versions_->LastSequence();
+    }
     SuperVersion* sv = cfd->GetReferencedSuperVersion(this);
+    TEST_SYNC_POINT("DBImplSecondary::NewIterator:AfterRefSV");
     if (read_options.timestamp && read_options.timestamp->size() > 0) {
       const Status s =
           FailIfReadCollapsedHistory(cfd, sv, *(read_options.timestamp));

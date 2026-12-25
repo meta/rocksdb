@@ -61,9 +61,23 @@ struct FenceToken {
 
 // Options for DB::SealAtFence().
 struct SealAtFenceOptions {
-  // Reserved; must be false. A DB in fence mode returns InvalidArgument when
-  // it is true, and a tail reader (DB::OpenAsTailReader()) returns
-  // NotSupported.
+  // On a tail reader (DB::OpenAsTailReader()), true marks a bulk seal: the
+  // seal of fence F_b right after a writer bulk load. The name means that the
+  // reader's later writes wait for the install of F_b. The call does not wait
+  // for the install, but the seal itself can still wait, for example behind a
+  // write stop. Reads show the state before the bulk load until the catch-up
+  // installs F_b.
+  //
+  // The writer ingests the bulk files with the fence token F_b
+  // (IngestExternalFileOptions::fence_token), right after its seal at F_a, or
+  // right after another bulk load (see "Bulk load" at DB::OpenAsTailReader()).
+  // The reader seals F_a, then F_b with wait_for_install = true, with no write
+  // in between. A reader that opened at F_a seals only F_b. The call returns
+  // InvalidArgument when the reader wrote a record after its newest fence step
+  // (its last seal that returned OK, or the end of its open). It does not
+  // detect a write that runs at the same time as the call.
+  //
+  // A fence-mode writer returns InvalidArgument when it is true.
   bool wait_for_install = false;
 };
 
