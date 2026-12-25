@@ -250,6 +250,13 @@ Status DBImpl::ValidateFenceModeOptions(
         "fence_mode requires atomic_flush, so that all column families of "
         "a fence land in one MANIFEST write");
   }
+  // Fence-mode writes must stay below reader_seqno_base (see WriteImpl()).
+  // With 0, every write would fail, so reject it at open, with the same range
+  // that a tail reader open checks.
+  if (db_options.reader_seqno_base == 0 ||
+      db_options.reader_seqno_base >= kMaxSequenceNumber) {
+    return Status::InvalidArgument("reader_seqno_base is out of range");
+  }
   // unordered_write and two_write_queues are not supported, because the fence
   // protocol was not checked with them (unordered_write also publishes a
   // sequence number before its memtable insert ends). A later change could

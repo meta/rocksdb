@@ -72,6 +72,7 @@ cpp_library_wrapper(name="rocksdb_lib", srcs=[
         "db/db_impl/db_impl_open.cc",
         "db/db_impl/db_impl_readonly.cc",
         "db/db_impl/db_impl_secondary.cc",
+        "db/db_impl/db_impl_tail_reader.cc",
         "db/db_impl/db_impl_write.cc",
         "db/db_info_dumper.cc",
         "db/db_iter.cc",
@@ -5133,6 +5134,12 @@ cpp_unittest_wrapper(name="db_stress_structured_key_value_test",
 
 cpp_unittest_wrapper(name="db_table_properties_test",
             srcs=["db/db_table_properties_test.cc"],
+            deps=[":rocksdb_test_lib"],
+            extra_compiler_flags=[])
+
+
+cpp_unittest_wrapper(name="db_tail_reader_test",
+            srcs=["db/db_tail_reader_test.cc"],
             deps=[":rocksdb_test_lib"],
             extra_compiler_flags=[])
 
