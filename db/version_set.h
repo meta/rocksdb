@@ -2543,18 +2543,29 @@ class ReactiveVersionSet : public VersionSet {
   // Reads the new MANIFEST records and applies them.
   //
   // A tail reader (DB::OpenAsTailReader()) passes `gate`. Then each unit is
-  // applied only when the gate allows it, no Version is installed unless
-  // every column family is complete (`*incomplete` tells), and the reader
-  // never switches to a new MANIFEST: `*manifest_switched` tells whether
-  // CURRENT names another MANIFEST than the one being read. With a gate, one
+  // applied only when the gate allows it, and no Version is installed unless
+  // every column family is complete (`*incomplete` tells). With a gate, one
   // thread opens the table files of a new Version.
+  //
+  // With a gate, the switch to the MANIFEST that CURRENT names happens at the
+  // start of a call, in one of two cases. Normal switch: an earlier call that
+  // started while CURRENT already named another MANIFEST read the old one to
+  // its end, and no held unit other than a full state carries a fence token.
+  // A later failed read at the end of the old MANIFEST does not block it.
+  // Lost tail: an earlier call failed to read the old MANIFEST, and opening
+  // the old file again returns NotFound or PathNotFound (for example, the
+  // writer deleted it). Any other open error returns, and the next call tries
+  // again. At the switch, all held units are dropped, because the full state of
+  // the new MANIFEST holds their data. The full state is one gated unit (see
+  // VersionEditHandlerBase::StartFullStateUnit()). The comment at the switch in
+  // the function body gives the steps and an example.
   Status ReadAndApply(
       InstrumentedMutex* mu,
       std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
       Status* manifest_read_status,
       std::unordered_set<ColumnFamilyData*>* cfds_changed,
       std::vector<std::string>* files_to_delete, ManifestUnitGate* gate,
-      bool* manifest_switched, bool* incomplete);
+      bool* incomplete);
 
   // ReadAndApply() without a gate, for secondary and follower DBs.
   Status ReadAndApply(
@@ -2565,11 +2576,8 @@ class ReactiveVersionSet : public VersionSet {
       std::vector<std::string>* files_to_delete) {
     return ReadAndApply(mu, manifest_reader, manifest_read_status, cfds_changed,
                         files_to_delete, /*gate=*/nullptr,
-                        /*manifest_switched=*/nullptr, /*incomplete=*/nullptr);
+                        /*incomplete=*/nullptr);
   }
-
-  // The number of units that the gate of ReadAndApply() is holding.
-  size_t NumHeldManifestUnits() const;
 
   // Sets protected_table_files() to the table files that the catch-up still
   // needs: those that the builders hold and the new files of the held units.
@@ -2643,6 +2651,15 @@ class ReactiveVersionSet : public VersionSet {
       const std::string& manifest_path, log::Reader::Reporter* reporter,
       std::unique_ptr<log::FragmentBufferedReader>* manifest_reader);
 
+  // Returns Corruption if the MANIFEST at `manifest_path` has a DB ID other
+  // than the one this instance opened, for example after the DB was destroyed
+  // and created again at the same path. RocksDB writes the DB ID in the first
+  // record of each MANIFEST while write_dbid_to_manifest is true, so the check
+  // reads one record when the DB ID is there; without one, it reads the whole
+  // file. There is no check when either MANIFEST has no DB ID. It returns the
+  // read error, other than NotFound, when the file cannot be read.
+  Status CheckManifestDbId(const std::string& manifest_path);
+
   // Replaces `*manifest_reader`, which a failed read stopped, with a new reader
   // of the same MANIFEST that starts at
   // ManifestTailer::GetLastValidRecordEnd(). Returns Corruption if the file
@@ -2663,16 +2680,27 @@ class ReactiveVersionSet : public VersionSet {
   // ReadAndApply() returns it without reading more records. A log reader never
   // reads again after a failed read, so:
   // 1. A catch-up that stopped at a failed read sets this flag and returns
-  //    IOError. The tailer has applied every record and every complete atomic
-  //    group before ManifestTailer::GetLastValidRecordEnd(), and none of an
-  //    atomic group that the failed read cut.
-  // 2. The next catch-up uses the reader from MaybeSwitchManifest() if CURRENT
-  //    names another MANIFEST. Otherwise ReopenManifestAfterReadError() makes
-  //    a new reader that starts at that offset. If that fails, the call returns
-  //    the error and keeps this flag.
+  //    IOError. The tailer has applied, held or kept in a pending full state
+  //    every record and every complete atomic group before
+  //    ManifestTailer::GetLastValidRecordEnd(), and none of an atomic group
+  //    that the failed read cut.
+  // 2. Without a gate, the next catch-up uses the reader of the new MANIFEST
+  //    if CURRENT names another one (MaybeSwitchManifest()). Otherwise, and
+  //    always with a gate, ReopenManifestAfterReadError() makes a new reader
+  //    that starts at that offset. If that fails, the call returns the error
+  //    and keeps this flag. Two exceptions with a gate, when CURRENT names
+  //    another MANIFEST: if a normal switch is due (the old MANIFEST was
+  //    drained, see old_manifest_drained_, and no held unit other than a full
+  //    state carries a fence token), ReadAndApply() moves to the new MANIFEST
+  //    without a reopen; if the old file is gone (NotFound or PathNotFound),
+  //    the switch moves to it as a lost tail.
   // 3. ManifestTailer::PrepareToResumeAfterReadError() clears the read error
   //    and the cut atomic group, which the new reader reads again.
   bool resume_after_manifest_read_error_ = false;
+  // Gated ReadAndApply() only: an earlier call that saw CURRENT name another
+  // MANIFEST read the old one to its end without a read error, so nothing
+  // more can come from it.
+  bool old_manifest_drained_ = false;
   // Defers initial SecondaryDB SST validation and opening until after
   // OpenAsSecondary returns. Catch-up remains synchronous.
   const bool defer_sst_file_opening_;
