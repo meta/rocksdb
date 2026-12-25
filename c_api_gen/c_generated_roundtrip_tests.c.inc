@@ -911,6 +911,10 @@ static void rocksdb_roundtrip_test_rocksdb_options(void) {
   CheckCondition(rocksdb_options_get_read_io_executor_threads(obj) == 1);
   rocksdb_options_set_read_io_executor_threads(obj, 0);
   CheckCondition(rocksdb_options_get_read_io_executor_threads(obj) == 0);
+  rocksdb_options_set_reader_seqno_base(obj, 1);
+  CheckCondition(rocksdb_options_get_reader_seqno_base(obj) == 1);
+  rocksdb_options_set_reader_seqno_base(obj, 0);
+  CheckCondition(rocksdb_options_get_reader_seqno_base(obj) == 0);
   rocksdb_options_set_remote_compaction_manifest_floor(obj, 1);
   CheckCondition(rocksdb_options_get_remote_compaction_manifest_floor(obj) ==
                  1);
@@ -937,6 +941,18 @@ static void rocksdb_roundtrip_test_rocksdb_options(void) {
   CheckCondition(rocksdb_options_get_strict_max_successive_merges(obj) == 1);
   rocksdb_options_set_strict_max_successive_merges(obj, 0);
   CheckCondition(rocksdb_options_get_strict_max_successive_merges(obj) == 0);
+  rocksdb_options_set_tail_reader_max_immutable_memtables(obj, 1);
+  CheckCondition(rocksdb_options_get_tail_reader_max_immutable_memtables(obj) ==
+                 1);
+  rocksdb_options_set_tail_reader_max_immutable_memtables(obj, 0);
+  CheckCondition(rocksdb_options_get_tail_reader_max_immutable_memtables(obj) ==
+                 0);
+  rocksdb_options_set_tail_reader_memtable_budget_bytes(obj, 1);
+  CheckCondition(rocksdb_options_get_tail_reader_memtable_budget_bytes(obj) ==
+                 1);
+  rocksdb_options_set_tail_reader_memtable_budget_bytes(obj, 0);
+  CheckCondition(rocksdb_options_get_tail_reader_memtable_budget_bytes(obj) ==
+                 0);
   rocksdb_options_set_target_file_size_is_upper_bound(obj, 1);
   CheckCondition(rocksdb_options_get_target_file_size_is_upper_bound(obj) == 1);
   rocksdb_options_set_target_file_size_is_upper_bound(obj, 0);
