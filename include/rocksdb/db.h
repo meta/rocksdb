@@ -745,39 +745,48 @@ class DB {
   // - Reads at a snapshot: when ReadOptions::snapshot names it, these calls
   //   read that state, also after a catch-up that drops the memtables or a
   //   writer compaction that removes the files: Get(), GetAsync(),
-  //   GetEntity() with a column family, GetEntityLazy(), GetMergeOperands(),
-  //   KeyMayExist(), NewIterator(), NewIterators(), and the iterators built
-  //   on them (NewMultiScan(), NewCoalescingIterator(),
-  //   NewAttributeGroupIterator()). An iterator from NewIterator(),
+  //   GetEntity() (also with attribute groups), GetEntityLazy(),
+  //   GetMergeOperands(), KeyMayExist(), MultiGet() (all forms),
+  //   MultiGetAsync(), MultiGetEntity() (all forms), MultiGetEntityLazy(),
+  //   NewIterator(), NewIterators(), and the iterators built on them
+  //   (NewMultiScan(), NewCoalescingIterator(), NewAttributeGroupIterator()).
+  //   The *WithMetadata() forms of these calls also read that state when they
+  //   do not ask for newer_version_present. An iterator from NewIterator(),
   //   NewIterators(), NewCoalescingIterator() or NewAttributeGroupIterator()
   //   that was created with a snapshot keeps its view after
   //   ReleaseSnapshot(). NewMultiScan() can create a new iterator from its
   //   ReadOptions while it runs, so keep the snapshot until the MultiScan is
   //   destroyed.
-  // - Not supported: these return NotSupported with a snapshot: MultiGet()
-  //   (all forms), MultiGetEntity(), MultiGetEntityLazy(), GetEntity() with
-  //   attribute groups (in each group's status), Iterator::Refresh(snapshot),
-  //   Refresh() of an iterator created with a snapshot
-  //   (auto_refresh_iterator_with_snapshot has no effect), and, as on other
-  //   secondary DBs, GetWithMetadata() and GetEntityWithMetadata() that ask
-  //   for newer_version_present. A snapshot that this reader did not create
-  //   also returns NotSupported (KeyMayExist() returns false).
+  // - Not supported: these return NotSupported with a snapshot:
+  //   Iterator::Refresh(snapshot), Refresh() of an iterator created with a
+  //   snapshot (auto_refresh_iterator_with_snapshot has no effect), and, as
+  //   on other secondary DBs, the *WithMetadata() calls that ask for
+  //   newer_version_present. A snapshot that this reader did not create also
+  //   returns NotSupported (in the status of each key or group for batched
+  //   and attribute group calls; KeyMayExist() returns false).
   //   GetApproximateSizes() and the properties take no snapshot, and the
   //   snapshot properties (rocksdb.num-snapshots,
   //   rocksdb.oldest-snapshot-time and rocksdb.oldest-snapshot-sequence) do
   //   not count reader snapshots. GetUnixTime() and GetTimestamp() of a
   //   reader snapshot return 0.
-  // - Lifetime: until ReleaseSnapshot(), and until the iterators and results
-  //   created with the snapshot (GetEntityLazy() and large GetMergeOperands()
-  //   results) are destroyed, the pinned memtables stay in memory and count
-  //   toward tail_reader_memtable_budget_bytes, and the links to the pinned
-  //   files stay. After that, a background thread frees the pinned memtables,
-  //   and the next catch-up pass deletes the links of files that no Version
-  //   uses. A ReleaseSnapshot() that races with a read at the same snapshot
-  //   is a misuse: it frees the SuperVersion that the read uses. Close()
-  //   returns Aborted while a snapshot is unreleased, as on other DBs:
-  //   release the snapshots and call Close() again. The destructor releases
-  //   the snapshots that are left.
+  // - Lifetime:
+  //   - What stays pinned: until ReleaseSnapshot(), and until the iterators
+  //     and the pinning results created with the snapshot are destroyed, the
+  //     pinned memtables stay in memory and count toward
+  //     tail_reader_memtable_budget_bytes, and the links to the pinned files
+  //     stay. The pinning results are GetEntityLazy() and
+  //     MultiGetEntityLazy() results, and large GetMergeOperands() results.
+  //   - When it is freed: after that, a background thread frees the pinned
+  //     memtables, and the next catch-up pass deletes the links of files
+  //     that no Version uses.
+  //   - Keep the snapshot alive while a read uses it: a ReleaseSnapshot()
+  //     that races with a read at the same snapshot is a misuse, because it
+  //     frees the SuperVersion that the read uses. GetAsync() and
+  //     MultiGetAsync() can read the snapshot after they return, so keep the
+  //     snapshot until the callback runs.
+  //   - Close(): it returns Aborted while a snapshot is unreleased, as on
+  //     other DBs. Release the snapshots and call Close() again. The
+  //     destructor releases the snapshots that are left.
   //
   // Not supported:
   // - Options (InvalidArgument or NotSupported): fence_mode, unordered_write,
