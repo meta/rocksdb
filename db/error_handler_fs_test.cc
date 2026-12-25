@@ -7116,6 +7116,413 @@ TEST_F(DBErrorHandlingFSTest,
   ASSERT_EQ("v2", Get("key"));
 }
 
+// The prepare step of a file ingestion fails if a background error has stopped
+// the DB, but it checks this only once. In these tests, an error comes after
+// that check. If the error stops the DB, the commit of the ingestion must fail
+// too, until a recovery has finished.
+class IngestionCommitAfterErrorTest : public DBErrorHandlingFSTest {
+ public:
+  ~IngestionCommitAfterErrorTest() override {
+    // Also ends the recovery of a test that failed in the middle. The callbacks
+    // use members of this class, so they end here too.
+    recovery_start_.Release();
+    recovery_manifest_write_.Release();
+    if (resume_thread_.joinable()) {
+      resume_thread_.join();
+    }
+    // Most tests do not call StartResume(), and a failed test can end before it
+    // checks the result.
+    resume_status_.PermitUncheckedError();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+
+ protected:
+  // Counts the background errors that RocksDB reports. With lower_severity, it
+  // also changes each error to a soft error. RocksDB uses this change for the
+  // plain I/O error of FailWALWrite(), so that error does not stop the DB.
+  // RocksDB ignores the change for the error with file scope.
+  class CountingListener : public QuarantineTestListener {
+   public:
+    void OnBackgroundError(BackgroundErrorReason reason,
+                           Status* bg_error) override {
+      ++num_errors;
+      QuarantineTestListener::OnBackgroundError(reason, bg_error);
+      if (lower_severity.load()) {
+        *bg_error = Status(*bg_error, Status::Severity::kSoftError);
+      }
+    }
+
+    std::atomic<int> num_errors{0};
+    std::atomic<bool> lower_severity{false};
+  };
+
+  enum class WriteMode { kDefault, kPipelined, kTwoQueues };
+
+  // Opens the DB with two column families, with "key" = "old" in an SST file of
+  // each one. args_ ingests "key" = "new" into both. It moves the files, so
+  // RocksDB deletes the original files only after a successful ingestion.
+  void Open(bool auto_recovery, WriteMode write_mode = WriteMode::kDefault) {
+    options_ = GetDefaultOptions();
+    options_.env = fault_env_.get();
+    options_.create_if_missing = true;
+    options_.disable_auto_compactions = true;
+    options_.max_bgerror_resume_count = auto_recovery ? 10 : 0;
+    options_.track_and_verify_wals_in_manifest = false;
+    options_.enable_pipelined_write = write_mode == WriteMode::kPipelined;
+    options_.two_write_queues = write_mode == WriteMode::kTwoQueues;
+    options_.listeners = {listener_};
+    CreateAndReopenWithCF({"one"}, options_);
+    for (ColumnFamilyHandle* handle : handles_) {
+      ASSERT_OK(db_->Put(WriteOptions(), handle, "key", "old"));
+      ASSERT_OK(db_->Flush(FlushOptions(), handle));
+      const std::string file = dbname_ + "/" + handle->GetName() + ".new";
+      SstFileWriter writer(EnvOptions(), options_);
+      ASSERT_OK(writer.Open(file));
+      ASSERT_OK(writer.Put("key", "new"));
+      ASSERT_OK(writer.Finish());
+      IngestExternalFileArg arg;
+      arg.column_family = handle;
+      arg.external_files = {file};
+      arg.options.move_files = true;
+      args_.push_back(arg);
+    }
+  }
+
+  // Fails the write of "key" = "failed" to the default column family. The
+  // record is complete in the WAL, but the write gets an error, as if the file
+  // system had returned one after the append. Without file scope, it is a plain
+  // I/O error, and no recovery is possible. Automatic recovery does not start
+  // before recovery_start_.Release().
+  void FailWALWrite(bool file_scope) {
+    SyncPoint* sync_point = SyncPoint::GetInstance();
+    sync_point->SetCallBack("RecoverFromRetryableBGIOError:BeforeStart",
+                            [&](void*) { recovery_start_.Hold(); });
+    sync_point->SetCallBack(
+        "DBImpl::WriteToWAL:AfterAddRecord", [this, file_scope](void* arg) {
+          if (!write_failed_.exchange(true)) {
+            IOStatus error = IOStatus::IOError("injected WAL write error");
+            if (file_scope) {
+              error.SetRetryable(true);
+              error.SetScope(IOStatus::IOErrorScope::kIOErrorScopeFile);
+            }
+            *static_cast<IOStatus*>(arg) = error;
+          }
+        });
+    sync_point->EnableProcessing();
+    const Status s = Put("key", "failed");
+    ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+    stop_error_ = s.ToString();
+  }
+
+  // The commit must return the error that stopped the DB, and it must not
+  // report a background error itself.
+  void ExpectCommitFails(std::unique_ptr<FileIngestionHandle> ingestion) {
+    const int num_errors = listener_->num_errors.load();
+    const Status s = db_->CommitFileIngestionHandle(std::move(ingestion));
+    ASSERT_EQ(stop_error_, s.ToString());
+    ASSERT_EQ(num_errors, listener_->num_errors.load());
+  }
+
+  // One commit runs before recovery starts, and one while recovery writes the
+  // MANIFEST. Both must fail. The same files can be prepared and committed
+  // after recovery.
+  void TestCommitFailsUntilRecoveryEnds(bool auto_recovery) {
+    ASSERT_NO_FATAL_FAILURE(Open(auto_recovery));
+    std::unique_ptr<FileIngestionHandle> first;
+    std::unique_ptr<FileIngestionHandle> second;
+    ASSERT_OK(db_->PrepareFileIngestion(args_, &first));
+    ASSERT_OK(db_->PrepareFileIngestion(args_, &second));
+    ASSERT_NO_FATAL_FAILURE(FailWALWrite(/*file_scope=*/true));
+    const SequenceNumber failed_seqno = db_->GetLatestSequenceNumber() + 1;
+    ASSERT_NO_FATAL_FAILURE(ExpectCommitFails(std::move(first)));
+
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+          if (!manifest_write_held_.exchange(true)) {
+            recovery_manifest_write_.Hold();
+          }
+        });
+    if (auto_recovery) {
+      recovery_start_.Release();
+    } else {
+      StartResume();
+    }
+    ASSERT_TRUE(recovery_manifest_write_.WaitUntilHeld());
+    // Recovery has raised the latest sequence number to that of the failed
+    // write.
+    ASSERT_EQ(failed_seqno, db_->GetLatestSequenceNumber());
+    ASSERT_NO_FATAL_FAILURE(ExpectCommitFails(std::move(second)));
+    recovery_manifest_write_.Release();
+
+    if (auto_recovery) {
+      std::string bg_error;
+      ASSERT_TRUE(listener_->WaitForRecoveryEnd(&bg_error));
+      ASSERT_EQ("OK", bg_error);
+    } else {
+      resume_thread_.join();
+      ASSERT_OK(resume_status_);
+    }
+    ASSERT_EQ("old,old", GetKey());
+    std::unique_ptr<FileIngestionHandle> third;
+    ASSERT_OK(db_->PrepareFileIngestion(args_, &third));
+    ASSERT_OK(db_->CommitFileIngestionHandle(std::move(third)));
+    ASSERT_EQ("new,new", GetKey());
+  }
+
+  // The DB is closed before a recovery, and the next open replays the failed
+  // write. The commit must not have returned OK, because the failed write would
+  // hide the ingested data. The error has no file scope here: the replay does
+  // not depend on the scope.
+  void TestFailedWriteComesBackAtReopen(WriteMode write_mode) {
+    ASSERT_NO_FATAL_FAILURE(Open(/*auto_recovery=*/false, write_mode));
+    std::unique_ptr<FileIngestionHandle> ingestion;
+    ASSERT_OK(db_->PrepareFileIngestion(args_, &ingestion));
+    ASSERT_NO_FATAL_FAILURE(FailWALWrite(/*file_scope=*/false));
+    ASSERT_NO_FATAL_FAILURE(ExpectCommitFails(std::move(ingestion)));
+
+    fault_fs_->SetFilesystemActive(false);
+    Close();
+    fault_fs_->SetFilesystemActive(true);
+    ASSERT_OK(TryReopenWithColumnFamilies({kDefaultColumnFamilyName, "one"},
+                                          options_));
+    ASSERT_EQ("failed,old", GetKey());
+    for (size_t i = 0; i < args_.size(); ++i) {
+      args_[i].column_family = handles_[i];
+    }
+    ASSERT_OK(db_->IngestExternalFiles(args_));
+    ASSERT_EQ("new,new", GetKey());
+  }
+
+  void StartResume() {
+    resume_thread_ =
+        port::Thread([&]() { resume_status_ = dbfull()->Resume(); });
+  }
+
+  // The value of "key" in both column families.
+  std::string GetKey(const Snapshot* snapshot = nullptr) {
+    return Get(0, "key", snapshot) + "," + Get(1, "key", snapshot);
+  }
+
+  std::shared_ptr<CountingListener> listener_ =
+      std::make_shared<CountingListener>();
+  Options options_;
+  std::vector<IngestExternalFileArg> args_;
+  // The text of the error that stopped the DB.
+  std::string stop_error_;
+  ThreadHold recovery_start_;
+  ThreadHold recovery_manifest_write_;
+  std::atomic<bool> write_failed_{false};
+  std::atomic<bool> manifest_write_held_{false};
+  port::Thread resume_thread_;
+  Status resume_status_;
+};
+
+TEST_F(IngestionCommitAfterErrorTest, FailsUntilAutomaticRecoveryEnds) {
+  TestCommitFailsUntilRecoveryEnds(/*auto_recovery=*/true);
+}
+
+TEST_F(IngestionCommitAfterErrorTest, FailsUntilResumeEnds) {
+  TestCommitFailsUntilRecoveryEnds(/*auto_recovery=*/false);
+}
+
+// A WAL write has failed, and a recovery raises the latest sequence number to
+// that of the failed write. A snapshot that is created then must always return
+// the same result. A commit that does not fail would write the MANIFEST at that
+// time, and the snapshot would first miss the ingested data and later return
+// it. So the snapshot is created during that MANIFEST write if there is one,
+// and after the commit has failed if not.
+TEST_F(IngestionCommitAfterErrorTest, SnapshotKeepsOneResult) {
+  ASSERT_NO_FATAL_FAILURE(Open(/*auto_recovery=*/false));
+  std::unique_ptr<FileIngestionHandle> ingestion;
+  ASSERT_OK(db_->PrepareFileIngestion(args_, &ingestion));
+  ASSERT_NO_FATAL_FAILURE(FailWALWrite(/*file_scope=*/true));
+  const SequenceNumber failed_seqno = db_->GetLatestSequenceNumber() + 1;
+
+  TestEvent recovery_raised_seqno;
+  std::atomic<bool> recovery_started{false};
+  const Snapshot* snapshot = nullptr;
+  std::string first_result;
+  const auto create_snapshot_in_recovery = [&]() {
+    if (recovery_started.exchange(true)) {
+      return;
+    }
+    // Recovery raises the number, and then it adds itself to the MANIFEST
+    // writers.
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:BeforeWriterWaiting",
+        [&](void*) { recovery_raised_seqno.Set(); });
+    StartResume();
+    EXPECT_TRUE(recovery_raised_seqno.Wait());
+    snapshot = db_->GetSnapshot();
+    first_result = GetKey(snapshot);
+  };
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest",
+      [&](void*) { create_snapshot_in_recovery(); });
+  const Status s = db_->CommitFileIngestionHandle(std::move(ingestion));
+  create_snapshot_in_recovery();
+  resume_thread_.join();
+
+  EXPECT_OK(resume_status_);
+  EXPECT_EQ(failed_seqno, snapshot->GetSequenceNumber());
+  EXPECT_EQ(first_result, GetKey(snapshot));
+  db_->ReleaseSnapshot(snapshot);
+  ASSERT_EQ(stop_error_, s.ToString());
+}
+
+// The WAL write fails after the prepare step of IngestExternalFiles(), but
+// before its commit step has stopped writes. The ingestion must fail too, so a
+// check at the start of the commit is not enough.
+TEST_F(IngestionCommitAfterErrorTest, FailsIfWriteFailsDuringIngestion) {
+  ASSERT_NO_FATAL_FAILURE(Open(/*auto_recovery=*/false));
+  SyncPoint* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack("DBImpl::AddFile:Start",
+                          [&](void*) { FailWALWrite(/*file_scope=*/true); });
+  sync_point->EnableProcessing();
+  const Status s = db_->IngestExternalFiles(args_);
+  sync_point->ClearCallBack("DBImpl::AddFile:Start");
+  ASSERT_EQ(stop_error_, s.ToString());
+  ASSERT_EQ("old,old", GetKey());
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_OK(db_->IngestExternalFiles(args_));
+  ASSERT_EQ("new,new", GetKey());
+}
+
+// The ingestion needs a flush, because "key" is also in the memtable. The
+// commit releases the DB mutex for the flush. An error that stops the DB at
+// that time must fail the ingestion too, so a check before the flush is not
+// enough. The flush itself succeeds.
+TEST_F(IngestionCommitAfterErrorTest, FailsIfErrorStopsDBDuringFlush) {
+  ASSERT_NO_FATAL_FAILURE(Open(/*auto_recovery=*/false));
+  ASSERT_OK(Put("key", "unflushed"));
+  SyncPoint* sync_point = SyncPoint::GetInstance();
+  // The flush has finished, and the commit has not locked the DB mutex again.
+  sync_point->SetCallBack(
+      "DBImpl::FlushMemTable:FlushMemTableFinished", [&](void*) {
+        sync_point->SetCallBack(
+            "DBImpl::SyncWalImpl:AfterSyncWAL", [](void* arg) {
+              IOStatus error = IOStatus::IOError("injected WAL sync error");
+              error.SetRetryable(true);
+              *static_cast<std::pair<log::Writer*, IOStatus*>*>(arg)->second =
+                  error;
+            });
+        stop_error_ = dbfull()->SyncWAL().ToString();
+      });
+  sync_point->EnableProcessing();
+  const Status s = db_->IngestExternalFiles(args_);
+  sync_point->DisableProcessing();
+  ASSERT_EQ("IO error: injected WAL sync error", stop_error_);
+  ASSERT_EQ(stop_error_, s.ToString());
+  ASSERT_EQ("unflushed,old", GetKey());
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_OK(db_->IngestExternalFiles(args_));
+  ASSERT_EQ("new,new", GetKey());
+}
+
+TEST_F(IngestionCommitAfterErrorTest, FailedWriteComesBackAtReopen) {
+  TestFailedWriteComesBackAtReopen(WriteMode::kDefault);
+}
+
+TEST_F(IngestionCommitAfterErrorTest, FailedWriteComesBackAtReopenPipelined) {
+  TestFailedWriteComesBackAtReopen(WriteMode::kPipelined);
+}
+
+TEST_F(IngestionCommitAfterErrorTest, FailedWriteComesBackAtReopenTwoQueues) {
+  TestFailedWriteComesBackAtReopen(WriteMode::kTwoQueues);
+}
+
+// "key" is also in the memtable, so the commit would need a flush. The commit
+// must fail before it switches the memtable. A switch uses the failed WAL file
+// again, and that makes the background error fatal if no recovery runs. This
+// test makes the append itself fail, because only then does the WAL writer
+// remember the error.
+TEST_F(IngestionCommitAfterErrorTest, CommitThatNeedsFlushAllowsResume) {
+  ASSERT_NO_FATAL_FAILURE(Open(/*auto_recovery=*/false));
+  std::unique_ptr<FileIngestionHandle> ingestion;
+  ASSERT_OK(db_->PrepareFileIngestion(args_, &ingestion));
+  ASSERT_OK(Put("key", "unflushed"));
+  fault_fs_->SetInjectFileScopeOnWALWriteError(true);
+  fault_fs_->SetThreadLocalErrorContext(FaultInjectionIOType::kWrite,
+                                        /*seed=*/0, /*one_in=*/1,
+                                        /*retryable=*/true,
+                                        /*has_data_loss=*/false);
+  fault_fs_->EnableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
+  const Status s = Put("key", "failed");
+  fault_fs_->DisableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
+  ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+  stop_error_ = s.ToString();
+  ASSERT_NO_FATAL_FAILURE(ExpectCommitFails(std::move(ingestion)));
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_EQ("unflushed,old", GetKey());
+}
+
+// A recovery fails in its MANIFEST write, and the DB keeps that error until it
+// writes a new MANIFEST. The commit wrote no MANIFEST, so it must not report
+// this error again. A recovery attempt that runs at that time would fail
+// because of it.
+TEST_F(IngestionCommitAfterErrorTest, ReportsNoOldManifestError) {
+  ASSERT_NO_FATAL_FAILURE(Open(/*auto_recovery=*/false));
+  std::unique_ptr<FileIngestionHandle> ingestion;
+  ASSERT_OK(db_->PrepareFileIngestion(args_, &ingestion));
+  ASSERT_NO_FATAL_FAILURE(FailWALWrite(/*file_scope=*/true));
+  fault_fs_->SetThreadLocalErrorContext(FaultInjectionIOType::kWrite,
+                                        /*seed=*/0, /*one_in=*/1,
+                                        /*retryable=*/true,
+                                        /*has_data_loss=*/false);
+  fault_fs_->EnableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
+  const Status s = dbfull()->Resume();
+  fault_fs_->DisableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
+  ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+  ASSERT_NO_FATAL_FAILURE(ExpectCommitFails(std::move(ingestion)));
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_EQ("old,old", GetKey());
+}
+
+// A failed flush has stopped the DB, and no WAL write has failed. The commit
+// must fail too, although it needs no flush.
+TEST_F(IngestionCommitAfterErrorTest, FailsAfterFailedFlush) {
+  ASSERT_NO_FATAL_FAILURE(Open(/*auto_recovery=*/false));
+  listener_->disable_auto_recovery.store(true);
+  const int num_files = GetSstFileCount(dbname_);
+  std::unique_ptr<FileIngestionHandle> ingestion;
+  ASSERT_OK(db_->PrepareFileIngestion(args_, &ingestion));
+  ASSERT_EQ(num_files + 2, GetSstFileCount(dbname_));
+  ASSERT_OK(Put("other", "value"));
+  SyncPoint::GetInstance()->SetCallBack("FlushJob::Start", [&](void*) {
+    fault_fs_->SetFilesystemActive(false, IOStatus::NoSpace("Out of space"));
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Status s = Flush();
+  ASSERT_EQ(Status::Severity::kHardError, s.severity()) << s.ToString();
+  SyncPoint::GetInstance()->DisableProcessing();
+  fault_fs_->SetFilesystemActive(true);
+  stop_error_ = s.ToString();
+
+  ASSERT_NO_FATAL_FAILURE(ExpectCommitFails(std::move(ingestion)));
+  // RocksDB has deleted its links to the files. The files of the application
+  // are still there, so they can be ingested after a recovery.
+  ASSERT_EQ(num_files, GetSstFileCount(dbname_));
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_EQ("old,old", GetKey());
+  ASSERT_OK(db_->IngestExternalFiles(args_));
+  ASSERT_EQ("new,new", GetKey());
+}
+
+// A listener lowers the severity of the WAL error, so the DB is not stopped and
+// still accepts new ingestions. So it must accept this commit too. The failed
+// write can still hide the ingested data after a reopen, which is a known
+// limit.
+TEST_F(IngestionCommitAfterErrorTest, SucceedsIfListenerLowersSeverity) {
+  ASSERT_NO_FATAL_FAILURE(Open(/*auto_recovery=*/false));
+  std::unique_ptr<FileIngestionHandle> ingestion;
+  ASSERT_OK(db_->PrepareFileIngestion(args_, &ingestion));
+  listener_->lower_severity.store(true);
+  ASSERT_NO_FATAL_FAILURE(FailWALWrite(/*file_scope=*/false));
+  ASSERT_OK(db_->CommitFileIngestionHandle(std::move(ingestion)));
+  ASSERT_EQ("new,new", GetKey());
+}
+
 TEST_F(DBErrorHandlingFSTest,
        FileScopedWALRecoveryUsesAndReplenishesAsyncPrecreatedWAL) {
   Options options = GetDefaultOptions();

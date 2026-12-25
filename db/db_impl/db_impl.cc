@@ -9446,12 +9446,37 @@ Status DBImpl::CommitFileIngestionHandles(
     TEST_SYNC_POINT("DBImpl::IngestExternalFile:AfterIncIngestFileCounter");
     TEST_SYNC_POINT("DBImpl::IngestExternalFile:AfterIncIngestFileCounter:2");
 
+    // The prepare step fails if a background error has stopped the DB, but it
+    // checks this only once, before it links or copies the files. So check
+    // again, because an error can have stopped the DB since then. This matters
+    // most after a failed WAL write: its record can still be in the WAL, and
+    // this commit could give the same sequence numbers to the files. Before a
+    // recovery has finished, two things could then go wrong:
+    // - Recovery raises the latest sequence number while this commit writes the
+    //   MANIFEST. A snapshot taken then first misses the files and later
+    //   returns their data.
+    // - The DB is closed or the process ends. The next DB::Open() replays the
+    //   failed write, and that write hides the ingested data.
+    // The commit also fails after any other error that has stopped the DB, as
+    // the prepare step and writes do. This commit has stopped writes, so no new
+    // write can add a record to the WAL before the commit ends. The check has
+    // known gaps, for example with unordered_write: a write adds its data to
+    // the memtable after it has left the write queue. If that fails,
+    // WaitForPendingWrites() stops waiting for the write before the write
+    // records its error. So a commit can pass this check before the error stops
+    // the DB.
+    bool commit_rejected = error_handler_.IsDBStopped();
+    if (commit_rejected) {
+      status = error_handler_.GetBGError();
+      assert(!status.ok());
+    }
+
     bool at_least_one_cf_need_flush = false;
     std::vector<bool> need_flush(num_jobs, false);
     // Set by the MANIFEST write callback below. While it is true,
     // ingestion_state_counter_ is odd.
     bool installing = false;
-    for (size_t i = 0; i != num_jobs; ++i) {
+    for (size_t i = 0; status.ok() && i != num_jobs; ++i) {
       auto* cfd = ingestion_jobs[i]->GetColumnFamilyData();
       if (cfd->IsDropped()) {
         // TODO (yanqin) investigate whether we should abort ingestion or
@@ -9494,6 +9519,15 @@ Status DBImpl::CommitFileIngestionHandles(
             }
           }
         }
+      }
+      // The flush released the DB mutex, so an error can have stopped the DB
+      // after the check above. From here, this commit keeps the mutex until
+      // LogAndApply(). So the files get their sequence numbers in the same
+      // mutex hold as this check.
+      if (status.ok() && error_handler_.IsDBStopped()) {
+        commit_rejected = true;
+        status = error_handler_.GetBGError();
+        assert(!status.ok());
       }
       if (status.ok()) {
         for (size_t i = 0; i != num_jobs; ++i) {
@@ -9765,7 +9799,11 @@ Status DBImpl::CommitFileIngestionHandles(
     if (snapshots_blocked) {
       snapshots_.UnblockNew();
     }
-    if (!status.ok() && versions_->io_status().IsIOError()) {
+    // A commit that was rejected above has not written its files to the
+    // MANIFEST. An error in versions_->io_status() is then from another
+    // MANIFEST write.
+    if (!status.ok() && !commit_rejected &&
+        versions_->io_status().IsIOError()) {
       // Error while writing to MANIFEST.
       // In fact, versions_->io_status() can also be the result of renaming
       // CURRENT file. With current code, it's just difficult to tell. So just
