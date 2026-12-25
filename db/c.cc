@@ -10520,6 +10520,24 @@ uint64_t rocksdb_options_get_follower_catchup_retry_wait_ms(
   return opt->rep.follower_catchup_retry_wait_ms;
 }
 
+void rocksdb_options_set_fence_mode(rocksdb_options_t* opt, unsigned char v) {
+  opt->rep.fence_mode = v;
+}
+
+unsigned char rocksdb_options_get_fence_mode(rocksdb_options_t* opt) {
+  return opt->rep.fence_mode;
+}
+
+void rocksdb_options_set_fence_publish_interval_sec(rocksdb_options_t* opt,
+                                                    uint64_t v) {
+  opt->rep.fence_publish_interval_sec = v;
+}
+
+uint64_t rocksdb_options_get_fence_publish_interval_sec(
+    rocksdb_options_t* opt) {
+  return opt->rep.fence_publish_interval_sec;
+}
+
 void rocksdb_options_set_metadata_write_temperature(rocksdb_options_t* opt,
                                                     int v) {
   opt->rep.metadata_write_temperature =

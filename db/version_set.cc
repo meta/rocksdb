@@ -6059,6 +6059,9 @@ void VersionSet::ApplyLegacyOptionsFileNumber(uint64_t number) {
 }
 
 void VersionSet::Reset() {
+  // A recovery that starts again must not keep a token of the abandoned try.
+  latest_fence_token_.reset();
+  latest_fence_token_last_sequence_.reset();
   if (column_family_set_) {
     WriteBufferManager* wbm = column_family_set_->write_buffer_manager();
     WriteController* wc = column_family_set_->write_controller();
@@ -6569,6 +6572,10 @@ Status VersionSet::ProcessManifestWrites(
   std::unordered_map<uint32_t, MutableCFState> curr_state;
   VersionEdit wal_additions;
   OptionsFileManifestState options_manifest_state;
+  // The fence token of the current Version, read under the DB mutex together
+  // with curr_state, so that the full state never claims a newer token than
+  // its content.
+  std::optional<FenceToken> curr_fence_token;
   if (new_descriptor_log) {
     pending_manifest_file_number_ = NewFileNumber();
     batch_edits.back()->SetNextFile(next_file_number_.load());
@@ -6592,6 +6599,7 @@ Status VersionSet::ProcessManifestWrites(
       wal_additions.AddWal(wal.first, wal.second);
     }
     options_manifest_state = options_file_manifest_state();
+    curr_fence_token = latest_fence_token_;
   }
 
   uint64_t new_manifest_file_size = 0;
@@ -6651,9 +6659,9 @@ Status VersionSet::ProcessManifestWrites(
             CreateManifestWriter(std::move(descriptor_file), descriptor_fname,
                                  opt_file_opts, manifest_preallocation_size);
         raw_desc_log_ptr = new_desc_log_ptr.get();
-        s = WriteCurrentStateToManifest(write_options, curr_state,
-                                        wal_additions, options_manifest_state,
-                                        raw_desc_log_ptr, io_s);
+        s = WriteCurrentStateToManifest(
+            write_options, curr_state, wal_additions, options_manifest_state,
+            curr_fence_token, raw_desc_log_ptr, io_s);
         assert(s == io_s);
       }
       if (!io_s.ok()) {
@@ -6873,6 +6881,13 @@ Status VersionSet::ProcessManifestWrites(
           ApplyCommittedOptionsFileNumber(
               edit->GetCommittedOptionsFileNumber());
         }
+        if (edit->HasFenceToken()) {
+          // The fence-mode flush install asserts the strict order before it
+          // queues the edits (DBImpl).
+          assert(!latest_fence_token_.has_value() ||
+                 edit->GetFenceOrdinal() >= latest_fence_token_->ordinal);
+          ApplyFenceToken(*edit, false /* restates_token */);
+        }
         if (edit->HasNextFile()) {
           committed_next_file_number_ =
               std::max(committed_next_file_number_, edit->GetNextFile());
@@ -6963,7 +6978,10 @@ Status VersionSet::ProcessManifestWrites(
   }
 #endif  // NDEBUG
 
+  // The callbacks of this batch's writers run in finish_batch() and read it.
+  finishing_batch_manifest_io_failed_ = !io_s.ok();
   finish_batch(s);
+  finishing_batch_manifest_io_failed_ = false;
   return s;
 }
 
@@ -8483,7 +8501,8 @@ Status VersionSet::WriteCurrentStateToManifest(
     const std::unordered_map<uint32_t, MutableCFState>& curr_state,
     const VersionEdit& wal_additions,
     const OptionsFileManifestState& options_file_manifest_state,
-    log::Writer* log, IOStatus& io_s) {
+    const std::optional<FenceToken>& fence_token, log::Writer* log,
+    IOStatus& io_s) {
   // TODO: Break up into multiple records to reduce memory usage on recovery?
 
   // WARNING: This method doesn't hold a mutex!!
@@ -8539,114 +8558,179 @@ Status VersionSet::WriteCurrentStateToManifest(
     return io_s;
   }
 
+  // Each live column family has two records: its info (name, comparator) and
+  // its files. Without a fence token, the two records of each column family
+  // follow each other. With a fence token (DBOptions::fence_mode), all info
+  // records come first, and then the file records form one atomic group in
+  // which every record carries the token. A reader then sees the files of all
+  // column families and the token as one unit. The info records stay outside
+  // the group, because a point-in-time recovery rejects a column family add
+  // inside an atomic group. VersionEditHandler recognizes this tokened full
+  // state by its layout: no record with a last sequence number comes before
+  // the tokened group. A record with a last sequence number added before it
+  // would make the full state set L(T) (see the example at
+  // VersionSet::latest_fence_token_last_sequence()).
+  //
+  // Example with column families 0 (default) and 1, and newest token 20. Only
+  // the column family records are shown; the DB ID, WAL and options file
+  // records before and after them are left out:
+  //   without a token: [info 0][files 0][info 1][files 1]
+  //   with a token:    [info 0][info 1][files 0][files 1]
+  //                                    |<-atomic group->|
+  // With a token, [files 0] carries token 20 and says that 1 record of the
+  // group is left, and [files 1] carries token 20 and says that 0 are left.
+  // The newest token of the previous MANIFEST file is also 20. Recovery
+  // (VersionEditHandler) accepts that both records repeat ordinal 20:
+  // [files 0] is the first tokened record of this MANIFEST file, and
+  // [files 1] is a later record of the same atomic group.
+  auto write_cf_info = [&](ColumnFamilyData* cfd) -> Status {
+    // Store column family info
+    VersionEdit edit;
+    if (cfd->GetID() != 0) {
+      // default column family is always there,
+      // no need to explicitly write it
+      edit.AddColumnFamily(cfd->GetName());
+      edit.SetColumnFamily(cfd->GetID());
+    }
+    edit.SetComparatorName(
+        cfd->internal_comparator().user_comparator()->Name());
+    edit.SetPersistUserDefinedTimestamps(
+        cfd->ioptions().persist_user_defined_timestamps);
+    std::string record;
+    if (!edit.EncodeTo(&record)) {
+      return Status::Corruption("Unable to Encode VersionEdit:" +
+                                edit.DebugString(true));
+    }
+    io_s = log->AddRecord(write_options, record);
+    if (!io_s.ok()) {
+      return io_s;
+    }
+    return Status::OK();
+  };
+  auto write_cf_files = [&](ColumnFamilyData* cfd,
+                            uint32_t remaining_in_group) -> Status {
+    // Save files
+    VersionEdit edit;
+    edit.SetColumnFamily(cfd->GetID());
+
+    const auto* current = cfd->current();
+    assert(current);
+
+    const auto* vstorage = current->storage_info();
+    assert(vstorage);
+
+    for (int level = 0; level < cfd->NumberLevels(); level++) {
+      const auto& level_files = vstorage->LevelFiles(level);
+
+      for (const auto& f : level_files) {
+        assert(f);
+        // Preserves all persisted metadata, including file_open_metadata
+        // so live SSTs still benefit from fast_sst_open after a MANIFEST
+        // rotation.
+        edit.AddExistingFile(level, *f, /*provenance_flags_to_set=*/0);
+      }
+    }
+
+    edit.SetCompactCursors(vstorage->GetCompactCursors());
+
+    const auto& blob_files = vstorage->GetBlobFiles();
+    for (const auto& meta : blob_files) {
+      assert(meta);
+
+      const uint64_t blob_file_number = meta->GetBlobFileNumber();
+
+      edit.AddBlobFile(blob_file_number, meta->GetTotalBlobCount(),
+                       meta->GetTotalBlobBytes(), meta->GetChecksumMethod(),
+                       meta->GetChecksumValue());
+      if (meta->GetGarbageBlobCount() > 0) {
+        edit.AddBlobFileGarbage(blob_file_number, meta->GetGarbageBlobCount(),
+                                meta->GetGarbageBlobBytes());
+      }
+    }
+
+    for (const uint64_t blob_file_number : vstorage->GetDroppedBlobFiles()) {
+      edit.AddDroppedBlobFile(blob_file_number);
+    }
+
+    const auto iter = curr_state.find(cfd->GetID());
+    assert(iter != curr_state.end());
+    uint64_t log_number = iter->second.log_number;
+    edit.SetLogNumber(log_number);
+
+    if (cfd->GetID() == 0) {
+      // min_log_number_to_keep is for the whole db, not for specific column
+      // family. So it does not need to be set for every column family, just
+      // need to be set once. Since default CF can never be dropped, we set
+      // the min_log to the default CF here.
+      uint64_t min_log = min_log_number_to_keep();
+      if (min_log != 0) {
+        edit.SetMinLogNumberToKeep(min_log);
+      }
+    }
+
+    const std::string& full_history_ts_low = iter->second.full_history_ts_low;
+    if (!full_history_ts_low.empty()) {
+      edit.SetFullHistoryTsLow(full_history_ts_low);
+    }
+
+    edit.SetLastSequence(descriptor_last_sequence_);
+
+    if (fence_token.has_value()) {
+      // In fence mode, flushes without a token can persist data after the
+      // token's fence, so this state can hold more than the token says. Its
+      // last sequence number then exceeds that of the tokened edit, because
+      // every added file raises descriptor_last_sequence_ to its largest
+      // sequence number (VersionEdit::AddFile()). A few other edits also raise
+      // it, for example the sequence number preallocation at open.
+      edit.MarkAtomicGroup(remaining_in_group);
+      edit.SetFenceToken(fence_token->ordinal, fence_token->payload);
+    }
+
+    const Comparator* ucmp = cfd->user_comparator();
+    assert(ucmp);
+    std::string record;
+    if (!edit.EncodeTo(&record, ucmp->timestamp_size())) {
+      return Status::Corruption("Unable to Encode VersionEdit:" +
+                                edit.DebugString(true));
+    }
+    io_s = log->AddRecord(write_options, record);
+    if (!io_s.ok()) {
+      return io_s;
+    }
+    return Status::OK();
+  };
+
+  autovector<ColumnFamilyData*> live_cfds;
   for (auto cfd : *column_family_set_) {
     assert(cfd);
-
     if (cfd->IsDropped()) {
       continue;
     }
     assert(cfd->initialized());
-    {
-      // Store column family info
-      VersionEdit edit;
-      if (cfd->GetID() != 0) {
-        // default column family is always there,
-        // no need to explicitly write it
-        edit.AddColumnFamily(cfd->GetName());
-        edit.SetColumnFamily(cfd->GetID());
+    live_cfds.push_back(cfd);
+  }
+  if (!fence_token.has_value()) {
+    for (auto cfd : live_cfds) {
+      Status s = write_cf_info(cfd);
+      if (s.ok()) {
+        s = write_cf_files(cfd, 0 /* remaining_in_group */);
       }
-      edit.SetComparatorName(
-          cfd->internal_comparator().user_comparator()->Name());
-      edit.SetPersistUserDefinedTimestamps(
-          cfd->ioptions().persist_user_defined_timestamps);
-      std::string record;
-      if (!edit.EncodeTo(&record)) {
-        return Status::Corruption("Unable to Encode VersionEdit:" +
-                                  edit.DebugString(true));
-      }
-      io_s = log->AddRecord(write_options, record);
-      if (!io_s.ok()) {
-        return io_s;
+      if (!s.ok()) {
+        return s;
       }
     }
-
-    {
-      // Save files
-      VersionEdit edit;
-      edit.SetColumnFamily(cfd->GetID());
-
-      const auto* current = cfd->current();
-      assert(current);
-
-      const auto* vstorage = current->storage_info();
-      assert(vstorage);
-
-      for (int level = 0; level < cfd->NumberLevels(); level++) {
-        const auto& level_files = vstorage->LevelFiles(level);
-
-        for (const auto& f : level_files) {
-          assert(f);
-          // Preserves all persisted metadata, including file_open_metadata
-          // so live SSTs still benefit from fast_sst_open after a MANIFEST
-          // rotation.
-          edit.AddExistingFile(level, *f, /*provenance_flags_to_set=*/0);
-        }
+  } else {
+    for (auto cfd : live_cfds) {
+      Status s = write_cf_info(cfd);
+      if (!s.ok()) {
+        return s;
       }
-
-      edit.SetCompactCursors(vstorage->GetCompactCursors());
-
-      const auto& blob_files = vstorage->GetBlobFiles();
-      for (const auto& meta : blob_files) {
-        assert(meta);
-
-        const uint64_t blob_file_number = meta->GetBlobFileNumber();
-
-        edit.AddBlobFile(blob_file_number, meta->GetTotalBlobCount(),
-                         meta->GetTotalBlobBytes(), meta->GetChecksumMethod(),
-                         meta->GetChecksumValue());
-        if (meta->GetGarbageBlobCount() > 0) {
-          edit.AddBlobFileGarbage(blob_file_number, meta->GetGarbageBlobCount(),
-                                  meta->GetGarbageBlobBytes());
-        }
-      }
-
-      for (const uint64_t blob_file_number : vstorage->GetDroppedBlobFiles()) {
-        edit.AddDroppedBlobFile(blob_file_number);
-      }
-
-      const auto iter = curr_state.find(cfd->GetID());
-      assert(iter != curr_state.end());
-      uint64_t log_number = iter->second.log_number;
-      edit.SetLogNumber(log_number);
-
-      if (cfd->GetID() == 0) {
-        // min_log_number_to_keep is for the whole db, not for specific column
-        // family. So it does not need to be set for every column family, just
-        // need to be set once. Since default CF can never be dropped, we set
-        // the min_log to the default CF here.
-        uint64_t min_log = min_log_number_to_keep();
-        if (min_log != 0) {
-          edit.SetMinLogNumberToKeep(min_log);
-        }
-      }
-
-      const std::string& full_history_ts_low = iter->second.full_history_ts_low;
-      if (!full_history_ts_low.empty()) {
-        edit.SetFullHistoryTsLow(full_history_ts_low);
-      }
-
-      edit.SetLastSequence(descriptor_last_sequence_);
-
-      const Comparator* ucmp = cfd->user_comparator();
-      assert(ucmp);
-      std::string record;
-      if (!edit.EncodeTo(&record, ucmp->timestamp_size())) {
-        return Status::Corruption("Unable to Encode VersionEdit:" +
-                                  edit.DebugString(true));
-      }
-      io_s = log->AddRecord(write_options, record);
-      if (!io_s.ok()) {
-        return io_s;
+    }
+    for (size_t i = 0; i < live_cfds.size(); ++i) {
+      Status s = write_cf_files(
+          live_cfds[i], static_cast<uint32_t>(live_cfds.size() - 1 - i));
+      if (!s.ok()) {
+        return s;
       }
     }
   }

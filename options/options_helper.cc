@@ -310,6 +310,9 @@ void BuildDBOptions(const ImmutableDBOptions& immutable_db_options,
       immutable_db_options.follower_catchup_retry_count;
   options.follower_catchup_retry_wait_ms =
       immutable_db_options.follower_catchup_retry_wait_ms;
+  options.fence_mode = immutable_db_options.fence_mode;
+  options.fence_publish_interval_sec =
+      immutable_db_options.fence_publish_interval_sec;
   options.metadata_write_temperature =
       immutable_db_options.metadata_write_temperature;
   options.wal_write_temperature = immutable_db_options.wal_write_temperature;
