@@ -2311,33 +2311,38 @@ struct DBOptions {
   // reader_seqno_base up to kMaxSequenceNumber (2^56 - 1) in each session. A
   // reader write that would reach kMaxSequenceNumber fails with
   // InvalidArgument, so leave the reader enough room. The default 2^55 leaves
-  // half of the sequence number space to each side.
+  // half of the sequence number space to each side. The reader starts again at
+  // this value at each open, so one session must fit in the room. As an
+  // estimate, the default room of about 2^55 (3.6e16) sequence numbers lasts
+  // about 114 years at 10 million sequence numbers (keys) per second.
   //
   // Default: 1 << 55
   uint64_t reader_seqno_base = uint64_t{1} << 55;
 
   // EXPERIMENTAL: the memtable memory budget of a tail reader, in bytes. It
-  // counts the mutable and immutable memtables of every column family. When
-  // the memtables use this much or more, writes to the reader stop. See "Write
-  // stops" in DB::OpenAsTailReader() for how the stop works and when it ends.
-  // The stop is checked at each seal. So before writes stop, the memtables can
-  // pass the budget by up to about one full memtable (write_buffer_size) per
-  // column family, plus the rest of the write group that filled the last
-  // memtable. The budget uses the same measure as rocksdb.size-all-mem-tables.
-  // An immutable memtable counts its used bytes, so the allocated memory can be
-  // larger by up to about one arena block per memtable, plus unused per-core
-  // arena space when memtables are written concurrently. 0 means no budget.
-  // Other DBs ignore it.
+  // counts every memtable of the reader until no read uses it, also a memtable
+  // that a catch-up dropped. When the memtables use this much or more, writes
+  // to the reader stop. See "Write stops" in DB::OpenAsTailReader() for how the
+  // stop works and when it ends. The stop is checked at each seal and at the
+  // end of each catch-up pass. So before writes stop, the memtables can pass
+  // the budget by up to about one full memtable (write_buffer_size) per column
+  // family, plus the rest of the write group that filled the last memtable. The
+  // budget uses the same measure as rocksdb.size-all-mem-tables. An immutable
+  // memtable counts its used bytes, so the allocated memory can be larger by up
+  // to about one arena block per memtable, plus unused per-core arena space
+  // when memtables are written concurrently. 0 means no budget. Other DBs
+  // ignore it.
   //
   // Default: 0
   uint64_t tail_reader_memtable_budget_bytes = 0;
 
   // EXPERIMENTAL: the number of immutable memtables of one column family at
   // which writes to a tail reader stop (see "Write stops" in
-  // DB::OpenAsTailReader()). The stop is checked at each seal. A read checks
-  // every immutable memtable, and the reader keeps every memtable until Close,
-  // so this bounds the read cost and the memtable count. It must be at least
-  // 1; INT_MAX means no cap. A tail reader ignores max_write_buffer_number for
+  // DB::OpenAsTailReader()). The stop is checked at each seal and at the end of
+  // each catch-up pass. A read checks every immutable memtable, and the reader
+  // keeps each memtable until it installs the writer state of its fence, so
+  // this bounds the read cost and the memtable count. It must be at least 1;
+  // INT_MAX means no cap. A tail reader ignores max_write_buffer_number for
   // this. Other DBs ignore it. The default, 64, is an estimate, not a measured
   // value: a read then checks at most 65 memtables per column family (64
   // immutable ones and the mutable one), and the reader can still seal many

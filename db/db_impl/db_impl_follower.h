@@ -39,6 +39,35 @@ class DBImplFollower : public DBImplSecondary {
     return true;
   }
 
+  // One catch-up step of the periodic refresh thread. A tail reader replaces
+  // it with its staged catch-up.
+  virtual Status CatchUp() { return TryCatchUpWithLeader(); }
+
+  // The gate of the open-time recovery, or nullptr. A tail reader gates the
+  // recovery so that it ends at the writer's newest fence token.
+  virtual ManifestUnitGate* RecoveryUnitGate() { return nullptr; }
+
+  // Stops and joins the periodic refresh thread. Close() calls it, and a
+  // subclass destructor must call it first, so that no catch-up runs on a
+  // partly destroyed object.
+  void StopCatchUpThread();
+
+  // Wakes the periodic refresh thread now, instead of at the next period.
+  void WakeCatchUp() {
+    MutexLock l(&mu_);
+    wake_requested_ = true;
+    cv_.SignalAll();
+  }
+
+  // Moves the pending output marker to the current next file number, as
+  // every catch-up does, so that a purge keeps the files it just added.
+  // REQUIRES: mutex_ held.
+  void RefreshPendingOutputs() {
+    ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem_);
+    pending_outputs_inserted_elem_.reset(new std::list<uint64_t>::iterator(
+        CaptureCurrentFileNumberInPendingOutputs()));
+  }
+
   Status Recover(const std::vector<ColumnFamilyDescriptor>& column_families,
                  bool /*readonly*/, bool /*error_if_wal_file_exists*/,
                  bool /*error_if_data_exists_in_wals*/,
@@ -52,12 +81,19 @@ class DBImplFollower : public DBImplSecondary {
   Status TryCatchUpWithLeader();
   void PeriodicRefresh();
 
+  // Waits up to `wait_ms` on cv_, unless a wake is already requested, and
+  // clears the request.
+  void WaitForCatchUp(uint64_t wait_ms);
+
   std::unique_ptr<Env> env_guard_;
   std::unique_ptr<port::Thread> catch_up_thread_;
   std::atomic<bool> stop_requested_;
   std::string src_path_;
   port::Mutex mu_;
   port::CondVar cv_;
+  // Set by WakeCatchUp(), so that a wake during a pass is not lost. Protected
+  // by mu_.
+  bool wake_requested_ = false;
   std::unique_ptr<std::list<uint64_t>::iterator> pending_outputs_inserted_elem_;
 };
 }  // namespace ROCKSDB_NAMESPACE
