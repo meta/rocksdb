@@ -238,6 +238,9 @@ class PendingExpectedValue {
 
   uint32_t GetFinalValueBase() { return final_value_.GetValueBase(); }
 
+  // The raw expected value that Commit() stores.
+  uint32_t GetFinalValue() const { return final_value_.Read(); }
+
  private:
   inline void ClosePendingState() const { pending_state_closed_ = true; }
 
