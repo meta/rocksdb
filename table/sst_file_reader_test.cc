@@ -9,6 +9,9 @@
 #include <cinttypes>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
 #include <utility>
 
 #include "db/db_test_util.h"
@@ -25,6 +28,9 @@
 #include "rocksdb/utilities/types_util.h"
 #include "rocksdb/wide_columns.h"
 #include "table/block_based/block.h"
+#include "table/block_based/block_based_table_factory.h"
+#include "table/block_based/block_cache.h"
+#include "table/block_based/flush_block_policy_impl.h"
 #include "table/embedded_blob_sst.h"
 #include "table/format.h"
 #include "table/internal_iterator.h"
@@ -38,9 +44,16 @@
 #include "util/compression.h"
 #include "util/defer.h"
 #include "utilities/merge_operators.h"
+#include "utilities/trie_index/trie_index_factory.h"
 
 #if USE_COROUTINES
 #include "folly/coro/BlockingWait.h"
+#include "folly/coro/Task.h"
+#include "folly/executors/IOThreadPoolExecutor.h"
+#include "folly/io/async/Liburing.h"  // FOLLY_HAS_LIBURING
+#if FOLLY_HAS_LIBURING
+#include "folly/io/async/IoUringBackend.h"
+#endif  // FOLLY_HAS_LIBURING
 #include "rocksdb/coro_db.h"
 #endif
 
@@ -253,6 +266,1560 @@ TEST_F(SstFileReaderTest, CoroutinePointReadFallback) {
   SyncPoint::GetInstance()->ClearAllCallBacks();
   ASSERT_EQ(value, keys[0]);
   ASSERT_EQ(coroutine_read_count, 0);
+}
+
+// Tests for SstPointLookup (include/rocksdb/coro_db.h).
+//
+// Most lookups run from a task on `caller_executor_`, a one-thread pool with
+// its own EventBase (default backend, no io_uring). It stands for the request
+// executor of a server. Some tests call Get() directly on the test thread. The
+// SST has kNumKeys / 2 (100) keys, "key000000" to "key000198" with even numbers
+// only, in data blocks of about 256 bytes (table_options_.block_size), so it
+// has many data blocks. Odd numbers are absent keys inside the key range.
+class SstPointLookupTestBase : public SstFileReaderTest {
+ public:
+  static constexpr int kNumKeys = 200;
+
+  // Thread placement and counts of one lookup.
+  struct LookupTrace {
+    Status status;
+    std::string value;
+    // Threads of the calling task before and after the lookup.
+    std::thread::id caller_before;
+    std::thread::id caller_after;
+    // Number of handoffs to the read executor.
+    int handoffs = 0;
+    // Number of filter checks, one per first phase or BlockBasedTable::Get()
+    // call, and the threads they ran on.
+    int filter_checks = 0;
+    // Number of index seeks in the first phase, one per lookup that passed the
+    // filter.
+    int index_seeks = 0;
+    // Number of index block iterators built, by the lookup or anything else
+    // that runs while the trace is on.
+    int index_iters = 0;
+    std::vector<std::thread::id> filter_threads;
+    // Number of async read submissions and the threads they ran on.
+    int submits = 0;
+    std::vector<std::thread::id> submit_threads;
+    // Threads that started the tail, one per tail start, with or without a
+    // handoff.
+    std::vector<std::thread::id> tail_threads;
+    // True when Get() returned false.
+    bool pending = false;
+    // Number of ReadPending() calls.
+    int read_pending_calls = 0;
+    // Increase of FILE_SUBMIT_ASYNC_READ_FALLBACK during the lookup. A read
+    // submitted from a thread whose EventBase does not use io_uring falls back
+    // to a synchronous read and counts here.
+    uint64_t fallbacks = 0;
+  };
+
+  SstPointLookupTestBase() {
+    options_.statistics = CreateDBStatistics();
+    table_options_.block_size = 256;
+    table_options_.filter_policy.reset(NewBloomFilterPolicy(10));
+    table_options_.block_cache = NewLRUCache(1 << 20);
+    table_options_.cache_index_and_filter_blocks = false;
+    caller_executor_ = std::make_unique<folly::IOThreadPoolExecutor>(1);
+  }
+
+  ~SstPointLookupTestBase() override {
+    caller_executor_->join();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+
+  // Records whether the read executor of the test FileSystem uses io_uring.
+  // Folly built without liburing gives no read executor, and a kernel or
+  // container that blocks io_uring gives EventBases with the default backend.
+  // Without io_uring, the SstPointLookup tests use a read executor whose
+  // EventBase uses the default backend (see AnyReadExecutor()).
+  void SetUp() override {
+    const std::shared_ptr<FileSystem>& fs = env_->GetFileSystem();
+    fs->SetReadIOExecutorThreads(options_.read_io_executor_threads);
+    folly::IOExecutor* executor = fs->GetReadExecutor();
+    if (executor == nullptr) {
+      return;
+    }
+#if FOLLY_HAS_LIBURING
+    folly::EventBase* evb = executor->getEventBase();
+    evb->runInEventBaseThreadAndWait([&] {
+      io_uring_ready_ =
+          dynamic_cast<folly::IoUringBackend*>(evb->getBackend()) != nullptr;
+    });
+#endif  // FOLLY_HAS_LIBURING
+  }
+
+  static std::string KeyAt(int i) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "key%06d", i);
+    return buf;
+  }
+
+  static std::string ValueOf(int i) { return "value_" + KeyAt(i); }
+
+  static constexpr const char* kMergeKey = "merge_key";
+  static constexpr const char* kFirstKey = "a_first_key";
+
+  void OpenMergeKeyTable(const std::string& db_name, std::unique_ptr<DB>* db,
+                         uint64_t* expected_sum);
+
+  void CreateTableAndOpen() {
+    options_.table_factory.reset(NewBlockBasedTableFactory(table_options_));
+    SstFileWriter writer(soptions_, options_);
+    ASSERT_OK(writer.Open(sst_name_));
+    for (int i = 0; i < kNumKeys; i += 2) {
+      ASSERT_OK(writer.Put(KeyAt(i), ValueOf(i)));
+    }
+    ASSERT_OK(writer.Finish());
+    reader_ = std::make_unique<SstFileReader>(options_);
+    ASSERT_OK(reader_->Open(sst_name_));
+    ASSERT_NE(options_.env->GetFileSystem()->GetReadExecutor(), nullptr);
+  }
+
+  // Clears all sync point callbacks, then records the counts and threads of the
+  // next lookups in `trace`. The caller enables processing.
+  static void InstallTraceCallbacks(LookupTrace* trace, std::mutex* mutex) {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    // The task from ReadPending() hands off to the read executor here.
+    SyncPoint::GetInstance()->SetCallBack(
+        "SstPointLookup::ReadPending:Handoff", [=](void*) {
+          std::lock_guard<std::mutex> lock(*mutex);
+          ++trace->handoffs;
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "BlockBasedTable::GetLateHandoffFirstPhase:IndexSeek", [=](void*) {
+          std::lock_guard<std::mutex> lock(*mutex);
+          ++trace->index_seeks;
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "IndexBlockIter::IndexBlockIter", [=](void*) {
+          std::lock_guard<std::mutex> lock(*mutex);
+          ++trace->index_iters;
+        });
+    // The first phase checks the filter in GetLateHandoffFirstPhase(), and
+    // the other paths in BlockBasedTable::Get().
+    for (const char* filter_point :
+         {"BlockBasedTable::GetLateHandoffFirstPhase:BeforeFilterMatch",
+          "BlockBasedTable::Get:BeforeFilterMatch"}) {
+      SyncPoint::GetInstance()->SetCallBack(filter_point, [=](void*) {
+        std::lock_guard<std::mutex> lock(*mutex);
+        ++trace->filter_checks;
+        trace->filter_threads.push_back(std::this_thread::get_id());
+      });
+    }
+    SyncPoint::GetInstance()->SetCallBack(
+        "RandomAccessFileReader::ReadCoroutine:SubmitReadAsync", [=](void*) {
+          std::lock_guard<std::mutex> lock(*mutex);
+          ++trace->submits;
+          trace->submit_threads.push_back(std::this_thread::get_id());
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "BlockBasedTable::GetLateHandoffTailFromCursor:Start", [=](void*) {
+          std::lock_guard<std::mutex> lock(*mutex);
+          trace->tail_threads.push_back(std::this_thread::get_id());
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "SstPointLookup::ReadPending", [=](void*) {
+          std::lock_guard<std::mutex> lock(*mutex);
+          ++trace->read_pending_calls;
+        });
+  }
+
+  uint64_t Ticker(Tickers ticker) const {
+    return options_.statistics->getTickerCount(ticker);
+  }
+
+  // Checks that a lookup finished on the calling thread without touching the
+  // read executor.
+  static void AssertStayedOnCaller(const LookupTrace& trace) {
+    // CoroDB::CoGet() runs the filter check on the read executor instead.
+    ASSERT_EQ(trace.filter_threads.size(), 1U);
+    ASSERT_EQ(trace.filter_threads[0], trace.caller_before);
+    ASSERT_EQ(trace.handoffs, 0);
+    ASSERT_EQ(trace.submits, 0);
+    ASSERT_TRUE(trace.tail_threads.empty());
+    ASSERT_EQ(trace.caller_before, trace.caller_after);
+  }
+
+  // Checks that a lookup handed off once, read on the read executor, and
+  // resumed on the calling thread. The reads use io_uring when the host has an
+  // io_uring read executor, and otherwise fall back to synchronous reads on the
+  // read executor.
+  void AssertHandedOffOnce(const LookupTrace& trace, int expected_submits) {
+    ASSERT_EQ(trace.handoffs, 1);
+    ASSERT_EQ(trace.filter_checks, 1);
+    ASSERT_EQ(trace.index_seeks, 1);
+    ASSERT_EQ(trace.filter_threads[0], trace.caller_before);
+    ASSERT_EQ(trace.submits, expected_submits);
+    ASSERT_EQ(trace.tail_threads.size(), 1U);
+    ASSERT_NE(trace.tail_threads[0], trace.caller_before);
+    for (const std::thread::id& submit_thread : trace.submit_threads) {
+      ASSERT_EQ(submit_thread, trace.tail_threads[0]);
+    }
+    ASSERT_EQ(trace.caller_before, trace.caller_after);
+    ASSERT_EQ(trace.fallbacks, ExpectedFallbacks(expected_submits));
+  }
+
+  // Returns the fallback count that `submits` read submissions from the read
+  // executor add: none with io_uring, one each without it.
+  uint64_t ExpectedFallbacks(int submits) const {
+    return io_uring_ready_ ? 0 : static_cast<uint64_t>(submits);
+  }
+
+ protected:
+  BlockBasedTableOptions table_options_;
+  std::unique_ptr<SstFileReader> reader_;
+  std::unique_ptr<folly::IOThreadPoolExecutor> caller_executor_;
+  // Set by SetUp() when the read executor uses io_uring.
+  bool io_uring_ready_ = false;
+};
+
+// Builds an SST in which the entries of one user key span several data blocks,
+// and opens reader_ on it. SstFileWriter writes one entry per user key, so this
+// flushes a DB that holds a Put and kNumOperands merge operands for one key. A
+// snapshot after each write keeps every operand through the flush. The SST also
+// holds kFirstKey, which sorts before kMergeKey, so it shares the first data
+// block with the newest operands. The DB stays open in `*db` (it owns the SST)
+// until the test closes it.
+void SstPointLookupTestBase::OpenMergeKeyTable(const std::string& db_name,
+                                               std::unique_ptr<DB>* db,
+                                               uint64_t* expected_sum) {
+  constexpr int kNumOperands = 60;
+  ASSERT_OK(DestroyDB(db_name, Options()));
+  Options db_options = options_;
+  db_options.create_if_missing = true;
+  db_options.disable_auto_compactions = true;
+  db_options.table_factory.reset(NewBlockBasedTableFactory(table_options_));
+  ASSERT_OK(DB::Open(db_options, db_name, db));
+  std::vector<const Snapshot*> snapshots;
+  ASSERT_OK((*db)->Put(WriteOptions(), kFirstKey, EncodeAsUint64(1)));
+  ASSERT_OK((*db)->Put(WriteOptions(), kMergeKey, EncodeAsUint64(1000)));
+  snapshots.push_back((*db)->GetSnapshot());
+  *expected_sum = 1000;
+  for (int i = 1; i <= kNumOperands; ++i) {
+    ASSERT_OK((*db)->Merge(WriteOptions(), kMergeKey, EncodeAsUint64(i)));
+    *expected_sum += i;
+    snapshots.push_back((*db)->GetSnapshot());
+  }
+  ASSERT_OK((*db)->Flush(FlushOptions()));
+  for (const Snapshot* snapshot : snapshots) {
+    (*db)->ReleaseSnapshot(snapshot);
+  }
+  std::vector<LiveFileMetaData> files;
+  (*db)->GetLiveFilesMetaData(&files);
+  ASSERT_EQ(files.size(), 1U);
+  // The entries of the key fill several data blocks of about 256 bytes.
+  options_.table_factory.reset(NewBlockBasedTableFactory(table_options_));
+  reader_ = std::make_unique<SstFileReader>(options_);
+  ASSERT_OK(reader_->Open(files[0].directory + "/" + files[0].name));
+}
+
+class SstPointLookupTest : public SstPointLookupTestBase {
+ public:
+  // The reader may use a read executor that this class owns, so close it
+  // first.
+  ~SstPointLookupTest() override { reader_.reset(); }
+
+  // Newer folly declares the pure virtual IOExecutor::getEventBaseKeepAlive(),
+  // but public builds can use an older folly revision without it (folly.mk).
+  // So this base implements it only when `Base` declares it, as
+  // db_bench_tool.cc does for its use. RocksDB reads call only getEventBase().
+  template <typename Base,
+            bool = requires(Base& base) { base.getEventBaseKeepAlive(); }>
+  class EventBaseKeepAliveFromGetEventBase : public Base {};
+
+  template <typename Base>
+  class EventBaseKeepAliveFromGetEventBase<Base, true> : public Base {
+   public:
+    folly::Executor::KeepAlive<folly::EventBase> getEventBaseKeepAlive()
+        override {
+      return folly::getKeepAliveToken(this->getEventBase());
+    }
+  };
+
+  // A read executor that counts the calls that pick an EventBase and forwards
+  // everything to `target`, so reads run on the EventBases of `target`.
+  class CountingReadExecutor final
+      : public EventBaseKeepAliveFromGetEventBase<folly::IOExecutor> {
+   public:
+    explicit CountingReadExecutor(folly::IOExecutor* target)
+        : target_(target) {}
+    void add(folly::Func func) override { target_->add(std::move(func)); }
+    folly::EventBase* getEventBase() override {
+      get_event_base_calls_.fetch_add(1);
+      return target_->getEventBase();
+    }
+    int get_event_base_calls() const { return get_event_base_calls_.load(); }
+
+   private:
+    folly::IOExecutor* const target_;
+    std::atomic<int> get_event_base_calls_{0};
+  };
+
+  // A FileSystem that returns `executor` as its read executor.
+  class ReadExecutorFileSystem final : public FileSystemWrapper {
+   public:
+    ReadExecutorFileSystem(const std::shared_ptr<FileSystem>& target,
+                           folly::IOExecutor* executor)
+        : FileSystemWrapper(target), executor_(executor) {}
+    const char* Name() const override { return "ReadExecutorFileSystem"; }
+    folly::IOExecutor* GetReadExecutor() override { return executor_; }
+    void SetReadIOExecutorThreads(int /*number*/) override {}
+
+   private:
+    folly::IOExecutor* const executor_;
+  };
+
+  // Returns the io_uring read executor of the test FileSystem. It is created
+  // by the first SetReadIOExecutorThreads() call, which SstFileReader::Open()
+  // makes, so make that call here first.
+  folly::IOExecutor* RealReadExecutor() {
+    const std::shared_ptr<FileSystem>& fs = env_->GetFileSystem();
+    fs->SetReadIOExecutorThreads(options_.read_io_executor_threads);
+    folly::IOExecutor* executor = fs->GetReadExecutor();
+    // Callers check io_uring_ready_ first, so there is one.
+    assert(executor != nullptr);
+    return executor;
+  }
+
+  // Returns the read executor for the SstPointLookup tests: the io_uring read
+  // executor when the host has one, else a read executor whose EventBase
+  // uses the default backend, where a read falls back to a synchronous read on
+  // the read executor.
+  folly::IOExecutor* AnyReadExecutor() {
+    if (io_uring_ready_) {
+      return RealReadExecutor();
+    }
+    if (no_ring_executor_ == nullptr) {
+      no_ring_executor_ = std::make_unique<folly::IOThreadPoolExecutor>(1);
+    }
+    return no_ring_executor_.get();
+  }
+
+  // Lets a test run on every host. Without an io_uring read executor, the
+  // readers that the test opens use AnyReadExecutor().
+  void UseAnyReadExecutor() {
+    if (!io_uring_ready_) {
+      UseReadExecutor(AnyReadExecutor());
+    }
+  }
+
+  // Makes the readers that tests open use `executor` as the read executor.
+  void UseReadExecutor(folly::IOExecutor* executor) {
+    read_executor_fs_ = std::make_shared<ReadExecutorFileSystem>(
+        env_->GetFileSystem(), executor);
+    read_executor_env_ = NewCompositeEnv(read_executor_fs_);
+    options_.env = read_executor_env_.get();
+  }
+
+  // Runs the cases of StatusMatchesSstFileReaderGet with the read executor
+  // that options_ uses.
+  void RunStatusParityCases();
+
+  // Checks that a lookup on a file that SstPointLookup does not support ran
+  // CoroDB::CoGet() from the task: the task does the whole lookup, including
+  // the filter check, on the read executor, without the handoff tail.
+  static void AssertRanBaseCoGet(const LookupTrace& trace) {
+    ASSERT_TRUE(trace.pending);
+    ASSERT_EQ(trace.handoffs, 0);
+    ASSERT_TRUE(trace.tail_threads.empty());
+    ASSERT_EQ(trace.filter_threads.size(), 1U);
+    ASSERT_NE(trace.filter_threads[0], trace.caller_before);
+    ASSERT_EQ(trace.caller_before, trace.caller_after);
+  }
+
+  // Runs one SstPointLookup lookup from a task on `executor` (default
+  // caller_executor_) and records where it ran.
+  LookupTrace PointLookup(SstPointLookup* lookup, const std::string& key,
+                          const ReadOptions& read_options = ReadOptions(),
+                          folly::Executor* executor = nullptr) {
+    LookupTrace trace;
+    std::mutex mutex;
+    InstallTraceCallbacks(&trace, &mutex);
+    const uint64_t fallbacks_before = Ticker(FILE_SUBMIT_ASYNC_READ_FALLBACK);
+    SyncPoint::GetInstance()->EnableProcessing();
+    folly::coro::blockingWait(folly::coro::co_withExecutor(
+        folly::getKeepAliveToken(executor != nullptr ? executor
+                                                     : caller_executor_.get()),
+        [](SstPointLookup* l, const ReadOptions* ro, std::string k,
+           LookupTrace* t) -> folly::coro::Task<void> {
+          t->caller_before = std::this_thread::get_id();
+          PinnableSlice value;
+          Status s;
+          if (!l->Get(*ro, k, &value, &s)) {
+            t->pending = true;
+            s = co_await l->ReadPending();
+          }
+          t->status = s;
+          t->value = value.ToString();
+          t->caller_after = std::this_thread::get_id();
+        }(lookup, &read_options, key, &trace)));
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    trace.fallbacks =
+        Ticker(FILE_SUBMIT_ASYNC_READ_FALLBACK) - fallbacks_before;
+    return trace;
+  }
+
+ protected:
+  // Declared first, so it is destroyed after the members that point to it.
+  std::unique_ptr<folly::IOThreadPoolExecutor> no_ring_executor_;
+  std::shared_ptr<FileSystem> read_executor_fs_;
+  std::unique_ptr<Env> read_executor_env_;
+};
+
+TEST_F(SstPointLookupTest, MemoryResultsFinishOnPlainThread) {
+  // Get() runs on this test thread, which has no folly executor. A hit and a
+  // Bloom filter rejection finish there with no coroutine and no read executor
+  // use.
+  CountingReadExecutor executor(AnyReadExecutor());
+  UseReadExecutor(&executor);
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  // Cache every data block, so that a Bloom filter false positive also
+  // finishes from memory.
+  {
+    std::unique_ptr<Iterator> iter(reader_->NewIterator(ReadOptions()));
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    }
+    ASSERT_OK(iter->status());
+  }
+  SstPointLookup lookup(reader_.get());
+
+  LookupTrace trace;
+  std::mutex mutex;
+  InstallTraceCallbacks(&trace, &mutex);
+  SyncPoint::GetInstance()->EnableProcessing();
+  PinnableSlice value;
+  Status s;
+  const std::string present_key = KeyAt(10);
+  ASSERT_TRUE(lookup.Get(ReadOptions(), present_key, &value, &s));
+  ASSERT_OK(s);
+  ASSERT_EQ(value.ToString(), ValueOf(10));
+  value.Reset();
+
+  // Find an absent key that the Bloom filter rejects. A false positive on the
+  // way also finishes in Get(), with NotFound from its cached block.
+  bool found_rejected_key = false;
+  for (int i = 1; i < kNumKeys && !found_rejected_key; i += 2) {
+    const uint64_t useful = Ticker(BLOOM_FILTER_USEFUL);
+    const std::string absent_key = KeyAt(i);
+    ASSERT_TRUE(lookup.Get(ReadOptions(), absent_key, &value, &s));
+    ASSERT_EQ(s.code(), Status::Code::kNotFound) << s.ToString();
+    found_rejected_key = Ticker(BLOOM_FILTER_USEFUL) > useful;
+  }
+  ASSERT_TRUE(found_rejected_key);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  // This test calls Get() directly, so the trace holds the default status.
+  // Check it, because ASSERT_STATUS_CHECKED aborts on an unchecked Status.
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.read_pending_calls, 0);
+  ASSERT_EQ(trace.handoffs, 0);
+  ASSERT_EQ(trace.submits, 0);
+  ASSERT_TRUE(trace.tail_threads.empty());
+  ASSERT_GE(trace.filter_threads.size(), 2U);
+  for (const std::thread::id& filter_thread : trace.filter_threads) {
+    ASSERT_EQ(filter_thread, std::this_thread::get_id());
+  }
+  ASSERT_EQ(executor.get_event_base_calls(), 0);
+  // The reader uses `executor`, which this test owns.
+  reader_.reset();
+}
+
+TEST_F(SstPointLookupTest, ColdKeyReadsOnceWithoutRepeatedLookup) {
+  CountingReadExecutor executor(AnyReadExecutor());
+  UseReadExecutor(&executor);
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  SstPointLookup lookup(reader_.get());
+  const uint64_t data_miss = Ticker(BLOCK_CACHE_DATA_MISS);
+  const uint64_t data_add = Ticker(BLOCK_CACHE_DATA_ADD);
+  const uint64_t true_positive = Ticker(BLOOM_FILTER_FULL_TRUE_POSITIVE);
+
+  LookupTrace trace = PointLookup(&lookup, KeyAt(10));
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(10));
+  ASSERT_TRUE(trace.pending);
+  ASSERT_EQ(trace.read_pending_calls, 1);
+  // One filter check and one first-phase index seek ran, on the caller, and the
+  // tail read the block on the read executor. The caller resumed on its own
+  // thread.
+  ASSERT_NO_FATAL_FAILURE(AssertHandedOffOnce(trace, /*expected_submits=*/1));
+  ASSERT_EQ(Ticker(BLOCK_CACHE_DATA_MISS) - data_miss, 1);
+  ASSERT_EQ(Ticker(BLOCK_CACHE_DATA_ADD) - data_add, 1);
+  ASSERT_EQ(Ticker(BLOOM_FILTER_FULL_TRUE_POSITIVE) - true_positive, 1);
+  // The EventBase is picked once, at the miss.
+  ASSERT_EQ(executor.get_event_base_calls(), 1);
+
+  // The same handle runs the next lookup: a hit on the caller.
+  trace = PointLookup(&lookup, KeyAt(10));
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(10));
+  ASSERT_FALSE(trace.pending);
+  ASSERT_NO_FATAL_FAILURE(AssertStayedOnCaller(trace));
+  ASSERT_EQ(executor.get_event_base_calls(), 1);
+  // The reader uses `executor`, which this test owns.
+  reader_.reset();
+}
+
+TEST_F(SstPointLookupTest, BuildsOneIndexIteratorPerFilterPass) {
+  // A lookup that passes the filter builds only the index iterator in the
+  // lookup's LateHandoffCursor, and the task continues with that iterator. A
+  // Bloom filter rejection builds no index iterator.
+  UseAnyReadExecutor();
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  SstPointLookup lookup(reader_.get());
+  const uint64_t data_miss = Ticker(BLOCK_CACHE_DATA_MISS);
+
+  // Cold: one index iterator, built and seeked once in Get(). The task builds
+  // no index iterator. The block is read on the read executor.
+  LookupTrace trace = PointLookup(&lookup, KeyAt(20));
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(20));
+  ASSERT_TRUE(trace.pending);
+  ASSERT_EQ(trace.index_iters, 1);
+  ASSERT_NO_FATAL_FAILURE(AssertHandedOffOnce(trace, /*expected_submits=*/1));
+  ASSERT_EQ(Ticker(BLOCK_CACHE_DATA_MISS) - data_miss, 1);
+
+  // Warm: one index iterator.
+  trace = PointLookup(&lookup, KeyAt(20));
+  ASSERT_OK(trace.status);
+  ASSERT_FALSE(trace.pending);
+  ASSERT_EQ(trace.index_iters, 1);
+  ASSERT_EQ(trace.index_seeks, 1);
+
+  // Bloom filter rejection: no index iterator. A false positive passes the
+  // filter and builds one; skip such keys.
+  bool found_rejected_key = false;
+  for (int i = 1; i < kNumKeys && !found_rejected_key; i += 2) {
+    const uint64_t useful = Ticker(BLOOM_FILTER_USEFUL);
+    trace = PointLookup(&lookup, KeyAt(i));
+    ASSERT_EQ(trace.status.code(), Status::Code::kNotFound)
+        << trace.status.ToString();
+    if (Ticker(BLOOM_FILTER_USEFUL) == useful) {
+      ASSERT_EQ(trace.index_iters, 1);
+      continue;
+    }
+    ASSERT_FALSE(trace.pending);
+    ASSERT_EQ(trace.index_iters, 0);
+    ASSERT_EQ(trace.index_seeks, 0);
+    found_rejected_key = true;
+  }
+  ASSERT_TRUE(found_rejected_key);
+
+  // A lookup with read_tier = kBlockCacheTier takes the synchronous
+  // SstFileReader::Get(), which also builds one index iterator.
+  ReadOptions cache_only;
+  cache_only.read_tier = kBlockCacheTier;
+  trace = PointLookup(&lookup, KeyAt(20), cache_only);
+  ASSERT_OK(trace.status);
+  ASSERT_FALSE(trace.pending);
+  ASSERT_EQ(trace.index_iters, 1);
+}
+
+TEST_F(SstPointLookupTest, StatusMatchesSstFileReaderGet) {
+  // This test needs no io_uring. It runs with a read executor whose EventBase
+  // uses the default backend, where a read falls back to a synchronous read on
+  // the read executor, and also with the io_uring read executor when the host
+  // has one.
+  folly::IOThreadPoolExecutor no_ring_executor(1);
+  std::vector<folly::IOExecutor*> executors = {&no_ring_executor};
+  if (io_uring_ready_) {
+    executors.push_back(RealReadExecutor());
+  }
+  for (folly::IOExecutor* executor : executors) {
+    SCOPED_TRACE(executor == &no_ring_executor ? "no_ring" : "io_uring");
+    UseReadExecutor(executor);
+    ASSERT_NO_FATAL_FAILURE(RunStatusParityCases());
+  }
+}
+
+void SstPointLookupTest::RunStatusParityCases() {
+  // The first phase and the tail copy the Get() loop for the supported files.
+  // Each case compares SstPointLookup with SstFileReader::Get() on the same
+  // keys: present (Put), deleted, merged (one operand), and absent keys between
+  // them. Each key is looked up twice. With a block cache that is filled, the
+  // first lookup in each data block runs the tail and later ones finish in
+  // Get(). With fill_cache=false or without a block cache, every lookup that
+  // passes the filter and has a candidate data block runs the tail. The Bloom
+  // filter tickers of the two calls must match too.
+  enum class Filter { kNone, kWholeKey, kPrefixOnly };
+  struct Case {
+    const char* name = nullptr;
+    Filter filter = Filter::kWholeKey;
+    bool block_cache = true;
+    bool fill_cache = true;
+    BlockBasedTableOptions::IndexShorteningMode shortening =
+        BlockBasedTableOptions::IndexShorteningMode::kNoShortening;
+    BlockBasedTableOptions::IndexType index_type =
+        BlockBasedTableOptions::kBinarySearch;
+    bool data_block_hash_index = false;
+    bool dictionary = false;
+    bool flush_every_key = false;
+  };
+  std::vector<Case> cases(10);
+  cases[0].name = "bloom";
+  cases[1].name = "no_filter";
+  cases[1].filter = Filter::kNone;
+  cases[2].name = "no_filter_shorten_separators";
+  cases[2].filter = Filter::kNone;
+  cases[2].shortening =
+      BlockBasedTableOptions::IndexShorteningMode::kShortenSeparators;
+  cases[3].name = "fill_cache_false";
+  cases[3].fill_cache = false;
+  cases[4].name = "no_block_cache";
+  cases[4].block_cache = false;
+  cases[5].name = "hash_search_index";
+  cases[5].index_type = BlockBasedTableOptions::kHashSearch;
+  cases[6].name = "first_key_index";
+  cases[6].filter = Filter::kNone;
+  cases[6].index_type = BlockBasedTableOptions::kBinarySearchWithFirstKey;
+  cases[7].name = "data_block_hash_index_and_prefix_bloom";
+  cases[7].filter = Filter::kPrefixOnly;
+  cases[7].data_block_hash_index = true;
+  cases[8].name = "compression_dictionary";
+  cases[8].dictionary = true;
+  // One entry per data block. A merged key then ends its block, and the lookup
+  // goes on to the next block, which holds another key. Before the lookups, an
+  // iterator caches only the blocks of the merged keys. So the first lookup of
+  // a merged key finds its operand in Get() and reads the next block in the
+  // tail, which must keep the filter match of the first phase for the Bloom
+  // filter true positive ticker.
+  cases[9].name = "flush_every_key";
+  cases[9].flush_every_key = true;
+  cases[9].shortening =
+      BlockBasedTableOptions::IndexShorteningMode::kShortenSeparators;
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    if (c.dictionary && !ZSTD_Supported()) {
+      continue;
+    }
+    table_options_.filter_policy.reset(
+        c.filter == Filter::kNone ? nullptr : NewBloomFilterPolicy(10));
+    table_options_.whole_key_filtering = c.filter != Filter::kPrefixOnly;
+    table_options_.index_shortening = c.shortening;
+    table_options_.index_type = c.index_type;
+    table_options_.data_block_index_type =
+        c.data_block_hash_index
+            ? BlockBasedTableOptions::kDataBlockBinaryAndHash
+            : BlockBasedTableOptions::kDataBlockBinarySearch;
+    table_options_.no_block_cache = !c.block_cache;
+    table_options_.block_cache =
+        c.block_cache ? NewLRUCache(1 << 20) : std::shared_ptr<Cache>();
+    // A 7-byte prefix such as "key0000" covers 100 key numbers (50 present keys
+    // and 50 absent ones), for the hash index and the prefix Bloom filter.
+    options_.prefix_extractor.reset(
+        c.index_type == BlockBasedTableOptions::kHashSearch ||
+                c.filter == Filter::kPrefixOnly
+            ? NewFixedPrefixTransform(7)
+            : nullptr);
+    table_options_.flush_block_policy_factory =
+        c.flush_every_key ? std::make_shared<FlushBlockEveryKeyPolicyFactory>()
+                          : std::shared_ptr<FlushBlockPolicyFactory>();
+    options_.compression = c.dictionary ? kZSTD : kNoCompression;
+    options_.compression_opts.max_dict_bytes = c.dictionary ? 4096 : 0;
+    options_.table_factory.reset(NewBlockBasedTableFactory(table_options_));
+    size_t dictionary_size = 0;
+    SyncPoint::GetInstance()->SetCallBack(
+        "BlockBasedTableBuilder::WriteCompressionDictBlock:RawDict",
+        [&](void* arg) { dictionary_size = static_cast<Slice*>(arg)->size(); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    {
+      SstFileWriter writer(soptions_, options_);
+      ASSERT_OK(writer.Open(sst_name_));
+      for (int i = 0; i < kNumKeys; i += 2) {
+        if (i % 6 == 2) {
+          ASSERT_OK(writer.Delete(KeyAt(i)));
+        } else if (i % 10 == 4) {
+          ASSERT_OK(writer.Merge(KeyAt(i), EncodeAsUint64(i)));
+        } else {
+          ASSERT_OK(writer.Put(KeyAt(i), ValueOf(i)));
+        }
+      }
+      ASSERT_OK(writer.Finish());
+    }
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    // The file has a dictionary exactly when the case asks for one.
+    ASSERT_EQ(dictionary_size > 0, c.dictionary);
+    reader_ = std::make_unique<SstFileReader>(options_);
+    ASSERT_OK(reader_->Open(sst_name_));
+    SstPointLookup lookup(reader_.get());
+    ReadOptions read_options;
+    read_options.fill_cache = c.fill_cache;
+    if (c.flush_every_key) {
+      // The index key of a merged key's block is the shortened separator, for
+      // example "key000005" between "key000004" and "key000006". An upper
+      // bound equal to it stops the iterator at the end of the block, so it
+      // does not read the next block.
+      const uint64_t adds_before = Ticker(BLOCK_CACHE_DATA_ADD);
+      int merged_keys = 0;
+      for (int i = 4; i < kNumKeys; i += 10) {
+        if (i % 6 == 2) {
+          continue;  // A deleted key.
+        }
+        const std::string upper = KeyAt(i + 1);
+        Slice upper_slice(upper);
+        ReadOptions warm_options;
+        warm_options.iterate_upper_bound = &upper_slice;
+        std::unique_ptr<Iterator> iter(reader_->NewIterator(warm_options));
+        iter->Seek(KeyAt(i));
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ(iter->key(), KeyAt(i));
+        iter->Next();
+        ASSERT_FALSE(iter->Valid());
+        ASSERT_OK(iter->status());
+        ++merged_keys;
+      }
+      ASSERT_EQ(Ticker(BLOCK_CACHE_DATA_ADD) - adds_before,
+                static_cast<uint64_t>(merged_keys));
+    }
+    auto filter_tickers = [&]() {
+      return std::vector<uint64_t>{Ticker(BLOOM_FILTER_USEFUL),
+                                   Ticker(BLOOM_FILTER_FULL_POSITIVE),
+                                   Ticker(BLOOM_FILTER_FULL_TRUE_POSITIVE),
+                                   Ticker(BLOOM_FILTER_PREFIX_CHECKED),
+                                   Ticker(BLOOM_FILTER_PREFIX_USEFUL),
+                                   Ticker(BLOOM_FILTER_PREFIX_TRUE_POSITIVE)};
+    };
+    int pending = 0;
+    for (int round = 0; round < 2; ++round) {
+      for (int i = 0; i < kNumKeys; ++i) {
+        SCOPED_TRACE("round " + std::to_string(round) + " key " +
+                     std::to_string(i));
+        // SstFileReader::Get() with kBlockCacheTier returns Incomplete exactly
+        // where the first phase leaves the lookup pending. It runs before
+        // `before`, because it counts filter tickers and moves the LRU order.
+        ReadOptions cache_only = read_options;
+        cache_only.read_tier = kBlockCacheTier;
+        std::string cache_only_value;
+        const Status cache_only_status =
+            reader_->Get(cache_only, KeyAt(i), &cache_only_value);
+        const std::vector<uint64_t> before = filter_tickers();
+        LookupTrace trace = PointLookup(&lookup, KeyAt(i), read_options);
+        const std::vector<uint64_t> middle = filter_tickers();
+        ASSERT_EQ(trace.pending, cache_only_status.IsIncomplete())
+            << cache_only_status.ToString();
+        if (trace.pending) {
+          // A supported file: the task ran the handoff tail, not
+          // CoroDB::CoGet().
+          ASSERT_EQ(trace.tail_threads.size(), 1U);
+          ++pending;
+        }
+        std::string expected_value;
+        Status expected = reader_->Get(read_options, KeyAt(i), &expected_value);
+        const std::vector<uint64_t> after = filter_tickers();
+        ASSERT_EQ(trace.status.code(), expected.code())
+            << trace.status.ToString() << " vs " << expected.ToString();
+        if (expected.ok()) {
+          ASSERT_EQ(trace.value, expected_value);
+        }
+        for (size_t t = 0; t < before.size(); ++t) {
+          ASSERT_EQ(middle[t] - before[t], after[t] - middle[t])
+              << "ticker " << t;
+        }
+      }
+    }
+    // Some lookups took the tail.
+    ASSERT_GT(pending, 0);
+    reader_.reset();
+  }
+}
+
+TEST_F(SstPointLookupTest, AbsentKeyWithUncachedBlock) {
+  // Without a filter, an absent key inside the key range needs its candidate
+  // data block to prove the absence. kNoShortening keeps the index separator
+  // equal to the last key of each block, so the seek lands on the one block
+  // that can hold the key, whatever the block layout is.
+  table_options_.filter_policy.reset();
+  table_options_.index_shortening =
+      BlockBasedTableOptions::IndexShorteningMode::kNoShortening;
+  UseAnyReadExecutor();
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  SstPointLookup lookup(reader_.get());
+
+  LookupTrace trace = PointLookup(&lookup, KeyAt(11));
+  ASSERT_EQ(trace.status.code(), Status::Code::kNotFound)
+      << trace.status.ToString();
+  ASSERT_TRUE(trace.pending);
+  ASSERT_NO_FATAL_FAILURE(AssertHandedOffOnce(trace, /*expected_submits=*/1));
+
+  // With the candidate block cached, the absence is final on the caller.
+  trace = PointLookup(&lookup, KeyAt(11));
+  ASSERT_EQ(trace.status.code(), Status::Code::kNotFound)
+      << trace.status.ToString();
+  ASSERT_FALSE(trace.pending);
+  ASSERT_NO_FATAL_FAILURE(AssertStayedOnCaller(trace));
+}
+
+// A TableReader that wraps another reader, as a reader from a custom table
+// factory can do to add its own work. It forwards the calls that these tests
+// use, and keeps the default AsLateHandoffTable(), so it does not expose the
+// wrapped BlockBasedTable.
+class ForwardingTableReader : public TableReader {
+ public:
+  explicit ForwardingTableReader(std::unique_ptr<TableReader>&& target)
+      : target_(std::move(target)) {}
+  InternalIterator* NewIterator(const ReadOptions& read_options,
+                                const SliceTransform* prefix_extractor,
+                                Arena* arena, bool skip_filters,
+                                TableReaderCaller caller,
+                                size_t compaction_readahead_size,
+                                bool allow_unprepared_value) override {
+    return target_->NewIterator(read_options, prefix_extractor, arena,
+                                skip_filters, caller, compaction_readahead_size,
+                                allow_unprepared_value);
+  }
+  uint64_t ApproximateOffsetOf(const ReadOptions& read_options,
+                               const Slice& key,
+                               TableReaderCaller caller) override {
+    return target_->ApproximateOffsetOf(read_options, key, caller);
+  }
+  uint64_t ApproximateSize(const ReadOptions& read_options, const Slice& start,
+                           const Slice& end,
+                           TableReaderCaller caller) override {
+    return target_->ApproximateSize(read_options, start, end, caller);
+  }
+  void SetupForCompaction() override { target_->SetupForCompaction(); }
+  std::shared_ptr<const TableProperties> GetTableProperties() const override {
+    return target_->GetTableProperties();
+  }
+  size_t ApproximateMemoryUsage() const override {
+    return target_->ApproximateMemoryUsage();
+  }
+  Status Get(const ReadOptions& read_options, const Slice& key,
+             GetContext* get_context, const SliceTransform* prefix_extractor,
+             bool skip_filters) override {
+    return target_->Get(read_options, key, get_context, prefix_extractor,
+                        skip_filters);
+  }
+  folly::coro::Task<Status> GetCoroutine(const ReadOptions& read_options,
+                                         const Slice& key,
+                                         GetContext* get_context,
+                                         const SliceTransform* prefix_extractor,
+                                         bool skip_filters) override {
+    co_return co_await target_->GetCoroutine(read_options, key, get_context,
+                                             prefix_extractor, skip_filters);
+  }
+
+ private:
+  std::unique_ptr<TableReader> target_;
+};
+
+// A block-based table factory that keeps the name BlockBasedTable but returns
+// its reader wrapped in a ForwardingTableReader.
+class ForwardingReaderTableFactory : public BlockBasedTableFactory {
+ public:
+  explicit ForwardingReaderTableFactory(const BlockBasedTableOptions& options)
+      : BlockBasedTableFactory(options) {}
+  using BlockBasedTableFactory::NewTableReader;
+  Status NewTableReader(
+      const ReadOptions& ro, const TableReaderOptions& table_reader_options,
+      std::unique_ptr<RandomAccessFileReader>&& file, uint64_t file_size,
+      std::unique_ptr<TableReader>* table_reader,
+      bool prefetch_index_and_filter_in_cache) const override {
+    std::unique_ptr<TableReader> target;
+    Status s = BlockBasedTableFactory::NewTableReader(
+        ro, table_reader_options, std::move(file), file_size, &target,
+        prefetch_index_and_filter_in_cache);
+    if (s.ok()) {
+      *table_reader =
+          std::make_unique<ForwardingTableReader>(std::move(target));
+    }
+    return s;
+  }
+};
+
+TEST_F(SstPointLookupTest, WrappingReaderOfBlockBasedFactoryRunsBaseCoGet) {
+  // The factory names itself BlockBasedTable, but its reader is not a
+  // BlockBasedTable. Open() must not treat it as one, so SstPointLookup runs
+  // CoroDB::CoGet() for the file and returns the right results.
+  UseAnyReadExecutor();
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  auto factory = std::make_shared<ForwardingReaderTableFactory>(table_options_);
+  ASSERT_TRUE(factory->IsInstanceOf(TableFactory::kBlockBasedTableName()));
+  options_.table_factory = factory;
+  reader_ = std::make_unique<SstFileReader>(options_);
+  ASSERT_OK(reader_->Open(sst_name_));
+  SstPointLookup lookup(reader_.get());
+
+  LookupTrace trace = PointLookup(&lookup, KeyAt(10));
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(10));
+  ASSERT_NO_FATAL_FAILURE(AssertRanBaseCoGet(trace));
+  // The block is cached now, and the lookup still runs CoroDB::CoGet().
+  trace = PointLookup(&lookup, KeyAt(10));
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(10));
+  ASSERT_NO_FATAL_FAILURE(AssertRanBaseCoGet(trace));
+  trace = PointLookup(&lookup, KeyAt(11));
+  ASSERT_EQ(trace.status.code(), Status::Code::kNotFound)
+      << trace.status.ToString();
+  ASSERT_NO_FATAL_FAILURE(AssertRanBaseCoGet(trace));
+}
+
+// The three FailedInsert tests below use a block cache with one shard and
+// strict_capacity_limit (the last one wraps it in CorruptDataBlockCache).
+// Lowering its capacity to its usage leaves no room for another entry while the
+// current entries are in use, so a block insert fails with MemoryLimit.
+TEST_F(SstPointLookupTest, FailedInsertUsesBlockCachedMeanwhile) {
+  // Between the miss in Get() and the task's read, an iterator of the same
+  // SstFileReader caches the block and keeps it in use. The insert of the
+  // task's copy fails, so the task looks up the block again and returns the
+  // cached copy, as SstFileReader::Get() does at that time.
+  std::shared_ptr<Cache> cache = NewLRUCache(1 << 20, /*num_shard_bits=*/0,
+                                             /*strict_capacity_limit=*/true);
+  table_options_.block_cache = cache;
+  UseAnyReadExecutor();
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  SstPointLookup lookup(reader_.get());
+  const std::string key = KeyAt(10);
+  // Holds the block of `key` in the cache until it is destroyed.
+  std::unique_ptr<Iterator> pin_iter;
+  // A sentinel that Get() overwrites only when it returns true.
+  Status get_status = Status::Aborted("not set by Get()");
+  Status task_status = Status::Aborted("task did not run");
+  bool pending = false;
+  PinnableSlice value;
+  const uint64_t add_failures = Ticker(BLOCK_CACHE_ADD_FAILURES);
+  // Ticker values just before the task starts.
+  uint64_t data_miss = 0;
+  uint64_t data_hit = 0;
+  folly::coro::blockingWait(folly::coro::co_withExecutor(
+      folly::getKeepAliveToken(caller_executor_.get()),
+      [&]() -> folly::coro::Task<void> {
+        if (lookup.Get(ReadOptions(), key, &value, &get_status)) {
+          co_return;
+        }
+        pending = true;
+        pin_iter.reset(reader_->NewIterator(ReadOptions()));
+        pin_iter->Seek(key);
+        cache->SetCapacity(cache->GetUsage());
+        data_miss = Ticker(BLOCK_CACHE_DATA_MISS);
+        data_hit = Ticker(BLOCK_CACHE_DATA_HIT);
+        task_status = co_await lookup.ReadPending();
+      }()));
+  ASSERT_TRUE(pending) << get_status.ToString();
+  ASSERT_EQ(get_status.code(), Status::Code::kAborted);
+  ASSERT_NE(pin_iter, nullptr);
+  ASSERT_TRUE(pin_iter->Valid());
+  ASSERT_OK(pin_iter->status());
+  ASSERT_EQ(pin_iter->key().ToString(), key);
+  ASSERT_OK(task_status);
+  ASSERT_EQ(value.ToString(), ValueOf(10));
+  // The insert of the task's copy failed. The lookup counts its block cache
+  // counters when it ends, so these deltas cover the whole lookup: one miss
+  // (in Get(); the tail read does not count a second one) and one hit (the
+  // second lookup).
+  ASSERT_EQ(Ticker(BLOCK_CACHE_ADD_FAILURES) - add_failures, 1);
+  ASSERT_EQ(Ticker(BLOCK_CACHE_DATA_MISS) - data_miss, 1);
+  ASSERT_EQ(Ticker(BLOCK_CACHE_DATA_HIT) - data_hit, 1);
+  // SstFileReader::Get() finds the same cached block.
+  std::string expected_value;
+  ASSERT_OK(reader_->Get(ReadOptions(), key, &expected_value));
+  ASSERT_EQ(expected_value, ValueOf(10));
+  ASSERT_EQ(Ticker(BLOCK_CACHE_ADD_FAILURES) - add_failures, 1);
+  pin_iter.reset();
+}
+
+TEST_F(SstPointLookupTest, FailedInsertWithoutCachedBlockReturnsMemoryLimit) {
+  // Another block in use fills the cache, and the missed block is not in the
+  // cache. The insert of the task's copy fails, the second lookup finds
+  // nothing, and the task returns MemoryLimit, as SstFileReader::Get() does.
+  std::shared_ptr<Cache> cache = NewLRUCache(1 << 20, /*num_shard_bits=*/0,
+                                             /*strict_capacity_limit=*/true);
+  table_options_.block_cache = cache;
+  UseAnyReadExecutor();
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  SstPointLookup lookup(reader_.get());
+  // The last key is in another data block than KeyAt(10): each 256-byte block
+  // holds about 10 of the 100 keys.
+  std::unique_ptr<Iterator> pin_iter(reader_->NewIterator(ReadOptions()));
+  pin_iter->Seek(KeyAt(kNumKeys - 2));
+  ASSERT_TRUE(pin_iter->Valid());
+  ASSERT_OK(pin_iter->status());
+  cache->SetCapacity(cache->GetUsage());
+  const uint64_t add_failures = Ticker(BLOCK_CACHE_ADD_FAILURES);
+
+  LookupTrace trace = PointLookup(&lookup, KeyAt(10));
+  ASSERT_TRUE(trace.status.IsMemoryLimit()) << trace.status.ToString();
+  ASSERT_TRUE(trace.pending);
+  ASSERT_NO_FATAL_FAILURE(AssertHandedOffOnce(trace, /*expected_submits=*/1));
+  ASSERT_EQ(Ticker(BLOCK_CACHE_ADD_FAILURES) - add_failures, 1);
+  std::string expected_value;
+  const Status get_status =
+      reader_->Get(ReadOptions(), KeyAt(10), &expected_value);
+  ASSERT_TRUE(get_status.IsMemoryLimit()) << get_status.ToString();
+  pin_iter.reset();
+}
+
+// A block cache that, once armed, returns a block that fails parsing for each
+// cached data block that a lookup finds. The test below uses it to give the
+// tail's second block cache lookup a cached block whose iterator returns
+// Corruption.
+class CorruptDataBlockCache : public CacheWrapper {
+ public:
+  explicit CorruptDataBlockCache(std::shared_ptr<Cache> target)
+      : CacheWrapper(std::move(target)),
+        // A data block needs at least 8 bytes (Block::NewDataIterator() checks
+        // 2 * sizeof(uint32_t)), so the iterator of this 4-byte block returns
+        // Corruption.
+        corrupt_block_(BlockContents(Slice("abcd", 4))) {}
+
+  const char* Name() const override { return "CorruptDataBlockCache"; }
+
+  ObjectPtr Value(Handle* handle) override {
+    if (armed_ && target_->GetCacheItemHelper(handle)->role ==
+                      CacheEntryRole::kDataBlock) {
+      return &corrupt_block_;
+    }
+    return target_->Value(handle);
+  }
+
+  void Arm(bool armed) { armed_ = armed; }
+
+ private:
+  Block_kData corrupt_block_;
+  std::atomic<bool> armed_{false};
+};
+
+TEST_F(SstPointLookupTest, FailedInsertReturnsErrorOfCachedBlock) {
+  // As in FailedInsertUsesBlockCachedMeanwhile, the insert of the task's copy
+  // fails and the second lookup finds the block cached meanwhile. That cached
+  // block fails parsing, so the task returns Corruption, as
+  // SstFileReader::Get() does for the same cached block, not MemoryLimit.
+  auto cache = std::make_shared<CorruptDataBlockCache>(
+      NewLRUCache(1 << 20, /*num_shard_bits=*/0,
+                  /*strict_capacity_limit=*/true));
+  table_options_.block_cache = cache;
+  UseAnyReadExecutor();
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  SstPointLookup lookup(reader_.get());
+  const std::string key = KeyAt(10);
+  // Holds the block of `key` in the cache until it is destroyed.
+  std::unique_ptr<Iterator> pin_iter;
+  // A sentinel that Get() overwrites only when it returns true.
+  Status get_status = Status::Aborted("not set by Get()");
+  Status task_status = Status::Aborted("task did not run");
+  bool pending = false;
+  PinnableSlice value;
+  const uint64_t add_failures = Ticker(BLOCK_CACHE_ADD_FAILURES);
+  folly::coro::blockingWait(folly::coro::co_withExecutor(
+      folly::getKeepAliveToken(caller_executor_.get()),
+      [&]() -> folly::coro::Task<void> {
+        if (lookup.Get(ReadOptions(), key, &value, &get_status)) {
+          co_return;
+        }
+        pending = true;
+        pin_iter.reset(reader_->NewIterator(ReadOptions()));
+        pin_iter->Seek(key);
+        cache->SetCapacity(cache->GetUsage());
+        cache->Arm(true);
+        task_status = co_await lookup.ReadPending();
+      }()));
+  ASSERT_TRUE(pending) << get_status.ToString();
+  ASSERT_EQ(get_status.code(), Status::Code::kAborted);
+  ASSERT_NE(pin_iter, nullptr);
+  ASSERT_TRUE(pin_iter->Valid());
+  ASSERT_OK(pin_iter->status());
+  ASSERT_TRUE(task_status.IsCorruption()) << task_status.ToString();
+  ASSERT_EQ(Ticker(BLOCK_CACHE_ADD_FAILURES) - add_failures, 1);
+  // SstFileReader::Get() finds the same cached block and returns Corruption.
+  std::string expected_value;
+  const Status reader_status =
+      reader_->Get(ReadOptions(), key, &expected_value);
+  ASSERT_TRUE(reader_status.IsCorruption()) << reader_status.ToString();
+  cache->Arm(false);
+  pin_iter.reset();
+}
+
+TEST_F(SstPointLookupTest, TailStopsAtFirstKeyOfNextBlock) {
+  // One entry per data block and an index that stores the first key of each
+  // block. The merged key KeyAt(4) ends its block, so the lookup goes on to the
+  // next block. Its first key, KeyAt(6), is another user key, so the tail stops
+  // without reading that block.
+  table_options_.filter_policy.reset();
+  table_options_.index_type = BlockBasedTableOptions::kBinarySearchWithFirstKey;
+  table_options_.flush_block_policy_factory =
+      std::make_shared<FlushBlockEveryKeyPolicyFactory>();
+  table_options_.block_cache = NewLRUCache(1 << 20);
+  options_.table_factory.reset(NewBlockBasedTableFactory(table_options_));
+  UseAnyReadExecutor();
+  {
+    SstFileWriter writer(soptions_, options_);
+    ASSERT_OK(writer.Open(sst_name_));
+    for (int i = 0; i < 20; i += 2) {
+      if (i == 4) {
+        ASSERT_OK(writer.Merge(KeyAt(i), EncodeAsUint64(i)));
+      } else {
+        ASSERT_OK(writer.Put(KeyAt(i), ValueOf(i)));
+      }
+    }
+    ASSERT_OK(writer.Finish());
+  }
+  reader_ = std::make_unique<SstFileReader>(options_);
+  ASSERT_OK(reader_->Open(sst_name_));
+  SstPointLookup lookup(reader_.get());
+  const uint64_t data_miss = Ticker(BLOCK_CACHE_DATA_MISS);
+  const uint64_t data_add = Ticker(BLOCK_CACHE_DATA_ADD);
+
+  LookupTrace trace = PointLookup(&lookup, KeyAt(4));
+  ASSERT_TRUE(trace.pending);
+  ASSERT_NO_FATAL_FAILURE(AssertHandedOffOnce(trace, /*expected_submits=*/1));
+  ASSERT_EQ(Ticker(BLOCK_CACHE_DATA_MISS) - data_miss, 1);
+  ASSERT_EQ(Ticker(BLOCK_CACHE_DATA_ADD) - data_add, 1);
+  std::string expected_value;
+  const Status expected =
+      reader_->Get(ReadOptions(), KeyAt(4), &expected_value);
+  ASSERT_EQ(trace.status.code(), expected.code())
+      << trace.status.ToString() << " vs " << expected.ToString();
+  if (expected.ok()) {
+    ASSERT_EQ(trace.value, expected_value);
+  }
+}
+
+TEST_F(SstPointLookupTest, MergeOperandsInLaterBlocks) {
+  // See OpenMergeKeyTable. Only the first data block of the key is cached, so
+  // Get() takes the operands of that block, and the task reads the later
+  // blocks.
+  table_options_.block_cache = NewLRUCache(1 << 20);
+  UseAnyReadExecutor();
+  const std::string db_name = test::PerThreadDBPath("point_lookup_merge_db");
+  std::unique_ptr<DB> db;
+  uint64_t expected_sum = 0;
+  ASSERT_NO_FATAL_FAILURE(OpenMergeKeyTable(db_name, &db, &expected_sum));
+  std::string first_value;
+  ASSERT_OK(reader_->Get(ReadOptions(), kFirstKey, &first_value));
+  const uint64_t data_miss = Ticker(BLOCK_CACHE_DATA_MISS);
+  const uint64_t data_hit = Ticker(BLOCK_CACHE_DATA_HIT);
+  SstPointLookup lookup(reader_.get());
+
+  LookupTrace trace = PointLookup(&lookup, kMergeKey);
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, EncodeAsUint64(expected_sum));
+  ASSERT_TRUE(trace.pending);
+  // At least 2, so the miss check below covers a later block that the tail
+  // looks up in the block cache.
+  ASSERT_GE(trace.submits, 2);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertHandedOffOnce(trace, /*expected_submits=*/trace.submits));
+  ASSERT_EQ(Ticker(BLOCK_CACHE_DATA_MISS) - data_miss,
+            static_cast<uint64_t>(trace.submits));
+  // The tail reads the later blocks with the index iterator that Get() built.
+  ASSERT_EQ(trace.index_iters, 1);
+  // Get() took the operands of the cached first block (one hit), so the merge
+  // state carried across the handoff.
+  ASSERT_EQ(Ticker(BLOCK_CACHE_DATA_HIT) - data_hit, 1);
+
+  reader_.reset();
+  db.reset();
+  ASSERT_OK(DestroyDB(db_name, Options()));
+}
+
+TEST_F(SstPointLookupTest, ReadErrorsAreReturned) {
+  UseAnyReadExecutor();
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  SstPointLookup lookup(reader_.get());
+
+  // An injected I/O error on the data block read of the task. The ReadOptions
+  // passed to Get() is a temporary: Get() copies it for the task.
+  LookupTrace trace;
+  {
+    // PointLookup() clears the callbacks, so run the lookup here.
+    std::mutex mutex;
+    InstallTraceCallbacks(&trace, &mutex);
+    SyncPoint::GetInstance()->SetCallBack(
+        "RandomAccessFileReader::Read::AnyOffset", [](void* arg) {
+          auto* pair = static_cast<std::pair<std::string*, IOStatus*>*>(arg);
+          *pair->second = IOStatus::IOError("injected");
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    PinnableSlice value;
+    Status s;
+    // The key must stay alive until the task ends.
+    const std::string key = KeyAt(20);
+    ASSERT_FALSE(lookup.Get(ReadOptions(), key, &value, &s));
+    s = folly::coro::blockingWait(folly::coro::co_withExecutor(
+        folly::getKeepAliveToken(caller_executor_.get()),
+        lookup.ReadPending()));
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_EQ(s.code(), Status::Code::kIOError) << s.ToString();
+  }
+  ASSERT_EQ(trace.handoffs, 1);
+
+  // A corrupted data block: flip bytes 8 to 39 of the file, inside the first
+  // data block, which holds KeyAt(0). The block checksum then fails.
+  {
+    std::string contents;
+    ASSERT_OK(ReadFileToString(options_.env, sst_name_, &contents));
+    for (size_t i = 8; i < 40; ++i) {
+      contents[i] = static_cast<char>(contents[i] ^ 0x5a);
+    }
+    ASSERT_OK(WriteStringToFile(options_.env, contents, sst_name_));
+  }
+  trace = PointLookup(&lookup, KeyAt(0));
+  ASSERT_EQ(trace.status.code(), Status::Code::kCorruption)
+      << trace.status.ToString();
+  ASSERT_NO_FATAL_FAILURE(AssertHandedOffOnce(trace, /*expected_submits=*/1));
+  // SstFileReader::Get() returns Corruption too.
+  std::string value;
+  ASSERT_EQ(reader_->Get(ReadOptions(), KeyAt(0), &value).code(),
+            Status::Code::kCorruption);
+}
+
+TEST_F(SstPointLookupTest, SyncResultWithoutReadExecutorPath) {
+  UseAnyReadExecutor();
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  SstPointLookup lookup(reader_.get());
+  // kBlockCacheTier: a final Incomplete for a cold key, as
+  // SstFileReader::Get() returns.
+  ReadOptions cache_only;
+  cache_only.read_tier = kBlockCacheTier;
+  LookupTrace trace = PointLookup(&lookup, KeyAt(40), cache_only);
+  ASSERT_EQ(trace.status.code(), Status::Code::kIncomplete)
+      << trace.status.ToString();
+  ASSERT_FALSE(trace.pending);
+  ASSERT_EQ(trace.submits, 0);
+  reader_.reset();
+
+  // No read executor: a final result from a synchronous read on the caller.
+  // CreateTableAndOpen() requires a read executor, so open the same SST here.
+  UseReadExecutor(nullptr);
+  reader_ = std::make_unique<SstFileReader>(options_);
+  ASSERT_OK(reader_->Open(sst_name_));
+  SstPointLookup sync_lookup(reader_.get());
+  trace = PointLookup(&sync_lookup, KeyAt(40));
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(40));
+  ASSERT_FALSE(trace.pending);
+  ASSERT_EQ(trace.submits, 0);
+  ASSERT_EQ(trace.filter_threads.size(), 1U);
+  ASSERT_EQ(trace.filter_threads[0], trace.caller_before);
+}
+
+TEST_F(SstPointLookupTest, UnsupportedTablesRunBaseCoGet) {
+  UseAnyReadExecutor();
+  struct Config {
+    const char* name;
+    bool cache_index_and_filter_blocks;
+    BlockBasedTableOptions::IndexType index_type;
+    bool partition_filters;
+  };
+  const Config configs[] = {
+      {"cache_index_and_filter_blocks", true,
+       BlockBasedTableOptions::kBinarySearch, false},
+      {"partitioned", false, BlockBasedTableOptions::kTwoLevelIndexSearch,
+       true},
+  };
+  for (const Config& config : configs) {
+    SCOPED_TRACE(config.name);
+    table_options_.cache_index_and_filter_blocks =
+        config.cache_index_and_filter_blocks;
+    table_options_.index_type = config.index_type;
+    table_options_.partition_filters = config.partition_filters;
+    ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+    SstPointLookup lookup(reader_.get());
+
+    LookupTrace trace = PointLookup(&lookup, KeyAt(60));
+    ASSERT_OK(trace.status);
+    ASSERT_EQ(trace.value, ValueOf(60));
+    ASSERT_NO_FATAL_FAILURE(AssertRanBaseCoGet(trace));
+    reader_.reset();
+  }
+
+  // A user-defined index.
+  table_options_.cache_index_and_filter_blocks = false;
+  table_options_.index_type = BlockBasedTableOptions::kBinarySearch;
+  table_options_.partition_filters = false;
+  table_options_.user_defined_index_factory =
+      std::make_shared<trie_index::TrieIndexFactory>();
+  table_options_.index_mode = BlockBasedTableOptions::IndexMode::kCustomDefault;
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  SstPointLookup lookup(reader_.get());
+  LookupTrace trace = PointLookup(&lookup, KeyAt(80));
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(80));
+  ASSERT_NO_FATAL_FAILURE(AssertRanBaseCoGet(trace));
+  reader_.reset();
+
+  // mmap reads.
+  table_options_.user_defined_index_factory.reset();
+  table_options_.index_mode = BlockBasedTableOptions().index_mode;
+  options_.allow_mmap_reads = true;
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  SstPointLookup mmap_lookup(reader_.get());
+  trace = PointLookup(&mmap_lookup, KeyAt(80));
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(80));
+  ASSERT_NO_FATAL_FAILURE(AssertRanBaseCoGet(trace));
+  reader_.reset();
+  options_.allow_mmap_reads = false;
+  options_.table_factory.reset(NewBlockBasedTableFactory(table_options_));
+
+  // Embedded blob values: every value here is stored as an embedded blob.
+  {
+    SstFileWriterEmbeddedBlobOptions embedded_blob_options;
+    embedded_blob_options.min_blob_size = 6;
+    SstFileWriter writer(soptions_, options_);
+    ASSERT_OK(writer.OpenWithEmbeddedBlobs(sst_name_, embedded_blob_options));
+    for (int i = 0; i < kNumKeys; i += 2) {
+      ASSERT_OK(writer.Put(KeyAt(i), ValueOf(i)));
+    }
+    ASSERT_OK(writer.Finish());
+  }
+  reader_ = std::make_unique<SstFileReader>(options_);
+  ASSERT_OK(reader_->Open(sst_name_));
+  SstPointLookup blob_lookup(reader_.get());
+  trace = PointLookup(&blob_lookup, KeyAt(80));
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(80));
+  ASSERT_NO_FATAL_FAILURE(AssertRanBaseCoGet(trace));
+  reader_.reset();
+
+  // User-defined timestamps. The lookup key carries the read timestamp.
+  options_.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  {
+    SstFileWriter writer(soptions_, options_);
+    ASSERT_OK(writer.Open(sst_name_));
+    for (int i = 0; i < kNumKeys; i += 2) {
+      ASSERT_OK(writer.Put(KeyAt(i), EncodeAsUint64(1), ValueOf(i)));
+    }
+    ASSERT_OK(writer.Finish());
+  }
+  reader_ = std::make_unique<SstFileReader>(options_);
+  ASSERT_OK(reader_->Open(sst_name_));
+  SstPointLookup ts_lookup(reader_.get());
+  const std::string ts_key = KeyAt(80) + EncodeAsUint64(2);
+  trace = PointLookup(&ts_lookup, ts_key);
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(80));
+  ASSERT_NO_FATAL_FAILURE(AssertRanBaseCoGet(trace));
+  reader_.reset();
+}
+
+TEST_F(SstPointLookupTest, ReopenOnUnsupportedFileRunsBaseCoGet) {
+  // SstFileReader::Open() may open another file on the same reader. It
+  // destroys the old table and checks again whether the new file supports the
+  // handoff, so an SstPointLookup on the reader follows the new file.
+  UseAnyReadExecutor();
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  SstPointLookup lookup(reader_.get());
+  LookupTrace trace = PointLookup(&lookup, KeyAt(60));
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(60));
+  ASSERT_NO_FATAL_FAILURE(AssertHandedOffOnce(trace, /*expected_submits=*/1));
+
+  // The index type and the partitioned filter come from the file, so the
+  // reader options stay the same.
+  const std::string partitioned_sst = sst_name_ + "_partitioned";
+  {
+    BlockBasedTableOptions partitioned_options = table_options_;
+    partitioned_options.index_type =
+        BlockBasedTableOptions::kTwoLevelIndexSearch;
+    partitioned_options.partition_filters = true;
+    Options write_options = options_;
+    write_options.table_factory.reset(
+        NewBlockBasedTableFactory(partitioned_options));
+    SstFileWriter writer(soptions_, write_options);
+    ASSERT_OK(writer.Open(partitioned_sst));
+    for (int i = 0; i < kNumKeys; i += 2) {
+      ASSERT_OK(writer.Put(KeyAt(i), ValueOf(i)));
+    }
+    ASSERT_OK(writer.Finish());
+  }
+  ASSERT_OK(reader_->Open(partitioned_sst));
+  trace = PointLookup(&lookup, KeyAt(80));
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(80));
+  ASSERT_NO_FATAL_FAILURE(AssertRanBaseCoGet(trace));
+
+  // Open the supported file again. The second lookup of a key finds its data
+  // block in the block cache and finishes in Get() on the calling thread.
+  ASSERT_OK(reader_->Open(sst_name_));
+  trace = PointLookup(&lookup, KeyAt(100));
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(100));
+  ASSERT_EQ(trace.filter_threads.size(), 1U);
+  ASSERT_EQ(trace.filter_threads[0], trace.caller_before);
+  trace = PointLookup(&lookup, KeyAt(100));
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(100));
+  ASSERT_FALSE(trace.pending);
+  ASSERT_NO_FATAL_FAILURE(AssertStayedOnCaller(trace));
+  reader_.reset();
+  ASSERT_OK(env_->DeleteFile(partitioned_sst));
+}
+
+TEST_F(SstPointLookupTest, NoRingReadExecutorFallsBackToSyncRead) {
+  // A read executor whose EventBase uses the default backend, not io_uring. A
+  // read submitted on it falls back to a synchronous read.
+  folly::IOThreadPoolExecutor no_ring_executor(1);
+  std::thread::id no_ring_thread;
+  no_ring_executor.getEventBase()->runInEventBaseThreadAndWait(
+      [&] { no_ring_thread = std::this_thread::get_id(); });
+  UseReadExecutor(&no_ring_executor);
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  SstPointLookup lookup(reader_.get());
+
+  LookupTrace trace = PointLookup(&lookup, KeyAt(70));
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(70));
+  ASSERT_EQ(trace.handoffs, 1);
+  ASSERT_EQ(trace.tail_threads.size(), 1U);
+  ASSERT_EQ(trace.tail_threads[0], no_ring_thread);
+  ASSERT_EQ(trace.caller_before, trace.caller_after);
+  ASSERT_EQ(Ticker(FILE_SUBMIT_ASYNC_READ_FALLBACK), 1);
+  reader_.reset();
+}
+
+TEST_F(SstPointLookupTest, CallerOnReadEventBaseRunsInline) {
+  UseAnyReadExecutor();
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  folly::EventBase* read_event_base =
+      options_.env->GetFileSystem()->GetReadExecutor()->getEventBase();
+  ASSERT_NE(read_event_base, nullptr);
+  SstPointLookup lookup(reader_.get());
+
+  LookupTrace trace =
+      PointLookup(&lookup, KeyAt(50), ReadOptions(), read_event_base);
+  ASSERT_OK(trace.status);
+  ASSERT_EQ(trace.value, ValueOf(50));
+  ASSERT_TRUE(trace.pending);
+  ASSERT_EQ(trace.handoffs, 0);
+  ASSERT_EQ(trace.tail_threads.size(), 1U);
+  ASSERT_EQ(trace.tail_threads[0], trace.caller_before);
+  ASSERT_EQ(trace.submits, 1);
+  ASSERT_EQ(trace.fallbacks, ExpectedFallbacks(/*submits=*/1));
+}
+
+TEST_F(SstPointLookupTest, StatsRules) {
+  UseAnyReadExecutor();
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  std::string warm_value;
+  ASSERT_OK(reader_->Get(ReadOptions(), KeyAt(10), &warm_value));
+  SstPointLookup lookup(reader_.get());
+
+  // Get() counts on the calling thread and keeps its perf level, as
+  // SstFileReader::Get() does.
+  SetPerfLevel(PerfLevel::kEnableCount);
+  get_perf_context()->Reset();
+  PinnableSlice value;
+  Status s;
+  ASSERT_TRUE(lookup.Get(ReadOptions(), KeyAt(10), &value, &s));
+  ASSERT_OK(s);
+  ASSERT_EQ(get_perf_context()->block_cache_hit_count, 1);
+  ASSERT_EQ(GetPerfLevel(), PerfLevel::kEnableCount);
+  SetPerfLevel(PerfLevel::kDisable);
+
+  // The task follows the CoroDB rule: starting it captures the perf level of
+  // the thread and resets it to disabled.
+  PerfLevel level_after_task = PerfLevel::kEnableCount;
+  Status task_status;
+  folly::coro::blockingWait(folly::coro::co_withExecutor(
+      folly::getKeepAliveToken(caller_executor_.get()),
+      [](SstPointLookup* l, std::string k, Status* status,
+         PerfLevel* level) -> folly::coro::Task<void> {
+        PinnableSlice v;
+        // A sentinel that Get() overwrites only when it returns true.
+        Status get_status = Status::Aborted("not set by Get()");
+        const bool done = l->Get(ReadOptions(), k, &v, &get_status);
+        if (done) {
+          *status = Status::Aborted("expected a pending read, got " +
+                                    get_status.ToString());
+          co_return;
+        }
+        EXPECT_EQ(get_status.code(), Status::Code::kAborted);
+        SetPerfLevel(PerfLevel::kEnableCount);
+        *status = co_await l->ReadPending();
+        *level = GetPerfLevel();
+      }(&lookup, KeyAt(30), &task_status, &level_after_task)));
+  ASSERT_OK(task_status);
+  ASSERT_EQ(level_after_task, PerfLevel::kDisable);
+}
+
+TEST_F(SstPointLookupTest, TailRunsWithCallerStatsConfig) {
+  UseAnyReadExecutor();
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  SstPointLookup lookup(reader_.get());
+
+  // The caller uses a perf level that no read executor thread has, so the
+  // level that the tail sees shows whose configuration it runs with.
+  constexpr PerfLevel kCallerLevel = PerfLevel::kEnableTimeExceptForMutex;
+  std::thread::id caller_thread;
+  std::thread::id tail_thread;
+  PerfLevel tail_level = PerfLevel::kUninitialized;
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTable::GetLateHandoffTailFromCursor:Start", [&](void*) {
+        tail_thread = std::this_thread::get_id();
+        tail_level = GetPerfLevel();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status task_status;
+  folly::coro::blockingWait(folly::coro::co_withExecutor(
+      folly::getKeepAliveToken(caller_executor_.get()),
+      [&]() -> folly::coro::Task<void> {
+        caller_thread = std::this_thread::get_id();
+        PinnableSlice v;
+        // A sentinel that Get() overwrites only when it returns true.
+        Status get_status = Status::Aborted("not set by Get()");
+        // The key must stay alive until the task ends.
+        const std::string key = KeyAt(30);
+        const bool done = lookup.Get(ReadOptions(), key, &v, &get_status);
+        if (done) {
+          task_status = Status::Aborted("expected a pending read, got " +
+                                        get_status.ToString());
+          co_return;
+        }
+        EXPECT_EQ(get_status.code(), Status::Code::kAborted);
+        SetPerfLevel(kCallerLevel);
+        task_status = co_await lookup.ReadPending();
+        SetPerfLevel(PerfLevel::kDisable);
+      }()));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(task_status);
+  // The tail moved to the read executor and ran with the caller's captured
+  // configuration, as the work of CoroDB::CoGet() does.
+  ASSERT_NE(tail_thread, caller_thread);
+  ASSERT_EQ(tail_level, kCallerLevel);
+}
+
+TEST_F(SstPointLookupTest, DestroyUnstartedTask) {
+  UseAnyReadExecutor();
+  ASSERT_NO_FATAL_FAILURE(CreateTableAndOpen());
+  {
+    // Declared before the handle, so the handle, the key and the value are
+    // destroyed before this unstarted task, which the contract allows.
+    std::optional<folly::coro::Task<Status>> late_task;
+    SstPointLookup lookup(reader_.get());
+    PinnableSlice value;
+    // A sentinel that Get() overwrites only when it returns true.
+    Status s = Status::Aborted("not set by Get()");
+    const std::string key = KeyAt(90);
+    ASSERT_FALSE(lookup.Get(ReadOptions(), key, &value, &s));
+    {
+      folly::coro::Task<Status> task = lookup.ReadPending();
+    }
+    // The handle runs the next lookup as usual.
+    LookupTrace trace = PointLookup(&lookup, KeyAt(90));
+    ASSERT_OK(trace.status);
+    ASSERT_EQ(trace.value, ValueOf(90));
+    ASSERT_TRUE(trace.pending);
+    ASSERT_NO_FATAL_FAILURE(AssertHandedOffOnce(trace, /*expected_submits=*/1));
+
+    // Leave a pending lookup with an unstarted task, then destroy the handle
+    // first.
+    PinnableSlice other_value;
+    const std::string other_key = KeyAt(190);
+    ASSERT_FALSE(lookup.Get(ReadOptions(), other_key, &other_value, &s));
+    late_task.emplace(lookup.ReadPending());
+    // Get() leaves `s` unset when it returns false.
+    ASSERT_EQ(s.code(), Status::Code::kAborted);
+  }
 }
 #endif  // USE_COROUTINES
 
