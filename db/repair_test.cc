@@ -4,6 +4,7 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #include <algorithm>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,45 @@
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+// Adds one property with a fixed name and value to every SST.
+class FixedPropertyCollectorFactory : public TablePropertiesCollectorFactory {
+ public:
+  FixedPropertyCollectorFactory(std::string name, std::string value)
+      : name_(std::move(name)), value_(std::move(value)) {}
+  TablePropertiesCollector* CreateTablePropertiesCollector(
+      TablePropertiesCollectorFactory::Context /*context*/) override {
+    return new Collector(name_, value_);
+  }
+  const char* Name() const override { return "FixedPropertyCollectorFactory"; }
+
+ private:
+  class Collector : public TablePropertiesCollector {
+   public:
+    Collector(const std::string& name, const std::string& value)
+        : name_(name), value_(value) {}
+    Status AddUserKey(const Slice& /*key*/, const Slice& /*value*/,
+                      EntryType /*type*/, SequenceNumber /*seq*/,
+                      uint64_t /*file_size*/) override {
+      return Status::OK();
+    }
+    Status Finish(UserCollectedProperties* properties) override {
+      properties->emplace(name_, value_);
+      return Status::OK();
+    }
+    UserCollectedProperties GetReadableProperties() const override {
+      return {};
+    }
+    const char* Name() const override { return "FixedPropertyCollector"; }
+
+   private:
+    const std::string name_;
+    const std::string value_;
+  };
+
+  const std::string name_;
+  const std::string value_;
+};
 
 class RepairTest : public DBTestBase {
  public:
@@ -60,7 +100,189 @@ class RepairTest : public DBTestBase {
     ASSERT_GT(verify_passed, 0);
     SyncPoint::GetInstance()->DisableProcessing();
   }
+
+  // Reads the path and the bytes of every file in the DB directory and in its
+  // lost/ subdirectory into `*files`. A test compares two snapshots to check
+  // that RepairDB changed, added or removed no file. The snapshot skips the
+  // info log files (LOG and LOG.old.*), because RepairDB starts a new info log
+  // even when it refuses to repair.
+  void SnapshotDbDir(std::map<std::string, std::string>* files) {
+    files->clear();
+    const InfoLogPrefix info_log_prefix(/*has_log_dir=*/false, dbname_);
+    for (const std::string& dir : {dbname_, dbname_ + "/lost"}) {
+      std::vector<std::string> names;
+      const Status status = env_->GetChildren(dir, &names);
+      if (status.IsNotFound()) {
+        continue;
+      }
+      ASSERT_OK(status);
+      for (const std::string& name : names) {
+        uint64_t number = 0;
+        FileType type;
+        if (name == "." || name == ".." ||
+            (ParseFileName(name, &number, info_log_prefix.prefix, &type) &&
+             type == kInfoLogFile)) {
+          continue;
+        }
+        const std::string path = dir + "/" + name;
+        bool is_dir = false;
+        ASSERT_OK(env_->IsDirectory(path, &is_dir));
+        if (is_dir) {
+          (*files)[path] = "<directory>";
+          continue;
+        }
+        ASSERT_OK(ReadFileToString(env_, path, &(*files)[path]));
+      }
+    }
+  }
+
+  // Deletes every file in the DB directory whose type is in `types`.
+  void DeleteDbFiles(const std::vector<FileType>& types) {
+    std::vector<std::string> names;
+    ASSERT_OK(env_->GetChildren(dbname_, &names));
+    for (const std::string& name : names) {
+      uint64_t number = 0;
+      FileType type;
+      if (ParseFileName(name, &number, &type) &&
+          std::find(types.begin(), types.end(), type) != types.end()) {
+        ASSERT_OK(env_->DeleteFile(dbname_ + "/" + name));
+      }
+    }
+  }
 };
+
+TEST_F(RepairTest, RefusesBlobIndirectionDbAndChangesNoFile) {
+  for (int scenario = 0; scenario != 3; ++scenario) {
+    Options options = CurrentOptions();
+    options.enable_blob_files = true;
+    options.enable_blob_indirection = true;
+    options.min_blob_size = 0;
+    options.disable_auto_compactions = true;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("key", "value"));
+    ASSERT_OK(Flush());
+    Close();
+    std::vector<std::string> names;
+    ASSERT_OK(env_->GetChildren(dbname_, &names));
+    std::vector<std::pair<std::string, std::string>> original;
+    for (const std::string& name : names) {
+      uint64_t number = 0;
+      FileType type;
+      if (!ParseFileName(name, &number, &type) ||
+          (type != kCurrentFile && type != kDescriptorFile &&
+           type != kTableFile && type != kBlobFile && type != kWalFile)) {
+        continue;
+      }
+      std::string bytes;
+      ASSERT_OK(ReadFileToString(env_, dbname_ + "/" + name, &bytes));
+      original.emplace_back(name, std::move(bytes));
+    }
+    ASSERT_FALSE(original.empty());
+    if (scenario == 1) {
+      // The MANIFEST read fails. RepairDB must still find the evidence in the
+      // SST (its exact reference metadata) and refuse to run.
+      SyncPoint::GetInstance()->SetCallBack(
+          "Repairer::FeatureProbe", [](void* arg) {
+            *static_cast<Status*>(arg) = Status::IOError("optional probe");
+          });
+    } else if (scenario == 2) {
+      SyncPoint::GetInstance()->SetCallBack(
+          "Repairer::BlobIndirectionDetected", [](void* arg) {
+            *static_cast<Status*>(arg) =
+                Status::IOError("after positive evidence");
+          });
+    }
+    SyncPoint::GetInstance()->EnableProcessing();
+    // Only durable evidence decides if the DB uses the feature, never the
+    // current option value. Here the option is off, but the files hold feature
+    // data, so RepairDB must still refuse and change no file.
+    options.enable_blob_indirection = false;
+    const Status repaired = RepairDB(dbname_, options);
+    if (scenario == 2) {
+      ASSERT_TRUE(repaired.IsIOError());
+    } else {
+      ASSERT_TRUE(repaired.IsNotSupported()) << repaired.ToString();
+    }
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    for (const auto& file : original) {
+      std::string bytes;
+      ASSERT_OK(ReadFileToString(env_, dbname_ + "/" + file.first, &bytes));
+      ASSERT_EQ(file.second, bytes) << file.first;
+    }
+  }
+}
+
+TEST_F(RepairTest, UnreadableManifestWithoutEvidenceRunsLegacyRepair) {
+  Options options = CurrentOptions();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  Close();
+  SyncPoint::GetInstance()->SetCallBack(
+      "Repairer::FeatureProbe", [](void* arg) {
+        *static_cast<Status*>(arg) = Status::IOError("optional probe");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  // The MANIFEST read fails, and no SST holds feature evidence, so RepairDB
+  // runs the legacy repair and keeps the data. This is not a proof that the DB
+  // never used the feature: RepairDB could not read the MANIFEST.
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = true;
+  ASSERT_OK(RepairDB(dbname_, options));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  Reopen(options);
+  ASSERT_EQ("value", Get("key"));
+}
+
+TEST_F(RepairTest, NeverActivatedRepairWithPolicyEnabledKeepsLegacyOutput) {
+  Options options = CurrentOptions();
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = false;
+  options.enable_blob_garbage_collection = false;
+  options.min_blob_size = 128;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("legacy", "sst"));
+  ASSERT_OK(Flush());
+  // GetAllDataFiles() takes a std::unordered_map.
+  std::unordered_map<std::string, uint64_t> legacy_ssts;
+  ASSERT_OK(GetAllDataFiles(kTableFile, &legacy_ssts));
+  ASSERT_EQ(legacy_ssts.size(), 1U);
+
+  // The option is on, but no file holds feature evidence yet: the only SST was
+  // built with the option off, and the new write stays in the WAL.
+  options.enable_blob_indirection = true;
+  Reopen(options);
+  ASSERT_OK(Put("wal", "unflushed"));
+  Close();
+
+  ASSERT_OK(RepairDB(dbname_, options));
+  // The first repair converts the WAL to an SST without exact reference
+  // metadata, so a second repair finds no feature evidence and succeeds.
+  ASSERT_OK(RepairDB(dbname_, options));
+  Reopen(options);
+  EXPECT_EQ(Get("legacy"), "sst");
+  EXPECT_EQ(Get("wal"), "unflushed");
+  for (const auto& sst : legacy_ssts) {
+    ASSERT_OK(env_->FileExists(sst.first));
+  }
+  const VersionStorageInfo* const vstorage = dbfull()
+                                                 ->GetVersionSet()
+                                                 ->GetColumnFamilySet()
+                                                 ->GetDefault()
+                                                 ->current()
+                                                 ->storage_info();
+  size_t files = 0;
+  for (int level = 0; level < vstorage->num_levels(); ++level) {
+    for (const FileMetaData* file : vstorage->LevelFiles(level)) {
+      EXPECT_TRUE(file->blob_reference_descriptor.empty());
+      ++files;
+    }
+  }
+  EXPECT_EQ(files, 2U);
+}
 
 TEST_F(RepairTest, SortRepairedDBL0ByEpochNumber) {
   Options options = CurrentOptions();
@@ -101,6 +323,125 @@ TEST_F(RepairTest, SortRepairedDBL0ByEpochNumber) {
   EXPECT_EQ(level0_files[2]->epoch_number, 1);
   level1_files = GetLevelFileMetadatas(1 /* level*/);
   ASSERT_EQ(level1_files.size(), 0);
+}
+
+TEST_F(RepairTest, BlobIndirectionRepairLeavesDbDirUnchanged) {
+  // RepairDB does not support a DB that uses blob indirection. When it finds
+  // evidence of the feature, it must return NotSupported before it changes
+  // any file. The test runs three cases on a DB written with
+  // enable_blob_indirection:
+  //   1. The MANIFEST and CURRENT stay. The MANIFEST holds the evidence.
+  //   2. Every MANIFEST file and the CURRENT file are deleted. The SST's exact
+  //      reference metadata descriptor is the evidence. RepairDB often runs
+  //      because the MANIFEST is lost, so it must find this evidence without
+  //      one.
+  //   3. Every MANIFEST file, the CURRENT file and every SST are deleted. Only
+  //      the blob files are left. They have the base format, so they are no
+  //      evidence, and RepairDB runs the legacy repair. Their values were
+  //      reachable only through the deleted SSTs.
+  // In cases 1 and 2, the test compares a snapshot of the DB directory taken
+  // before and after RepairDB: no file is changed, added or removed.
+  enum class Deleted { kNothing, kManifest, kManifestAndSsts };
+  for (const Deleted deleted :
+       {Deleted::kNothing, Deleted::kManifest, Deleted::kManifestAndSsts}) {
+    SCOPED_TRACE("deleted=" + std::to_string(static_cast<int>(deleted)));
+    Options options = CurrentOptions();
+    options.enable_blob_files = true;
+    options.enable_blob_indirection = true;
+    options.min_blob_size = 0;
+    options.disable_auto_compactions = true;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("key1", "value1"));
+    ASSERT_OK(Put("key2", "value2"));
+    ASSERT_OK(Flush());
+    Close();
+
+    if (deleted == Deleted::kManifest) {
+      ASSERT_NO_FATAL_FAILURE(DeleteDbFiles({kDescriptorFile, kCurrentFile}));
+    } else if (deleted == Deleted::kManifestAndSsts) {
+      ASSERT_NO_FATAL_FAILURE(
+          DeleteDbFiles({kDescriptorFile, kCurrentFile, kTableFile}));
+    }
+
+    std::map<std::string, std::string> before;
+    ASSERT_NO_FATAL_FAILURE(SnapshotDbDir(&before));
+    const Status repaired = RepairDB(dbname_, options);
+    if (deleted == Deleted::kManifestAndSsts) {
+      ASSERT_OK(repaired);
+      // The legacy repair keeps the blob files, and its new MANIFEST has no
+      // blob indirection format fence.
+      std::unordered_map<std::string, uint64_t> blob_files;
+      ASSERT_OK(GetAllDataFiles(kBlobFile, &blob_files));
+      ASSERT_FALSE(blob_files.empty());
+      Reopen(options);
+      uint64_t format_version = 1;
+      ASSERT_TRUE(db_->GetIntProperty(
+          DB::Properties::kBlobIndirectionFormatVersion, &format_version));
+      ASSERT_EQ(format_version, 0);
+      Close();
+      continue;
+    }
+    ASSERT_TRUE(repaired.IsNotSupported()) << repaired.ToString();
+    std::map<std::string, std::string> after;
+    ASSERT_NO_FATAL_FAILURE(SnapshotDbDir(&after));
+    ASSERT_EQ(before, after);
+  }
+}
+
+TEST_F(RepairTest, LegacyBlobFilesRepairWithoutIndirection) {
+  // A DB that never used blob indirection has no feature evidence, so
+  // RepairDB runs the legacy repair on a lost MANIFEST: it succeeds, keeps the
+  // inline value and leaves the blob files in place. The legacy repair does not
+  // add blob files to the new MANIFEST, so the test does not read the value in
+  // the blob file.
+  Options options = CurrentOptions();
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = false;
+  options.min_blob_size = 16;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("inline", "small"));
+  ASSERT_OK(Put("blob", "a value that goes to a blob file"));
+  ASSERT_OK(Flush());
+  Close();
+
+  std::unordered_map<std::string, uint64_t> blob_files;
+  ASSERT_OK(GetAllDataFiles(kBlobFile, &blob_files));
+  ASSERT_NO_FATAL_FAILURE(DeleteDbFiles({kDescriptorFile}));
+
+  ASSERT_OK(RepairDB(dbname_, options));
+  for (const auto& blob_file : blob_files) {
+    ASSERT_OK(env_->FileExists(blob_file.first));
+  }
+  Reopen(options);
+  ASSERT_EQ(Get("inline"), "small");
+}
+
+TEST_F(RepairTest, RefusesDbWithUndecodableBlobReferenceProperty) {
+  // Only blob indirection writes the reserved blob reference descriptor
+  // property. An SST can hold a value that this binary cannot decode, for
+  // example one in a newer format. RepairDB must refuse that DB too. A legacy
+  // repair would lose the relocation files.
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.table_properties_collector_factories.push_back(
+      std::make_shared<FixedPropertyCollectorFactory>(
+          TablePropertiesNames::kBlobReferenceDescriptorProperty,
+          "not decodable"));
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  std::string sst_path;
+  ASSERT_OK(GetFirstSstPath(&sst_path));
+  const std::string manifest_path =
+      DescriptorFileName(dbname_, dbfull()->TEST_Current_Manifest_FileNo());
+  Close();
+  // Delete the MANIFEST, so the SST property is the only evidence.
+  ASSERT_OK(env_->DeleteFile(manifest_path));
+
+  const Status repaired = RepairDB(dbname_, options);
+  ASSERT_TRUE(repaired.IsNotSupported()) << repaired.ToString();
+  ASSERT_OK(env_->FileExists(sst_path));
 }
 
 TEST_F(RepairTest, LostManifest) {
