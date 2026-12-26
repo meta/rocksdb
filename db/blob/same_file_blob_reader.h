@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "db/blob/blob_constants.h"
 #include "db/blob/blob_gen2_format.h"
@@ -53,6 +54,23 @@ struct SameFileBlobReadRequest {
   // Standalone readers only (see SameFileBlobStandaloneRead); not owned. May be
   // null.
   SameFileBlobStandaloneRead* standalone = nullptr;
+};
+
+// One stored-byte read, used when indirect blob GC copies a value out of a
+// relocation file. The read checks the record checksum in the SimpleGen2
+// trailer with `checksum_context`, the value's stable identity (see
+// SimpleGen2ChecksumContext). It never decompresses the value. When
+// stored_payload is not null, it receives the exact stored bytes (which may be
+// compressed or not). It points into the call's CoalescedReadBuffers. When
+// stored_payload is null, the read only checks the value. On success,
+// `record_checksum` receives the checked trailer checksum, which the new
+// record copies unchanged.
+struct StoredSameFileBlobReadRequest {
+  const BlobIndex& blob_index;
+  Slice* stored_payload = nullptr;
+  Status& status;
+  SimpleGen2ChecksumContext checksum_context;
+  uint32_t record_checksum = 0;
 };
 
 // Narrow interface for resolving a same-file ("embedded") blob reference
