@@ -1286,6 +1286,14 @@ Status DBImpl::WriteImpl(
     }
   }
 
+  if (!status.ok() && wal_context.need_wal_sync) {
+    // The write group fails before its WAL write, for example because a blob
+    // direct write failed. PreprocessWrite() marked the WALs as being synced.
+    // Clear the marks, because every later WAL sync waits for them.
+    InstrumentedMutexLock l(&wal_write_mutex_);
+    MarkLogsNotSynced(cur_wal_number_);
+  }
+
   if (status.ok()) {
     // Rules for when we can update the memtable concurrently
     // 1. supported by memtable
