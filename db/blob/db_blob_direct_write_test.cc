@@ -2644,6 +2644,75 @@ TEST_F(DBBlobDirectWriteTest, FailedBlobSealLeavesMemtableFlushable) {
   }
 }
 
+// Holds the first flush in OnFlushBegin(), before it picks its memtables.
+class HoldFirstFlushListener : public DisableAutoRecoveryListener {
+ public:
+  void OnFlushBegin(DB* /*db*/, const FlushJobInfo& /*info*/) override {
+    if (!held_.exchange(true)) {
+      reached_.set_value();
+      released_.get_future().wait();
+    }
+  }
+
+  void WaitUntilHeld() { reached_.get_future().wait(); }
+  void Release() { released_.set_value(); }
+
+ private:
+  std::atomic<bool> held_{false};
+  std::promise<void> reached_;
+  std::promise<void> released_;
+};
+
+// An atomic flush covers two column families. Before it picks its memtables,
+// another flush takes the memtable of the second one, so its job for that
+// column family picks nothing. Then the flush fails to seal the blob file of
+// the first column family and cancels both jobs.
+TEST_F(DBBlobDirectWriteTest, FailedBlobSealCancelsFlushJobWithoutMemtables) {
+  std::unique_ptr<FaultInjectionTestEnv> fault_env(
+      new FaultInjectionTestEnv(env_));
+  auto listener = std::make_shared<HoldFirstFlushListener>();
+  Options options = GetDirectWriteOptions();
+  options.env = fault_env.get();
+  options.atomic_flush = true;
+  options.max_background_flushes = 2;
+  options.listeners.push_back(listener);
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"pikachu"}, options);
+  Defer close_db([this]() { Close(); });
+  const std::string value(1024, 'v');
+  ASSERT_OK(Put(0, "key", value));
+  ASSERT_OK(Put(1, "key", value));
+
+  FlushOptions no_wait;
+  no_wait.wait = false;
+  no_wait.allow_write_stall = true;
+  ASSERT_OK(db_->Flush(no_wait, handles_));
+  listener->WaitUntilHeld();
+  const Status other_flush = Flush(1);
+
+  SyncPoint::GetInstance()->SetCallBack("BlobLogWriter::Sync", [&](void*) {
+    fault_env->SetFilesystemActive(false, Status::NoSpace("injected"));
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+  listener->Release();
+  const Status held_flush = dbfull()->TEST_WaitForFlushMemTable();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_env->SetFilesystemActive(true);
+  ASSERT_OK(other_flush);
+  ASSERT_TRUE(held_flush.IsNoSpace()) << held_flush.ToString();
+
+  // The memtable of the first column family is flushable again.
+  uint64_t flush_pending = 0;
+  ASSERT_TRUE(db_->GetIntProperty(
+      handles_[0], DB::Properties::kMemTableFlushPending, &flush_pending));
+  ASSERT_EQ(1U, flush_pending);
+  ASSERT_EQ(0, NumTableFilesAtLevel(0, 0));
+  ASSERT_EQ(1, NumTableFilesAtLevel(0, 1));
+  ASSERT_EQ(value, Get(0, "key"));
+  ASSERT_EQ(value, Get(1, "key"));
+}
+
 TEST_F(DBBlobDirectWriteTest, FailedBlobFooterSyncFailsRetriedFlush) {
   std::unique_ptr<FaultInjectionTestEnv> fault_env(
       new FaultInjectionTestEnv(env_));
