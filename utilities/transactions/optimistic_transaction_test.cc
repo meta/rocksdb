@@ -17,12 +17,14 @@
 #include "rocksdb/perf_context.h"
 #include "rocksdb/utilities/optimistic_transaction_db.h"
 #include "rocksdb/utilities/transaction.h"
+#include "test_util/entity_merge_test_util.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "test_util/transaction_test_util.h"
 #include "util/crc32c.h"
 #include "util/random.h"
+#include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -1890,6 +1892,78 @@ TEST_P(OptimisticTransactionTest, PutEntitySuccess) {
                                 foo, &columns));
     ASSERT_EQ(columns.columns(), foo_new_columns);
   }
+}
+
+// An optimistic transaction reads its own entity merge operands and writes
+// them on commit. A write from outside to the same key after the transaction
+// wrote it makes the commit fail with Busy.
+TEST_P(OptimisticTransactionTest, MergeEntity) {
+  options.merge_operator = std::make_shared<test::ColumnUpsertMergeOperator>();
+  Reopen();
+  ColumnFamilyHandle* const cfh = txn_db->DefaultColumnFamily();
+  ASSERT_OK(txn_db->Put(WriteOptions(), "a", "base"));
+  {
+    std::unique_ptr<Transaction> txn(txn_db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(txn->MergeEntity(cfh, "a", {{"c", "1"}}));
+    ASSERT_OK(txn->MergeEntityUntracked(cfh, "b", {{"c", "2"}}));
+    ASSERT_EQ(2U, txn->GetNumMerges());
+
+    // A rollback to a save point removes the entity operand written after it.
+    txn->SetSavePoint();
+    ASSERT_OK(txn->MergeEntity(cfh, "a", {{"c", "rolled back"}}));
+    ASSERT_EQ(3U, txn->GetNumMerges());
+    ASSERT_OK(txn->RollbackToSavePoint());
+    ASSERT_EQ(2U, txn->GetNumMerges());
+
+    PinnableWideColumns columns;
+    ASSERT_OK(txn->GetEntity(ReadOptions(), cfh, "a", &columns));
+    ASSERT_EQ((WideColumns{{"", "base"}, {"c", "1"}}), columns.columns());
+    ASSERT_OK(txn->Commit());
+  }
+  PinnableWideColumns columns;
+  ASSERT_OK(txn_db->GetEntity(ReadOptions(), cfh, "a", &columns));
+  ASSERT_EQ((WideColumns{{"", "base"}, {"c", "1"}}), columns.columns());
+  ASSERT_OK(txn_db->GetEntity(ReadOptions(), cfh, "b", &columns));
+  ASSERT_EQ((WideColumns{{"c", "2"}}), columns.columns());
+
+  {
+    std::unique_ptr<Transaction> txn(txn_db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(txn->MergeEntity(cfh, "a", {{"d", "3"}}));
+    ASSERT_OK(txn_db->MergeEntity(WriteOptions(), cfh, "a", {{"e", "4"}}));
+    ASSERT_EQ(Status::Code::kBusy, txn->Commit().code());
+  }
+  ASSERT_OK(txn_db->GetEntity(ReadOptions(), cfh, "a", &columns));
+  ASSERT_EQ((WideColumns{{"", "base"}, {"c", "1"}, {"e", "4"}}),
+            columns.columns());
+}
+
+// An entity merge operand that is written directly to the batch of a
+// transaction is checked at commit. Without a merge operator that supports it,
+// the commit fails with NotSupported and writes nothing, a retry gets the same
+// error, and the transaction can be rolled back and used again.
+TEST_P(OptimisticTransactionTest, MergeEntityRejectedAtCommit) {
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  Reopen();
+  ColumnFamilyHandle* const cfh = txn_db->DefaultColumnFamily();
+  std::unique_ptr<Transaction> txn(txn_db->BeginTransaction(WriteOptions()));
+  ASSERT_TRUE(txn->MergeEntity(cfh, "k", {{"c", "1"}}).IsNotSupported());
+  ASSERT_OK(txn->Put("p", "v1"));
+  ASSERT_OK(txn->GetWriteBatch()->MergeEntity(cfh, "k", {{"c", "1"}}));
+  const SequenceNumber sequence = txn_db->GetLatestSequenceNumber();
+  for (int i = 0; i < 2; ++i) {
+    const Status s = txn->Commit();
+    ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  }
+  ASSERT_EQ(sequence, txn_db->GetLatestSequenceNumber());
+  std::string value;
+  ASSERT_TRUE(txn_db->Get(ReadOptions(), "p", &value).IsNotFound());
+  ASSERT_TRUE(txn_db->Get(ReadOptions(), "k", &value).IsNotFound());
+
+  ASSERT_OK(txn->Rollback());
+  ASSERT_OK(txn->Put("p", "v2"));
+  ASSERT_OK(txn->Commit());
+  ASSERT_OK(txn_db->Get(ReadOptions(), "p", &value));
+  ASSERT_EQ("v2", value);
 }
 
 TEST_P(OptimisticTransactionTest, PutEntityWriteConflict) {

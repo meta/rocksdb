@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "db/wide/wide_columns_helper.h"
+#include "db/write_batch_internal.h"
 #include "rocksdb/options.h"
 #include "rocksdb/utilities/secondary_index.h"
 #include "rocksdb/wide_columns.h"
@@ -70,6 +71,31 @@ class SecondaryIndexMixin : public Txn {
                const bool /* assume_tracked */ = false) override {
     return Status::NotSupported(
         "Merge with secondary indices not yet supported");
+  }
+
+  using Txn::MergeEntity;
+  Status MergeEntity(ColumnFamilyHandle* /* column_family */,
+                     const Slice& /* key */, const WideColumns& /* columns */,
+                     bool /* assume_tracked */ = false) override {
+    return Status::NotSupported(
+        "MergeEntity with secondary indices not yet supported");
+  }
+
+  // The transaction APIs above reject entity merge operands, but one can
+  // still reach the batch directly (GetWriteBatch() or
+  // RebuildFromWriteBatch()). Prepare() and a commit without prepare reject
+  // it here, before the transaction state changes and before the WAL write,
+  // so the transaction can be rolled back. A prepared transaction that is
+  // already durable is still recovered: RebuildFromWriteBatch() re-adds its
+  // entity operands without the secondary indices, so the application can
+  // commit or roll it back.
+  Status CheckMergeEntityBatch() override {
+    if (WriteBatchInternal::HasMergeEntity(
+            *Txn::GetWriteBatch()->GetWriteBatch())) {
+      return Status::NotSupported(
+          "MergeEntity with secondary indices not yet supported");
+    }
+    return Txn::CheckMergeEntityBatch();
   }
 
   using Txn::Delete;
@@ -138,6 +164,14 @@ class SecondaryIndexMixin : public Txn {
                         const Slice& /* value */) override {
     return Status::NotSupported(
         "MergeUntracked with secondary indices not yet supported");
+  }
+
+  using Txn::MergeEntityUntracked;
+  Status MergeEntityUntracked(ColumnFamilyHandle* /* column_family */,
+                              const Slice& /* key */,
+                              const WideColumns& /* columns */) override {
+    return Status::NotSupported(
+        "MergeEntityUntracked with secondary indices not yet supported");
   }
 
   using Txn::DeleteUntracked;
