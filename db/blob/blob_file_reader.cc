@@ -41,6 +41,7 @@
 #include "table/block_based/block_based_table_reader.h"
 #include "table/embedded_blob_sst.h"
 #include "table/format.h"
+#include "table/internal_iterator.h"
 #include "table/multiget_context.h"
 #include "table/table_builder.h"
 #include "table/table_reader.h"
@@ -48,6 +49,7 @@
 #include "util/aligned_buffer.h"
 #include "util/cast_util.h"
 #include "util/compression.h"
+#include "util/crc32c.h"
 #include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -83,6 +85,40 @@ Status ValidateRelocationBlobReadRequest(const BlobIndex& blob_index,
     return Status::InvalidArgument("Blob relocation range is out of bounds");
   }
   return Status::OK();
+}
+
+// The first part of the record checks of a value that indirect blob GC moves
+// out of a normal blob file: decodes `header` (BlobLogRecord::kHeaderSize
+// bytes) into `*record` and checks its CRC, then checks that the record's key
+// size and value size are the ones the reference metadata gives. A size that
+// differs with a good header CRC sets `*metadata_mismatch`.
+Status CheckRelocatedRecordHeader(const Slice& header, uint64_t user_key_size,
+                                  uint64_t stored_value_size,
+                                  BlobLogRecord* record,
+                                  bool* metadata_mismatch) {
+  Status status = record->DecodeHeaderFrom(header);
+  if (!status.ok()) {
+    return status;
+  }
+  if (record->key_size != user_key_size ||
+      record->value_size != stored_value_size) {
+    *metadata_mismatch = true;
+    return Status::Corruption(
+        "Blob reference metadata does not match the blob record");
+  }
+  return Status::OK();
+}
+
+// The second part: the record's blob CRC covers the key and the value. It is
+// built from `key_crc32c`, the CRC of the key, and `value_crc32c`, the CRC of
+// the value, so the value is hashed only once.
+Status CheckRelocatedRecordBlobCrc(const BlobLogRecord& record,
+                                   uint32_t key_crc32c, uint32_t value_crc32c) {
+  const uint32_t blob_crc = crc32c::Mask(
+      crc32c::Crc32cCombine(key_crc32c, value_crc32c, record.value_size));
+  return blob_crc == record.blob_crc
+             ? Status::OK()
+             : Status::Corruption("Blob CRC mismatch while relocating blob");
 }
 
 }  // namespace
@@ -576,6 +612,282 @@ Status BlobFileReader::GetBlobRange(const ReadOptions& read_options,
   }
 
   return Status::OK();
+}
+
+Status BlobFileReader::StreamStoredBlobForRelocation(
+    const ReadOptions& read_options, const BlobIndex& blob_index,
+    uint64_t user_key_size, const BlobChunkConsumer& consumer,
+    uint32_t* value_crc32c, bool* metadata_mismatch) const {
+  if (value_crc32c == nullptr || metadata_mismatch == nullptr) {
+    return Status::InvalidArgument("Missing stored-blob stream outputs");
+  }
+  *metadata_mismatch = false;
+  Status status = blob_index.Validate();
+  if (!status.ok()) {
+    return status;
+  }
+  if (!blob_index.IsIndirect()) {
+    return Status::NotSupported(
+        "Stored streaming requires a stable blob index");
+  }
+  if (relocation_ != nullptr) {
+    return Status::InvalidArgument(
+        "Normal stored-blob stream used on a relocation file");
+  }
+  if (blob_index.compression() != compression_type_ ||
+      user_key_size >
+          std::numeric_limits<uint64_t>::max() - BlobLogRecord::kHeaderSize ||
+      !IsValidBlobOffset(blob_index.original_value_offset(), user_key_size,
+                         blob_index.size(), file_size_, has_footer_)) {
+    // The file size and the file's compression type come from the file, so
+    // the reference metadata is what does not match.
+    *metadata_mismatch = true;
+    return Status::Corruption("Invalid streaming normal blob reference");
+  }
+  // The record header and the user key come first, so the sizes are checked
+  // before any value byte reaches the consumer. The first read holds the header
+  // and the start of the key, at most one chunk in total. Nearly every key fits
+  // in it. The rest of a larger key is read in chunks and only hashed, so the
+  // key size does not change the memory that a stream needs.
+  const uint64_t prefix_size = BlobLogRecord::kHeaderSize + user_key_size;
+  const uint64_t record_offset =
+      blob_index.original_value_offset() - prefix_size;
+  const size_t first_read_size = static_cast<size_t>(
+      std::min<uint64_t>(prefix_size, kBlobRelocationStreamChunkSize));
+  // Count the whole record once, as the batch read does.
+  RecordTick(statistics_, BLOB_DB_BLOB_FILE_BYTES_READ,
+             prefix_size + blob_index.size());
+  PERF_COUNTER_ADD(blob_read_count, 1);
+  PERF_COUNTER_ADD(blob_read_byte, prefix_size + blob_index.size());
+  PERF_TIMER_GUARD(blob_read_time);
+  BlobLogRecord record;
+  uint32_t key_crc32c = 0;
+  {
+    // Free this buffer before the next chunk buffer is allocated.
+    Slice first_read;
+    Buffer buf;
+    AlignedBuffer aligned_buf;
+    status = ReadFromFile(file_reader_.get(), read_options, record_offset,
+                          first_read_size, /*statistics=*/nullptr, &first_read,
+                          &buf, &aligned_buf);
+    if (!status.ok()) {
+      return status;
+    }
+    if (first_read.size() != first_read_size) {
+      return Status::Corruption("Incomplete blob record prefix");
+    }
+    status = CheckRelocatedRecordHeader(
+        Slice(first_read.data(), BlobLogRecord::kHeaderSize), user_key_size,
+        blob_index.size(), &record, metadata_mismatch);
+    if (!status.ok()) {
+      return status;
+    }
+    key_crc32c = crc32c::Value(first_read.data() + BlobLogRecord::kHeaderSize,
+                               first_read_size - BlobLogRecord::kHeaderSize);
+  }
+  if (first_read_size < prefix_size) {
+    const uint64_t key_rest_size = prefix_size - first_read_size;
+    uint32_t key_rest_crc32c = 0;
+    status = StreamBlobStoredPayload(
+        read_options, file_reader_.get(), record_offset + first_read_size,
+        key_rest_size, [](const Slice& /*chunk*/) { return Status::OK(); },
+        &key_rest_crc32c);
+    if (!status.ok()) {
+      return status;
+    }
+    key_crc32c =
+        crc32c::Crc32cCombine(key_crc32c, key_rest_crc32c, key_rest_size);
+  }
+  uint32_t crc = 0;
+  status = StreamBlobStoredPayload(read_options, file_reader_.get(),
+                                   blob_index.original_value_offset(),
+                                   blob_index.size(), consumer, &crc);
+  if (!status.ok()) {
+    return status;
+  }
+  status = CheckRelocatedRecordBlobCrc(record, key_crc32c, crc);
+  if (status.ok()) {
+    *value_crc32c = crc;
+  }
+  return status;
+}
+
+void BlobFileReader::MultiGetStoredBlobsForRelocation(
+    const ReadOptions& read_options, uint64_t coalesce_bytes,
+    size_t num_requests, StoredNormalBlobReadRequest* requests,
+    uint64_t max_stored_value_size, CoalescedReadBuffers* buffers,
+    uint64_t* bytes_read) const {
+  if (bytes_read != nullptr) {
+    *bytes_read = 0;
+  }
+  if (num_requests == 0 || requests == nullptr) {
+    return;
+  }
+  if (buffers == nullptr) {
+    for (size_t i = 0; i < num_requests; ++i) {
+      if (requests[i].status != nullptr) {
+        *requests[i].status =
+            Status::InvalidArgument("Missing blob GC read buffers");
+      }
+    }
+    return;
+  }
+
+  std::vector<size_t> request_indexes;
+  std::vector<uint64_t> offsets;
+  std::vector<size_t> lengths;
+  request_indexes.reserve(num_requests);
+  offsets.reserve(num_requests);
+  lengths.reserve(num_requests);
+  uint64_t total_read_size = 0;
+  // The value offset of the previous request (the caller sorts by it) and the
+  // end of the previous record that is read.
+  uint64_t prev_value_offset = 0;
+  uint64_t prev_record_end = 0;
+  for (size_t i = 0; i < num_requests; ++i) {
+    StoredNormalBlobReadRequest& request = requests[i];
+    if (request.status == nullptr) {
+      continue;
+    }
+    Status& request_status = *request.status;
+    request_status = Status::OK();
+    request.metadata_mismatch = false;
+    request.value_crc32c = 0;
+    if (request.stored_payload != nullptr) {
+      *request.stored_payload = Slice();
+    }
+    if (relocation_ != nullptr) {
+      request_status = Status::InvalidArgument(
+          "Normal stored-blob read used on a relocation file");
+      continue;
+    }
+    if (request.stored_value_size > max_stored_value_size) {
+      request_status =
+          Status::MemoryLimit("Stored blob exceeds relocation read limit");
+      continue;
+    }
+    const uint64_t record_overhead =
+        BlobLogRecord::kHeaderSize + request.user_key_size;
+    if (request.user_key_size >
+            std::numeric_limits<uint64_t>::max() - BlobLogRecord::kHeaderSize ||
+        request.stored_value_size >
+            std::numeric_limits<size_t>::max() -
+                std::min<uint64_t>(record_overhead,
+                                   std::numeric_limits<size_t>::max()) ||
+        !IsValidBlobOffset(request.offset, request.user_key_size,
+                           request.stored_value_size, file_size_,
+                           has_footer_)) {
+      // The file size comes from the file, so the reference metadata is what
+      // does not match.
+      request.metadata_mismatch = true;
+      request_status =
+          Status::Corruption("Invalid stored blob relocation range");
+      continue;
+    }
+    if (request.compression != compression_type_) {
+      // The compression type comes from the blob file header.
+      request.metadata_mismatch = true;
+      request_status =
+          Status::Corruption("Compression type mismatch when relocating blob");
+      continue;
+    }
+    // The read covers the whole record: header, user key and value.
+    const uint64_t record_offset = request.offset - record_overhead;
+    const uint64_t record_size = record_overhead + request.stored_value_size;
+    assert(offsets.empty() || prev_value_offset <= request.offset);
+    if (!offsets.empty() && request.offset <= prev_value_offset) {
+      // A caller error, not bad file data.
+      request_status = Status::InvalidArgument(
+          "Blob GC read requests are not sorted or repeat an offset");
+      continue;
+    }
+    if (!offsets.empty() && record_offset < prev_record_end) {
+      // The requests are sorted by value offset, but the record start comes
+      // from the key size in the metadata. A record that starts before the
+      // end of the previous record means a wrong key size or value size.
+      request.metadata_mismatch = true;
+      request_status = Status::Corruption(
+          "Blob reference metadata does not match the blob record");
+      continue;
+    }
+    if (record_size > std::numeric_limits<uint64_t>::max() - total_read_size) {
+      request_status = Status::Corruption("Stored blob read size overflow");
+      continue;
+    }
+    total_read_size += record_size;
+    prev_value_offset = request.offset;
+    prev_record_end = record_offset + record_size;
+    request_indexes.push_back(i);
+    offsets.push_back(record_offset);
+    lengths.push_back(static_cast<size_t>(record_size));
+  }
+  if (request_indexes.empty()) {
+    return;
+  }
+
+  TEST_SYNC_POINT(
+      "BlobFileReader::MultiGetStoredBlobsForRelocation:ReadFromFile");
+  std::vector<Slice> results(request_indexes.size());
+  std::vector<Status> statuses(request_indexes.size());
+  size_t num_reads = 0;
+  uint64_t read_bytes = 0;
+  {
+    PERF_TIMER_GUARD(blob_read_time);
+    // Buffer limit: the requested bytes plus at most max_stored_value_size
+    // bytes of gaps (see ReadCoalescedRanges()).
+    ReadCoalescedRanges(
+        read_options, file_reader_.get(), coalesce_bytes, max_stored_value_size,
+        total_read_size +
+            std::min(max_stored_value_size,
+                     std::numeric_limits<uint64_t>::max() - total_read_size),
+        request_indexes.size(), offsets.data(), lengths.data(), results.data(),
+        statuses.data(), buffers, &num_reads, &read_bytes);
+  }
+  // Bytes read from the file, merged gaps included.
+  RecordTick(statistics_, BLOB_DB_BLOB_FILE_BYTES_READ, read_bytes);
+  PERF_COUNTER_ADD(blob_read_count, num_reads);
+  PERF_COUNTER_ADD(blob_read_byte, read_bytes);
+
+  TEST_SYNC_POINT_CALLBACK(
+      "BlobFileReader::MultiGetStoredBlobsForRelocation:TamperWithResult",
+      &statuses);
+  uint64_t successful_bytes = 0;
+  for (size_t i = 0; i < request_indexes.size(); ++i) {
+    StoredNormalBlobReadRequest& request = requests[request_indexes[i]];
+    assert(request.status != nullptr);
+    Status& request_status = *request.status;
+    request_status = statuses[i];
+    if (!request_status.ok()) {
+      continue;
+    }
+    const Slice& record_bytes = results[i];
+    const size_t key_size = static_cast<size_t>(request.user_key_size);
+    BlobLogRecord record;
+    request_status = CheckRelocatedRecordHeader(
+        Slice(record_bytes.data(), BlobLogRecord::kHeaderSize),
+        request.user_key_size, request.stored_value_size, &record,
+        &request.metadata_mismatch);
+    if (!request_status.ok()) {
+      continue;
+    }
+    const Slice key(record_bytes.data() + BlobLogRecord::kHeaderSize, key_size);
+    const Slice stored(key.data() + key_size,
+                       static_cast<size_t>(request.stored_value_size));
+    const uint32_t value_crc32c = crc32c::Value(stored.data(), stored.size());
+    request_status = CheckRelocatedRecordBlobCrc(
+        record, crc32c::Value(key.data(), key.size()), value_crc32c);
+    if (!request_status.ok()) {
+      continue;
+    }
+    request.value_crc32c = value_crc32c;
+    if (request.stored_payload != nullptr) {
+      *request.stored_payload = stored;
+    }
+    successful_bytes += stored.size();
+  }
+  if (bytes_read != nullptr) {
+    *bytes_read = successful_bytes;
+  }
 }
 
 void BlobFileReader::MultiGetBlob(
@@ -1229,6 +1541,7 @@ Status BlobRelocationFileReader::CheckEntry(const BlobIndex& stable_blob_index,
     }
     if (cache != nullptr) {
       cache->internal_key.assign(internal_key.data(), internal_key.size());
+      cache->origin_file_number = origin_file_number;
       cache->valid = true;
     }
     group = target;
@@ -1399,6 +1712,230 @@ void BlobRelocationFileReader::MultiGetBlob(const ReadOptions& read_options,
   if (bytes_read != nullptr) {
     *bytes_read = total_bytes_read;
   }
+}
+
+std::unique_ptr<InternalIterator> BlobRelocationFileReader::NewLookupIterator(
+    ReadOptions* lookup_options) const {
+  assert(lookup_options != nullptr);
+  lookup_options->iterate_lower_bound = nullptr;
+  lookup_options->iterate_upper_bound = nullptr;
+  lookup_options->async_io = false;
+  lookup_options->readahead_size = 0;
+  // Each relocation table entry is a location entry whose key has type
+  // kTypeValue and sequence 0. The table has the embedded blob stats property,
+  // but BlockBasedTable::NewIterator() does not wrap the iterator of the caller
+  // kBlobRelocationFileRead. So FindBlobIndex() sees the raw entries, and
+  // CheckEntry() rejects an entry with a wrong type instead of the wrapper
+  // decoding it as a BlobIndex.
+  return std::unique_ptr<InternalIterator>(table_reader_->NewIterator(
+      *lookup_options, /*prefix_extractor=*/nullptr, /*arena=*/nullptr,
+      /*skip_filters=*/true, TableReaderCaller::kBlobRelocationFileRead,
+      /*compaction_readahead_size=*/0,
+      /*allow_unprepared_value=*/false));
+}
+
+Status BlobRelocationFileReader::FindBlobIndex(
+    InternalIterator* iterator, const BlobIndex& stable_blob_index,
+    BlobIndex* same_file_blob_index, DecodedGroupCache* cache) const {
+  assert(iterator != nullptr);
+  assert(same_file_blob_index != nullptr);
+  Status status =
+      PrepareLookup(stable_blob_index, /*range_offset=*/0, kWholeBlobLength);
+  if (!status.ok()) {
+    return status;
+  }
+  if (cache != nullptr && cache->valid &&
+      cache->origin_file_number == stable_blob_index.origin_file_number()) {
+    const BlobRelocationGroup& group = cache->group;
+    const uint64_t offset = stable_blob_index.original_value_offset();
+    if (offset >= group.values[0].original_value_offset &&
+        offset <= group.values[group.count - 1].original_value_offset) {
+      return CheckEntry(stable_blob_index, Slice(cache->internal_key), Slice(),
+                        same_file_blob_index, cache);
+    }
+  }
+  // The internal lookup key, built on the stack: kBlobRelocationKeySize (16
+  // bytes) + kNumInternalBytes (8 bytes).
+  char lookup_key[kBlobRelocationKeySize + kNumInternalBytes];
+  EncodeLookupKey(stable_blob_index, lookup_key);
+  iterator->Seek(Slice(lookup_key, sizeof(lookup_key)));
+  if (!iterator->Valid()) {
+    status = iterator->status();
+    return status.ok() ? Status::Corruption("Blob relocation entry is missing")
+                       : status;
+  }
+  return CheckEntry(stable_blob_index, iterator->key(), iterator->value(),
+                    same_file_blob_index, cache);
+}
+
+void BlobRelocationFileReader::MultiGetStoredBlobs(
+    const ReadOptions& read_options, uint64_t coalesce_bytes,
+    size_t num_requests, StoredRelocationFileReadRequest* requests,
+    uint64_t max_stored_value_size, CoalescedReadBuffers* buffers,
+    uint64_t* bytes_read) const {
+  if (bytes_read != nullptr) {
+    *bytes_read = 0;
+  }
+  if (num_requests == 0) {
+    return;
+  }
+  if (requests == nullptr) {
+    return;
+  }
+
+  using OrderedRequest = std::tuple<uint64_t, uint64_t, size_t>;
+  std::vector<OrderedRequest> order;
+  order.reserve(num_requests);
+  for (size_t i = 0; i < num_requests; ++i) {
+    StoredRelocationFileReadRequest& request = requests[i];
+    if (request.status == nullptr) {
+      continue;
+    }
+    Status& request_status = *request.status;
+    request_status = Status::OK();
+    request.record_checksum = 0;
+    if (request.stored_payload != nullptr) {
+      *request.stored_payload = Slice();
+    }
+    if (request.origin_file_number == 0) {
+      request_status =
+          Status::InvalidArgument("Stored relocation request has no origin");
+      continue;
+    }
+    if (request.stored_value_size > max_stored_value_size) {
+      request_status =
+          Status::MemoryLimit("Oversized stored relocation request");
+      continue;
+    }
+    order.emplace_back(request.origin_file_number,
+                       request.original_value_offset, i);
+  }
+  std::sort(order.begin(), order.end());
+
+  ReadOptions lookup_options(read_options);
+  std::unique_ptr<InternalIterator> iterator =
+      NewLookupIterator(&lookup_options);
+  std::vector<BlobIndex> same_file_indexes(num_requests);
+  // Requests are sorted, so the requests of one location entry come one after
+  // another and share one seek and one decode.
+  DecodedGroupCache group_cache;
+  std::vector<StoredSameFileBlobReadRequest> same_file_requests;
+  same_file_requests.reserve(order.size());
+  // The index in `requests` of each entry of `same_file_requests`.
+  std::vector<size_t> same_file_owners;
+  same_file_owners.reserve(order.size());
+  // The requests whose location entry was found, as indexes into `requests`.
+  std::vector<size_t> found;
+  found.reserve(order.size());
+  for (const OrderedRequest& ordered_request : order) {
+    const size_t index = std::get<2>(ordered_request);
+    StoredRelocationFileReadRequest& request = requests[index];
+    assert(request.status != nullptr);
+    Status& request_status = *request.status;
+    // BlobIndex has no setters, so build the stable index by encoding and
+    // decoding it. DecodeFrom() checks the identity fields; FindBlobIndex()
+    // runs the full Validate().
+    std::string encoded;
+    BlobIndex::EncodeIndirectBlob(
+        &encoded, request.origin_file_number,
+        {.origin_file_number = request.origin_file_number,
+         .original_value_offset = request.original_value_offset,
+         .stored_value_size = request.stored_value_size,
+         .compression = request.compression});
+    BlobIndex stable_index;
+    request_status = stable_index.DecodeFrom(Slice(encoded));
+    if (!request_status.ok()) {
+      continue;
+    }
+    request_status = FindBlobIndex(iterator.get(), stable_index,
+                                   &same_file_indexes[index], &group_cache);
+    if (!request_status.ok()) {
+      continue;
+    }
+    found.push_back(index);
+  }
+  TEST_SYNC_POINT_CALLBACK(
+      "BlobRelocationFileReader::MultiGetStoredBlobs:FoundIndexes",
+      &same_file_indexes);
+  // The location entries give each value its record in this file (stored
+  // bytes plus the kSimpleGen2BlobTrailerSize trailer). Two different values
+  // whose records overlap mean that the location entries are corrupt, so the
+  // later one gets Corruption here. Otherwise ReadCoalescedRanges() would
+  // reject the overlap with InvalidArgument, which means a caller error. Two
+  // requests for the same value are a caller error and keep that rule.
+  // A batch that is already in file order skips the sort. A stable sort would
+  // not change such a batch, so the result is the same either way.
+  const auto by_offset = [&](size_t lhs, size_t rhs) {
+    return same_file_indexes[lhs].offset() < same_file_indexes[rhs].offset();
+  };
+  if (!std::is_sorted(found.begin(), found.end(), by_offset)) {
+    std::stable_sort(found.begin(), found.end(), by_offset);
+  }
+  uint64_t previous_end = 0;
+  size_t previous = num_requests;
+  for (size_t index : found) {
+    const BlobIndex& physical = same_file_indexes[index];
+    StoredRelocationFileReadRequest& request = requests[index];
+    if (previous != num_requests && physical.offset() < previous_end &&
+        (requests[previous].origin_file_number != request.origin_file_number ||
+         requests[previous].original_value_offset !=
+             request.original_value_offset)) {
+      *request.status =
+          Status::Corruption("Blob relocation location entries overlap");
+      continue;
+    }
+    const uint64_t room =
+        std::numeric_limits<uint64_t>::max() - physical.offset();
+    const uint64_t end =
+        room < kSimpleGen2BlobTrailerSize ||
+                room - kSimpleGen2BlobTrailerSize < physical.size()
+            ? std::numeric_limits<uint64_t>::max()
+            : physical.offset() + physical.size() + kSimpleGen2BlobTrailerSize;
+    previous_end = std::max(previous_end, end);
+    previous = index;
+    same_file_requests.push_back(StoredSameFileBlobReadRequest{
+        physical, request.stored_payload, *request.status,
+        SimpleGen2ChecksumContext{
+            BlobRelocationChecksumSeed(request.origin_file_number),
+            request.original_value_offset}});
+    same_file_owners.push_back(index);
+  }
+  if (!same_file_requests.empty()) {
+    table()->MultiGetStoredSameFileBlob(
+        read_options, coalesce_bytes, same_file_requests.size(),
+        same_file_requests.data(), max_stored_value_size, buffers, bytes_read);
+    for (size_t k = 0; k < same_file_requests.size(); ++k) {
+      requests[same_file_owners[k]].record_checksum =
+          same_file_requests[k].record_checksum;
+    }
+  }
+}
+
+Status BlobRelocationFileReader::StreamStoredBlob(
+    const ReadOptions& read_options, const BlobIndex& blob_index,
+    const BlobChunkConsumer& consumer, uint32_t* record_checksum) const {
+  Status status = blob_index.Validate();
+  if (!status.ok()) {
+    return status;
+  }
+  if (!blob_index.IsIndirect()) {
+    return Status::NotSupported(
+        "Stored streaming requires a stable blob index");
+  }
+  ReadOptions lookup_options(read_options);
+  std::unique_ptr<InternalIterator> iterator =
+      NewLookupIterator(&lookup_options);
+  BlobIndex physical_index;
+  status = FindBlobIndex(iterator.get(), blob_index, &physical_index,
+                         /*cache=*/nullptr);
+  return status.ok() ? table()->StreamStoredSameFileBlob(
+                           read_options, physical_index,
+                           SimpleGen2ChecksumContext{
+                               BlobRelocationChecksumSeed(
+                                   blob_index.origin_file_number()),
+                               blob_index.original_value_offset()},
+                           consumer, record_checksum)
+                     : status;
 }
 
 }  // namespace ROCKSDB_NAMESPACE
