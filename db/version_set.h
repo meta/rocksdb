@@ -2181,7 +2181,19 @@ class VersionSet {
   //      Version that lists the file or a LogAndApply version builder, both
   //      destroyed under the DB mutex, or, for the ManifestTailer and
   //      Version::UnrefAndFreeBlobRelocationState(), relocation state that is
-  //      freed without the mutex.
+  //      freed without the mutex. The blob reference census can also be the
+  //      last owner, because its worker shares the file table of the Version
+  //      that it has applied. DBImpl::PurgeFilesFreedByCensus() then starts
+  //      step 4. It is called by the apply step at the end of a flush,
+  //      compaction or indirect blob GC job
+  //      (DBImpl::ApplyBlobReferenceCensusAfterInstall()), by the end of the
+  //      census job, and by DBImpl::ReleaseColumnFamilyDataRef() after a census
+  //      build is freed. CompactFiles() and DeleteFilesInRanges() need no such
+  //      call: they free the deferred census state before they look for
+  //      obsolete files. Other callers of ReleaseDeferredPublicationCleanup(),
+  //      such as SetOptions(), DropColumnFamily(), ReFitLevel() and
+  //      PromoteL0(), do not call it. A file that only their release frees
+  //      waits for the next obsolete-file pass of any job, or for DB close.
   //   2. The metadata deleter (VersionBuilder) adds the file to the obsolete
   //      blob files and drops a remembered failed open. It does not evict the
   //      cached reader, because a reader open can hold the stripe mutex of the
@@ -2191,6 +2203,10 @@ class VersionSet {
   //   4. DBImpl::PurgeObsoleteFiles() evicts the cached reader
   //      (TableCache::Evict()), checks that the file starts with the
   //      relocation file prefix, and deletes the file.
+  // A full scan of the DB directory can delete a relocation or origin file that
+  // no Version lists before step 4 reaches it. The second delete then finds no
+  // file. That is harmless: it writes an INFO line, and OnBlobFileDeleted()
+  // gets the error status of that delete.
   //
   // This function (path 1) first drops every holder that is null or shared with
   // another owner, because freeing it frees nothing. If a holder is left, it
