@@ -8,6 +8,7 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
+#include <functional>
 #include <memory>
 
 #include "db/range_tombstone_fragmenter.h"
@@ -24,6 +25,7 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+struct BlobReference;
 class Iterator;
 struct ParsedInternalKey;
 class Slice;
@@ -152,6 +154,56 @@ class TableReader {
   virtual void SetupForCompaction() = 0;
 
   virtual std::shared_ptr<const TableProperties> GetTableProperties() const = 0;
+
+  // The functions below read the exact blob reference metadata of an SST (see
+  // db/blob/blob_reference_metadata.h). `expected_descriptor` is the encoded
+  // descriptor that the caller expects, for example the copy in the MANIFEST.
+  // A different descriptor in the table properties is Corruption. The defaults
+  // return NotSupported, because enable_blob_indirection requires a
+  // block-based table.
+
+  // Reads and validates every reference data block without scanning the
+  // table's key/value entries, including blocks of legacy direct references.
+  virtual Status VerifyBlobReferenceMetadata(
+      const ReadOptions& read_options, const Slice& expected_descriptor) const {
+    (void)read_options;
+    (void)expected_descriptor;
+    return Status::NotSupported(
+        "Exact blob reference metadata is not supported");
+  }
+
+  // Scans every internal entry of the table (all versions) and calls `visit`
+  // with the blob reference of each BlobIndex that points to a blob file, in
+  // plain blob values and in the blob columns of wide-column entities. The
+  // references are built with BlobReference::FromTableEntry(), so they are
+  // what the reference metadata collector receives when the table is built.
+  // Same-file (embedded) blob records are not resolved and not reported.
+  // Stops at the first non-OK status, from the scan or from `visit`, and
+  // returns it. This scan is for tests and stress checks, not for production
+  // reads: it reads every data block.
+  virtual Status ForEachBlobReferenceInEntries(
+      const ReadOptions& read_options,
+      const std::function<Status(const BlobReference&)>& visit) const {
+    (void)read_options;
+    (void)visit;
+    return Status::NotSupported(
+        "Exact blob reference metadata is not supported");
+  }
+
+  // Checks that the reference metadata lists exactly the references of the
+  // table's entries (ForEachBlobReferenceInEntries()). Both are sorted in
+  // metadata order and compared field by field: class, generation, origin,
+  // original offset, stored size, compression and record bytes. A missing,
+  // extra or different reference is Corruption that names the SST file number
+  // and the first difference. For tests and stress checks only, like
+  // ForEachBlobReferenceInEntries().
+  virtual Status VerifyBlobReferencesMatchEntries(
+      const ReadOptions& read_options, const Slice& expected_descriptor) const {
+    (void)read_options;
+    (void)expected_descriptor;
+    return Status::NotSupported(
+        "Exact blob reference metadata is not supported");
+  }
 
   // Prepare work that can be done before the real Get()
   virtual void Prepare(const Slice& /*target*/) {}
