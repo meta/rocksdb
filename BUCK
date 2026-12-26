@@ -553,6 +553,8 @@ cpp_binary_wrapper(name="ribbon_bench", srcs=["microbench/ribbon_bench.cc"], dep
 
 cpp_binary_wrapper(name="db_basic_bench", srcs=["microbench/db_basic_bench.cc"], deps=[], extra_preprocessor_flags=[], extra_bench_libs=True)
 
+cpp_binary_wrapper(name="sst_point_lookup_bench", srcs=["microbench/sst_point_lookup_bench.cc"], deps=[], extra_preprocessor_flags=[], extra_bench_libs=True)
+
 add_c_test_wrapper()
 
 fancy_bench_wrapper(suite_name="rocksdb_microbench_suite_0", binary_to_bench_to_metric_list_map={'db_basic_bench': {'DBGet/comp_style:1/max_data:134217728/per_key_size:256/enable_statistics:1/negative_query:0/enable_filter:1/iterations:10240/threads:1': ['db_size',
