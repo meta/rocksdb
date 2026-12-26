@@ -150,6 +150,8 @@ struct StableBlobFingerprint {
 // blob file, these are the blob log record CRCs (see
 // db/blob/blob_log_format.h).
 //
+// See the relocation overview in db/blob/blob_relocation_manifest.h.
+//
 // There isn't a kInlined (without TTL) type since we can store it as a plain
 // value (i.e. ValueType::kTypeValue).
 class BlobIndex {
