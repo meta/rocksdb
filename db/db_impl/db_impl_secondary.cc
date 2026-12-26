@@ -45,6 +45,12 @@ DBImplSecondary::DBImplSecondary(const DBOptions& db_options,
 }
 
 DBImplSecondary::~DBImplSecondary() {
+  TEST_SYNC_POINT("DBImplSecondary::~DBImplSecondary:BeforeCatchUpLock");
+  // Wait for a running catch-up, as in CloseImpl(). ~DBImpl() destroys the
+  // VersionSet without a call to CloseImpl() of this class.
+  std::lock_guard<std::mutex> catch_up_lock(catch_up_mutex_);
+  TEST_SYNC_POINT_CALLBACK("DBImplSecondary::~DBImplSecondary:AfterCatchUpLock",
+                           &catch_up_mutex_);
   ResetSecondaryReadView();
   StopSecondaryReadViewReclaimer();
 }
@@ -254,6 +260,14 @@ void DBImplSecondary::ResetSecondaryReadView() {
 }
 
 Status DBImplSecondary::CloseImpl() {
+  TEST_SYNC_POINT("DBImplSecondary::CloseImpl:BeforeCatchUpLock");
+  // Wait for a running catch-up. It releases mutex_ in the middle of the
+  // MANIFEST replay, and it still uses the published read view and the
+  // VersionSet, which this function releases and destroys. Taking mutex_ alone
+  // does not wait for the end of the replay.
+  std::lock_guard<std::mutex> catch_up_lock(catch_up_mutex_);
+  TEST_SYNC_POINT_CALLBACK("DBImplSecondary::CloseImpl:AfterCatchUpLock",
+                           &catch_up_mutex_);
   // The view's SuperVersions pin their column families, so release them before
   // DBImpl::CloseImpl() destroys the VersionSet.
   ResetSecondaryReadView();
@@ -1070,6 +1084,8 @@ Status DBImplSecondary::NewIteratorsImpl(
 }
 
 Status DBImplSecondary::TryCatchUpWithPrimary() {
+  TEST_SYNC_POINT("DBImplSecondary::TryCatchUpWithPrimary:BeforeCatchUpLock");
+  std::lock_guard<std::mutex> catch_up_lock(catch_up_mutex_);
   assert(versions_.get() != nullptr);
   Status s;
   // read the manifest and apply new changes to the secondary instance
