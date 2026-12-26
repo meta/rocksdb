@@ -45,6 +45,8 @@ std::string ValueWithWriteTime(std::string value, uint64_t write_time) {
 
 class MemTableListTest : public testing::Test {
  public:
+  // For PickMemtablesToFlush()
+  autovector<uint64_t> dropped_files_;
   std::string dbname;
   std::unique_ptr<DB> db;
   Options options;
@@ -243,7 +245,8 @@ TEST_F(MemTableListTest, Empty) {
 
   autovector<ReadOnlyMemTable*> mems;
   list.PickMemtablesToFlush(
-      std::numeric_limits<uint64_t>::max() /* memtable_id */, &mems);
+      std::numeric_limits<uint64_t>::max() /* memtable_id */, &mems,
+      &dropped_files_);
   ASSERT_EQ(0, mems.size());
 
   autovector<ReadOnlyMemTable*> to_delete;
@@ -508,7 +511,8 @@ TEST_F(MemTableListTest, GetFromHistoryTest) {
   // (It will then be a part of the memtable history).
   autovector<ReadOnlyMemTable*> to_flush;
   list.PickMemtablesToFlush(
-      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush);
+      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush,
+      &dropped_files_);
   ASSERT_EQ(1, to_flush.size());
 
   s = Mock_InstallMemtableFlushResults(&list, to_flush, &to_delete);
@@ -571,7 +575,8 @@ TEST_F(MemTableListTest, GetFromHistoryTest) {
 
   to_flush.clear();
   list.PickMemtablesToFlush(
-      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush);
+      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush,
+      &dropped_files_);
   ASSERT_EQ(1, to_flush.size());
 
   // Flush second memtable
@@ -707,7 +712,8 @@ TEST_F(MemTableListTest, FlushPendingTest) {
   ASSERT_FALSE(list.imm_flush_needed.load(std::memory_order_acquire));
   autovector<ReadOnlyMemTable*> to_flush;
   list.PickMemtablesToFlush(
-      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush);
+      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush,
+      &dropped_files_);
   ASSERT_EQ(0, to_flush.size());
 
   // Request a flush even though there is nothing to flush
@@ -717,7 +723,8 @@ TEST_F(MemTableListTest, FlushPendingTest) {
 
   // Attempt to 'flush' to clear request for flush
   list.PickMemtablesToFlush(
-      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush);
+      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush,
+      &dropped_files_);
   ASSERT_EQ(0, to_flush.size());
   ASSERT_FALSE(list.IsFlushPending());
   ASSERT_FALSE(list.imm_flush_needed.load(std::memory_order_acquire));
@@ -742,7 +749,8 @@ TEST_F(MemTableListTest, FlushPendingTest) {
 
   // Pick tables to flush
   list.PickMemtablesToFlush(
-      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush);
+      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush,
+      &dropped_files_);
   ASSERT_EQ(2, to_flush.size());
   ASSERT_EQ(2, list.NumNotFlushed());
   ASSERT_FALSE(list.IsFlushPending());
@@ -764,7 +772,8 @@ TEST_F(MemTableListTest, FlushPendingTest) {
 
   // Pick tables to flush
   list.PickMemtablesToFlush(
-      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush);
+      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush,
+      &dropped_files_);
   ASSERT_EQ(3, to_flush.size());
   ASSERT_EQ(3, list.NumNotFlushed());
   ASSERT_FALSE(list.IsFlushPending());
@@ -773,7 +782,8 @@ TEST_F(MemTableListTest, FlushPendingTest) {
   // Pick tables to flush again
   autovector<ReadOnlyMemTable*> to_flush2;
   list.PickMemtablesToFlush(
-      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush2);
+      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush2,
+      &dropped_files_);
   ASSERT_EQ(0, to_flush2.size());
   ASSERT_EQ(3, list.NumNotFlushed());
   ASSERT_FALSE(list.IsFlushPending());
@@ -792,7 +802,8 @@ TEST_F(MemTableListTest, FlushPendingTest) {
 
   // Pick tables to flush again
   list.PickMemtablesToFlush(
-      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush2);
+      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush2,
+      &dropped_files_);
   ASSERT_EQ(1, to_flush2.size());
   ASSERT_EQ(4, list.NumNotFlushed());
   ASSERT_FALSE(list.IsFlushPending());
@@ -814,7 +825,8 @@ TEST_F(MemTableListTest, FlushPendingTest) {
 
   // Pick tables to flush
   list.PickMemtablesToFlush(
-      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush);
+      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush,
+      &dropped_files_);
   // Picks three oldest memtables. The fourth oldest is picked in `to_flush2` so
   // must be excluded. The newest (fifth oldest) is non-consecutive with the
   // three oldest due to omitting the fourth oldest so must not be picked.
@@ -826,7 +838,8 @@ TEST_F(MemTableListTest, FlushPendingTest) {
   // Pick tables to flush again
   autovector<ReadOnlyMemTable*> to_flush3;
   list.PickMemtablesToFlush(
-      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush3);
+      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush3,
+      &dropped_files_);
   // Picks newest (fifth oldest)
   ASSERT_EQ(1, to_flush3.size());
   ASSERT_EQ(5, list.NumNotFlushed());
@@ -836,7 +849,8 @@ TEST_F(MemTableListTest, FlushPendingTest) {
   // Nothing left to flush
   autovector<ReadOnlyMemTable*> to_flush4;
   list.PickMemtablesToFlush(
-      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush4);
+      std::numeric_limits<uint64_t>::max() /* memtable_id */, &to_flush4,
+      &dropped_files_);
   ASSERT_EQ(0, to_flush4.size());
   ASSERT_EQ(5, list.NumNotFlushed());
   ASSERT_FALSE(list.IsFlushPending());
@@ -906,7 +920,7 @@ TEST_F(MemTableListTest, FlushPendingTest) {
   autovector<ReadOnlyMemTable*> to_flush5;
   list.FlushRequested();
   ASSERT_TRUE(list.HasFlushRequested());
-  list.PickMemtablesToFlush(memtable_id, &to_flush5);
+  list.PickMemtablesToFlush(memtable_id, &to_flush5, &dropped_files_);
   ASSERT_TRUE(to_flush5.empty());
   ASSERT_EQ(1, list.NumNotFlushed());
   ASSERT_TRUE(list.imm_flush_needed.load(std::memory_order_acquire));
@@ -917,7 +931,7 @@ TEST_F(MemTableListTest, FlushPendingTest) {
   // equal to 5. Therefore, only tables[5] will be selected.
   memtable_id = 5;
   list.FlushRequested();
-  list.PickMemtablesToFlush(memtable_id, &to_flush5);
+  list.PickMemtablesToFlush(memtable_id, &to_flush5, &dropped_files_);
   ASSERT_EQ(1, static_cast<int>(to_flush5.size()));
   ASSERT_EQ(1, list.NumNotFlushed());
   ASSERT_FALSE(list.imm_flush_needed.load(std::memory_order_acquire));
@@ -969,13 +983,15 @@ TEST_F(MemTableListTest, FlushRequestPersistsAfterPartialPick) {
   ASSERT_TRUE(list.IsFlushPending());
 
   autovector<ReadOnlyMemTable*> to_flush;
-  list.PickMemtablesToFlush(0 /* max_memtable_id */, &to_flush);
+  list.PickMemtablesToFlush(0 /* max_memtable_id */, &to_flush,
+                            &dropped_files_);
   ASSERT_EQ(1, to_flush.size());
   ASSERT_TRUE(list.IsFlushPending());
   ASSERT_TRUE(list.HasFlushRequested());
 
   autovector<ReadOnlyMemTable*> to_flush2;
-  list.PickMemtablesToFlush(1 /* max_memtable_id */, &to_flush2);
+  list.PickMemtablesToFlush(1 /* max_memtable_id */, &to_flush2,
+                            &dropped_files_);
   ASSERT_EQ(1, to_flush2.size());
   ASSERT_FALSE(list.IsFlushPending());
   ASSERT_FALSE(list.HasFlushRequested());
@@ -984,6 +1000,61 @@ TEST_F(MemTableListTest, FlushRequestPersistsAfterPartialPick) {
   ASSERT_EQ(2, to_delete.size());
   for (ReadOnlyMemTable* m : to_delete) {
     delete m;
+  }
+}
+
+// The flush of the oldest memtable fails while the flush of the next one runs.
+// The next one then completes, but cannot be installed. A new pick must not
+// stop at it, or the newest memtable would be left out.
+TEST_F(MemTableListTest, PickMemtablesWithUninstalledFlush) {
+  options.memtable_factory = std::make_shared<SkipListFactory>();
+  ImmutableOptions ioptions(options);
+  MutableCFOptions mutable_cf_options(options);
+  InternalKeyComparator cmp(BytewiseComparator());
+  WriteBufferManager wb(options.db_write_buffer_size);
+  autovector<ReadOnlyMemTable*> to_delete;
+  MemTableList list(1 /* min_write_buffer_number_to_merge */,
+                    0 /* max_write_buffer_size_to_maintain */);
+  const auto add_memtable = [&](uint64_t id) {
+    MemTable* mem =
+        new MemTable(cmp, ioptions, mutable_cf_options, &wb, kMaxSequenceNumber,
+                     0 /* column_family_id */, nullptr /* flush_initiator */);
+    mem->SetID(id);
+    mem->SetNextLogNumber(id * 10);
+    mem->Ref();
+    list.Add(mem, &to_delete);
+  };
+  uint64_t max_next_log_number = 0;
+  const auto pick_memtables = [&]() {
+    autovector<ReadOnlyMemTable*> mems;
+    max_next_log_number = 0;
+    list.PickMemtablesToFlush(
+        std::numeric_limits<uint64_t>::max() /* max_memtable_id */, &mems,
+        &dropped_files_, &max_next_log_number);
+    return mems;
+  };
+
+  add_memtable(1);
+  const autovector<ReadOnlyMemTable*> mems1 = pick_memtables();
+  ASSERT_EQ(mems1.size(), 1U);
+  add_memtable(2);
+  const autovector<ReadOnlyMemTable*> mems2 = pick_memtables();
+  ASSERT_EQ(mems2.size(), 1U);
+  add_memtable(3);
+
+  list.RollbackMemtableFlush(mems1, /*rollback_succeeding_memtables=*/false);
+  ASSERT_OK(Mock_InstallMemtableFlushResults(&list, mems2, &to_delete));
+  ASSERT_EQ(list.NumNotFlushed(), 3);
+
+  const autovector<ReadOnlyMemTable*> mems = pick_memtables();
+  ASSERT_EQ(mems.size(), 3U);
+  ASSERT_EQ(max_next_log_number, 30U);
+  ASSERT_OK(Mock_InstallMemtableFlushResults(&list, mems, &to_delete));
+  ASSERT_EQ(list.NumNotFlushed(), 0);
+
+  list.current()->Unref(&to_delete);
+  for (ReadOnlyMemTable* mem : to_delete) {
+    delete mem;
   }
 }
 
@@ -1120,7 +1191,7 @@ TEST_F(MemTableListTest, AtomicFlushTest) {
     ASSERT_FALSE(list->imm_flush_needed.load(std::memory_order_acquire));
     list->PickMemtablesToFlush(
         std::numeric_limits<uint64_t>::max() /* memtable_id */,
-        &flush_candidates[i]);
+        &flush_candidates[i], &dropped_files_);
     ASSERT_EQ(0, flush_candidates[i].size());
   }
   // Request flush even though there is nothing to flush
@@ -1150,7 +1221,8 @@ TEST_F(MemTableListTest, AtomicFlushTest) {
   // Pick memtables to flush
   for (auto i = 0; i != num_cfs; ++i) {
     flush_candidates[i].clear();
-    lists[i]->PickMemtablesToFlush(flush_memtable_ids[i], &flush_candidates[i]);
+    lists[i]->PickMemtablesToFlush(flush_memtable_ids[i], &flush_candidates[i],
+                                   &dropped_files_);
     ASSERT_EQ(flush_memtable_ids[i] - 0 + 1,
               static_cast<uint64_t>(flush_candidates[i].size()));
   }

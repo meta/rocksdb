@@ -498,6 +498,7 @@ bool MemTableList::IsFlushPendingOrRunning() const {
 // Returns the memtables that need to be flushed.
 void MemTableList::PickMemtablesToFlush(uint64_t max_memtable_id,
                                         autovector<ReadOnlyMemTable*>* ret,
+                                        autovector<uint64_t>* dropped_files,
                                         uint64_t* max_next_log_number) {
   AutoThreadOperationStageUpdater stage_updater(
       ThreadStatus::STAGE_PICK_MEMTABLES_TO_FLUSH);
@@ -515,11 +516,39 @@ void MemTableList::PickMemtablesToFlush(uint64_t max_memtable_id,
     if (m->GetID() > max_memtable_id) {
       break;
     }
-    if (!m->flush_in_progress_) {
-      assert(!m->flush_completed_);
-      num_flush_not_started_--;
-      if (num_flush_not_started_ == 0) {
-        imm_flush_needed.store(false, std::memory_order_release);
+    // A flush of this memtable completed, but its result cannot be installed
+    // before the older memtables in `ret`, whose flush failed before. Drop the
+    // result and flush them together. Otherwise this flush would leave out the
+    // newer memtables that it must flush too.
+    const bool drop_flush_result = m->flush_completed_ && !ret->empty();
+    if (drop_flush_result) {
+      // The result can cover more than one memtable. If this flush cannot take
+      // all of them, keep the result. It is installed after this flush.
+      auto last = it;
+      for (auto next = std::next(it);
+           next != memlist.rend() && (*next)->flush_completed_ &&
+           (*next)->file_number_ == m->file_number_;
+           ++next) {
+        last = next;
+      }
+      if ((*last)->GetID() > max_memtable_id) {
+        break;
+      }
+    }
+    if (!m->flush_in_progress_ || drop_flush_result) {
+      if (drop_flush_result) {
+        for (const auto& [level, file] : m->edit_.GetNewFiles()) {
+          dropped_files->push_back(file.fd.GetNumber());
+        }
+        m->flush_completed_ = false;
+        m->file_number_ = 0;
+        m->edit_.Clear();
+      } else {
+        assert(!m->flush_completed_);
+        num_flush_not_started_--;
+        if (num_flush_not_started_ == 0) {
+          imm_flush_needed.store(false, std::memory_order_release);
+        }
       }
       m->flush_in_progress_ = true;  // flushing will start very soon
       if (max_next_log_number) {
@@ -604,6 +633,21 @@ void MemTableList::RollbackMemtableFlush(
   }
   if (!mems.empty()) {
     imm_flush_needed.store(true, std::memory_order_release);
+  }
+}
+
+void MemTableList::AddUninstalledFlushOutputFiles(
+    std::vector<uint64_t>* sst_files, std::vector<uint64_t>* blob_files) const {
+  for (const ReadOnlyMemTable* m : current_->memlist_) {
+    if (!m->flush_completed_) {
+      continue;
+    }
+    for (const auto& [level, file] : m->edit_.GetNewFiles()) {
+      sst_files->push_back(file.fd.GetNumber());
+    }
+    for (const auto& blob_file : m->edit_.GetBlobFileAdditions()) {
+      blob_files->push_back(blob_file.GetBlobFileNumber());
+    }
   }
 }
 
@@ -992,7 +1036,9 @@ Status InstallMemtableAtomicFlushResults(
     assert(nullptr != file_metas[k]);
     for (size_t i = 0; i != mems_list[k]->size(); ++i) {
       assert(i == 0 || (*mems_list[k])[i]->GetEdits()->NumEntries() == 0);
-      (*mems_list[k])[i]->SetFlushCompleted(true);
+      // Do not mark the flush of this memtable as completed. Otherwise, without
+      // DBOptions::atomic_flush, a concurrent TryInstallMemtableFlushResults()
+      // would install it too.
       (*mems_list[k])[i]->SetFileNumber(file_metas[k]->fd.GetNumber());
     }
     if (committed_flush_jobs_info[k]) {
@@ -1119,7 +1165,6 @@ Status InstallMemtableAtomicFlushResults(
                            edit->GetBlobFileAdditions().size(), mem_id);
         }
 
-        m->SetFlushCompleted(false);
         m->SetFlushInProgress(false);
         m->GetEdits()->Clear();
         m->SetFileNumber(0);
