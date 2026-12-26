@@ -1047,6 +1047,8 @@ Status ExternalSstFileIngestionJob::AssignLevelsForOneBatch(
         tail_size, file->user_defined_timestamps_persisted, "", "");
     f_metadata.temperature = file->file_temperature;
     f_metadata.marked_for_compaction = marked_for_compaction;
+    f_metadata.has_entity_merge_operands =
+        file->table_properties.num_entity_merge_operands > 0;
     f_metadata.db_ownership_start_time = file->db_ownership_start_time;
     f_metadata.data_file_provenance =
         DataFileProvenanceForOrigin(DataFileProvenance::Origin::kIngestion);

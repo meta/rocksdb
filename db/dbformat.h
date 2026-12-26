@@ -79,6 +79,21 @@ enum ValueType : unsigned char {
   // boundary keys. The stored byte stays the same, so the keys keep their sort
   // order and need no rewrite. Do not reuse 0x1A.
   kTypeLegacyTruncatedRangeDelBoundary = 0x1A,
+  // An entity merge operand: a merge operand whose value is a serialized
+  // wide-column entity. Releases with kTypeMaxValid 0x1A accept that type in
+  // a stored key (see kTypeLegacyTruncatedRangeDelBoundary), and they do not
+  // know 0x1B. An older release could seek past an entity operand inside a
+  // file (its lookup type 0x18 sorts after 0x1B at the same sequence number)
+  // and return an older value. So the MANIFEST entry of every SST file whose
+  // table properties count an entity operand has the field
+  // NewFileCustomTag::kHasEntityMergeOperands, which older releases cannot
+  // skip: they fail to open the DB while the MANIFEST has the entry of such a
+  // file. The entry stays after the file is deleted, until RocksDB writes a
+  // new MANIFEST. With kRoundRobin compaction priority, a compaction cursor can
+  // also hold the key of an entity operand. Older releases then fail to open
+  // the DB too, and each new MANIFEST copies the cursor.
+  kTypeMergeEntity = 0x1B,
+  kTypeColumnFamilyMergeEntity = 0x1C,  // WAL only
   // Should be after the last valid type. Used only in memory: for the
   // cut-off keys of TruncatedRangeDelIterator, and for the tombstone keys in
   // the heaps of MergingIterator and CompactionMergingIterator. Never stored,
@@ -90,6 +105,7 @@ enum ValueType : unsigned char {
 // Defined in dbformat.cc
 extern const ValueType kValueTypeForSeek;
 extern const ValueType kValueTypeForSeekForPrev;
+extern const ValueType kValueTypeForResumeKey;
 
 // A range of user keys used internally by RocksDB. Also see `Range` used by
 // public APIs.
@@ -118,12 +134,28 @@ struct UserKeyRangeOpt {
   UserKeyRangeOpt(const OptSlice& s, const OptSlice& l) : start(s), limit(l) {}
 };
 
+// The value types that IsValueType() accepts, one bit for each type. A
+// bitmask test costs the same for any number of types.
+constexpr uint64_t kValueTypeMask =
+    (uint64_t{1} << kTypeDeletion) | (uint64_t{1} << kTypeValue) |
+    (uint64_t{1} << kTypeMerge) | (uint64_t{1} << kTypeSingleDeletion) |
+    (uint64_t{1} << kTypeBlobIndex) |
+    (uint64_t{1} << kTypeDeletionWithTimestamp) |
+    (uint64_t{1} << kTypeWideColumnEntity) |
+    (uint64_t{1} << kTypeValuePreferredSeqno) |
+    (uint64_t{1} << kTypeMergeEntity);
+static_assert(kTypeMaxValid < 64, "the type masks need a bit for each type");
+
 // Checks whether a type is an inline value type
 // (i.e. a type used in memtable skiplist and sst file datablock).
 inline bool IsValueType(ValueType t) {
-  return t <= kTypeMerge || kTypeSingleDeletion == t || kTypeBlobIndex == t ||
-         kTypeDeletionWithTimestamp == t || kTypeWideColumnEntity == t ||
-         kTypeValuePreferredSeqno == t;
+  return t < 64 && ((kValueTypeMask >> t) & 1) != 0;
+}
+
+// Checks whether a type is a merge operand: a plain operand (kTypeMerge) or an
+// entity operand (kTypeMergeEntity).
+inline bool IsMergeOperandType(ValueType t) {
+  return t == kTypeMerge || t == kTypeMergeEntity;
 }
 
 // Checks whether a type is valid in a stored internal key (SST file or
@@ -135,8 +167,10 @@ inline bool IsValueType(ValueType t) {
 // changes when a new type is added. CompactionIterator::ParseInputKey()
 // accepts it in the in-memory range tombstone start keys of a compaction.
 inline bool IsExtendedValueType(ValueType t) {
-  return IsValueType(t) || t == kTypeRangeDeletion ||
-         t == kTypeLegacyTruncatedRangeDelBoundary;
+  constexpr uint64_t kExtendedValueTypeMask =
+      kValueTypeMask | (uint64_t{1} << kTypeRangeDeletion) |
+      (uint64_t{1} << kTypeLegacyTruncatedRangeDelBoundary);
+  return t < 64 && ((kExtendedValueTypeMask >> t) & 1) != 0;
 }
 
 // We leave eight bits empty at the bottom so a type and sequence#

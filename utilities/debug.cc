@@ -44,6 +44,8 @@ static std::unordered_map<std::string, ValueType> value_type_string_map = {
      ValueType::kTypeColumnFamilyValuePreferredSeqno},
     {"TypeLegacyTruncatedRangeDelBoundary",
      ValueType::kTypeLegacyTruncatedRangeDelBoundary},
+    {"TypeMergeEntity", ValueType::kTypeMergeEntity},
+    {"TypeColumnFamilyMergeEntity", ValueType::kTypeColumnFamilyMergeEntity},
 };
 
 std::string KeyVersion::GetTypeName() const {
