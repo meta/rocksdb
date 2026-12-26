@@ -61,6 +61,7 @@
 
 #include <cinttypes>
 
+#include "db/blob/blob_relocation_file.h"
 #include "db/builder.h"
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
@@ -80,6 +81,7 @@
 #include "rocksdb/env.h"
 #include "rocksdb/options.h"
 #include "rocksdb/write_buffer_manager.h"
+#include "table/meta_blocks.h"
 #include "table/unique_id_impl.h"
 #include "test_util/sync_point.h"
 #include "util/string_util.h"
@@ -284,6 +286,8 @@ class Repairer {
   InstrumentedMutex mutex_;
 
   std::vector<std::string> manifests_;
+  // Paths of the <number>.blob files found, probed for relocation files.
+  std::vector<std::string> blob_feature_probe_paths_;
   std::vector<FileDescriptor> table_fds_;
   std::vector<uint64_t> logs_;
   std::vector<TableInfo> tables_;
@@ -315,9 +319,8 @@ class Repairer {
     //     (the oldest indirect-origin file number a coarse SST may reference).
     //   - in any SST: a non-empty exact reference metadata descriptor or coarse
     //     classification, also one that does not decode.
-    // Blob files keep the base format, so a blob file alone shows no feature
-    // evidence: a DB whose only feature data are blob files gets the legacy
-    // repair.
+    //   - in any blob file: a blob relocation file. Normal blob files keep
+    //     the base format, so they show no feature evidence.
     // The search is best effort: it skips a file or record that it cannot read.
     // So when it finds nothing, that does not prove that the DB never used the
     // feature. But once it finds evidence, RepairDB never runs the legacy
@@ -405,6 +408,53 @@ class Repairer {
         return UnsupportedBlobIndirectionRepair();
       }
     }
+    for (const std::string& path : blob_feature_probe_paths_) {
+      uint64_t size = 0;
+      Status status = env_->GetFileSize(path, &size);
+      if (!status.ok()) {
+        continue;
+      }
+      std::unique_ptr<RandomAccessFileReader> reader;
+      status = RandomAccessFileReader::Create(env_->GetFileSystem(), path,
+                                              file_options_, &reader, nullptr);
+      if (!status.ok()) {
+        continue;
+      }
+      char scratch[kBlobRelocationFilePrefixSize];
+      Slice prefix;
+      status = reader->Read(0, sizeof(scratch), IOOptions(), &prefix, scratch,
+                            nullptr);
+      if (!status.ok() || prefix != Slice(kBlobRelocationFilePrefix,
+                                          kBlobRelocationFilePrefixSize)) {
+        continue;
+      }
+      // The file starts with kBlobRelocationFilePrefix. The <number>.blob name
+      // and the prefix alone do not prove that it is a relocation file. Treat
+      // it as one only if its checksummed table properties hold a relocation
+      // directory that decodes and is valid for the file size.
+      std::unique_ptr<TableProperties> properties;
+      ReadOptions read_options;
+      read_options.fill_cache = false;
+      status = ReadTableProperties(reader.get(), size,
+                                   kBlockBasedTableMagicNumber, default_iopts_,
+                                   read_options, &properties, nullptr, nullptr);
+      if (!status.ok()) {
+        continue;
+      }
+      const auto directory = properties->user_collected_properties.find(
+          kBlobRelocationDirectoryPropertyName);
+      if (directory == properties->user_collected_properties.end()) {
+        continue;
+      }
+      BlobRelocationDirectory decoded;
+      status = BlobRelocationDirectory::DecodeFrom(directory->second, &decoded);
+      if (status.ok()) {
+        status = decoded.ValidateForFileSize(size);
+      }
+      if (status.ok()) {
+        return UnsupportedBlobIndirectionRepair();
+      }
+    }
     return Status::OK();
   }
 
@@ -450,6 +500,9 @@ class Repairer {
             } else if (type == kTableFile) {
               table_fds_.emplace_back(number, static_cast<uint32_t>(path_id),
                                       0);
+            } else if (type == kBlobFile) {
+              blob_feature_probe_paths_.push_back(to_search_paths[path_id] +
+                                                  "/" + filenames[i]);
             } else {
               // Ignore other files
             }
