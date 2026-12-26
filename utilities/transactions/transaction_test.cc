@@ -302,6 +302,76 @@ TEST_P(TransactionTest, SuccessTest) {
   delete txn;
 }
 
+// A Prepare() can share a write group with a write that its write callback
+// rejects. The prepare must still get the number of the WAL that holds it, so
+// that the WAL is kept and the prepared transaction is recovered.
+TEST_P(TransactionTest, PrepareInGroupWithRejectedWrite) {
+  if (txn_db_options.write_policy != TxnDBWritePolicy::WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("Test only WriteCommitted");
+    return;
+  }
+  class RejectingCallback : public WriteCallback {
+   public:
+    Status Callback(DB* /*db*/) override { return Status::Busy(); }
+    bool AllowWriteBatching() override { return true; }
+  };
+  for (const bool prepare_leads : {false, true}) {
+    SCOPED_TRACE("prepare_leads=" + std::to_string(prepare_leads));
+    options.statistics = CreateDBStatistics();
+    ASSERT_OK(ReOpen());
+    std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+    ASSERT_OK(txn->SetName("xid"));
+    ASSERT_OK(txn->Put("p", "v"));
+
+    Status prepare_status;
+    Status rejected_status;
+    const auto prepare = [&] { return txn->Prepare(); };
+    const auto write_rejected = [&]() -> Status {
+      WriteBatch batch;
+      RejectingCallback callback;
+      Status s = batch.Put("rejected", "v");
+      if (!s.ok()) {
+        return s;
+      }
+      return static_cast_with_check<DBImpl>(db->GetRootDB())
+          ->WriteWithCallback(WriteOptions(), &batch, &callback);
+    };
+    if (prepare_leads) {
+      test::RunInOneWriteGroup(prepare, write_rejected, &prepare_status,
+                               &rejected_status);
+    } else {
+      test::RunInOneWriteGroup(write_rejected, prepare, &rejected_status,
+                               &prepare_status);
+    }
+    ASSERT_OK(prepare_status);
+    ASSERT_TRUE(rejected_status.IsBusy());
+    // With two write queues, the prepare goes to the second queue, so the two
+    // writes are not in one group.
+    ASSERT_EQ(options.two_write_queues ? 0 : 1,
+              options.statistics->getTickerCount(WRITE_DONE_BY_OTHER));
+    ASSERT_GT(txn->GetLogNumber(), 0);
+
+    // Each flush starts a new WAL, so a WAL that is not kept gets deleted.
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_OK(db->Put(WriteOptions(), "f" + std::to_string(i), "v"));
+      ASSERT_OK(db->Flush(FlushOptions()));
+    }
+    txn.reset();
+    ASSERT_OK(ReOpenNoDelete());
+    std::vector<Transaction*> prepared;
+    db->GetAllPreparedTransactions(&prepared);
+    ASSERT_EQ(1, prepared.size());
+    txn.reset(prepared[0]);
+    ASSERT_EQ("xid", txn->GetName());
+    ASSERT_OK(txn->Commit());
+    txn.reset();
+    std::string value;
+    ASSERT_OK(db->Get(ReadOptions(), "p", &value));
+    ASSERT_EQ("v", value);
+    ASSERT_TRUE(db->Get(ReadOptions(), "rejected", &value).IsNotFound());
+  }
+}
+
 TEST_P(TransactionTest, DirectWriteCommitPath) {
   if (options.two_write_queues || options.unordered_write) {
     ROCKSDB_GTEST_BYPASS(
