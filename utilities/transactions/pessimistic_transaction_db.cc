@@ -538,12 +538,13 @@ Transaction* PessimisticTransactionDB::BeginInternalTransaction(
   return txn;
 }
 
-// All user Put, PutEntity, Merge, Delete, and Write requests must be
-// intercepted to make sure that they lock all keys that they are writing to
+// All user Put, PutEntity, Merge, MergeEntity, Delete, and Write requests must
+// be intercepted to make sure that they lock all keys that they are writing to
 // avoid causing conflicts with any concurrent transactions. The easiest way to
 // do this is to wrap all write operations in a transaction.
 //
-// Put(), PutEntity(), Merge(), and Delete() only lock a single key per call.
+// Put(), PutEntity(), Merge(), MergeEntity(), and Delete() only lock a single
+// key per call.
 // Write() will sort its keys before locking them.  This guarantees that
 // TransactionDB write methods cannot deadlock with each other (but still could
 // deadlock with a Transaction).
@@ -679,6 +680,28 @@ Status PessimisticTransactionDB::Merge(const WriteOptions& options,
 
   delete txn;
 
+  return s;
+}
+
+Status PessimisticTransactionDB::MergeEntity(const WriteOptions& options,
+                                             ColumnFamilyHandle* column_family,
+                                             const Slice& key,
+                                             const WideColumns& columns) {
+  Status s = FailIfCfEnablesTs(this, column_family);
+  if (!s.ok()) {
+    return s;
+  }
+
+  std::unique_ptr<Transaction> txn(BeginInternalTransaction(options));
+  txn->DisableIndexing();
+
+  // Since the client didn't create a transaction, they don't care about
+  // conflict checking for this write. So we just need to do
+  // MergeEntityUntracked().
+  s = txn->MergeEntityUntracked(column_family, key, columns);
+  if (s.ok()) {
+    s = txn->Commit();
+  }
   return s;
 }
 

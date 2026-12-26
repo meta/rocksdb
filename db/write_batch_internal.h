@@ -272,7 +272,7 @@ class WriteBatchInternal {
 
   // WritePrepared and WriteUnprepared transactions do not support entity merge
   // operands. Their code paths call this to reject a batch before they
-  // change the transaction state, flush or write any of it. Returns
+  // lock, change the transaction state, flush or write any of it. Returns
   // NotSupported if the batch has an entity merge operand, and OK otherwise.
   static Status FailIfMergeEntityInWritePrepared(const WriteBatch& b);
 

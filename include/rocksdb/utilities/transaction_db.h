@@ -303,6 +303,18 @@ struct TransactionDBOptions {
   //
   // The secondary indices to be maintained. See the SecondaryIndex interface
   // for more details.
+  //
+  // The secondary indices are maintained only for writes through the
+  // transaction write APIs (Put(), PutEntity(), Delete() and so on, and the
+  // TransactionDB functions that wrap them). TransactionDB::Write() of a
+  // WriteBatch, and a write to the batch of a transaction through
+  // GetWriteBatch() or GetCommitTimeWriteBatch(), do not update the secondary
+  // indices for any record type.
+  // With secondary indices, Merge() and MergeEntity() return NotSupported,
+  // Prepare() and a commit without prepare reject a MergeEntity record written
+  // through GetWriteBatch() (TransactionDB::Write() of one is accepted and
+  // skips the indices), and a prepared transaction with a Merge record written
+  // that way makes the next DB open fail (see SecondaryIndex).
   std::vector<std::shared_ptr<SecondaryIndex>> secondary_indices;
 
   // Deprecated, this option has no effect and may be removed in the future.
@@ -456,6 +468,11 @@ struct TransactionOptions {
   // Transaction neeeds to call Prepare() before Commit() for this option to
   // take effect.
   // Transactions with Merge() or PutEntity() is not supported yet.
+  // Transactions with MergeEntity() do not use this optimization: they commit
+  // normally, with no error, because the ingested memtable does not read
+  // entity merge operands. This also holds when
+  // large_txn_commit_optimize_threshold or
+  // large_txn_commit_optimize_byte_threshold turns on the optimization.
   //
   // Note that the transaction will be ingested as an immutable memtable for
   // CFs it updates, and the current memtable will be switched to a new one.

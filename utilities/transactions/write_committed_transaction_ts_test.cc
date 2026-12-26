@@ -118,12 +118,13 @@ void CheckKeyValueTsWithIterator(
 }
 
 // Entity merge operands with a column family that has user-defined
-// timestamps. A transaction writes an entity operand directly to its batch, in
-// a column family without timestamps. It also writes to a column family with
-// user-defined timestamps. Setting the commit timestamp does not handle entity
-// operands. So Prepare() and a commit without prepare fail with NotSupported,
-// and the transaction state stays STARTED. The transaction can then be rolled
-// back.
+// timestamps. MergeEntity() on such a column family returns InvalidArgument at
+// once. A transaction with an entity operand in another column family that
+// also writes to such a column family fails Prepare() and a commit without
+// prepare with NotSupported before its state changes, because setting the
+// commit timestamp does not handle entity operands. This holds for an operand
+// added through MergeEntity() and for one written directly to the batch. The
+// transaction can then be rolled back.
 TEST_P(WriteCommittedTxnWithTsTest, MergeEntityWithTimestampColumnFamily) {
   options.merge_operator = std::make_shared<test::ColumnUpsertMergeOperator>();
   ASSERT_OK(ReOpenNoDelete());
@@ -138,23 +139,40 @@ TEST_P(WriteCommittedTxnWithTsTest, MergeEntityWithTimestampColumnFamily) {
   cf_descs.emplace_back(test_cf_name, cf_opts);
   ASSERT_OK(ReOpenNoDelete(cf_descs, &handles_));
 
-  for (const bool prepare : {true, false}) {
-    SCOPED_TRACE("prepare=" + std::to_string(prepare));
+  {
     std::unique_ptr<Transaction> txn(
         NewTxn(WriteOptions(), TransactionOptions()));
-    if (prepare) {
-      ASSERT_OK(txn->SetName("xid"));
+    ASSERT_TRUE(
+        txn->MergeEntity(handles_[1], "foo", {{"c", "1"}}).IsInvalidArgument());
+    ASSERT_TRUE(txn->MergeEntityUntracked(handles_[1], "foo", {{"c", "1"}})
+                    .IsInvalidArgument());
+    ASSERT_EQ(0U, txn->GetNumKeys());
+  }
+
+  for (const bool prepare : {true, false}) {
+    for (const bool direct : {true, false}) {
+      SCOPED_TRACE("prepare=" + std::to_string(prepare) +
+                   " direct=" + std::to_string(direct));
+      std::unique_ptr<Transaction> txn(
+          NewTxn(WriteOptions(), TransactionOptions()));
+      if (prepare) {
+        ASSERT_OK(txn->SetName("xid"));
+      }
+      if (direct) {
+        ASSERT_OK(txn->GetWriteBatch()->GetWriteBatch()->MergeEntity(
+            handles_[0], "a", {{"c", "1"}}));
+      } else {
+        ASSERT_OK(txn->MergeEntity(handles_[0], "a", {{"c", "1"}}));
+      }
+      ASSERT_OK(txn->Put(handles_[1], "foo", "v"));
+      ASSERT_OK(txn->SetCommitTimestamp(20));
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        ASSERT_TRUE(prepare ? txn->Prepare().IsNotSupported()
+                            : txn->Commit().IsNotSupported());
+        ASSERT_EQ(Transaction::STARTED, txn->GetState());
+      }
+      ASSERT_OK(txn->Rollback());
     }
-    ASSERT_OK(txn->GetWriteBatch()->GetWriteBatch()->MergeEntity(
-        handles_[0], "a", {{"c", "1"}}));
-    ASSERT_OK(txn->Put(handles_[1], "foo", "v"));
-    ASSERT_OK(txn->SetCommitTimestamp(20));
-    for (int attempt = 0; attempt < 2; ++attempt) {
-      ASSERT_TRUE(prepare ? txn->Prepare().IsNotSupported()
-                          : txn->Commit().IsNotSupported());
-      ASSERT_EQ(Transaction::STARTED, txn->GetState());
-    }
-    ASSERT_OK(txn->Rollback());
   }
 
   std::string value;
