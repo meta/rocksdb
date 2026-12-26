@@ -104,9 +104,16 @@ Status ExtractBlobReferenceClassificationFromTableProperties(
     return Status::OK();
   }
   if (!meta->blob_reference_descriptor.empty()) {
-    return Status::Corruption(
+    Status both_status = Status::Corruption(
         "SST has both exact blob reference metadata and a coarse "
         "classification");
+    // Lets a test create such an SST, by clearing this error (for example on a
+    // remote worker).
+    TEST_SYNC_POINT_CALLBACK(
+        "ExtractBlobReferenceClassificationFromTableProperties:"
+        "BothProperties",
+        &both_status);
+    return both_status;
   }
   Status status = DecodeBlobReferenceClassification(
       tp.blob_reference_classification,
