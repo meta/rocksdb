@@ -123,9 +123,10 @@ class ExternalTableMultiGetContext {
 // - Readers and builders receive complete RocksDB internal keys for point
 //   entries and must preserve their order and encoding.
 // - Repeated user keys and nonzero sequence numbers are supported.
-// - Put, Delete, SingleDelete, Merge, BlobIndex, and WideColumnEntity entries
-//   are supported. Implementations may opt in to RangeDeletion support through
-//   the range-deletion block APIs. User-defined timestamps are not supported.
+// - Put, Delete, SingleDelete, Merge, BlobIndex, WideColumnEntity, and
+//   MergeEntity (entity merge operand, kEntryMergeEntity) entries are
+//   supported. Implementations may opt in to RangeDeletion support through the
+//   range-deletion block APIs. User-defined timestamps are not supported.
 // - External tables can coexist with live writes and participate in multi-level
 //   LSMs.
 //
@@ -163,7 +164,11 @@ class ExternalTableMultiGetContext {
 
 // In basic mode, IteratorBase targets and keys are user keys. In full mode,
 // seek targets are internal lookup boundaries and returned keys are stored
-// internal keys.
+// internal keys. A full-mode seek target is a lookup boundary, not a stored
+// entry: compare it with the internal key comparator. It can be a range
+// tombstone key that RocksDB cut off at a file boundary, whose type is an
+// internal value that is never stored; ParseEntry() reports that type as
+// kEntryOther.
 class ExternalTableIteratorBase : public IteratorBase {
  public:
   ~ExternalTableIteratorBase() override = default;
@@ -325,6 +330,9 @@ class ExternalTableReaderBase : public ExternalTableReaderLookupBase<Mode> {
   //  key_smallest_seqno
   //  key_largest_seqno
   //  num_merge_operands
+  //  num_entity_merge_operands (the number of entity merge operands in the
+  //  file; RocksDB uses it to record them in the MANIFEST, so that older
+  //  releases fail to open the DB)
   virtual std::shared_ptr<const TableProperties> GetTableProperties() const = 0;
 
   virtual Status VerifyChecksum(const ReadOptions& /*ro*/) {

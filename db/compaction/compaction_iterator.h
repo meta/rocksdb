@@ -402,6 +402,24 @@ class CompactionIterator {
   bool IsDeleteRangeSentinelKey() const { return is_range_del_; }
 
  private:
+  // Parses `key`, which must be the current key of input_. Unlike
+  // ParseInternalKey(), it accepts the type kTypeMaxValid in a range tombstone
+  // start key, because such a key exists only in memory (see
+  // NewCompactionMergingIterator()). Stored keys never have that type. It is
+  // inline, and the rare case is in a separate function, so that other keys
+  // cost about the same as with ParseInternalKey().
+  Status ParseInputKey(const Slice& key, ParsedInternalKey* ikey) const {
+    assert(key == input_.key());
+    if (UNLIKELY(key.size() >= kNumInternalBytes &&
+                 ExtractValueType(key) == kTypeMaxValid)) {
+      return ParseMaxValidInputKey(key, ikey);
+    }
+    return ParseInternalKey(key, ikey, allow_data_in_errors_);
+  }
+
+  // The part of ParseInputKey() for a key with the type kTypeMaxValid.
+  Status ParseMaxValidInputKey(const Slice& key, ParsedInternalKey* ikey) const;
+
   // Processes the input stream to find the next output
   void NextFromInput();
 
@@ -648,6 +666,9 @@ class CompactionIterator {
     bool keep = true;
     bool changed = false;
     std::string value;
+    // The operand type after the change. kChangeValue turns an entity operand
+    // (kTypeMergeEntity) into a plain operand (kTypeMerge).
+    ValueType type = kTypeMerge;
   };
   std::vector<UncombinedDecision> uncombined_decisions_;
   size_t uncombined_index_ = 0;

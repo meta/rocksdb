@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <thread>
 #include <utility>
 
 #include "db/memtable_list.h"
@@ -36,6 +37,37 @@ void RegisterCustomObjects(int /*argc*/, char** /*argv*/) {}
 #endif
 
 namespace ROCKSDB_NAMESPACE::test {
+
+#ifndef NDEBUG
+void RunInOneWriteGroup(const std::function<Status()>& leader,
+                        const std::function<Status()>& follower,
+                        Status* leader_status, Status* follower_status) {
+  std::atomic<int> num_queued{0};
+  std::atomic<bool> follower_returned{false};
+  port::Thread follower_thread;
+  SyncPoint::GetInstance()->SetCallBack(
+      "WriteThread::JoinBatchGroup:Wait2", [&](void* /*arg*/) {
+        if (num_queued.fetch_add(1) != 0) {
+          return;
+        }
+        // This is the leader.
+        follower_thread = port::Thread([&] {
+          *follower_status = follower();
+          follower_returned = true;
+        });
+        while (num_queued < 2 && !follower_returned) {
+          std::this_thread::yield();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  *leader_status = leader();
+  if (follower_thread.joinable()) {
+    follower_thread.join();
+  }
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+#endif  // !NDEBUG
 
 const uint32_t kDefaultFormatVersion = BlockBasedTableOptions().format_version;
 const std::set<uint32_t> kFooterFormatVersionsToTest{

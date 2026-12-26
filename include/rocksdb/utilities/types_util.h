@@ -37,6 +37,13 @@ Status GetInternalKeyForSeekForPrev(const Slice& user_key,
 
 // Util method that takes an internal key and parse it to get `ParsedEntryInfo`.
 // Such an internal key usually comes from a table iterator.
+// It also accepts a lookup boundary, such as a seek target that an external
+// table receives. A lookup boundary can have a type that exists only in
+// memory. This function reports such a key as `kEntryOther`. Because it
+// accepts the in-memory type, it cannot tell a lookup boundary from a corrupt
+// stored key with that type. For a key from the table iterator of
+// `SstFileReader`, use `SstFileReader::ParseTableIteratorKey()`, which does
+// the same checks and also rejects the in-memory type.
 // `comparator`: see doc for `GetInternalKeyForSeek`.
 Status ParseEntry(const Slice& internal_key, const Comparator* comparator,
                   ParsedEntryInfo* parsed_entry);
