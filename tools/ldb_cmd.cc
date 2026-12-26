@@ -2367,7 +2367,8 @@ void InternalDumpCommand::DoCommand() {
       std::string key = ikey.DebugString(is_key_hex_, ucmp);
       Slice value(key_version.value);
       if (!decode_blob_index_ || value_type != kTypeBlobIndex) {
-        if (value_type == kTypeWideColumnEntity) {
+        if (value_type == kTypeWideColumnEntity ||
+            value_type == kTypeMergeEntity) {
           std::ostringstream oss;
           const Status s = WideColumnsHelper::DumpSliceAsWideColumns(
               value, oss, is_value_hex_);
@@ -3093,6 +3094,22 @@ class InMemoryHandler : public WriteBatch::Handler {
   Status MergeCF(uint32_t cf, const Slice& key, const Slice& value) override {
     row_ << "MERGE(" << cf << ") : ";
     commonPutMerge(cf, key, value);
+    return Status::OK();
+  }
+
+  Status MergeEntityCF(uint32_t cf, const Slice& key,
+                       const Slice& value) override {
+    row_ << "MERGE_ENTITY(" << cf << ") : " << PrintKey(cf, key);
+    if (print_values_) {
+      row_ << " : ";
+      const Status s =
+          WideColumnsHelper::DumpSliceAsWideColumns(value, row_, true);
+      if (!s.ok()) {
+        return s;
+      }
+    }
+
+    row_ << ' ';
     return Status::OK();
   }
 

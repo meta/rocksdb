@@ -124,7 +124,12 @@ class IndexFactoryBuilder {
   enum class ValueType : uint8_t {
     kValue = 0,
     kDelete = 1,
+    // A plain merge operand.
     kMerge = 2,
+    // Any other entry, including an entity merge operand (a merge operand
+    // whose value is a wide-column entity). An entity operand is not a final
+    // value, although it shares this category with final values such as
+    // wide-column entities.
     kOther = 3,
     // Sentinel. Use for `vt < kTypeMax` bounds checks and
     // `static_cast<size_t>(kTypeMax)` sizing only; do not serialize.
@@ -273,7 +278,10 @@ class IndexFactoryIterator {
 
   // Context for Seek, carrying the packed sequence+type tag of the
   // target key. Used by indexes that need sequence-number-aware block
-  // selection (e.g., when the same user key spans multiple blocks).
+  // selection (e.g., when the same user key spans multiple blocks). The type
+  // byte can be an internal value that is never stored (for example, for a
+  // range tombstone key cut off at a file boundary), and its value can change
+  // between releases, so compare the tag only as a number.
   struct SeekContext {
     uint64_t target_tag = 0;
   };

@@ -4298,6 +4298,8 @@ IOStatus DBImpl::CopyTrivialCompactionFiles(
     out_file_metadata.db_ownership_start_time = copy_time;
     out_file_metadata.data_file_provenance =
         in_file->data_file_provenance | kProvenanceTemperatureChangedByCopy;
+    out_file_metadata.has_entity_merge_operands =
+        in_file->has_entity_merge_operands;
 
     if (out_table_properties) {
       c->SetOutputTableProperties(out_fname, out_table_properties);

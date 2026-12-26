@@ -25,8 +25,47 @@ namespace ROCKSDB_NAMESPACE {
 // and the value type is embedded as the low 8 bits in the sequence
 // number in internal keys, we need to use the highest-numbered
 // ValueType, not the lowest).
-const ValueType kValueTypeForSeek = kTypeValuePreferredSeqno;
+//
+// It is the entity merge operand type (0x1B), the largest value type that
+// RocksDB stores in an internal key. A smaller seek type would make a seek at
+// the exact sequence number of an entity operand (for example, a DBIter
+// reseek) skip that operand.
+//
+// SST index separators store keys with this type. Readers compare them and do
+// not check their type, so older releases can still read them. The other seek
+// key that is stored, the resume key of a compaction, uses
+// kValueTypeForResumeKey instead.
+const ValueType kValueTypeForSeek = kTypeMergeEntity;
 const ValueType kValueTypeForSeekForPrev = kTypeDeletion;
+
+// kValueTypeForResumeKey is the type of the key at which a compaction resumes.
+// A remote compaction that saves its progress
+// (OpenAndCompactOptions::allow_resumption) stores the key {next user key,
+// kMaxSequenceNumber, kValueTypeForResumeKey}, and the worker that resumes the
+// compaction seeks to it.
+//
+// It is not kValueTypeForSeek, because a worker of an older release can resume
+// the compaction. Some table readers parse the seek key and reject a type they
+// do not know, and older releases do not know 0x1B. Every release that can
+// resume a compaction knows 0x18 (kTypeValuePreferredSeqno).
+//
+// The smaller type finds the same entries as kValueTypeForSeek. No entry has
+// kMaxSequenceNumber, so every entry with the same user key sorts after the
+// resume key with either type. Three kinds of keys that are not entries can
+// have the same user key:
+// - The largest key of a file that a range tombstone extended has
+//   kMaxSequenceNumber and the type kTypeRangeDeletion, which is smaller than
+//   both types, so it sorts after the resume key.
+// - A range tombstone start that was cut off at the smallest key of a file has
+//   the sequence number of that key, which is smaller than kMaxSequenceNumber,
+//   so it sorts after the resume key.
+// - An index separator can have kMaxSequenceNumber and the type 0x1B, or 0x18
+//   or smaller if an older release wrote the file, so it can sort before, at or
+//   after the resume key. This does not matter: the block that ends at the
+//   separator has only smaller user keys, so the seek finds the same entry if
+//   it starts in that block or in the next one.
+const ValueType kValueTypeForResumeKey = kTypeValuePreferredSeqno;
+
 const std::string kDisableUserTimestamp;
 
 EntryType GetEntryType(ValueType value_type) {
@@ -41,6 +80,8 @@ EntryType GetEntryType(ValueType value_type) {
       return kEntrySingleDelete;
     case kTypeMerge:
       return kEntryMerge;
+    case kTypeMergeEntity:
+      return kEntryMergeEntity;
     case kTypeRangeDeletion:
       return kEntryRangeDeletion;
     case kTypeBlobIndex:

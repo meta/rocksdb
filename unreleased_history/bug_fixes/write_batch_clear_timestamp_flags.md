@@ -1,0 +1,1 @@
+Fixed a bug where a reused transaction (`BeginTransaction()` with an old transaction) kept the timestamp state of the previous transaction in its write batch, so its commit could fail even when it wrote no key with a timestamp. `WriteBatch::Clear()` now resets that state.

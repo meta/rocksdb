@@ -308,6 +308,21 @@ class DBImpl : public DB
   Status Merge(const WriteOptions& options, ColumnFamilyHandle* column_family,
                const Slice& key, const Slice& ts, const Slice& value) override;
 
+  using DB::MergeEntity;
+  Status MergeEntity(const WriteOptions& options,
+                     ColumnFamilyHandle* column_family, const Slice& key,
+                     const WideColumns& columns) override;
+
+  // Runs the check that the write path runs before the WAL write for a batch
+  // with entity merge operands (see MergeEntityCheckCallback in
+  // db_impl_write.cc): every column family that gets an entity operand must
+  // have a merge operator that supports entity operands, and no user-defined
+  // timestamps. Transactions call this before they change their state, so a
+  // failed check leaves the transaction in a state that can be rolled back.
+  // Returns OK at once if the batch has no entity merge operand. Otherwise it
+  // takes the DB mutex.
+  Status CheckMergeEntityColumnFamilies(const WriteBatch& batch);
+
   using DB::Delete;
   Status Delete(const WriteOptions& options, ColumnFamilyHandle* column_family,
                 const Slice& key) override;
@@ -2279,6 +2294,23 @@ class DBImpl : public DB
       bool skip_blob_direct_write_transform = false,
       const DeferredPutEntityBatch* deferred_put_entities = nullptr);
 
+  // The part of WriteImpl() for a batch with entity merge operands. Builds the
+  // callback that checks the column families of these operands (see
+  // MergeEntityCheckCallback in db_impl_write.cc) and calls WriteImpl() again
+  // with it. It returns an error at once and writes nothing if the DB is a
+  // WritePrepared or WriteUnprepared DB, if the batch cannot be read, or if a
+  // check that has to run under the DB mutex fails. The parameters are the ones
+  // of WriteImpl().
+  Status WriteImplWithMergeEntity(
+      const WriteOptions& options, WriteBatch* updates, WriteCallback* callback,
+      UserWriteCallback* user_write_cb, uint64_t* wal_used, uint64_t log_ref,
+      bool disable_memtable, uint64_t* seq_used, size_t batch_cnt,
+      PreReleaseCallback* pre_release_callback,
+      PostMemTableCallback* post_memtable_callback,
+      std::shared_ptr<WriteBatchWithIndex> wbwi,
+      WriteBatch* trace_batch_override, bool skip_blob_direct_write_transform,
+      const DeferredPutEntityBatch* deferred_put_entities);
+
   // Per-WriteImpl state that keeps BDW column families pinned through
   // referenced SuperVersions until the transformed write either commits or
   // rolls back.
@@ -2575,6 +2607,8 @@ class DBImpl : public DB
   friend class StatsHistoryTest_PersistentStatsCreateColumnFamilies_Test;
   friend class DBTest2_ReadCallbackTest_Test;
   friend class WriteCallbackPTest_WriteWithCallbackTest_Test;
+  friend class WriteCallbackTest_RejectedWriterSkipsPostMemTableCallback_Test;
+  friend class WriteCallbackTest_WalNumberInGroupWithRejectedWriter_Test;
   friend class XFTransactionWriteHandler;
   friend class DBBlobIndexTest;
   friend class WriteUnpreparedTransactionTest_RecoveryTest_Test;
