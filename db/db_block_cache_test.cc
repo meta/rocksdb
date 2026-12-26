@@ -35,6 +35,7 @@
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/db_test_util.h"
+#include "db/table_cache.h"
 #include "env/composite_env_wrapper.h"
 #include "gtest/gtest.h"
 #include "options/options_helper.h"
@@ -53,6 +54,7 @@
 #include "rocksdb/options.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/sst_file_reader.h"
 #include "rocksdb/sst_file_writer.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/status.h"
@@ -67,6 +69,7 @@
 #include "test_util/secondary_cache_test_util.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
+#include "test_util/testutil.h"
 #include "util/defer.h"
 #include "util/hash.h"
 #include "util/math.h"
@@ -929,6 +932,559 @@ TEST_F(DBBlockCacheTest, ParanoidFileChecks) {
   ASSERT_OK(dbfull()->TEST_WaitForCompact());
   ASSERT_EQ(3, /* Totally 3 files created up to now */
             TestGetTickerCount(options, BLOCK_CACHE_ADD));
+}
+
+namespace {
+// Table options shared by the verify_output_fill_cache tests below: a
+// partitioned index and, when `partition_filters` is true, partitioned Bloom
+// filters. The small 128-byte data and metadata blocks give each test file
+// many partitions. The tests write 500 keys per file, which is enough for
+// many partitions with these block sizes and still keeps each file small.
+BlockBasedTableOptions PartitionedMetadataTableOptions(bool partition_filters) {
+  BlockBasedTableOptions table_options;
+  table_options.cache_index_and_filter_blocks = true;
+  table_options.index_type = BlockBasedTableOptions::kTwoLevelIndexSearch;
+  table_options.partition_filters = partition_filters;
+  table_options.metadata_block_size = 128;
+  table_options.block_size = 128;
+  if (partition_filters) {
+    table_options.filter_policy.reset(NewBloomFilterPolicy(20));
+  }
+  return table_options;
+}
+
+// Corrupts the first byte of the first index or filter partition of the SST
+// file `fname`. The partitions come right after the data blocks, so the first
+// partition starts at the offset given by the table property data_size. With
+// a filter, the filter partitions come first, so the corrupt partition is a
+// filter partition. Otherwise it is an index partition. `expect_filter` says
+// which one the caller expects. The file is read through `env`, so the
+// helper also works when the DB uses an encrypted Env.
+void CorruptFirstPartition(Env* env, const std::string& fname,
+                           bool expect_filter) {
+  Options reader_options;
+  reader_options.env = env;
+  SstFileReader reader{reader_options};
+  ASSERT_OK(reader.Open(fname));
+  const std::shared_ptr<const TableProperties> props =
+      reader.GetTableProperties();
+  if (expect_filter) {
+    ASSERT_GT(props->filter_size, 0);
+  } else {
+    ASSERT_EQ(0, props->filter_size);
+  }
+  ASSERT_OK(test::CorruptFile(env, fname, static_cast<int>(props->data_size),
+                              /*bytes_to_corrupt=*/1,
+                              /*verify_checksum=*/false));
+}
+
+// Writes two L0 files with `num_keys` keys each. The keys interleave: file 0
+// holds Key(0), Key(2), ... and file 1 holds Key(1), Key(3), ..., so a
+// compaction of the two files cannot move them without reading them. Key
+// Key(i * 2 + f) gets the value "value" + i.
+void WriteTwoInterleavedFiles(DBTestBase* test, int num_keys) {
+  for (int f = 0; f < 2; f++) {
+    for (int i = 0; i < num_keys; i++) {
+      ASSERT_OK(
+          test->Put(DBTestBase::Key(i * 2 + f), "value" + std::to_string(i)));
+    }
+    ASSERT_OK(test->Flush());
+  }
+}
+}  // namespace
+
+TEST_F(DBBlockCacheTest, VerifyOutputFillCache) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
+  options.disable_auto_compactions = true;
+  options.paranoid_file_checks = false;
+  // kVerifyAll turns on the block checksum and iteration passes for local
+  // compactions. The file checksum pass does not run because no
+  // file_checksum_gen_factory is set.
+  options.verify_output_flags = VerifyOutputFlags::kVerifyAll;
+  options.table_factory.reset(NewBlockBasedTableFactory(
+      PartitionedMetadataTableOptions(/*partition_filters=*/true)));
+  DestroyAndReopen(options);
+  ASSERT_TRUE(options.verify_output_fill_cache);
+
+  const int kNumKeys = 500;
+  const std::vector<Tickers> kAddTickers = {
+      BLOCK_CACHE_ADD, BLOCK_CACHE_INDEX_ADD, BLOCK_CACHE_FILTER_ADD,
+      BLOCK_CACHE_DATA_ADD};
+  auto get_adds = [&]() {
+    std::vector<uint64_t> adds;
+    adds.reserve(kAddTickers.size());
+    for (Tickers ticker : kAddTickers) {
+      adds.push_back(TestGetTickerCount(options, ticker));
+    }
+    return adds;
+  };
+
+  // With the default setting, compaction output verification fills the cache
+  // with the new file's index, filter and data blocks.
+  ASSERT_NO_FATAL_FAILURE(WriteTwoInterleavedFiles(this, kNumKeys));
+  std::vector<uint64_t> adds_before = get_adds();
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  std::vector<uint64_t> adds_after = get_adds();
+  for (size_t i = 0; i < kAddTickers.size(); i++) {
+    SCOPED_TRACE("ticker index " + std::to_string(i));
+    ASSERT_GT(adds_after[i], adds_before[i]);
+  }
+
+  // With the option off, verification adds nothing to the cache.
+  ASSERT_OK(db_->SetOptions({{"verify_output_fill_cache", "false"}}));
+  ASSERT_NO_FATAL_FAILURE(WriteTwoInterleavedFiles(this, kNumKeys));
+  adds_before = get_adds();
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ(adds_before, get_adds());
+
+  // Reads still return correct results.
+  for (int i = 0; i < kNumKeys * 2; i++) {
+    ASSERT_EQ(Get(Key(i)), "value" + std::to_string(i / 2));
+  }
+}
+
+// Background: the block cache below has a strict capacity limit, and one
+// dummy entry holds all of its capacity with a pinned handle. Any real block
+// insert then fails with MemoryLimit, and a failed insert during the output
+// file open fails the compaction. The test checks that compaction output
+// verification with verify_output_fill_cache=false inserts no block, so the
+// compaction succeeds and the cache contents do not change.
+TEST_F(DBBlockCacheTest, VerifyOutputNoFillWithFullStrictCache) {
+  // 1 MB is far more than the blocks of the test files, so only the dummy
+  // entry makes the cache full.
+  const size_t kCapacity = 1 << 20;
+  LRUCacheOptions cache_options;
+  cache_options.capacity = kCapacity;
+  cache_options.num_shard_bits = 0;
+  cache_options.strict_capacity_limit = true;
+  cache_options.metadata_charge_policy = kDontChargeCacheMetadata;
+  std::shared_ptr<Cache> cache = NewLRUCache(cache_options);
+
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
+  options.disable_auto_compactions = true;
+  // The iteration pass reads data blocks and index partitions without
+  // filling the cache. Each such read tries to insert a placeholder entry,
+  // which fails in this full cache, so the test also checks that this
+  // failure does not fail the compaction.
+  options.verify_output_flags = VerifyOutputFlags::kVerifyAll;
+  options.verify_output_fill_cache = false;
+  BlockBasedTableOptions table_options =
+      PartitionedMetadataTableOptions(/*partition_filters=*/true);
+  table_options.block_cache = cache;
+  // Table readers pin no index or filter block, so the dummy entry is the
+  // only pinned entry in the cache. The table reader memory charge stays off
+  // (the default), so opening a reader inserts no charge entry either.
+  table_options.pin_top_level_index_and_filter = false;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+
+  const int kNumKeys = 500;
+  ASSERT_NO_FATAL_FAILURE(WriteTwoInterleavedFiles(this, kNumKeys));
+
+  // Drop the unpinned entries, then fill the cache with the pinned dummy
+  // entry.
+  cache->EraseUnRefEntries();
+  ASSERT_EQ(0, cache->GetUsage());
+  Cache::Handle* dummy_handle = nullptr;
+  ASSERT_OK(cache->Insert("dummy", /*obj=*/nullptr, &kNoopCacheItemHelper,
+                          kCapacity, &dummy_handle));
+  ASSERT_EQ(kCapacity, cache->GetPinnedUsage());
+
+  const uint64_t adds_before = TestGetTickerCount(options, BLOCK_CACHE_ADD);
+  const uint64_t add_failures_before =
+      TestGetTickerCount(options, BLOCK_CACHE_ADD_FAILURES);
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ(0, NumTableFilesAtLevel(0));
+  ASSERT_EQ(adds_before, TestGetTickerCount(options, BLOCK_CACHE_ADD));
+  ASSERT_EQ(add_failures_before,
+            TestGetTickerCount(options, BLOCK_CACHE_ADD_FAILURES));
+  ASSERT_EQ(kCapacity, cache->GetUsage());
+  ASSERT_EQ(kCapacity, cache->GetPinnedUsage());
+
+  cache->Release(dummy_handle);
+  for (int i = 0; i < kNumKeys * 2; i++) {
+    ASSERT_EQ(Get(Key(i)), "value" + std::to_string(i / 2));
+  }
+}
+
+// Background: with verify_output_fill_cache=false, compaction output
+// verification opens the new file with fill_cache=false. That open prefetches
+// the index and filter partitions but does not insert them into the block
+// cache. It still checksums each partition, so verification detects a
+// corrupt partition.
+//
+// The test corrupts the first partition of the compaction output right before
+// verification (see CorruptFirstPartition()). verify_output_flags stays
+// kVerifyNone, so the checksum at open is the only check that reads the
+// partition before the file is installed. Separate cases cover an index
+// partition and a filter partition, and both values of
+// verify_output_fill_cache must fail the compaction with Corruption.
+TEST_F(DBBlockCacheTest, VerifyOutputChecksumsPartitionsWithoutFill) {
+  // Each case runs in its own lambda call, so a failed ASSERT ends only
+  // that case and the other cases still report their result.
+  auto run_case = [&](bool partition_filters, bool fill_cache) {
+    SCOPED_TRACE("partition_filters=" + std::to_string(partition_filters) +
+                 " fill_cache=" + std::to_string(fill_cache));
+    Options options = CurrentOptions();
+    options.create_if_missing = true;
+    options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
+    options.disable_auto_compactions = true;
+    options.paranoid_file_checks = false;
+    options.verify_output_flags = VerifyOutputFlags::kVerifyNone;
+    options.verify_output_fill_cache = fill_cache;
+    options.table_factory.reset(NewBlockBasedTableFactory(
+        PartitionedMetadataTableOptions(partition_filters)));
+    DestroyAndReopen(options);
+
+    ASSERT_NO_FATAL_FAILURE(WriteTwoInterleavedFiles(this, /*num_keys=*/500));
+    std::vector<LiveFileMetaData> input_files;
+    db_->GetLiveFilesMetaData(&input_files);
+    ASSERT_EQ(2, input_files.size());
+    uint64_t max_input_file_number = 0;
+    for (const LiveFileMetaData& file : input_files) {
+      max_input_file_number = std::max(max_input_file_number, file.file_number);
+    }
+
+    // The compaction output is the only SST file with a number above the
+    // input files.
+    int corrupted_files = 0;
+    SyncPoint::GetInstance()->SetCallBack(
+        "CompactionJob::Run:BeforeVerify", [&](void* /*arg*/) {
+          std::vector<std::string> children;
+          ASSERT_OK(env_->GetChildren(dbname_, &children));
+          for (const std::string& child : children) {
+            uint64_t number = 0;
+            FileType type;
+            if (!ParseFileName(child, &number, &type) || type != kTableFile ||
+                number <= max_input_file_number) {
+              continue;
+            }
+            ASSERT_NO_FATAL_FAILURE(CorruptFirstPartition(
+                env_, dbname_ + "/" + child, partition_filters));
+            corrupted_files++;
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    const uint64_t adds_before = TestGetTickerCount(options, BLOCK_CACHE_ADD);
+    Status s = db_->CompactRange(CompactRangeOptions(), nullptr, nullptr);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+    ASSERT_EQ(1, corrupted_files);
+    if (!fill_cache) {
+      ASSERT_EQ(adds_before, TestGetTickerCount(options, BLOCK_CACHE_ADD));
+    }
+    Close();
+  };
+  for (bool partition_filters : {false, true}) {
+    for (bool fill_cache : {true, false}) {
+      run_case(partition_filters, fill_cache);
+    }
+  }
+}
+
+// Background: compaction output verification with
+// verify_output_fill_cache=false opens the new file with a flag that asks the
+// open to checksum the index and filter partitions. The table reader stays in
+// use after the open, so the flag must not affect later calls on it.
+//
+// TableReader::ApproximateKeyAnchors() walks the index partitions with the same
+// CacheDependencies() function that the open uses, and then reads each index
+// partition. The test calls it with fill_cache=false and counts the block
+// checksums. The reader that verification opened must compute as many as a
+// reader from a normal open of the same file. If the flag stayed set, the
+// verification reader would checksum every index partition twice.
+TEST_F(DBBlockCacheTest, VerifyOutputPartitionCheckEndsWithOpen) {
+  std::shared_ptr<Cache> cache = NewLRUCache(1 << 20);
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
+  options.disable_auto_compactions = true;
+  // Pins each table reader to its file, so the reader that verification opened
+  // stays in use.
+  options.max_open_files = -1;
+  options.verify_output_fill_cache = false;
+  BlockBasedTableOptions table_options =
+      PartitionedMetadataTableOptions(/*partition_filters=*/false);
+  table_options.block_cache = cache;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  DestroyAndReopen(options);
+
+  auto count_anchor_checksums = [&](uint64_t* checksums) {
+    VersionStorageInfo* storage_info =
+        static_cast<ColumnFamilyHandleImpl*>(db_->DefaultColumnFamily())
+            ->cfd()
+            ->current()
+            ->storage_info();
+    ASSERT_EQ(0, storage_info->NumLevelFiles(0));
+    ASSERT_EQ(1, storage_info->NumLevelFiles(1));
+    TableReader* reader =
+        storage_info->LevelFiles(1)[0]->fd.pinned_reader.Get();
+    ASSERT_NE(nullptr, reader);
+    // Make sure that no index partition comes from the block cache.
+    cache->EraseUnRefEntries();
+    ReadOptions read_options;
+    read_options.fill_cache = false;
+    std::vector<TableReader::Anchor> anchors;
+    const uint64_t before =
+        TestGetTickerCount(options, BLOCK_CHECKSUM_COMPUTE_COUNT);
+    ASSERT_OK(reader->ApproximateKeyAnchors(read_options, anchors));
+    *checksums =
+        TestGetTickerCount(options, BLOCK_CHECKSUM_COMPUTE_COUNT) - before;
+    ASSERT_FALSE(anchors.empty());
+  };
+
+  ASSERT_NO_FATAL_FAILURE(WriteTwoInterleavedFiles(this, /*num_keys=*/500));
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  uint64_t verification_reader_checksums = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      count_anchor_checksums(&verification_reader_checksums));
+
+  // After a reopen, the file has a reader from a normal open.
+  Reopen(options);
+  uint64_t normal_reader_checksums = 0;
+  ASSERT_NO_FATAL_FAILURE(count_anchor_checksums(&normal_reader_checksums));
+
+  // More than one index partition is read.
+  ASSERT_GT(normal_reader_checksums, 1);
+  ASSERT_EQ(normal_reader_checksums, verification_reader_checksums);
+}
+
+// Background: the tests below need a file whose table reader is not in
+// the table cache, so that the next read of the file opens a new reader.
+// With max_open_files=-1 every reader is pinned to the file metadata until
+// the file is deleted or the DB is closed. With a finite table cache, install
+// pins a new reader only if the table cache is less than a quarter full when
+// install starts to load the readers of the new files. DBImpl sizes the table
+// cache at max_open_files - 10, so max_open_files=20 gives a capacity of 10,
+// and the limit is 2 readers. Each flush adds its reader to the table cache
+// before the file is installed, so the reader of the first filler file is
+// pinned, and when the target file is installed the table cache already holds
+// at least 2 readers. So the reader of the target file is not pinned, and
+// TableCache::Evict() removes it.
+//
+// OpenColdTargetFile() writes two filler files and then a target file with
+// keys Key(0) to Key(kNumKeys - 1). It evicts the target reader, drops the
+// unpinned blocks from the block cache, and returns the target file path. If
+// `dict_compression` is set, the files use it with a compression dictionary.
+// The target file is the newest L0 file and has all target keys, so a Get() of
+// a target key finds the key there and does not search the filler files.
+class DBBlockCacheColdOpenTest : public DBBlockCacheTest {
+ protected:
+  static constexpr int kNumKeys = 500;
+
+  void OpenColdTargetFile(bool partition_filters, std::string* fname,
+                          CompressionType dict_compression = kNoCompression) {
+    cache_ = NewLRUCache(1 << 20);  // Holds all blocks of the test files.
+    Options options = CurrentOptions();
+    options.create_if_missing = true;
+    options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
+    if (dict_compression != kNoCompression) {
+      options.compression = dict_compression;
+      options.compression_opts.max_dict_bytes = 4096;
+    }
+    options.disable_auto_compactions = true;
+    options.max_open_files = 20;
+    BlockBasedTableOptions table_options =
+        PartitionedMetadataTableOptions(partition_filters);
+    table_options.block_cache = cache_;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    for (int f = 0; f < 2; f++) {
+      ASSERT_OK(Put("filler" + std::to_string(f), "value"));
+      ASSERT_OK(Flush());
+    }
+    for (int i = 0; i < kNumKeys; i++) {
+      ASSERT_OK(Put(Key(i), "value" + std::to_string(i)));
+    }
+    ASSERT_OK(Flush());
+
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    ASSERT_EQ(3, files.size());
+    const LiveFileMetaData* target = nullptr;
+    for (const LiveFileMetaData& file : files) {
+      if (file.largestkey == Key(kNumKeys - 1)) {
+        target = &file;
+      }
+    }
+    ASSERT_NE(nullptr, target);
+    *fname = target->db_path + target->name;
+    TableCache::Evict(dbfull()->TEST_table_cache(), target->file_number);
+    cache_->EraseUnRefEntries();
+  }
+
+  std::shared_ptr<Cache> cache_;
+};
+
+// Background: only compaction output verification asks a fill_cache=false
+// table open to verify the index and filter partitions that are not in the
+// block cache. Other fill_cache=false opens keep their existing behavior and
+// do not check those partitions. A fill_cache=true open reads and checks
+// every partition.
+//
+// The test corrupts the first partition of a cold target file (see
+// DBBlockCacheColdOpenTest) and reads the last key of the file. That read
+// uses only the last partition, so only a checksum check at open can find
+// the corruption. With fill_cache=true the read returns Corruption. With
+// fill_cache=false the open does not check the corrupt partition, so the
+// read returns the value. Separate cases cover an index partition and a
+// filter partition. The fill_cache=false expectation records a known gap in
+// fill_cache=false opens other than compaction output verification. A change
+// that adds the check to other opens must update it.
+TEST_F(DBBlockCacheColdOpenTest, ReadOpenChecksumsPartitionsOnlyWithFill) {
+  // Each case runs in its own lambda call, so a failed ASSERT ends only
+  // that case and the other cases still report their result.
+  auto run_case = [&](bool partition_filters, bool fill_cache) {
+    SCOPED_TRACE("partition_filters=" + std::to_string(partition_filters) +
+                 " fill_cache=" + std::to_string(fill_cache));
+    std::string fname;
+    ASSERT_NO_FATAL_FAILURE(OpenColdTargetFile(partition_filters, &fname));
+    ASSERT_NO_FATAL_FAILURE(
+        CorruptFirstPartition(env_, fname, partition_filters));
+
+    ReadOptions read_options;
+    read_options.fill_cache = fill_cache;
+    std::string value;
+    Status s = db_->Get(read_options, Key(kNumKeys - 1), &value);
+    if (fill_cache) {
+      ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+    } else {
+      ASSERT_OK(s);
+      ASSERT_EQ("value" + std::to_string(kNumKeys - 1), value);
+    }
+    Close();
+  };
+  for (bool partition_filters : {false, true}) {
+    for (bool fill_cache : {true, false}) {
+      run_case(partition_filters, fill_cache);
+    }
+  }
+}
+
+// Background: with a dictionary-compressed file and
+// cache_index_and_filter_blocks=true, the default pinning options do not pin
+// the compression dictionary. An iterator with fill_cache=false then looks it
+// up in the block cache for each data block, and on a miss loads it from the
+// file without caching it.
+//
+// With verify_output_fill_cache=false, the open for compaction output
+// verification does not cache the dictionary, so the table reader keeps it.
+// The test counts dictionary misses in the block cache. The first compaction
+// must miss once per output file, in the open, and not in the pass that reads
+// all keys. A second compaction reads that file as input, after the block cache
+// is emptied, and must again miss only once per output file.
+TEST_F(DBBlockCacheTest, VerifyOutputNoFillKeepsCompressionDict) {
+  const std::vector<CompressionType>& dict_compressions =
+      GetSupportedDictCompressions();
+  if (dict_compressions.empty()) {
+    ROCKSDB_GTEST_SKIP("No compression type with dictionary support");
+    return;
+  }
+  Random rnd(301);
+  for (CompressionType compression_type : dict_compressions) {
+    SCOPED_TRACE("compression_type=" + std::to_string(compression_type));
+    std::shared_ptr<Cache> cache = NewLRUCache(8 << 20);
+    Options options = CurrentOptions();
+    options.create_if_missing = true;
+    options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
+    options.disable_auto_compactions = true;
+    options.num_levels = 2;
+    // Only the bottommost level uses compression, so the L0 files have no
+    // dictionary.
+    options.compression = kNoCompression;
+    options.bottommost_compression = compression_type;
+    options.bottommost_compression_opts.enabled = true;
+    options.bottommost_compression_opts.max_dict_bytes = 4096;
+    options.verify_output_flags = VerifyOutputFlags::kVerifyAll;
+    options.verify_output_fill_cache = false;
+    BlockBasedTableOptions table_options;
+    table_options.cache_index_and_filter_blocks = true;
+    table_options.block_cache = cache;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+
+    const int kNumKeys = 256;
+    for (int round = 0; round < 2; round++) {
+      SCOPED_TRACE("round=" + std::to_string(round));
+      for (int f = 0; f < 2; f++) {
+        for (int i = 0; i < kNumKeys; i++) {
+          ASSERT_OK(Put(Key(i * 2 + f), rnd.HumanReadableString(512)));
+        }
+        ASSERT_OK(Flush());
+      }
+      cache->EraseUnRefEntries();
+      const uint64_t misses_before =
+          TestGetTickerCount(options, BLOCK_CACHE_COMPRESSION_DICT_MISS);
+      const uint64_t adds_before = TestGetTickerCount(options, BLOCK_CACHE_ADD);
+      ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+      ASSERT_EQ(0, NumTableFilesAtLevel(0));
+      ASSERT_EQ(1, NumTableFilesAtLevel(1));
+      ASSERT_EQ(misses_before + 1,
+                TestGetTickerCount(options, BLOCK_CACHE_COMPRESSION_DICT_MISS));
+      ASSERT_EQ(adds_before, TestGetTickerCount(options, BLOCK_CACHE_ADD));
+    }
+    Close();
+  }
+}
+
+// Background: only the open for compaction output verification makes the table
+// reader keep a compression dictionary that the pinning options do not pin (see
+// VerifyOutputNoFillKeepsCompressionDict). Other fill_cache=false opens must
+// not, because each kept dictionary uses memory outside the block cache for as
+// long as the reader lives.
+//
+// The test reads all keys of a cold target file (see DBBlockCacheColdOpenTest)
+// with a fill_cache=false iterator, which opens a new reader. The reader does
+// not keep the dictionary, so the iterator looks it up in the block cache, and
+// misses, for each data block. If the reader kept it, only the open would miss.
+TEST_F(DBBlockCacheColdOpenTest, ReadOpenDoesNotKeepCompressionDict) {
+  const std::vector<CompressionType>& dict_compressions =
+      GetSupportedDictCompressions();
+  if (dict_compressions.empty()) {
+    ROCKSDB_GTEST_SKIP("No compression type with dictionary support");
+    return;
+  }
+  for (CompressionType compression_type : dict_compressions) {
+    SCOPED_TRACE("compression_type=" + std::to_string(compression_type));
+    std::string fname;
+    ASSERT_NO_FATAL_FAILURE(OpenColdTargetFile(/*partition_filters=*/false,
+                                               &fname, compression_type));
+
+    Statistics* const statistics = db_->GetDBOptions().statistics.get();
+    const uint64_t dict_misses_before =
+        statistics->getTickerCount(BLOCK_CACHE_COMPRESSION_DICT_MISS);
+    const uint64_t data_misses_before =
+        statistics->getTickerCount(BLOCK_CACHE_DATA_MISS);
+    ReadOptions read_options;
+    read_options.fill_cache = false;
+    int num_keys = 0;
+    {
+      std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+      for (iter->Seek(Key(0)); iter->Valid(); iter->Next()) {
+        num_keys++;
+      }
+      ASSERT_OK(iter->status());
+    }
+    ASSERT_EQ(kNumKeys, num_keys);
+    const uint64_t dict_misses =
+        statistics->getTickerCount(BLOCK_CACHE_COMPRESSION_DICT_MISS) -
+        dict_misses_before;
+    // The block cache is empty, so each data block that the scan reads is a
+    // miss.
+    const uint64_t data_blocks =
+        statistics->getTickerCount(BLOCK_CACHE_DATA_MISS) - data_misses_before;
+    ASSERT_GT(data_blocks, 10);
+    ASSERT_GE(dict_misses, data_blocks);
+    Close();
+  }
 }
 
 TEST_F(DBBlockCacheTest, CacheCompressionDict) {

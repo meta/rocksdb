@@ -116,6 +116,16 @@ struct TableReaderOptions {
   // into the shared block cache.
   bool avoid_shared_metadata_cache;
 
+  // When true, an open with fill_cache=false still checksums the index and
+  // filter partitions that are not in the block cache, without caching them.
+  // It has no effect with avoid_shared_metadata_cache, which skips partitions.
+  bool verify_uncached_partition_checksums = false;
+
+  // When true, the table reader keeps a compression dictionary that an open
+  // with fill_cache=false reads from the file, even when the pinning options do
+  // not pin it.
+  bool retain_uncompression_dict = false;
+
   // Column family that owns this table. Empty outside DB-owned table opens.
   std::string column_family_name;
 

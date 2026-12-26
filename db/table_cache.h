@@ -46,6 +46,19 @@ struct TableCacheOpenOptions {
 
   // Disable loading/accessing filter blocks for this open/iterator.
   bool skip_filters = false;
+
+  // When true, an open with ReadOptions::fill_cache=false verifies the
+  // checksums of the index and filter partitions that are not in the block
+  // cache, without caching them. It has no effect with
+  // avoid_shared_metadata_cache, because that open skips the partitions. See
+  // BlockBasedTable::MaybeVerifyUncachedPartitionChecksum().
+  bool verify_uncached_partition_checksums = false;
+
+  // When true, the table reader keeps a compression dictionary that the open
+  // reads from the file with ReadOptions::fill_cache=false. It stays in the
+  // reader's own memory for as long as the reader lives, even when the pinning
+  // options do not pin it. See UncompressionDictReader::Create().
+  bool retain_uncompression_dict = false;
 };
 
 // Manages caching for TableReader objects for a column family. The actual
@@ -352,6 +365,8 @@ class TableCache {
                         HistogramImpl* file_read_hist,
                         std::unique_ptr<TableReader>* table_reader,
                         const MutableCFOptions& mutable_cf_options,
+                        bool verify_uncached_partition_checksums,
+                        bool retain_uncompression_dict,
                         bool skip_filters = false, int level = -1,
                         bool prefetch_index_and_filter_in_cache = true,
                         size_t max_file_size_for_l0_meta_pin = 0,
