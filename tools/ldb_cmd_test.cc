@@ -1620,7 +1620,8 @@ TEST_F(LdbCmdTest, ManifestDumpPrintsBlobIndirectionSummary) {
       WriteOptions(), comparator, file_info, writer.get(), &builder));
   ASSERT_OK(builder->AddBlobRelocation(kOldFileNumber,
                                        /*original_value_offset=*/11, "payload",
-                                       kNoCompression));
+                                       kNoCompression,
+                                       /*record_checksum=*/nullptr));
   ASSERT_OK(builder->AddBlobRelocationServedFile(kOldFileNumber));
   ASSERT_OK(builder->Finish());
   BlobRelocationFileMetadata metadata;
