@@ -42,6 +42,16 @@ Status BlobGarbageMeter::GetBlobReferenceDetails(const ParsedInternalKey& ikey,
   if (blob_index.IsInlined() || blob_index.HasTTL()) {
     return Status::Corruption("Unexpected TTL/inlined blob index");
   }
+  // An unflattened indirect reference names its origin, a normal blob file, so
+  // it counts in that file's garbage accounting. If indirect blob GC already
+  // retired the origin, CompactionJob skips that garbage (the number has a
+  // route). A flattened reference points to a relocation file. The census
+  // tracks the live bytes of a relocation file, so the garbage meter skips the
+  // reference.
+  if (blob_index.IsIndirect() &&
+      blob_index.generation_file_number() != blob_index.origin_file_number()) {
+    return Status::OK();
+  }
   if (blob_index.IsSameFile()) {
     return Status::OK();
   }
