@@ -557,6 +557,10 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
   Status VerifyBlobReferencesMatchEntries(
       const ReadOptions& read_options,
       const Slice& expected_descriptor) const override;
+  Status ReadBlobReferenceGroups(
+      const ReadOptions& read_options, const Slice& expected_descriptor,
+      const std::function<Status(size_t buffer_bytes)>& before_allocation,
+      std::vector<BlobReferenceGroup>* groups) const override;
 
   const SeqnoToTimeMapping& GetSeqnoToTimeMapping() const;
 
