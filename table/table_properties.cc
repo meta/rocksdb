@@ -335,11 +335,16 @@ std::string TableProperties::ToString(const std::string& prop_delim,
                  s.ok() ? seq_time_mapping.ToHumanString() : "N/A", prop_delim,
                  kv_delim);
 
-  // The descriptor is binary and internal to blob indirection, so only its
-  // bytes in hex are shown.
+  // The descriptor and the classification are binary and internal to blob
+  // indirection, so only their bytes in hex are shown.
   if (!blob_reference_descriptor.empty()) {
     AppendProperty(result, "blob reference descriptor",
                    Slice(blob_reference_descriptor).ToString(/*hex=*/true),
+                   prop_delim, kv_delim);
+  }
+  if (!blob_reference_classification.empty()) {
+    AppendProperty(result, "blob reference classification",
+                   Slice(blob_reference_classification).ToString(/*hex=*/true),
                    prop_delim, kv_delim);
   }
 
@@ -430,7 +435,7 @@ std::size_t TableProperties::ApproximateMemoryUsage() const {
       comparator_name.size() + merge_operator_name.size() +
       prefix_extractor_name.size() + property_collectors_names.size() +
       compression_name.size() + compression_options.size() +
-      blob_reference_descriptor.size();
+      blob_reference_descriptor.size() + blob_reference_classification.size();
   usage += string_props_mem_usage;
 
   for (auto iter = user_collected_properties.begin();
@@ -539,6 +544,8 @@ const std::string TablePropertiesNames::kUncompressedDataSize =
     "rocksdb.uncompressed.data.size";
 const std::string TablePropertiesNames::kBlobReferenceDescriptorProperty =
     "rocksdb.blob.reference-descriptor";
+const std::string TablePropertiesNames::kBlobReferenceClassificationProperty =
+    "rocksdb.blob.reference-classification";
 const std::string TablePropertiesNames::kLsmInfoAtCreation =
     "rocksdb.lsm.info.at.creation";
 
@@ -765,6 +772,9 @@ static std::unordered_map<std::string, OptionTypeInfo>
         {"blob_reference_descriptor",
          {offsetof(struct TableProperties, blob_reference_descriptor),
           OptionType::kEncodedString}},
+        {"blob_reference_classification",
+         {offsetof(struct TableProperties, blob_reference_classification),
+          OptionType::kEncodedString}},
         {"user_collected_properties",
          OptionTypeInfo::StringMap(
              offsetof(struct TableProperties, user_collected_properties),
@@ -783,6 +793,9 @@ Status SerializeTablePropertiesForPreparedFileInfo(const ConfigOptions& opts,
   type_info.erase("referenced_blob_bytes");
   if (props.blob_reference_descriptor.empty()) {
     type_info.erase("blob_reference_descriptor");
+  }
+  if (props.blob_reference_classification.empty()) {
+    type_info.erase("blob_reference_classification");
   }
   return OptionTypeInfo::SerializeType(opts, type_info, &props, output);
 }
