@@ -259,8 +259,9 @@ class WriteThread {
     // returns the aggregate status of this Writer
     Status FinalStatus() {
       if (!status.ok()) {
-        // a non-ok memtable write status takes presidence
-        assert(callback == nullptr || callback_status.ok());
+        // An error of the write itself takes precedence over an error of the
+        // callback. Both can be set: when a write group fails, every writer of
+        // the group gets its error, also a writer whose callback failed.
         return status;
       } else if (!callback_status.ok()) {
         // if the callback failed then that is the status we want

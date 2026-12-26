@@ -47,6 +47,19 @@ class ColumnFamilyHandle;
 // automatically add or remove any secondary index entries as needed (using
 // the same transaction).
 //
+// Writes that do not go through the transaction write APIs do not update the
+// secondary indices: TransactionDB::Write() of a WriteBatch, and a write to the
+// batch of a transaction through Transaction::GetWriteBatch() or
+// Transaction::GetCommitTimeWriteBatch(). This holds for every record type
+// (Put, PutEntity, Merge, MergeEntity, Delete). The application must not use
+// them for primary key-values that are indexed. Prepare() and a commit without
+// prepare reject a MergeEntity record in the transaction's own batch;
+// TransactionDB::Write() of a MergeEntity record is accepted and skips the
+// indices, like every record type. A prepared transaction whose batch holds a
+// Merge record written that way cannot be recovered: the recovery re-adds the
+// record through Merge(), which returns NotSupported, so the next DB open
+// fails.
+//
 // Note: the methods of SecondaryIndex implementations are expected to be
 // thread-safe with the exception of Set{Primary,Secondary}ColumnFamily (which
 // are not expected to be called after initialization).

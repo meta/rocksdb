@@ -259,6 +259,24 @@ Status TimestampRecoveryHandler::MergeCF(uint32_t cf, const Slice& key,
   return WriteBatchInternal::Merge(new_batch_.get(), cf, new_key, value);
 }
 
+// Live writes refuse entity merge operands for a column family with
+// user-defined timestamps. If a column family is reopened with timestamps
+// enabled (persist_user_defined_timestamps=false) while its WAL holds entity
+// operands, replay keeps them, with the minimum timestamp, so that no data is
+// lost. Reads and compaction of that mix are not tested.
+Status TimestampRecoveryHandler::MergeEntityCF(uint32_t cf, const Slice& key,
+                                               const Slice& entity) {
+  std::string new_key_buf;
+  Slice new_key;
+  Status status =
+      ReconcileTimestampDiscrepancy(cf, key, &new_key_buf, &new_key);
+  if (!status.ok()) {
+    return status;
+  }
+  return WriteBatchInternal::MergeEntitySerialized(new_batch_.get(), cf,
+                                                   new_key, entity);
+}
+
 Status TimestampRecoveryHandler::PutBlobIndexCF(uint32_t cf, const Slice& key,
                                                 const Slice& value) {
   std::string new_key_buf;

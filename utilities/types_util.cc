@@ -73,8 +73,12 @@ Status ParseEntry(const Slice& internal_key, const Comparator* comparator,
     return Status::InvalidArgument(
         "Parsing an internal key requires user key comparator.");
   }
+  // A seek target can be a range tombstone key that was cut off at a file
+  // boundary, with the in-memory type kTypeMaxValid. Accept it and report it
+  // as kEntryOther.
   ParsedInternalKey pikey;
-  Status status = ParseInternalKey(internal_key, &pikey, /*log_err_key=*/false);
+  Status status =
+      ParseInMemoryInternalKey(internal_key, &pikey, /*log_err_key=*/false);
   if (!status.ok()) {
     return status;
   }
@@ -128,6 +132,9 @@ Status PackSequenceAndType(uint64_t seq, EntryType type, uint64_t* packed) {
       break;
     case kEntryTimedPut:
       value_type = kTypeValuePreferredSeqno;
+      break;
+    case kEntryMergeEntity:
+      value_type = kTypeMergeEntity;
       break;
     case kEntryOther:
       return Status::InvalidArgument("Unsupported entry type.");

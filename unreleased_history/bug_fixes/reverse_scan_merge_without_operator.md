@@ -1,0 +1,1 @@
+Fixed a crash in release builds when a reverse scan (`SeekToLast()`, `Prev()` or `SeekForPrev()`) reached merge operands in a column family without a merge operator. The scan now fails with `InvalidArgument`, as a forward scan does. Point lookups of such a key, such as `Get()`, can still crash.
