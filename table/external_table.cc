@@ -142,9 +142,11 @@ Status SetExternalTableGlobalSeqnoLookupKey(Slice* lookup_key,
     return Status::OK();
   }
 
+  // A seek target can carry the in-memory type kTypeMaxValid (a cut-off
+  // range tombstone key), so parse it with ParseInMemoryInternalKey().
   ParsedInternalKey parsed_lookup_key;
-  Status status = ParseInternalKey(*lookup_key, &parsed_lookup_key,
-                                   /*log_err_key=*/false);
+  Status status = ParseInMemoryInternalKey(*lookup_key, &parsed_lookup_key,
+                                           /*log_err_key=*/false);
   if (!status.ok()) {
     return status;
   }

@@ -1148,6 +1148,36 @@ TEST_F(SstFileReaderTest, ParseTableIteratorKeyRejectsShortKey) {
   EXPECT_TRUE(status.IsInvalidArgument()) << status.ToString();
 }
 
+TEST_F(SstFileReaderTest, ParseTableIteratorKeyChecksStoredType) {
+  // A raw table key is a stored key. The in-memory type kTypeMaxValid is
+  // never stored, so ParseTableIteratorKey() rejects it, even though
+  // ParseEntry() accepts it for seek targets.
+  // ParseTableIteratorKey() accepts kTypeLegacyTruncatedRangeDelBoundary
+  // (0x1A), because it uses the same stored-key check as the MANIFEST, where
+  // older releases wrote 0x1A as a file boundary type.
+  CreateFile(sst_name_,
+             {EncodeAsString(0), EncodeAsString(1), EncodeAsString(2)});
+  SstFileReader reader(options_);
+  ParsedEntryInfo parsed_key;
+  auto make_key = [](ValueType type) {
+    std::string key = "k";
+    PutFixed64(&key, (uint64_t{5} << 8) | type);
+    return key;
+  };
+
+  Status s = reader.ParseTableIteratorKey(make_key(kTypeMaxValid), &parsed_key);
+  ASSERT_EQ(s.code(), Status::kCorruption) << s.ToString();
+  ASSERT_OK(
+      ParseEntry(make_key(kTypeMaxValid), options_.comparator, &parsed_key));
+
+  // parsed_key.user_key points into legacy_key, so keep it alive.
+  const std::string legacy_key = make_key(kTypeLegacyTruncatedRangeDelBoundary);
+  ASSERT_OK(reader.ParseTableIteratorKey(legacy_key, &parsed_key));
+  ASSERT_EQ(parsed_key.user_key, "k");
+  ASSERT_EQ(parsed_key.sequence, 5U);
+  ASSERT_EQ(parsed_key.type, kEntryOther);
+}
+
 TEST_F(SstFileReaderTest, Uint64Comparator) {
   options_.comparator = test::Uint64Comparator();
   std::vector<std::string> keys;

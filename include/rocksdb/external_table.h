@@ -163,7 +163,11 @@ class ExternalTableMultiGetContext {
 
 // In basic mode, IteratorBase targets and keys are user keys. In full mode,
 // seek targets are internal lookup boundaries and returned keys are stored
-// internal keys.
+// internal keys. A full-mode seek target is a lookup boundary, not a stored
+// entry: compare it with the internal key comparator. It can be a range
+// tombstone key that RocksDB cut off at a file boundary, whose type is an
+// internal value that is never stored; ParseEntry() reports that type as
+// kEntryOther.
 class ExternalTableIteratorBase : public IteratorBase {
  public:
   ~ExternalTableIteratorBase() override = default;
