@@ -320,6 +320,41 @@ Status WriteCommittedTxn::PutEntityImpl(ColumnFamilyHandle* column_family,
                  });
 }
 
+Status WriteCommittedTxn::CheckMergeEntityBatch() {
+  const WriteBatch& wb = *write_batch_.GetWriteBatch();
+  if (!WriteBatchInternal::HasMergeEntity(wb)) {
+    return Status::OK();
+  }
+  if (WriteBatchInternal::HasKeyWithTimestamp(wb)) {
+    // Setting the commit timestamp does not handle entity operands, so such a
+    // transaction could never commit.
+    return Status::NotSupported(
+        "Entity merge operands are not supported in a transaction that also "
+        "writes to a column family with user-defined timestamps");
+  }
+  return db_impl_->CheckMergeEntityColumnFamilies(wb);
+}
+
+Status WriteCommittedTxn::Prepare() {
+  if (PrepareWritesBatch()) {
+    Status s = CheckMergeEntityBatch();
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return PessimisticTransaction::Prepare();
+}
+
+Status WriteCommittedTxn::Commit() {
+  if (CommitWritesBatch()) {
+    Status s = CheckMergeEntityBatch();
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return PessimisticTransaction::Commit();
+}
+
 Status WriteCommittedTxn::Put(ColumnFamilyHandle* column_family,
                               const Slice& key, const Slice& value,
                               const bool assume_tracked) {
@@ -936,6 +971,14 @@ Status WriteCommittedTxn::CommitInternal() {
   // entries. The bypass-memtable optimization commits through WBWI ingestion,
   // which skips that transformation and does not support kTypeBlobIndex.
   if (bypass_memtable && db_impl_->HasAnyBlobDirectWriteColumnFamily()) {
+    bypass_memtable = false;
+  }
+  // The bypass-memtable optimization ingests the WBWI as a memtable
+  // (WBWIMemTable), which does not read entity merge operands, so a
+  // transaction with entity operands, in its batch or in its commit-time
+  // batch, commits normally.
+  if (bypass_memtable && (WriteBatchInternal::HasMergeEntity(*wb) ||
+                          WriteBatchInternal::HasMergeEntity(*working_batch))) {
     bypass_memtable = false;
   }
   if (!bypass_memtable) {

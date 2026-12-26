@@ -354,6 +354,10 @@ class TransactionBaseImpl : public Transaction {
                        const WideColumns& columns, bool do_validate,
                        bool assume_tracked);
 
+  Status MergeEntityImpl(ColumnFamilyHandle* column_family, const Slice& key,
+                         const WideColumns& columns, bool do_validate,
+                         bool assume_tracked);
+
   // Add a key to the list of tracked keys.
   //
   // seqno is the earliest seqno this key was involved with this transaction.

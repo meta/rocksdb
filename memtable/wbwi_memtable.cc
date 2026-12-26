@@ -23,7 +23,10 @@ const std::unordered_map<WriteType, ValueType>
         {kSingleDeleteRecord, kTypeSingleDeletion},
         {kDeleteRangeRecord, kTypeRangeDeletion},
         {kPutEntityRecord, kTypeWideColumnEntity},
-        // Only the above record types are added to WBWI.
+        // Only the above record types are added to a WBWI that is ingested as
+        // a memtable. kMergeEntityRecord is added to WBWI, but
+        // IngestWriteBatchWithIndex() rejects a batch with it, and a commit
+        // with it does not bypass the memtable.
         // kLogDataRecord, kXIDRecord, kUnknownRecord
 };
 

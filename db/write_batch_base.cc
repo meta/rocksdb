@@ -97,4 +97,10 @@ Status WriteBatchBase::Merge(const SliceParts& key, const SliceParts& value) {
   return Merge(key_slice, value_slice);
 }
 
+Status WriteBatchBase::MergeEntity(ColumnFamilyHandle* /* column_family */,
+                                   const Slice& /* key */,
+                                   const WideColumns& /* columns */) {
+  return Status::NotSupported("MergeEntity is not supported by this batch");
+}
+
 }  // namespace ROCKSDB_NAMESPACE
