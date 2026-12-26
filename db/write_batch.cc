@@ -144,6 +144,10 @@ struct BatchContentClassifier : public WriteBatch::Handler {
     return Status::OK();
   }
 
+  // A no-op record has no flag, but the classifier must accept it to reach the
+  // records after it.
+  Status MarkNoop(bool /*empty_batch*/) override { return Status::OK(); }
+
   Status MarkBeginPrepare(bool unprepare) override {
     content_flags |= ContentFlags::HAS_BEGIN_PREPARE;
     if (unprepare) {
