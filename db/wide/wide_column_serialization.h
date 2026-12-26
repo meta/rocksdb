@@ -201,6 +201,8 @@ class WideColumnSerialization {
   //     reference metadata.
   //   - BlockBasedTable::ForEachBlobReferenceInEntries(), which reads the
   //     references back from the table's entries, must not report part of one.
+  //   - The ingestion scan (ValidateExternalTableBlobIndexes()) must reject a
+  //     malformed entity before the file enters the DB.
   // Other code that needs only the blob references uses
   // ForEachBlobFileNumber(), which costs less.
   //   - V1 entity: it cannot have blob columns. The function returns OK after
