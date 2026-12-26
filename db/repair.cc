@@ -309,8 +309,10 @@ class Repairer {
     // check runs before RepairDB changes any file, and returns NotSupported if
     // it finds feature evidence:
     //   - in any MANIFEST: a format fence; a relocation file, route,
-    //     accepted-loss or blob file retirement record; or a blob file addition
-    //     marked as an indirect origin.
+    //     accepted-loss or blob file retirement record; a blob file addition
+    //     marked as an indirect origin; or a new SST record that has a
+    //     non-empty exact reference metadata descriptor or a coarse frontier
+    //     (the oldest indirect-origin file number a coarse SST may reference).
     //   - in any SST: a non-empty exact reference metadata descriptor, also one
     //     that does not decode.
     // Blob files keep the base format, so a blob file alone shows no feature
@@ -355,6 +357,13 @@ class Repairer {
                        !edit.GetBlobFileRetirements().empty();
         for (const BlobFileAddition& addition : edit.GetBlobFileAdditions()) {
           feature |= addition.IsIndirectOrigin();
+        }
+        for (const std::pair<int, FileMetaData>& addition :
+             edit.GetNewFiles()) {
+          feature |= !addition.second.blob_reference_descriptor.empty();
+          feature |=
+              addition.second.oldest_coarse_indirect_origin_file_number !=
+              kInvalidBlobFileNumber;
         }
         if (feature) {
           return UnsupportedBlobIndirectionRepair();
