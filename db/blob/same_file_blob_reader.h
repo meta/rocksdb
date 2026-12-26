@@ -7,16 +7,38 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 
 #include "db/blob/blob_constants.h"
+#include "db/blob/blob_gen2_format.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
 
+class BlobContents;
 class BlobIndex;
+class MemoryAllocator;
 class PinnableSlice;
 struct ReadOptions;
+
+// The inputs and outputs of one SameFileBlobReadRequest that only a
+// BlockBasedTable without a BlobSource uses, that is, a standalone table reader
+// such as the relocation file reader. Other readers ignore it. The caller owns
+// one per request and points the request's `standalone` at it. A request with
+// a non-null `standalone` gets its value in `contents` instead of in `result`.
+struct SameFileBlobStandaloneRead {
+  // Input: allocates the read and decompress buffers. May be null.
+  MemoryAllocator* allocator = nullptr;
+  // Input: the checksum context of the record (see SimpleGen2ChecksumContext).
+  // A relocation file sets it to the value's stable identity. Unset means the
+  // file's base context checksum and the record's file offset.
+  std::optional<SimpleGen2ChecksumContext> checksum_context;
+  // Output: the value or range as an owned buffer, so a caller can hand the
+  // buffer to a cache without a copy.
+  std::unique_ptr<BlobContents> contents;
+};
 
 // One request for SameFileBlobReader::MultiGetSameFileBlob (the batched
 // counterpart of GetSameFileBlob). See GetSameFileBlob for the per-field
@@ -28,6 +50,9 @@ struct SameFileBlobReadRequest {
   BlobVerifyPolicy verify_policy = BlobVerifyPolicy::kVerifyIfNoAmplification;
   PinnableSlice* result = nullptr;
   Status* status = nullptr;
+  // Standalone readers only (see SameFileBlobStandaloneRead); not owned. May be
+  // null.
+  SameFileBlobStandaloneRead* standalone = nullptr;
 };
 
 // Narrow interface for resolving a same-file ("embedded") blob reference

@@ -25,6 +25,7 @@
 #include "db/blob/blob_counting_iterator.h"
 #include "db/blob/blob_file_builder.h"
 #include "db/blob/blob_garbage_meter.h"
+#include "db/blob/blob_reference_metadata.h"
 #include "db/column_family.h"
 #include "db/compaction/compaction_iteration_stats.h"
 #include "db/compaction/compaction_iterator.h"
@@ -87,6 +88,13 @@ void ExtractTimestampFromTableProperties(const TableProperties& tp,
   if (max_ts_iter != tp.user_collected_properties.end()) {
     meta->max_timestamp = max_ts_iter->second;
   }
+}
+
+void ExtractBlobReferenceDescriptorFromTableProperties(
+    const TableProperties& tp, FileMetaData* meta) {
+  assert(meta != nullptr);
+  meta->blob_reference_legacy_metadata = false;
+  meta->blob_reference_descriptor = tp.blob_reference_descriptor;
 }
 
 Status BuildTable(
@@ -258,7 +266,8 @@ Status BuildTable(
                   tboptions.column_family_name, write_hint, io_tracer,
                   blob_callback, blob_creation_reason,
                   ioptions.cf_paths.front().path, &blob_file_paths,
-                  blob_file_additions)
+                  blob_file_additions,
+                  version != nullptr ? version->cfd()->blob_source() : nullptr)
             : nullptr);
 
     const std::atomic<bool> kManualCompactionCanceledFalse{false};
@@ -451,6 +460,14 @@ Status BuildTable(
       tp = builder
                ->GetTableProperties();  // refresh now that builder is finished
       ExtractTimestampFromTableProperties(tp, meta);
+      ExtractBlobReferenceDescriptorFromTableProperties(tp, meta);
+      meta->blob_reference_summary = builder->GetBlobReferenceSstSummary();
+      TEST_SYNC_POINT_CALLBACK("BuildTable:BlobReferenceSummary", meta);
+      if (meta->blob_reference_summary != nullptr &&
+          meta->blob_reference_summary->file_number != meta->fd.GetNumber()) {
+        s = Status::Corruption(
+            "Blob reference summary is for another SST file number");
+      }
       if (memtable_payload_bytes != nullptr &&
           memtable_garbage_bytes != nullptr) {
         const CompactionIterationStats& ci_stats = c_iter.iter_stats();

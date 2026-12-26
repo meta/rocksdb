@@ -81,6 +81,7 @@
 #include "rocksdb/options.h"
 #include "rocksdb/write_buffer_manager.h"
 #include "table/unique_id_impl.h"
+#include "test_util/sync_point.h"
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -206,6 +207,9 @@ class Repairer {
       return status;
     }
     status = FindFiles();
+    if (status.ok()) {
+      status = CheckBlobIndirectionRepairAdmission();
+    }
     DBImpl* db_impl = nullptr;
     if (status.ok()) {
       // Discard older manifests and start a fresh one
@@ -288,6 +292,114 @@ class Repairer {
   // acquired.
   FileLock* db_lock_;
   bool closed_;
+
+  Status UnsupportedBlobIndirectionRepair() {
+    Status status;
+    TEST_SYNC_POINT_CALLBACK("Repairer::BlobIndirectionDetected", &status);
+    return status.ok() ? Status::NotSupported(
+                             "RepairDB does not support a DB that uses blob "
+                             "indirection")
+                       : status;
+  }
+
+  Status CheckBlobIndirectionRepairAdmission() {
+    // Background: RepairDB writes a new MANIFEST from the files it finds. It
+    // does not support blob indirection: on a DB that uses it, RepairDB would
+    // lose the relocation files and routes that the old MANIFEST lists. This
+    // check runs before RepairDB changes any file, and returns NotSupported if
+    // it finds feature evidence:
+    //   - in any MANIFEST: a format fence; a relocation file, route,
+    //     accepted-loss or blob file retirement record; a blob file addition
+    //     marked as an indirect origin; or a new SST record that has a
+    //     non-empty exact reference metadata descriptor or a coarse frontier
+    //     (the oldest indirect-origin file number a coarse SST may reference).
+    //   - in any SST: a non-empty exact reference metadata descriptor, also one
+    //     that does not decode.
+    // Blob files keep the base format, so a blob file alone shows no feature
+    // evidence: a DB whose only feature data are blob files gets the legacy
+    // repair.
+    // The search is best effort: it skips a file or record that it cannot read.
+    // So when it finds nothing, that does not prove that the DB never used the
+    // feature. But once it finds evidence, RepairDB never runs the legacy
+    // repair, which changes files.
+    class Reporter : public log::Reader::Reporter {
+     public:
+      void Corruption(size_t, const Status& status, uint64_t) override {
+        status.PermitUncheckedError();
+      }
+    };
+    for (const std::string& manifest : manifests_) {
+      std::unique_ptr<SequentialFileReader> file;
+      Status status = SequentialFileReader::Create(
+          env_->GetFileSystem(), dbname_ + "/" + manifest, file_options_, &file,
+          nullptr, nullptr);
+      TEST_SYNC_POINT_CALLBACK("Repairer::FeatureProbe", &status);
+      if (!status.ok()) {
+        continue;
+      }
+      Reporter reporter;
+      log::Reader reader(nullptr, std::move(file), &reporter, true, 0);
+      Slice record;
+      std::string scratch;
+      while (reader.ReadRecord(&record, &scratch)) {
+        VersionEdit edit;
+        status = edit.DecodeFrom(record);
+        if (!status.ok()) {
+          continue;
+        }
+        bool feature = edit.HasBlobIndirectionFormatVersion() ||
+                       edit.HasDbBlobIndirectionFormatVersion() ||
+                       !edit.GetBlobRelocationFileAdditions().empty() ||
+                       !edit.GetBlobRelocationFileDeletions().empty() ||
+                       !edit.GetBlobRelocationRoutes().empty() ||
+                       !edit.GetBlobRelocationRouteDeletions().empty() ||
+                       !edit.GetBlobPhysicalFileLosses().empty() ||
+                       !edit.GetBlobFileRetirements().empty();
+        for (const BlobFileAddition& addition : edit.GetBlobFileAdditions()) {
+          feature |= addition.IsIndirectOrigin();
+        }
+        for (const std::pair<int, FileMetaData>& addition :
+             edit.GetNewFiles()) {
+          feature |= !addition.second.blob_reference_descriptor.empty();
+          feature |=
+              addition.second.oldest_coarse_indirect_origin_file_number !=
+              kInvalidBlobFileNumber;
+        }
+        if (feature) {
+          return UnsupportedBlobIndirectionRepair();
+        }
+      }
+    }
+    for (const FileDescriptor& fd : table_fds_) {
+      FileMetaData metadata;
+      uint64_t size = 0;
+      Status status = env_->GetFileSize(
+          TableFileName(db_options_.db_paths, fd.GetNumber(), fd.GetPathId()),
+          &size);
+      if (!status.ok()) {
+        continue;
+      }
+      metadata.fd = FileDescriptor(fd.GetNumber(), fd.GetPathId(), size);
+      std::shared_ptr<const TableProperties> properties;
+      ReadOptions read_options;
+      read_options.fill_cache = false;
+      status = table_cache_->GetTableProperties(
+          file_options_, read_options, icmp_, metadata, &properties,
+          default_mopts_, /*no_io=*/false, /*level=*/-1,
+          /*file_read_hist=*/nullptr,
+          /*prefetch_index_and_filter_in_cache=*/true);
+      if (!status.ok()) {
+        continue;
+      }
+      if (!properties->blob_reference_descriptor.empty()) {
+        // Only blob indirection writes this reserved property, and never with
+        // an empty value. So any value is evidence, also one that this binary
+        // cannot decode, such as a damaged one or one in a newer format.
+        return UnsupportedBlobIndirectionRepair();
+      }
+    }
+    return Status::OK();
+  }
 
   Status FindFiles() {
     std::vector<std::string> filenames;
@@ -481,8 +593,16 @@ class Repairer {
       // TODO: plumb Env::IOActivity, Env::IOPriority
       const ReadOptions read_options;
       const WriteOptions write_option(Env::IO_HIGH);
+      // RepairDB runs only the legacy repair (see
+      // CheckBlobIndirectionRepairAdmission()), so build the converted SSTs
+      // with enable_blob_indirection off. An SST with exact reference metadata
+      // but no format fence would look like feature evidence to a later
+      // RepairDB, which would then refuse to run.
+      MutableCFOptions legacy_mutable_cf_options =
+          cfd->GetLatestMutableCFOptions();
+      legacy_mutable_cf_options.enable_blob_indirection = false;
       TableBuilderOptions tboptions(
-          cfd->ioptions(), cfd->GetLatestMutableCFOptions(), read_options,
+          cfd->ioptions(), legacy_mutable_cf_options, read_options,
           write_option, cfd->internal_comparator(),
           cfd->internal_tbl_prop_coll_factories(), kNoCompression,
           default_compression, cfd->GetID(), cfd->GetName(), -1 /* level */,

@@ -1977,6 +1977,10 @@ extern ROCKSDB_LIBRARY_API const char*
 rocksdb_table_properties_seqno_to_time_mapping(
     const rocksdb_table_properties_t* props, size_t* size);
 
+extern ROCKSDB_LIBRARY_API const char*
+rocksdb_table_properties_blob_reference_descriptor(
+    const rocksdb_table_properties_t* props, size_t* size);
+
 /* CompactionJobStats */
 
 extern ROCKSDB_LIBRARY_API uint64_t rocksdb_compaction_job_stats_elapsed_micros(
@@ -5643,6 +5647,19 @@ rocksdb_options_set_preserve_internal_time_seconds(rocksdb_options_t* opt,
 
 extern ROCKSDB_LIBRARY_API uint64_t
 rocksdb_options_get_preserve_internal_time_seconds(rocksdb_options_t* opt);
+
+extern ROCKSDB_LIBRARY_API void rocksdb_options_set_enable_blob_indirection(
+    rocksdb_options_t* opt, unsigned char v);
+
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_options_get_enable_blob_indirection(rocksdb_options_t* opt);
+
+extern ROCKSDB_LIBRARY_API void
+rocksdb_options_set_pin_blob_relocation_location_blocks(rocksdb_options_t* opt,
+                                                        unsigned char v);
+
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_options_get_pin_blob_relocation_location_blocks(rocksdb_options_t* opt);
 
 extern ROCKSDB_LIBRARY_API void
 rocksdb_options_set_blob_file_writable_file_max_buffer_size(
