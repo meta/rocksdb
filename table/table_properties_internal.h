@@ -12,9 +12,9 @@ namespace ROCKSDB_NAMESPACE {
 // Prepared metadata omits referenced_blob_bytes because existing consumers
 // reject unknown serialized fields. The omission can be removed once every
 // prepared-metadata consumer tolerates unknown fields.
-// blob_reference_descriptor is written only when it is not empty, for the same
-// reason: an SST without exact blob reference metadata then gives a string
-// that these consumers accept.
+// blob_reference_descriptor and blob_reference_classification are written only
+// when they are not empty, for the same reason: an SST with neither then gives
+// a string that these consumers accept.
 Status SerializeTablePropertiesForPreparedFileInfo(const ConfigOptions& opts,
                                                    const TableProperties& props,
                                                    std::string* output);
