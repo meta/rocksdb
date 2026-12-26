@@ -1,0 +1,1 @@
+RocksJava static builds (`make rocksdbjavastatic*`) now compile the bundled Snappy (`-DCMAKE_BUILD_TYPE=Release`) and zlib (`-O2`) libraries with optimization enabled, instead of `-O0` (with Snappy asserts active).
