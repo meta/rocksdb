@@ -9,8 +9,13 @@
 
 #include "db/db_test_util.h"
 #include "db/wide/wide_column_test_util.h"
+#include "db/wide/wide_columns_helper.h"
 #include "port/stack_trace.h"
+#include "rocksdb/utilities/checkpoint.h"
+#include "rocksdb/utilities/debug.h"
 #include "rocksdb/utilities/stackable_db.h"
+#include "test_util/entity_merge_test_util.h"
+#include "test_util/simple_external_table_factory.h"
 #include "test_util/testutil.h"
 #include "util/defer.h"
 #include "util/overload.h"
@@ -4256,6 +4261,1036 @@ TEST_F(DBWideBasicTest, MultiGetEntityWithMetadataThroughStackableDB) {
   ASSERT_OK(attribute_groups[0].status());
   ASSERT_EQ(attribute_groups[0].columns(), old_columns);
   ASSERT_EQ(*output_metadata.newer_version_present, std::vector<uint8_t>{1});
+}
+
+// Tests of entity merge operands: merge operands whose value is a wide-column
+// entity. Most tests use test::ColumnUpsertMergeOperator: the newest write of
+// each column wins, and a plain value or plain operand sets the default
+// column.
+class DBMergeEntityTest : public DBWideBasicTest {
+ protected:
+  Options GetMergeEntityOptions(std::shared_ptr<MergeOperator> merge_operator) {
+    Options options = GetDefaultOptions();
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    options.merge_operator = std::move(merge_operator);
+    return options;
+  }
+
+  // Checks that the DB holds exactly `expected` (key and columns, sorted by
+  // key), through Get(), GetEntity(), MultiGet(), MultiGetEntity(), and
+  // forward and reverse iteration. A plain-value read returns the value of
+  // the default column, or an empty value if there is none.
+  void VerifyKeys(
+      const ReadOptions& read_options,
+      const std::vector<std::pair<std::string, WideColumns>>& expected) {
+    ColumnFamilyHandle* const cfh = db_->DefaultColumnFamily();
+    std::vector<Slice> keys;
+    for (const auto& [key, columns] : expected) {
+      SCOPED_TRACE("key=" + key);
+      keys.emplace_back(key);
+      const std::string value =
+          WideColumnsHelper::HasDefaultColumn(columns)
+              ? WideColumnsHelper::GetDefaultColumn(columns).ToString()
+              : std::string();
+
+      PinnableSlice get_value;
+      ASSERT_OK(db_->Get(read_options, cfh, key, &get_value));
+      ASSERT_EQ(value, get_value);
+
+      PinnableWideColumns get_columns;
+      ASSERT_OK(db_->GetEntity(read_options, cfh, key, &get_columns));
+      ASSERT_EQ(columns, get_columns.columns());
+    }
+
+    const size_t num_keys = keys.size();
+    std::vector<PinnableSlice> values(num_keys);
+    std::vector<Status> statuses(num_keys);
+    db_->MultiGet(read_options, cfh, num_keys, keys.data(), values.data(),
+                  statuses.data());
+    std::vector<PinnableWideColumns> results(num_keys);
+    std::vector<Status> entity_statuses(num_keys);
+    db_->MultiGetEntity(read_options, cfh, num_keys, keys.data(),
+                        results.data(), entity_statuses.data());
+    for (size_t i = 0; i < num_keys; ++i) {
+      SCOPED_TRACE("multiget key=" + expected[i].first);
+      const WideColumns& columns = expected[i].second;
+      ASSERT_OK(statuses[i]);
+      ASSERT_EQ(WideColumnsHelper::HasDefaultColumn(columns)
+                    ? WideColumnsHelper::GetDefaultColumn(columns)
+                    : Slice(),
+                values[i]);
+      ASSERT_OK(entity_statuses[i]);
+      ASSERT_EQ(columns, results[i].columns());
+    }
+
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_options, cfh));
+    size_t i = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next(), ++i) {
+      ASSERT_LT(i, num_keys);
+      ASSERT_EQ(expected[i].first, iter->key());
+      ASSERT_EQ(expected[i].second, iter->columns());
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(num_keys, i);
+    for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+      ASSERT_GT(i, 0U);
+      --i;
+      ASSERT_EQ(expected[i].first, iter->key());
+      ASSERT_EQ(expected[i].second, iter->columns());
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(0U, i);
+  }
+
+  // Compacts all files into the bottom level and rewrites that level, so
+  // the compaction runs the merges (a trivial move would not).
+  void CompactAll() {
+    CompactRangeOptions cro;
+    cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  }
+
+  // Returns FileMetaData::has_entity_merge_operands of each file of a column
+  // family, in level order.
+  std::vector<bool> EntityOperandFileFlags(ColumnFamilyHandle* cfh) {
+    std::vector<std::vector<FileMetaData>> files_by_level;
+    dbfull()->TEST_GetFilesMetaData(cfh, &files_by_level);
+    std::vector<bool> flags;
+    for (const auto& level : files_by_level) {
+      for (const auto& file : level) {
+        flags.push_back(file.has_entity_merge_operands);
+      }
+    }
+    return flags;
+  }
+
+  // Returns the sum of num_merge_operands over all SST files.
+  uint64_t NumMergeOperandsInFiles() {
+    TablePropertiesCollection props;
+    EXPECT_OK(db_->GetPropertiesOfAllTables(&props));
+    uint64_t num = 0;
+    for (const auto& file_props : props) {
+      num += file_props.second->num_merge_operands;
+    }
+    return num;
+  }
+};
+
+// A merge operator whose partial merge always gives an entity operand, even
+// for plain operands, so a flush stores entity operands without any write
+// API that writes them. A plain operand always sets the column "partial", in
+// a full merge and in a partial merge, so a test can tell the operands apart
+// and a partial merge does not change the result. An entity operand updates
+// its columns, and a plain base value is the default column. Every full
+// merge gives an entity. Optionally, ShouldMerge() always returns true.
+class EntityPartialMergeOperator : public MergeOperator {
+ public:
+  explicit EntityPartialMergeOperator(bool should_merge)
+      : should_merge_(should_merge) {}
+
+  const char* Name() const override { return "EntityPartialMergeOperator"; }
+
+  bool SupportsEntityOperands() const override { return true; }
+
+  bool FullMergeV4(const MergeOperationInputV4& merge_in,
+                   MergeOperationOutputV4* merge_out) const override {
+    const std::map<std::string, std::string> columns = MergedColumns(merge_in);
+    merge_out->new_value =
+        MergeOperationOutputV4::NewColumns(columns.begin(), columns.end());
+    return true;
+  }
+
+  bool PartialMergeMultiV2(
+      const Slice& /* key */, const std::vector<MergeOperand>& operand_list,
+      std::variant<std::string, MergeOperationOutputV4::NewColumns>* new_value,
+      Logger* /* logger */) const override {
+    std::map<std::string, std::string> columns;
+    Apply(operand_list, &columns);
+    *new_value =
+        MergeOperationOutputV4::NewColumns(columns.begin(), columns.end());
+    return true;
+  }
+
+  bool ShouldMerge(const std::vector<Slice>& /* operands */) const override {
+    return should_merge_;
+  }
+
+ protected:
+  // Returns the columns of the full merge result.
+  static std::map<std::string, std::string> MergedColumns(
+      const MergeOperationInputV4& merge_in) {
+    std::map<std::string, std::string> columns;
+    if (const Slice* value = std::get_if<Slice>(&merge_in.existing_value)) {
+      columns[""] = value->ToString();
+    } else if (const WideColumns* existing =
+                   std::get_if<WideColumns>(&merge_in.existing_value)) {
+      for (const auto& column : *existing) {
+        columns[column.name().ToString()] = column.value().ToString();
+      }
+    }
+    Apply(merge_in.operand_list, &columns);
+    return columns;
+  }
+
+ private:
+  static void Apply(const std::vector<MergeOperand>& operands,
+                    std::map<std::string, std::string>* columns) {
+    for (const auto& operand : operands) {
+      if (const Slice* plain = std::get_if<Slice>(&operand)) {
+        (*columns)["partial"] = plain->ToString();
+      } else {
+        for (const auto& column : std::get<WideColumns>(operand)) {
+          (*columns)[column.name().ToString()] = column.value().ToString();
+        }
+      }
+    }
+  }
+
+  const bool should_merge_;
+};
+
+// Entity merge operands made by a flush (a partial merge of plain operands)
+// are read correctly with base values in a lower level: through Get(),
+// MultiGet(), GetEntity(), MultiGetEntity() and iteration in both directions,
+// also with the reverse-iteration reseek path
+// (max_sequential_skip_in_iterations=1) and with a newer plain operand in the
+// memtable. Without ShouldMerge(), reads give the same result before and
+// after the flush. GetMergeOperands() returns NotSupported. A ShouldMerge()
+// that always returns true is not called once an entity operand is
+// collected, so the base value is still merged in.
+TEST_F(DBMergeEntityTest, ReadEntityOperandsFromPartialMerge) {
+  for (bool should_merge : {false, true}) {
+    for (uint64_t max_skip : {uint64_t{8}, uint64_t{1}}) {
+      SCOPED_TRACE("should_merge=" + std::to_string(should_merge) +
+                   " max_skip=" + std::to_string(max_skip));
+      Options options = GetMergeEntityOptions(
+          std::make_shared<EntityPartialMergeOperator>(should_merge));
+      options.max_sequential_skip_in_iterations = max_skip;
+      DestroyAndReopen(options);
+      const WriteOptions wo;
+      ColumnFamilyHandle* const cfh = db_->DefaultColumnFamily();
+      ASSERT_OK(db_->PutEntity(wo, cfh, "a", {{"b", "base"}}));
+      ASSERT_OK(db_->Put(wo, "c", "cbase"));
+      ASSERT_NO_FATAL_FAILURE(CompactAll());
+      ASSERT_OK(db_->Merge(wo, "a", "p1"));
+      ASSERT_OK(db_->Merge(wo, "a", "p2"));
+      ASSERT_OK(db_->Merge(wo, "c", "q1"));
+      ASSERT_OK(db_->Merge(wo, "c", "q2"));
+      std::vector<std::pair<std::string, WideColumns>> expected{
+          {"a", {{"b", "base"}, {"partial", "p2"}}},
+          {"c", {{"", "cbase"}, {"partial", "q2"}}},
+      };
+      if (!should_merge) {
+        // The plain operands are still in the memtable. The flush below
+        // replaces them with one entity operand per key, and the reads must
+        // not change.
+        ASSERT_NO_FATAL_FAILURE(VerifyKeys(ReadOptions(), expected));
+      }
+      ASSERT_OK(Flush());
+
+      std::vector<KeyVersion> versions;
+      ASSERT_OK(GetAllKeyVersions(db_.get(), OptSlice(), OptSlice(),
+                                  std::numeric_limits<size_t>::max(),
+                                  &versions));
+      ASSERT_EQ(4U, versions.size());
+      ASSERT_EQ(kTypeMergeEntity, versions[0].type);
+      ASSERT_EQ(kTypeMergeEntity, versions[2].type);
+      ASSERT_EQ(2U, NumMergeOperandsInFiles());
+      // The flushed entity operands alone give the same result as before the
+      // flush (with ShouldMerge() too, because the lookup reads down to the
+      // base value once it has collected an entity operand).
+      ASSERT_NO_FATAL_FAILURE(VerifyKeys(ReadOptions(), expected));
+
+      // Without ShouldMerge(), a newer plain operand in the memtable gives
+      // each key two operands, so iteration collects the entity operand after
+      // the first operand. With ShouldMerge() returning true, a newer plain
+      // operand would be collected first and stop the lookup.
+      if (!should_merge) {
+        ASSERT_OK(db_->Merge(wo, "a", "p3"));
+        ASSERT_OK(db_->Merge(wo, "c", "q3"));
+        expected = {{"a", {{"b", "base"}, {"partial", "p3"}}},
+                    {"c", {{"", "cbase"}, {"partial", "q3"}}}};
+      }
+      ASSERT_NO_FATAL_FAILURE(VerifyKeys(ReadOptions(), expected));
+
+      GetMergeOperandsOptions merge_operands_options;
+      merge_operands_options.expected_max_number_of_operands = 4;
+      std::vector<PinnableSlice> operands(4);
+      int num_operands = 0;
+      ASSERT_EQ(Status::Code::kNotSupported,
+                db_->GetMergeOperands(ReadOptions(), cfh, "a", operands.data(),
+                                      &merge_operands_options, &num_operands)
+                    .code());
+
+      ASSERT_OK(Flush());
+      ASSERT_NO_FATAL_FAILURE(CompactAll());
+      ASSERT_EQ(0U, NumMergeOperandsInFiles());
+      ASSERT_NO_FATAL_FAILURE(VerifyKeys(ReadOptions(), expected));
+    }
+  }
+}
+
+// A merge operator like EntityPartialMergeOperator whose full merge returns
+// an existing entity operand (ExistingOperand) when that operand already has
+// exactly the columns of the result. So the result is the same whether or not
+// a partial merge made that entity operand, and the ExistingOperand path runs
+// only after a partial merge. num_existing_operand_results counts it.
+class PickEntityOperandMergeOperator : public EntityPartialMergeOperator {
+ public:
+  PickEntityOperandMergeOperator()
+      : EntityPartialMergeOperator(/*should_merge=*/false) {}
+
+  const char* Name() const override { return "PickEntityOperandMergeOperator"; }
+
+  bool FullMergeV4(const MergeOperationInputV4& merge_in,
+                   MergeOperationOutputV4* merge_out) const override {
+    const std::map<std::string, std::string> columns = MergedColumns(merge_in);
+    for (size_t i = merge_in.operand_list.size(); i > 0; --i) {
+      const WideColumns* operand =
+          std::get_if<WideColumns>(&merge_in.operand_list[i - 1]);
+      if (operand == nullptr || operand->size() != columns.size()) {
+        continue;
+      }
+      bool same = true;
+      for (const auto& column : *operand) {
+        const auto it = columns.find(column.name().ToString());
+        if (it == columns.end() || it->second != column.value()) {
+          same = false;
+          break;
+        }
+      }
+      if (same) {
+        ++num_existing_operand_results;
+        merge_out->new_value = MergeOperationOutputV4::ExistingOperand{i - 1};
+        return true;
+      }
+    }
+    merge_out->new_value =
+        MergeOperationOutputV4::NewColumns(columns.begin(), columns.end());
+    return true;
+  }
+
+  mutable std::atomic<int> num_existing_operand_results{0};
+};
+
+// A reverse scan moves the internal iterator past an entry before it returns
+// the value, so it must copy a value that the table cannot pin. Here a
+// full-mode external table refuses to pin, and frees each value when its
+// iterator moves. The keys have one or two entity operands on an entity base,
+// on a plain base and without a base, and the merge operator returns an
+// existing operand as the result where it can. SeekToLast(), Prev() and
+// SeekForPrev() return the right columns, both when the scan reads the entries
+// of a key backward (max_sequential_skip_in_iterations=8) and when it seeks to
+// the newest entry of the key (0).
+TEST_F(DBMergeEntityTest, ReverseScanCopiesUnpinnedEntityOperands) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+  // Long values are in heap memory of their own, so ASAN finds a read of a
+  // value that was freed.
+  const std::string base(100, 'b');
+  const std::string op1(100, '1');
+  const std::string op2(100, '2');
+  const std::string op3(100, '3');
+  const std::string op4(100, '4');
+  for (uint64_t max_skip : {uint64_t{8}, uint64_t{0}}) {
+    SCOPED_TRACE("max_skip=" + std::to_string(max_skip));
+    auto merge_operator = std::make_shared<PickEntityOperandMergeOperator>();
+    Options options = GetMergeEntityOptions(merge_operator);
+    options.max_sequential_skip_in_iterations = max_skip;
+    options.table_factory = NewExternalTableFactory(
+        std::make_shared<SimpleFullExternalTableFactory>());
+    DestroyAndReopen(options);
+    const WriteOptions wo;
+    ColumnFamilyHandle* const cfh = db_->DefaultColumnFamily();
+    ASSERT_OK(db_->PutEntity(wo, cfh, "a", {{"b", base}}));
+    ASSERT_OK(db_->Put(wo, "c", base));
+    ASSERT_OK(db_->PutEntity(wo, cfh, "g", {{"b", base}}));
+    ASSERT_OK(db_->Put(wo, "i", base));
+    ASSERT_NO_FATAL_FAILURE(CompactAll());
+    // Each flush stores one entity operand per key.
+    for (const std::string key : {"a", "c", "e"}) {
+      ASSERT_OK(db_->Merge(wo, key, op1));
+      ASSERT_OK(db_->Merge(wo, key, op2));
+    }
+    ASSERT_OK(Flush());
+    for (const std::string key : {"a", "e"}) {
+      ASSERT_OK(db_->Merge(wo, key, op3));
+      ASSERT_OK(db_->Merge(wo, key, op4));
+    }
+    ASSERT_OK(Flush());
+    ASSERT_EQ(5U, NumMergeOperandsInFiles());
+
+    std::atomic<int> refused_pins{0};
+    std::atomic<int> seek_path_count{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "SimpleExternalTableIterator::PinValue", [&](void* arg) {
+          *static_cast<bool*>(arg) = false;
+          refused_pins++;
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBIter::FindValueForCurrentKeyUsingSeek:ikey_updated",
+        [&](void* /*arg*/) { seek_path_count++; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    const Defer clear_callbacks([] {
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    });
+
+    const std::vector<std::pair<std::string, WideColumns>> expected{
+        {"a", {{"b", base}, {"partial", op4}}},
+        {"c", {{"", base}, {"partial", op2}}},
+        {"e", {{"partial", op4}}},
+        {"g", {{"b", base}}},
+        {"i", {{"", base}}}};
+    ASSERT_NO_FATAL_FAILURE(VerifyKeys(ReadOptions(), expected));
+    // Count only the results of the reverse scan below.
+    merge_operator->num_existing_operand_results = 0;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), cfh));
+    for (const auto& [key, columns] : expected) {
+      SCOPED_TRACE("key=" + key);
+      iter->SeekForPrev(key);
+      ASSERT_OK(iter->status());
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(key, iter->key());
+      ASSERT_EQ(columns, iter->columns());
+    }
+    ASSERT_GT(refused_pins.load(), 0);
+    if (max_skip == 0) {
+      ASSERT_GT(seek_path_count.load(), 0);
+    } else {
+      ASSERT_EQ(0, seek_path_count.load());
+    }
+    ASSERT_GT(merge_operator->num_existing_operand_results.load(), 0);
+  }
+}
+
+// MemPurge (experimental_mempurge_threshold) runs the merges of a flush into
+// a new immutable memtable instead of an SST file. The entity operands that
+// its partial merge makes stay in that memtable, and reads through Get(),
+// GetEntity(), MultiGet(), MultiGetEntity() and iteration combine them with
+// base values in an SST file and with a newer plain operand. The reads give
+// the same result before and after MemPurge. A full merge can also return
+// such an entity operand as the result (ExistingOperand), here for key "e",
+// which has no base value. GetMergeOperands() returns NotSupported when it
+// reaches the entity operand in the memtable.
+TEST_F(DBMergeEntityTest, ReadEntityOperandsFromMemPurge) {
+  for (bool pick_operand : {false, true}) {
+    SCOPED_TRACE("pick_operand=" + std::to_string(pick_operand));
+    std::shared_ptr<PickEntityOperandMergeOperator> pick_operator;
+    std::shared_ptr<MergeOperator> merge_operator;
+    if (pick_operand) {
+      pick_operator = std::make_shared<PickEntityOperandMergeOperator>();
+      merge_operator = pick_operator;
+    } else {
+      merge_operator = std::make_shared<EntityPartialMergeOperator>(false);
+    }
+    Options options = GetMergeEntityOptions(merge_operator);
+    // The memtable is full after 6 entries, so the 6 merges below fill it and
+    // the next write switches to a new memtable, with the flush reason
+    // kWriteBufferFull that MemPurge needs.
+    options.memtable_factory.reset(test::NewSpecialSkipListFactory(6));
+    // A threshold larger than the number of memtables to flush makes every
+    // such flush try MemPurge (see FlushJob::MemPurgeDecider()).
+    options.experimental_mempurge_threshold = 100.0;
+    DestroyAndReopen(options);
+    const WriteOptions wo;
+    ColumnFamilyHandle* const cfh = db_->DefaultColumnFamily();
+    ASSERT_OK(db_->PutEntity(wo, cfh, "a", {{"b", "base"}}));
+    ASSERT_OK(db_->Put(wo, "c", "cbase"));
+    ASSERT_NO_FATAL_FAILURE(CompactAll());
+
+    std::atomic<int> mempurge_count{0};
+    std::atomic<int> sst_count{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::FlushJob:MemPurgeSuccessful",
+        [&](void* /*arg*/) { mempurge_count++; });
+    SyncPoint::GetInstance()->SetCallBack("DBImpl::FlushJob:SSTFileCreated",
+                                          [&](void* /*arg*/) { sst_count++; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    // The callbacks use the local counters, so remove them before the
+    // counters go away, also when an assertion returns early.
+    const Defer clear_callbacks([] {
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    });
+
+    ASSERT_OK(db_->Merge(wo, "a", "p1"));
+    ASSERT_OK(db_->Merge(wo, "a", "p2"));
+    ASSERT_OK(db_->Merge(wo, "c", "q1"));
+    ASSERT_OK(db_->Merge(wo, "c", "q2"));
+    ASSERT_OK(db_->Merge(wo, "e", "e1"));
+    ASSERT_OK(db_->Merge(wo, "e", "e2"));
+    // The plain operands are still in the active memtable.
+    ASSERT_NO_FATAL_FAILURE(
+        VerifyKeys(ReadOptions(), {{"a", {{"b", "base"}, {"partial", "p2"}}},
+                                   {"c", {{"", "cbase"}, {"partial", "q2"}}},
+                                   {"e", {{"partial", "e2"}}}}));
+    if (pick_operand) {
+      ASSERT_EQ(0, pick_operator->num_existing_operand_results.load());
+    }
+    ASSERT_OK(db_->Merge(wo, "a", "p3"));
+    // MemPurge keeps its output as an immutable memtable, so wait for the
+    // background job, not for the immutable memtables to go away.
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    ASSERT_EQ(1, mempurge_count.load());
+    ASSERT_EQ(0, sst_count.load());
+
+    // The partial merge replaced the plain operands of each key with one
+    // entity operand in the immutable memtable. "p3" is in the active
+    // memtable.
+    std::vector<KeyVersion> versions;
+    ASSERT_OK(GetAllKeyVersions(db_.get(), OptSlice(), OptSlice(),
+                                std::numeric_limits<size_t>::max(), &versions));
+    std::map<std::string, std::vector<ValueType>> types_by_key;
+    for (const auto& version : versions) {
+      types_by_key[version.user_key].push_back(
+          static_cast<ValueType>(version.type));
+    }
+    ASSERT_EQ((std::vector<ValueType>{kTypeMerge, kTypeMergeEntity,
+                                      kTypeWideColumnEntity}),
+              types_by_key["a"]);
+    ASSERT_EQ((std::vector<ValueType>{kTypeMergeEntity, kTypeValue}),
+              types_by_key["c"]);
+    ASSERT_EQ((std::vector<ValueType>{kTypeMergeEntity}), types_by_key["e"]);
+    ASSERT_EQ(0U, NumMergeOperandsInFiles());
+
+    ASSERT_NO_FATAL_FAILURE(
+        VerifyKeys(ReadOptions(), {{"a", {{"b", "base"}, {"partial", "p3"}}},
+                                   {"c", {{"", "cbase"}, {"partial", "q2"}}},
+                                   {"e", {{"partial", "e2"}}}}));
+    if (pick_operand) {
+      // The reads of "e" returned its entity operand as the result.
+      ASSERT_GT(pick_operator->num_existing_operand_results.load(), 0);
+    }
+
+    // The first operand of "c" is the entity operand in the immutable
+    // memtable.
+    GetMergeOperandsOptions merge_operands_options;
+    merge_operands_options.expected_max_number_of_operands = 4;
+    std::vector<PinnableSlice> operands(4);
+    int num_operands = 0;
+    ASSERT_EQ(Status::Code::kNotSupported,
+              db_->GetMergeOperands(ReadOptions(), cfh, "c", operands.data(),
+                                    &merge_operands_options, &num_operands)
+                  .code());
+
+    // A flush of the MemPurge output writes the entity operands to an SST
+    // file, which gets the flag.
+    FlushOptions flush_options;
+    // Auto compactions are off, so do not wait for a write stall to clear.
+    flush_options.allow_write_stall = true;
+    ASSERT_OK(db_->Flush(flush_options));
+    std::vector<std::vector<FileMetaData>> files_by_level;
+    dbfull()->TEST_GetFilesMetaData(cfh, &files_by_level);
+    ASSERT_EQ(1U, files_by_level[0].size());
+    ASSERT_TRUE(files_by_level[0][0].has_entity_merge_operands);
+  }
+}
+
+// A DB that holds entity merge operands is reopened with a merge operator
+// that does not support entity operands. Reads of the key fail with
+// NotSupported, and a compaction succeeds and keeps the operands. After a
+// reopen with the merge operator that supports them, the reads work again.
+TEST_F(DBMergeEntityTest, ReopenWithMergeOperatorWithoutEntitySupport) {
+  Options options = GetMergeEntityOptions(
+      std::make_shared<EntityPartialMergeOperator>(false));
+  DestroyAndReopen(options);
+  const WriteOptions wo;
+  ColumnFamilyHandle* cfh = db_->DefaultColumnFamily();
+  ASSERT_OK(db_->PutEntity(wo, cfh, "a", {{"b", "base"}}));
+  ASSERT_NO_FATAL_FAILURE(CompactAll());
+  ASSERT_OK(db_->Merge(wo, "a", "p1"));
+  ASSERT_OK(db_->Merge(wo, "a", "p2"));
+  // The partial merge of the flush stores one entity operand.
+  ASSERT_OK(Flush());
+  ASSERT_EQ(1U, NumMergeOperandsInFiles());
+
+  Options plain_options = options;
+  plain_options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  Reopen(plain_options);
+  cfh = db_->DefaultColumnFamily();
+  PinnableSlice value;
+  ASSERT_EQ(Status::Code::kNotSupported,
+            db_->Get(ReadOptions(), cfh, "a", &value).code());
+  PinnableWideColumns columns;
+  ASSERT_EQ(Status::Code::kNotSupported,
+            db_->GetEntity(ReadOptions(), cfh, "a", &columns).code());
+  {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), cfh));
+    iter->SeekToFirst();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_EQ(Status::Code::kNotSupported, iter->status().code());
+  }
+  ASSERT_NO_FATAL_FAILURE(CompactAll());
+  ASSERT_EQ(1U, NumMergeOperandsInFiles());
+
+  Reopen(options);
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyKeys(ReadOptions(), {{"a", {{"b", "base"}, {"partial", "p2"}}}}));
+}
+
+// An SST file that holds entity merge operands records this in its table
+// properties (num_entity_merge_operands) and in its MANIFEST entry
+// (FileMetaData::has_entity_merge_operands), so that older releases fail to
+// open the DB. The flag stays with the file when it is moved to another level,
+// after a reopen (a new MANIFEST), after RepairDB() and after an import into a
+// new column family. A compaction that merges the operands into values writes
+// files without the flag. A file without entity merge operands has neither.
+// Block-based, plain and full-mode external tables all count the operands.
+TEST_F(DBMergeEntityTest, FileFlagForEntityMergeOperands) {
+  enum class Table { kBlockBased, kPlain, kExternal };
+  for (Table table : {Table::kBlockBased, Table::kPlain, Table::kExternal}) {
+    if (table == Table::kExternal && encrypted_env_) {
+      // The external test table does not support an encrypted environment.
+      continue;
+    }
+    SCOPED_TRACE("table=" + std::to_string(static_cast<int>(table)));
+    Options options = GetMergeEntityOptions(
+        std::make_shared<EntityPartialMergeOperator>(false));
+    if (table == Table::kPlain) {
+      options.table_factory.reset(NewPlainTableFactory());
+      options.prefix_extractor.reset(NewFixedPrefixTransform(1));
+      options.allow_mmap_reads = true;
+    } else if (table == Table::kExternal) {
+      options.table_factory = NewExternalTableFactory(
+          std::make_shared<SimpleFullExternalTableFactory>());
+    }
+    DestroyAndReopen(options);
+
+    auto num_entity_merge_operands = [&]() {
+      TablePropertiesCollection props;
+      EXPECT_OK(db_->GetPropertiesOfAllTables(&props));
+      uint64_t num = 0;
+      for (const auto& file_props : props) {
+        num += file_props.second->num_entity_merge_operands;
+      }
+      return num;
+    };
+
+    // A file without entity merge operands.
+    ASSERT_OK(Put("z", "v"));
+    ASSERT_OK(Flush());
+    ASSERT_EQ(std::vector<bool>{false},
+              EntityOperandFileFlags(db_->DefaultColumnFamily()));
+    ASSERT_EQ(0U, num_entity_merge_operands());
+    MoveFilesToLevel(2);
+
+    // The partial merge of the flush stores one entity operand.
+    ASSERT_OK(Merge("a", "p1"));
+    ASSERT_OK(Merge("a", "p2"));
+    ASSERT_OK(Flush());
+    ASSERT_EQ((std::vector<bool>{true, false}),
+              EntityOperandFileFlags(db_->DefaultColumnFamily()));
+    ASSERT_EQ(1U, num_entity_merge_operands());
+    // The count is also in the aggregated table properties and in the string
+    // form of the table properties of that file.
+    {
+      std::map<std::string, std::string> aggregated;
+      ASSERT_TRUE(db_->GetMapProperty(
+          DB::Properties::kAggregatedTableProperties, &aggregated));
+      ASSERT_EQ("1", aggregated["num_entity_merge_operands"]);
+      TablePropertiesCollection props;
+      ASSERT_OK(db_->GetPropertiesOfAllTables(&props));
+      int num_with_count = 0;
+      for (const auto& file_props : props) {
+        if (file_props.second->ToString().find("# entity merge operands") !=
+            std::string::npos) {
+          ++num_with_count;
+        }
+      }
+      ASSERT_EQ(1, num_with_count);
+    }
+
+    MoveFilesToLevel(1);
+    ASSERT_EQ((std::vector<bool>{true, false}),
+              EntityOperandFileFlags(db_->DefaultColumnFamily()));
+    Reopen(options);
+    ASSERT_EQ((std::vector<bool>{true, false}),
+              EntityOperandFileFlags(db_->DefaultColumnFamily()));
+    Close();
+    ASSERT_OK(RepairDB(dbname_, options));
+    Reopen(options);
+    // RepairDB() puts every file in L0.
+    std::vector<bool> flags =
+        EntityOperandFileFlags(db_->DefaultColumnFamily());
+    std::sort(flags.begin(), flags.end());
+    ASSERT_EQ((std::vector<bool>{false, true}), flags);
+
+    if (table != Table::kPlain) {
+      const std::string export_dir = dbname_ + "/export";
+      ASSERT_OK(DestroyDir(env_, export_dir));
+      Checkpoint* checkpoint = nullptr;
+      ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+      std::unique_ptr<Checkpoint> checkpoint_guard(checkpoint);
+      ExportImportFilesMetaData* metadata = nullptr;
+      ASSERT_OK(checkpoint->ExportColumnFamily(db_->DefaultColumnFamily(),
+                                               export_dir, &metadata));
+      std::unique_ptr<ExportImportFilesMetaData> metadata_guard(metadata);
+      ColumnFamilyHandle* import_cfh = nullptr;
+      ASSERT_OK(db_->CreateColumnFamilyWithImport(options, "imported",
+                                                  ImportColumnFamilyOptions(),
+                                                  *metadata, &import_cfh));
+      std::unique_ptr<ColumnFamilyHandle> import_cfh_guard(import_cfh);
+      flags = EntityOperandFileFlags(import_cfh);
+      std::sort(flags.begin(), flags.end());
+      ASSERT_EQ((std::vector<bool>{false, true}), flags);
+      ASSERT_OK(db_->DropColumnFamily(import_cfh));
+    }
+
+    // The flush at WAL recovery runs the partial merge too, and its file has
+    // the flag.
+    ASSERT_OK(Merge("r", "r1"));
+    ASSERT_OK(Merge("r", "r2"));
+    Reopen(options);
+    flags = EntityOperandFileFlags(db_->DefaultColumnFamily());
+    ASSERT_EQ(3U, flags.size());
+    ASSERT_EQ(2, std::count(flags.begin(), flags.end(), true));
+    ASSERT_EQ(2U, num_entity_merge_operands());
+
+    // The full compaction is bottommost, so it runs the full merge of "a"
+    // and "r" without a base value and writes the results, not operands.
+    ASSERT_NO_FATAL_FAILURE(CompactAll());
+    for (bool flag : EntityOperandFileFlags(db_->DefaultColumnFamily())) {
+      ASSERT_FALSE(flag);
+    }
+    ASSERT_EQ(0U, num_entity_merge_operands());
+    {
+      std::map<std::string, std::string> aggregated;
+      ASSERT_TRUE(db_->GetMapProperty(
+          DB::Properties::kAggregatedTableProperties, &aggregated));
+      ASSERT_EQ("0", aggregated["num_entity_merge_operands"]);
+    }
+
+    // A compaction that is not bottommost (the value of "a" is in a lower
+    // level) runs the partial merge, and its output file has the flag.
+    MoveFilesToLevel(2);
+    ASSERT_OK(Merge("a", "p3"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Merge("a", "p4"));
+    ASSERT_OK(Flush());
+    std::vector<std::vector<FileMetaData>> files_by_level;
+    dbfull()->TEST_GetFilesMetaData(db_->DefaultColumnFamily(),
+                                    &files_by_level);
+    std::vector<std::string> inputs;
+    for (const auto& file : files_by_level[0]) {
+      inputs.push_back(MakeTableFileName(file.fd.GetNumber()));
+    }
+    ASSERT_EQ(2U, inputs.size());
+    ASSERT_OK(db_->CompactFiles(CompactionOptions(), inputs, 1));
+    files_by_level.clear();
+    dbfull()->TEST_GetFilesMetaData(db_->DefaultColumnFamily(),
+                                    &files_by_level);
+    ASSERT_EQ(1U, files_by_level[1].size());
+    ASSERT_TRUE(files_by_level[1][0].has_entity_merge_operands);
+    ASSERT_EQ(1U, num_entity_merge_operands());
+  }
+}
+
+// An external table plugin can choose not to store the RocksDB properties
+// block. RocksDB then adds its own counts to the properties that the table
+// builder returns, so a file with entity merge operands still gets the flag in
+// the MANIFEST.
+TEST_F(DBMergeEntityTest, FileFlagWithoutExternalPropertiesBlock) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+  Options options = GetMergeEntityOptions(
+      std::make_shared<EntityPartialMergeOperator>(false));
+  options.table_factory = NewExternalTableFactory(
+      std::make_shared<SimpleFullExternalTableFactory>());
+  DestroyAndReopen(options);
+  std::atomic<int> refused_blocks{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "SimpleExternalTableBuilder::PutPropertiesBlock", [&](void* arg) {
+        *static_cast<Status*>(arg) = Status::NotSupported();
+        refused_blocks++;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Defer clear_callbacks([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  ColumnFamilyHandle* const cfh = db_->DefaultColumnFamily();
+  ASSERT_OK(Put("a", "base"));
+  ASSERT_OK(Flush());
+  ASSERT_EQ(std::vector<bool>{false}, EntityOperandFileFlags(cfh));
+  // The partial merge of the flush stores one entity operand.
+  ASSERT_OK(Merge("a", "p1"));
+  ASSERT_OK(Merge("a", "p2"));
+  ASSERT_OK(Flush());
+  // The newest file comes first.
+  ASSERT_EQ((std::vector<bool>{true, false}), EntityOperandFileFlags(cfh));
+  ASSERT_EQ(2, refused_blocks.load());
+}
+
+// Counts the calls of EntityAttemptFilter, by the kind of job that runs it.
+struct EntityAttemptCounts {
+  // Calls from flush and MemPurge, which both use
+  // TableFileCreationReason::kFlush.
+  std::atomic<int> calls_in_flush{0};
+  std::atomic<int> calls_in_compaction{0};
+  std::atomic<int> entity_changes_of_operands{0};
+};
+
+// A compaction filter that tries to make entity results: it changes merge
+// operands that contain 'e' (to an entity with kFilterBeforeMerge, to a plain
+// value with kMergeBeforeFilter, which does not allow an entity there) and
+// changes keys that start with 'w' to an entity.
+class EntityAttemptFilter : public CompactionFilter {
+ public:
+  EntityAttemptFilter(MergeOrder order, TableFileCreationReason reason,
+                      EntityAttemptCounts* counts)
+      : order_(order), reason_(reason), counts_(counts) {}
+  const char* Name() const override { return "EntityAttemptFilter"; }
+  MergeOrder GetMergeOrder() const override { return order_; }
+  Decision FilterV3(
+      int /*level*/, const Slice& key, ValueType value_type,
+      const Slice* existing_value, const WideColumns* /*existing_columns*/,
+      std::string* new_value,
+      std::vector<std::pair<std::string, std::string>>* new_columns,
+      std::string* /*skip_until*/) const override {
+    if (reason_ == TableFileCreationReason::kFlush) {
+      ++counts_->calls_in_flush;
+    } else {
+      ++counts_->calls_in_compaction;
+    }
+    if (value_type == ValueType::kMergeOperand) {
+      if (existing_value != nullptr &&
+          existing_value->ToString().find('e') != std::string::npos) {
+        if (order_ == MergeOrder::kFilterBeforeMerge) {
+          ++counts_->entity_changes_of_operands;
+          return Decision::kChangeWideColumnEntity;
+        }
+        *new_value = "v";
+        return Decision::kChangeValue;
+      }
+      return Decision::kKeep;
+    }
+    if (key.starts_with("w") && new_columns != nullptr) {
+      new_columns->emplace_back("x", "1");
+      return Decision::kChangeWideColumnEntity;
+    }
+    return Decision::kKeep;
+  }
+
+ private:
+  const MergeOrder order_;
+  const TableFileCreationReason reason_;
+  EntityAttemptCounts* const counts_;
+};
+
+// Creates an EntityAttemptFilter for compaction and, with kFilterBeforeMerge,
+// also for flush and MemPurge. Flush and MemPurge take a filter only from a
+// factory, not from Options::compaction_filter, and only with
+// kFilterBeforeMerge (a kMergeBeforeFilter factory must filter only
+// compactions).
+class EntityAttemptFilterFactory : public CompactionFilterFactory {
+ public:
+  EntityAttemptFilterFactory(CompactionFilter::MergeOrder order,
+                             EntityAttemptCounts* counts)
+      : order_(order), counts_(counts) {}
+  const char* Name() const override { return "EntityAttemptFilterFactory"; }
+  CompactionFilter::MergeOrder GetMergeOrder() const override { return order_; }
+  bool ShouldFilterTableFileCreation(
+      TableFileCreationReason reason) const override {
+    return order_ == CompactionFilter::MergeOrder::kFilterBeforeMerge ||
+           reason == TableFileCreationReason::kCompaction;
+  }
+  std::unique_ptr<CompactionFilter> CreateCompactionFilter(
+      const CompactionFilter::Context& context) override {
+    return std::make_unique<EntityAttemptFilter>(order_, context.reason,
+                                                 counts_);
+  }
+
+ private:
+  const CompactionFilter::MergeOrder order_;
+  EntityAttemptCounts* const counts_;
+};
+
+// With the feature off (a merge operator that does not opt in through
+// SupportsEntityOperands(), and no write API for entity operands), no flush,
+// MemPurge or compaction stores an entity merge operand, also with a
+// compaction filter that returns kChangeWideColumnEntity, in both merge
+// orders, with and without a snapshot. Flush and MemPurge run the filter too
+// with kFilterBeforeMerge, the only order that they run. No table counts entity
+// merge operands, and no file has the MANIFEST flag, so older releases can open
+// the DB.
+TEST_F(DBMergeEntityTest, FeatureOffStoresNoEntityOperands) {
+  for (auto order : {CompactionFilter::MergeOrder::kFilterBeforeMerge,
+                     CompactionFilter::MergeOrder::kMergeBeforeFilter}) {
+    for (bool mempurge : {false, true}) {
+      SCOPED_TRACE("order=" + std::to_string(static_cast<int>(order)) +
+                   " mempurge=" + std::to_string(mempurge));
+      EntityAttemptCounts counts;
+      Options options = CurrentOptions();
+      options.create_if_missing = true;
+      options.disable_auto_compactions = true;
+      options.merge_operator = MergeOperators::CreateStringAppendOperator();
+      ASSERT_FALSE(options.merge_operator->SupportsEntityOperands());
+      options.compaction_filter_factory =
+          std::make_shared<EntityAttemptFilterFactory>(order, &counts);
+      // The memtable is full after 4 entries, so the writes below switch
+      // memtables, with the flush reason that MemPurge needs. MemPurge
+      // succeeds only while its output memtable is not full (fewer than 4
+      // entries), and the merges below keep its output that small.
+      options.memtable_factory.reset(test::NewSpecialSkipListFactory(4));
+      if (mempurge) {
+        options.experimental_mempurge_threshold = 100.0;
+      }
+      DestroyAndReopen(options);
+      // Releases the snapshot and closes the DB also after a failed assert,
+      // before `counts`, which the filter factory points to, goes away.
+      const Snapshot* snapshot = nullptr;
+      const Defer close_db([&] {
+        if (snapshot != nullptr) {
+          db_->ReleaseSnapshot(snapshot);
+        }
+        Close();
+      });
+      std::atomic<int> mempurge_count{0};
+      SyncPoint::GetInstance()->SetCallBack(
+          "DBImpl::FlushJob:MemPurgeSuccessful",
+          [&](void* /*arg*/) { mempurge_count++; });
+      SyncPoint::GetInstance()->EnableProcessing();
+      const Defer clear_callbacks([] {
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+      });
+
+      auto check_no_entity_operand = [&](const char* where) {
+        SCOPED_TRACE(where);
+        std::vector<KeyVersion> versions;
+        ASSERT_OK(GetAllKeyVersions(db_.get(), OptSlice(), OptSlice(),
+                                    std::numeric_limits<size_t>::max(),
+                                    &versions));
+        for (const auto& version : versions) {
+          ASSERT_NE(static_cast<int>(kTypeMergeEntity), version.type);
+        }
+        TablePropertiesCollection props;
+        ASSERT_OK(db_->GetPropertiesOfAllTables(&props));
+        for (const auto& file_props : props) {
+          ASSERT_EQ(0U, file_props.second->num_entity_merge_operands);
+        }
+        std::vector<std::vector<FileMetaData>> files_by_level;
+        dbfull()->TEST_GetFilesMetaData(db_->DefaultColumnFamily(),
+                                        &files_by_level);
+        for (const auto& level : files_by_level) {
+          for (const auto& file : level) {
+            ASSERT_FALSE(file.has_entity_merge_operands);
+          }
+        }
+      };
+
+      const WriteOptions wo;
+      ASSERT_OK(db_->Put(wo, "w", "base"));
+      ASSERT_OK(db_->Merge(wo, "a", "a1"));
+      snapshot = db_->GetSnapshot();
+      ASSERT_OK(db_->Merge(wo, "a", "a2"));
+      ASSERT_OK(db_->Merge(wo, "a", "e3"));
+      ASSERT_OK(db_->Merge(wo, "b", "b1"));
+      ASSERT_OK(db_->Merge(wo, "b", "e2"));
+      ASSERT_OK(db_->Merge(wo, "w", "w1"));
+      ASSERT_OK(db_->Merge(wo, "w", "e1"));
+      ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+      if (mempurge) {
+        ASSERT_GE(mempurge_count.load(), 1);
+        // MemPurge wrote no SST file, so the filter calls below come from
+        // MemPurge.
+        ASSERT_EQ(0, NumTableFilesAtLevel(0));
+      } else {
+        // An automatic flush wrote an L0 file, so the checks below test a real
+        // flush.
+        ASSERT_GE(NumTableFilesAtLevel(0), 1);
+      }
+      ASSERT_EQ(0, counts.calls_in_compaction.load());
+      if (order == CompactionFilter::MergeOrder::kFilterBeforeMerge) {
+        ASSERT_GT(counts.calls_in_flush.load(), 0);
+        ASSERT_GT(counts.entity_changes_of_operands.load(), 0);
+      } else {
+        ASSERT_EQ(0, counts.calls_in_flush.load());
+      }
+      ASSERT_NO_FATAL_FAILURE(check_no_entity_operand("flush or MemPurge"));
+      FlushOptions flush_options;
+      // Auto compactions are off, so do not wait for a write stall to clear.
+      flush_options.allow_write_stall = true;
+      ASSERT_OK(db_->Flush(flush_options));
+      ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+      ASSERT_NO_FATAL_FAILURE(check_no_entity_operand("flush"));
+      if (order == CompactionFilter::MergeOrder::kMergeBeforeFilter) {
+        ASSERT_EQ(0, counts.calls_in_flush.load());
+      }
+      CompactRangeOptions cro;
+      cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+      ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+      ASSERT_NO_FATAL_FAILURE(
+          check_no_entity_operand("compaction with a snapshot"));
+      db_->ReleaseSnapshot(snapshot);
+      snapshot = nullptr;
+      ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+      ASSERT_NO_FATAL_FAILURE(check_no_entity_operand("full compaction"));
+      ASSERT_GT(counts.calls_in_compaction.load(), 0);
+    }
+  }
+}
+
+// A compaction filter can change an entity merge operand to an entity whose
+// serialized size is 4 GB or more. When no merge combines the new operand with
+// other entries, the merge step of the compaction fails with Corruption
+// before the operand reaches the table builder. This test needs more than
+// 8 GB of memory.
+TEST_F(DBMergeEntityTest, FilterResultOfEntityOperandOver4GBRejected) {
+  if (!test::HasBigMem()) {
+    ROCKSDB_GTEST_BYPASS("insufficient memory for reliable continuous testing");
+    return;
+  }
+  // Changes each entity merge operand to two columns of 2 GB each. Each value
+  // fits in 32 bits, but the serialized entity does not.
+  class InflatingFilter : public CompactionFilter {
+   public:
+    Decision FilterV4(
+        int /*level*/, const Slice& /*key*/, ValueType value_type,
+        const Slice* /*existing_value*/,
+        const WideColumns* /*existing_columns*/, std::string* /*new_value*/,
+        std::vector<std::pair<std::string, std::string>>* new_columns,
+        std::string* /*skip_until*/,
+        WideColumnBlobResolver* /*blob_resolver*/) const override {
+      if (value_type != ValueType::kMergeOperandEntity) {
+        return Decision::kKeep;
+      }
+      new_columns->emplace_back("c1", std::string(size_t{1} << 31, 'x'));
+      new_columns->emplace_back("c2", std::string(size_t{1} << 31, 'y'));
+      return Decision::kChangeWideColumnEntity;
+    }
+    const char* Name() const override { return "InflatingFilter"; }
+  };
+  InflatingFilter filter;
+  Options options = GetMergeEntityOptions(
+      std::make_shared<EntityPartialMergeOperator>(false));
+  options.compaction_filter = &filter;
+  DestroyAndReopen(options);
+  // The base value in the last level makes the compaction of L0 into L1 below
+  // not bottommost, so the single entity operand is not merged.
+  ASSERT_OK(Put("a", "base"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(6);
+  ASSERT_OK(Merge("a", "p1"));
+  ASSERT_OK(Merge("a", "p2"));
+  ASSERT_OK(Flush());
+  ASSERT_EQ(1U, NumMergeOperandsInFiles());
+
+  const Status s = dbfull()->TEST_CompactRange(0, nullptr, nullptr);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  // The block-based table builder would also reject the value, with its own
+  // message; other table formats may not check it.
+  ASSERT_NE(
+      std::string::npos,
+      s.ToString().find("CompactionFilter result value size exceeds 4GB limit"))
+      << s.ToString();
 }
 
 }  // namespace ROCKSDB_NAMESPACE

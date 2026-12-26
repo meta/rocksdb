@@ -1128,6 +1128,8 @@ CompactionJob::ProcessKeyValueCompactionWithCompactionService(
         FileMetaData::CalculateTailSize(file_size, file.table_properties);
     meta.user_defined_timestamps_persisted = static_cast<bool>(
         file.table_properties.user_defined_timestamps_persisted);
+    meta.has_entity_merge_operands =
+        file.table_properties.num_entity_merge_operands > 0;
     ExtractTimestampFromTableProperties(file.table_properties, &meta);
     auto cfd = compaction->column_family_data();
     CompactionOutputs* compaction_outputs =

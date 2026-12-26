@@ -373,7 +373,7 @@ bool GetContext::SaveValue(const ParsedInternalKey& parsed_key,
                            Status* read_status, Cleanable* value_pinner,
                            const SameFileBlobReader* same_file_reader) {
   assert(matched);
-  assert((State() != kMerge && parsed_key.type != kTypeMerge) ||
+  assert((State() != kMerge && !IsMergeOperandType(parsed_key.type)) ||
          merge_context_ != nullptr);
   if (ucmp_->EqualWithoutTimestamp(parsed_key.user_key, user_key_)) {
     *matched = true;
@@ -434,7 +434,7 @@ bool GetContext::SaveValue(const ParsedInternalKey& parsed_key,
     Slice unpacked_value = value;
     // Key matches. Process it
     if ((type == kTypeValue || type == kTypeValuePreferredSeqno ||
-         type == kTypeMerge || type == kTypeBlobIndex ||
+         IsMergeOperandType(type) || type == kTypeBlobIndex ||
          type == kTypeWideColumnEntity || type == kTypeDeletion ||
          type == kTypeDeletionWithTimestamp || type == kTypeSingleDeletion) &&
         max_covering_tombstone_seq_ != nullptr &&
@@ -667,6 +667,28 @@ bool GetContext::SaveValue(const ParsedInternalKey& parsed_key,
         }
         return false;
 
+      case kTypeMergeEntity:
+        assert(State() == kNotFound || State() == kMerge);
+        if (!do_merge_) {
+          // GetMergeOperands() returns each operand as raw bytes and has no
+          // way to say which operands are entities. kCorrupt stops the
+          // lookup; the table reader returns *read_status, so the caller sees
+          // NotSupported, not Corruption.
+          state_ = kCorrupt;
+          *read_status = Status::NotSupported(
+              "GetMergeOperands() does not support entity merge operands");
+          return false;
+        }
+        state_ = kMerge;
+        // value_pinner is not set from plain_table_reader.cc for example.
+        push_entity_operand(value, value_pinner);
+        PERF_COUNTER_ADD(internal_merge_point_lookup_count, 1);
+        // ShouldMerge() gets the operands as raw bytes, so it is not called
+        // once an entity operand is collected (see merge_operator.h). The
+        // continue callback of the kTypeMerge case is only for
+        // GetMergeOperands(), which fails above.
+        return true;
+
       case kTypeMerge:
         assert(State() == kNotFound || State() == kMerge);
         state_ = kMerge;
@@ -674,7 +696,10 @@ bool GetContext::SaveValue(const ParsedInternalKey& parsed_key,
         push_operand(value, value_pinner);
         PERF_COUNTER_ADD(internal_merge_point_lookup_count, 1);
 
+        // ShouldMerge() gets the operands as raw bytes, so it is not called
+        // once an entity operand is collected (see merge_operator.h).
         if (do_merge_ && merge_operator_ != nullptr &&
+            !merge_context_->HasEntityOperand() &&
             merge_operator_->ShouldMerge(
                 merge_context_->GetOperandsDirectionBackward())) {
           state_ = kFound;
@@ -728,8 +753,8 @@ Status GetContext::MergeWithNoBaseValue() {
   // `op_failure_scope` (an output parameter) is not provided (set to nullptr)
   // since a failure must be propagated regardless of its value.
   const Status s = MergeHelper::TimedFullMerge(
-      merge_operator_, user_key_, MergeHelper::kNoBaseValue,
-      merge_context_->GetOperands(), logger_, statistics_, clock_,
+      merge_operator_, merge_operator_->SupportsEntityOperands(), user_key_,
+      MergeHelper::kNoBaseValue, *merge_context_, logger_, statistics_, clock_,
       /* update_num_ops_stats */ true, /* op_failure_scope */ nullptr,
       pinnable_val_ ? pinnable_val_->GetSelf() : nullptr, columns_);
   return PostprocessMerge(s);
@@ -743,8 +768,9 @@ Status GetContext::MergeWithPlainBaseValue(const Slice& value) {
   // `op_failure_scope` (an output parameter) is not provided (set to nullptr)
   // since a failure must be propagated regardless of its value.
   const Status s = MergeHelper::TimedFullMerge(
-      merge_operator_, user_key_, MergeHelper::kPlainBaseValue, value,
-      merge_context_->GetOperands(), logger_, statistics_, clock_,
+      merge_operator_, merge_operator_->SupportsEntityOperands(), user_key_,
+      MergeHelper::kPlainBaseValue, value, *merge_context_, logger_,
+      statistics_, clock_,
       /* update_num_ops_stats */ true, /* op_failure_scope */ nullptr,
       pinnable_val_ ? pinnable_val_->GetSelf() : nullptr, columns_);
   return PostprocessMerge(s);
@@ -777,8 +803,9 @@ Status GetContext::MergeWithWideColumnBaseValue(
   // `op_failure_scope` (an output parameter) is not provided (set to nullptr)
   // since a failure must be propagated regardless of its value.
   const Status s = MergeHelper::TimedFullMerge(
-      merge_operator_, user_key_, MergeHelper::kWideBaseValue, effective_entity,
-      merge_context_->GetOperands(), logger_, statistics_, clock_,
+      merge_operator_, merge_operator_->SupportsEntityOperands(), user_key_,
+      MergeHelper::kWideBaseValue, effective_entity, *merge_context_, logger_,
+      statistics_, clock_,
       /* update_num_ops_stats */ true, /* op_failure_scope */ nullptr,
       pinnable_val_ ? pinnable_val_->GetSelf() : nullptr, columns_);
   return PostprocessMerge(s);
@@ -812,6 +839,17 @@ void GetContext::push_operand(const Slice& value, Cleanable* value_pinner) {
     merge_context_->PushOperand(value, true /*value_pinned*/);
   } else {
     merge_context_->PushOperand(value, false);
+  }
+}
+
+void GetContext::push_entity_operand(const Slice& value,
+                                     Cleanable* value_pinner) {
+  if (pinned_iters_mgr() && pinned_iters_mgr()->PinningEnabled() &&
+      value_pinner != nullptr) {
+    value_pinner->DelegateCleanupsTo(pinned_iters_mgr());
+    merge_context_->PushEntityOperand(value, true /*value_pinned*/);
+  } else {
+    merge_context_->PushEntityOperand(value, false);
   }
 }
 

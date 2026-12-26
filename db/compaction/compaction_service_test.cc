@@ -1636,6 +1636,65 @@ TEST_F(CompactionServiceTest, UnregisteredPrefixExtractorLogsWarning) {
   ASSERT_GE(logger->count(), 1);
 }
 
+// A remote compaction that writes entity merge operands returns the table
+// properties with num_entity_merge_operands, and the primary DB sets
+// FileMetaData::has_entity_merge_operands on the installed file. Here the
+// partial merge of the remote compaction turns two plain operands into one
+// entity operand, because a base value in a lower level keeps the compaction
+// from merging them fully.
+TEST_F(CompactionServiceTest, EntityMergeOperandFileFlag) {
+  class EntityPartialMergeOperator : public MergeOperator {
+   public:
+    const char* Name() const override { return "EntityPartialMergeOperator"; }
+    bool SupportsEntityOperands() const override { return true; }
+    bool FullMergeV4(const MergeOperationInputV4& /* merge_in */,
+                     MergeOperationOutputV4* merge_out) const override {
+      merge_out->new_value = std::string("merged");
+      return true;
+    }
+    bool PartialMergeMultiV2(
+        const Slice& /* key */, const std::vector<MergeOperand>& operand_list,
+        std::variant<std::string, MergeOperationOutputV4::NewColumns>*
+            new_value,
+        Logger* /* logger */) const override {
+      *new_value = MergeOperationOutputV4::NewColumns{
+          {"n", std::to_string(operand_list.size())}};
+      return true;
+    }
+  };
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.merge_operator = std::make_shared<EntityPartialMergeOperator>();
+  ReopenWithCompactionService(&options);
+
+  ASSERT_OK(Put("a", "base"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(6);
+  ASSERT_OK(Merge("a", "p1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Merge("a", "p2"));
+  ASSERT_OK(Flush());
+  std::vector<std::vector<FileMetaData>> files_by_level;
+  dbfull()->TEST_GetFilesMetaData(db_->DefaultColumnFamily(), &files_by_level);
+  std::vector<std::string> inputs;
+  for (const auto& file : files_by_level[0]) {
+    inputs.push_back(MakeTableFileName(file.fd.GetNumber()));
+  }
+  ASSERT_EQ(2U, inputs.size());
+  const int compactions_before = GetCompactionService()->GetCompactionNum();
+  ASSERT_OK(db_->CompactFiles(CompactionOptions(), inputs, 1));
+  ASSERT_GT(GetCompactionService()->GetCompactionNum(), compactions_before);
+
+  files_by_level.clear();
+  dbfull()->TEST_GetFilesMetaData(db_->DefaultColumnFamily(), &files_by_level);
+  ASSERT_TRUE(files_by_level[0].empty());
+  ASSERT_EQ(1U, files_by_level[1].size());
+  ASSERT_TRUE(files_by_level[1][0].has_entity_merge_operands);
+  ASSERT_EQ(1U, files_by_level[6].size());
+  ASSERT_FALSE(files_by_level[6][0].has_entity_merge_operands);
+  ASSERT_EQ("merged", Get("a"));
+}
+
 TEST_F(CompactionServiceTest, BasicCompactions) {
   Options options = CurrentOptions();
   options.max_open_files = -1;
@@ -10772,6 +10831,10 @@ TEST_F(ResumableCompactionServiceTest,
 // - The first run saves progress once, at K3, after it skipped the cut-off
 //   starts of [K2] and [K3]. The resumed run seeks to K3 and keeps exactly
 //   the output files before K3.
+// - The input holds two range tombstone keys with the user key K3: the largest
+//   key of [K2], which the tombstone extended to K3, and the cut-off start of
+//   [K3]. The key in the saved progress has the type kValueTypeForResumeKey,
+//   which older releases know, and the seek to it handles both tombstone keys.
 // - The output files on both sides of K3 hold the tombstone, and no file
 //   stores kTypeMaxValid or another type that is not valid in its boundaries.
 // - Get(), forward scans and backward scans give the right values at the
@@ -10831,6 +10894,17 @@ TEST_F(ResumableCompactionServiceTest,
   ASSERT_NO_FATAL_FAILURE(compact_level(0));
   ASSERT_EQ(6, NumTableFilesAtLevel(1));
   {
+    // The largest key of [K2] is the end of its part of the tombstone.
+    std::vector<std::vector<FileMetaData>> files_by_level;
+    dbfull()->TEST_GetFilesMetaData(db_->DefaultColumnFamily(),
+                                    &files_by_level);
+    ASSERT_EQ(6, files_by_level[1].size());
+    const FileMetaData& k2_file = files_by_level[1][2];
+    ASSERT_EQ(Key(2), k2_file.smallest.user_key());
+    ASSERT_EQ(
+        InternalKey(Key(3), kMaxSequenceNumber, kTypeRangeDeletion).Encode(),
+        k2_file.largest.Encode());
+
     // [K3] starts with the point key K3 and holds the tombstone, so the
     // tombstone start is cut off there.
     std::vector<LiveFileMetaData> files;
@@ -10854,6 +10928,8 @@ TEST_F(ResumableCompactionServiceTest,
   std::atomic<int> skipped_at_canceled_progress{-1};
   std::atomic<int> canceled_progress_count{0};
   std::atomic<int> resume_seek_count{0};
+  // The key that the resumed run read from the saved progress.
+  std::string resume_key;
   SyncPoint::GetInstance()->SetCallBack(
       "CompactionMergingIterator::SkipCutOffStartKey",
       [&](void* /*arg*/) { skipped.fetch_add(1); });
@@ -10870,7 +10946,10 @@ TEST_F(ResumableCompactionServiceTest,
   SyncPoint::GetInstance()->SetCallBack(
       "CompactionJob::MaybeResumeSubcompactionProgressOnInputIterator:"
       "BeforeSeek",
-      [&](void*) { resume_seek_count.fetch_add(1); });
+      [&](void* arg) {
+        resume_seek_count.fetch_add(1);
+        resume_key = *static_cast<std::string*>(arg);
+      });
   ASSERT_NO_FATAL_FAILURE(compact_level(1));
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
@@ -10880,6 +10959,9 @@ TEST_F(ResumableCompactionServiceTest,
   ASSERT_EQ(1, canceled_progress_count.load());
   ASSERT_EQ(2, skipped_at_canceled_progress.load());
   ASSERT_EQ(1, resume_seek_count.load());
+  ASSERT_EQ(
+      InternalKey(Key(3), kMaxSequenceNumber, kValueTypeForResumeKey).Encode(),
+      resume_key);
 
   // The resumed run kept the output files [K0], [K1] and [K2] of the first run
   // and wrote the files from K3 on. The resumed bytes are exactly the sizes

@@ -74,6 +74,64 @@ TEST_F(FormatTest, InternalKeyEncodeDecode) {
   }
 }
 
+// The seek type must sort before every real entry with the same user key and
+// sequence number, so it must be at least as large as every value type.
+TEST_F(FormatTest, ValueTypeForSeekIsLargest) {
+  for (int t = 0; t < kTypeMaxValid; ++t) {
+    const ValueType type = static_cast<ValueType>(t);
+    if (IsValueType(type)) {
+      SCOPED_TRACE("type=" + std::to_string(t));
+      ASSERT_GE(kValueTypeForSeek, type);
+    }
+  }
+}
+
+// The resume key of a compaction is stored, and a worker of an older release
+// can seek to it, so its type stays 0x18, which older releases know. A seek to
+// it finds the same entries as a seek with kValueTypeForSeek: the range
+// tombstone keys that can have the same user key sort after both. The comment
+// of kValueTypeForResumeKey covers index separators.
+TEST_F(FormatTest, ValueTypeForResumeKey) {
+  ASSERT_EQ(0x18, static_cast<int>(kValueTypeForResumeKey));
+
+  const InternalKeyComparator icmp(BytewiseComparator());
+  // The largest key of a file that a range tombstone extended.
+  const std::string extended_largest =
+      IKey("foo", kMaxSequenceNumber, kTypeRangeDeletion);
+  // A range tombstone start that was cut off at the smallest key of a file. It
+  // has the sequence number of that key.
+  const std::string cut_off_start = IKey("foo", 100, kTypeMaxValid);
+  for (const ValueType type : {kValueTypeForResumeKey, kValueTypeForSeek}) {
+    SCOPED_TRACE("type=" + std::to_string(static_cast<int>(type)));
+    const std::string seek_key = IKey("foo", kMaxSequenceNumber, type);
+    ASSERT_LT(icmp.Compare(seek_key, extended_largest), 0);
+    ASSERT_LT(icmp.Compare(seek_key, cut_off_start), 0);
+  }
+}
+
+// A stored 0x1A key (kTypeLegacyTruncatedRangeDelBoundary) still parses and
+// compares as before. 0x1A is not a value type, and the entity operand type
+// is larger, so releases that accept 0x1A in a stored key do not accept an
+// entity operand as valid.
+TEST_F(FormatTest, StoredOldMaxValidTypeParses) {
+  ASSERT_EQ(0x1A, static_cast<int>(kTypeLegacyTruncatedRangeDelBoundary));
+  ASSERT_GT(kTypeMergeEntity, kTypeLegacyTruncatedRangeDelBoundary);
+  ASSERT_FALSE(IsValueType(kTypeLegacyTruncatedRangeDelBoundary));
+
+  const std::string stored =
+      IKey("foo", 100, kTypeLegacyTruncatedRangeDelBoundary);
+  ParsedInternalKey parsed;
+  ASSERT_OK(ParseInternalKey(stored, &parsed, true /* log_err_key */));
+  ASSERT_EQ("foo", parsed.user_key);
+  ASSERT_EQ(100U, parsed.sequence);
+  ASSERT_EQ(kTypeLegacyTruncatedRangeDelBoundary, parsed.type);
+
+  // Within one sequence number, a larger type sorts first.
+  const InternalKeyComparator icmp(BytewiseComparator());
+  ASSERT_LT(icmp.Compare(stored, IKey("foo", 100, kTypeValue)), 0);
+  ASSERT_GT(icmp.Compare(stored, IKey("foo", 101, kTypeValue)), 0);
+}
+
 TEST_F(FormatTest, InternalKeyShortSeparator) {
   // When user keys are same
   ASSERT_EQ(IKey("foo", 100, kTypeValue),
