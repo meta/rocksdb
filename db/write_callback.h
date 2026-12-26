@@ -22,6 +22,11 @@ class WriteCallback {
 
   // return true if writes with this callback can be batched with other writes
   virtual bool AllowWriteBatching() = 0;
+
+  // Returns true if this callback checks the column families of the entity
+  // merge operands in the batch. DBImpl::WriteImpl() adds such a callback to a
+  // write whose batch has entity merge operands but no such check.
+  virtual bool ChecksMergeEntity() const { return false; }
 };
 
 }  // namespace ROCKSDB_NAMESPACE

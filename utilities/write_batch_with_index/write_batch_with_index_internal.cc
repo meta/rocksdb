@@ -210,6 +210,7 @@ void BaseDeltaIterator::AssertInvariants() {
   }
   // we don't support those yet
   assert(delta_iterator_->Entry().type != kMergeRecord &&
+         delta_iterator_->Entry().type != kMergeEntityRecord &&
          delta_iterator_->Entry().type != kLogDataRecord);
   int compare = comparator_->CompareWithoutTimestamp(
       delta_iterator_->Entry().key, /*a_has_ts=*/false, base_iterator_->key(),
@@ -341,7 +342,8 @@ void BaseDeltaIterator::SetValueAndColumnsFromDelta() {
         column_family_, delta_entry.key, MergeHelper::kWideBaseValue,
         delta_entry.value, merge_context_, &merge_result_,
         /* result_operand */ nullptr, &result_type);
-  } else if (delta_entry.type == kMergeRecord) {
+  } else if (delta_entry.type == kMergeRecord ||
+             delta_entry.type == kMergeEntityRecord) {
     if (equal_keys_) {
       if (!base_iterator_->PrepareValue()) {
         assert(!BaseValid());
@@ -565,6 +567,11 @@ WBWIIteratorImpl::Result WBWIIteratorImpl::FindLatestUpdate(
           result = WBWIIteratorImpl::kMergeInProgress;
           merge_context->PushOperand(entry.value);
           break;
+        case kMergeEntityRecord:
+          result = WBWIIteratorImpl::kMergeInProgress;
+          merge_context->PushOperand(kTypeMergeEntity, entry.value,
+                                     false /* operand_pinned */);
+          break;
         case kLogDataRecord:
           break;  // ignore
         case kXIDRecord:
@@ -640,6 +647,10 @@ Status ReadableWriteBatch::GetEntryFromDataOffset(size_t data_offset,
     case kTypeColumnFamilyMerge:
     case kTypeMerge:
       *type = kMergeRecord;
+      break;
+    case kTypeColumnFamilyMergeEntity:
+    case kTypeMergeEntity:
+      *type = kMergeEntityRecord;
       break;
     case kTypeLogData:
       *type = kLogDataRecord;
@@ -767,7 +778,8 @@ WriteEntry WBWIIteratorImpl::Entry() const {
   assert(s.ok());
   assert(ret.type == kPutRecord || ret.type == kPutEntityRecord ||
          ret.type == kDeleteRecord || ret.type == kSingleDeleteRecord ||
-         ret.type == kDeleteRangeRecord || ret.type == kMergeRecord);
+         ret.type == kDeleteRangeRecord || ret.type == kMergeRecord ||
+         ret.type == kMergeEntityRecord);
   // Make sure entry.key does not include user-defined timestamp.
   const Comparator* const ucmp = comparator_->GetComparator(column_family_id_);
   size_t ts_sz = ucmp->timestamp_size();
