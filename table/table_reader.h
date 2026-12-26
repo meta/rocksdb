@@ -28,6 +28,7 @@ class Iterator;
 struct ParsedInternalKey;
 class Slice;
 class Arena;
+class BlockBasedTable;
 struct ReadOptions;
 struct TableProperties;
 class GetContext;
@@ -246,6 +247,13 @@ class TableReader {
   virtual void MarkObsolete(uint32_t /*uncache_aggressiveness*/) {
     // no-op as default
   }
+
+  // Returns this reader as a BlockBasedTable when it supports the late I/O
+  // handoff (a point lookup split into a block cache phase and a storage read
+  // phase, see BlockBasedTable::SupportsLateHandoff()), else nullptr. The
+  // default returns nullptr. A reader that wraps another reader keeps this
+  // default, because the handoff would bypass the wrapper.
+  virtual BlockBasedTable* AsLateHandoffTable() { return nullptr; }
 };
 
 }  // namespace ROCKSDB_NAMESPACE
