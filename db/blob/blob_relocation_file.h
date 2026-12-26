@@ -130,7 +130,9 @@
 //   padding only wastes space. The table builder also turns off compression
 //   sampling (BlockBasedTableBuilder::StartBlobRelocationFile()), because
 //   sampling reports stats for user data and these data blocks hold only
-//   location entries.
+//   location entries. The data blocks that hold location entries (location
+//   blocks) use the column family's SST compression (see
+//   NewBlobRelocationTableBuilder()).
 //
 // Directory
 // ---------
@@ -181,6 +183,9 @@
 //                                     stable blob cache
 //   range of an uncompressed value    never: only the range bytes are read,
 //   (callers send only strict parts)  not the record trailer
+//   raw read (GC copies the           always; the read returns the checked
+//   stored bytes)                     record checksum, so the copy reuses it
+//                                     (the value is never decompressed)
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -340,6 +345,18 @@ struct BlobRelocationFileMetadata {
 // base of 0 turns the context off (ChecksumModifierForContext() returns 0),
 // so a mixed value of 0 becomes a fixed nonzero value (0x9e3779b9).
 uint32_t BlobRelocationChecksumSeed(uint64_t origin_file_number);
+
+// The record checksum of a relocated value (see "Record" at the top of this
+// file), built from `payload_crc32c`, the CRC32C (crc32c::Value, not masked) of
+// its stored bytes: crc32c::Mask of that CRC extended with the compression
+// byte, plus the context modifier of (BlobRelocationChecksumSeed(origin),
+// original offset). Indirect blob GC uses it when it moves a value out of a
+// normal blob file: it has checked the value's CRC with the blob log record,
+// so the bytes are hashed only once.
+uint32_t BlobRelocationRecordChecksum(uint32_t payload_crc32c,
+                                      CompressionType compression,
+                                      uint64_t origin_file_number,
+                                      uint64_t original_value_offset);
 
 // Encodes the relocation key (see "Key" at the top of this file). Both parts
 // are fixed-width and big-endian, so the bytewise comparator orders keys in
