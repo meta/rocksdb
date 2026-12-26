@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "db/blob/blob_gen2_format.h"
 #include "db/version_edit.h"
 #include "port/likely.h"
 #include "rocksdb/flush_block_policy.h"
@@ -95,7 +96,10 @@ class BlockBasedTableBuilder : public TableBuilder {
   // (TableBuilderOptions::embedded_blob_options set, as
   // NewBlobRelocationTableBuilder does), a persisted file identity
   // (orig_file_number and db_session_id), the bytewise comparator without
-  // timestamps, and the kCRC32c checksum type; otherwise InvalidArgument.
+  // timestamps, and the kCRC32c checksum type; otherwise InvalidArgument. The
+  // builder must not buffer data blocks for dictionary sampling
+  // (NewBlobRelocationTableBuilder sets
+  // TableBuilderOptions::ignore_data_block_dictionary).
   Status StartBlobRelocationFile();
 
   // Registers an old file number that may be routed to this file. The file
@@ -111,10 +115,25 @@ class BlockBasedTableBuilder : public TableBuilder {
   // number, and calls must be in strictly increasing (origin, original offset)
   // order. A payload above kMaxSimpleGen2BlobPayloadSize or an unsupported
   // compression type is also rejected. All these cases return InvalidArgument.
+  // When `record_checksum` is not null, the record gets that checksum, which
+  // the caller computed when it checked the payload (indirect blob GC; see
+  // BlobRelocationRecordChecksum()), and the payload is not hashed again. When
+  // it is null, the builder computes the checksum.
   Status AddBlobRelocation(uint64_t origin_file_number,
                            uint64_t original_value_offset,
                            const Slice& stored_payload,
-                           CompressionType compression);
+                           CompressionType compression,
+                           const uint32_t* record_checksum);
+
+  // Streaming counterpart, with the same checks. The source checks the exact
+  // stored bytes with the record checks of the file it reads and returns the
+  // new record checksum (see VerifiedBlobStoredSource). If the source fails,
+  // the caller must abandon the whole output and must not publish it.
+  Status AddBlobRelocation(uint64_t origin_file_number,
+                           uint64_t original_value_offset,
+                           uint64_t stored_value_size,
+                           CompressionType compression,
+                           const VerifiedBlobStoredSource& source);
 
   // Returns the encoded directory and tail size after Finish() succeeds.
   // Otherwise returns the builder's error status, or InvalidArgument if the
@@ -305,14 +324,27 @@ class BlockBasedTableBuilder : public TableBuilder {
   // `compression`, and is written as is. Also updates the embedded-blob
   // counters and encodes a same-file BlobIndex into
   // rep_->embedded_blob_state->blob_index_buf. When non-null, `record_offset`
-  // receives the file offset where the record starts. The record checksum uses
-  // `checksum_context` when it is not null (a relocation record, see
-  // SimpleGen2ChecksumContext), else the file's base context checksum and the
-  // record's file offset.
+  // receives the file offset where the record starts. The record checksum is
+  // `*record_checksum` when it is not null (computed earlier by the caller).
+  // Otherwise the builder computes it with `checksum_context` when that is not
+  // null (a relocation record, see SimpleGen2ChecksumContext), else with the
+  // file's base context checksum and the record's file offset.
   Status WriteEmbeddedBlobRecord(
       const Slice& payload, CompressionType compression,
       uint64_t* record_offset,
-      const SimpleGen2ChecksumContext* checksum_context);
+      const SimpleGen2ChecksumContext* checksum_context,
+      const uint32_t* record_checksum);
+
+  // Checks one value for both AddBlobRelocation() overloads: the file must be
+  // started and healthy, the stored size must be 1 to
+  // kMaxSimpleGen2BlobPayloadSize bytes, the compression type must be
+  // supported, and the origin must be older than this file. Returns the
+  // builder's error if the builder has already failed, and InvalidArgument
+  // for the other cases. An origin that is not older also fails the builder,
+  // because the reader would reject the finished file.
+  Status CheckBlobRelocationValue(uint64_t origin_file_number,
+                                  uint64_t stored_value_size,
+                                  CompressionType compression);
 
   // Relocation files: a location entry covers a group of values of one origin
   // (see db/blob/blob_relocation_file.h). Before a record of
@@ -397,10 +429,25 @@ struct BlobRelocationTableFileInfo {
 // - Table options: MakeBlobRelocationTableOptions(`table_options`).
 // - Other settings: from `mutable_cf_options`, with blob indirection and the
 //   prefix extractor turned off.
-// - Data blocks: written with kNoCompression. They hold only location entries
-//   (see db/blob/blob_relocation_file.h). The builder writes each value
-//   itself, outside the data blocks, already in stored form, as an embedded
-//   blob record.
+// - Data blocks: they hold only location entries (see
+//   db/blob/blob_relocation_file.h). They use the column family's
+//   bottommost_compression if it is set, else its compression. Bottommost comes
+//   first because a relocation file holds values that indirect blob GC moved
+//   out of old files, and such long-lived data is like bottommost data (a
+//   design choice). The builder writes each value itself, outside the data
+//   blocks, already in stored form, as an embedded blob record; values are
+//   never recompressed.
+// - No parallel compression: it writes data blocks to the file from other
+//   threads, while the builder writes the records from the calling thread.
+// - No dictionary: dictionary sampling holds the data blocks in memory until
+//   the sampling ends. Location blocks are small, so a dictionary is not worth
+//   that memory (a design choice). The builder sets max_dict_bytes and
+//   zstd_max_train_bytes to 0. It also sets
+//   TableBuilderOptions::ignore_data_block_dictionary, so the builder ignores
+//   the dictionary guidance of a custom compression manager (dictionary
+//   sampling or a pre-defined dictionary) and never buffers data blocks. Such a
+//   manager works for normal SSTs, so it must not make the relocation file fail
+//   to start. A compressor that brings its own dictionary can still use it.
 //
 // `comparator` must use the bytewise comparator and outlive the builder. If
 // starting the file fails, the builder is abandoned and `*builder` is reset, so
