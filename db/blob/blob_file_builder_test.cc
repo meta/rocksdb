@@ -202,6 +202,68 @@ TEST_F(BlobFileBuilderTest, BuildAndCheckOneFile) {
                  kNoCompression, expected_key_value_pairs, blob_indexes);
 }
 
+TEST_F(BlobFileBuilderTest, StableIdentityIndex) {
+  Options options;
+  options.cf_paths.emplace_back(
+      test::PerThreadDBPath(mock_env_.get(),
+                            "BlobFileBuilderTest_StableIdentityIndex"),
+      0);
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = true;
+  options.env = mock_env_.get();
+
+  ImmutableOptions immutable_options(options);
+  MutableCFOptions mutable_cf_options(options);
+  std::vector<std::string> blob_file_paths;
+  std::vector<BlobFileAddition> blob_file_additions;
+  BlobFileBuilder builder(
+      TestFileNumberGenerator(), fs_, &immutable_options, &mutable_cf_options,
+      &file_options_, &write_options_, "" /*db_id*/, "" /*db_session_id*/,
+      /*job_id=*/1, /*column_family_id=*/123, "foobar", Env::WLTH_MEDIUM,
+      nullptr /*IOTracer*/, nullptr /*BlobFileCompletionCallback*/,
+      BlobFileCreationReason::kFlush, immutable_options.cf_paths.front().path,
+      &blob_file_paths, &blob_file_additions);
+
+  const std::string value = "logical uncompressed value";
+  std::string encoded;
+  ASSERT_OK(builder.Add("key", value, &encoded));
+  ASSERT_OK(builder.Finish());
+
+  BlobIndex blob_index;
+  ASSERT_OK(blob_index.DecodeFrom(encoded));
+  ASSERT_TRUE(blob_index.IsIndirect());
+  EXPECT_EQ(blob_index.generation_file_number(), 2);
+  EXPECT_EQ(blob_index.origin_file_number(), 2);
+  EXPECT_EQ(blob_index.size(), value.size());
+  EXPECT_EQ(blob_index.compression(), kNoCompression);
+
+  // Blob indirection writes a normal version 1 blob file (file number 2, the
+  // first number that TestFileNumberGenerator returns). The index points to
+  // the record of the value.
+  ASSERT_EQ(blob_file_paths.size(), 1U);
+  std::unique_ptr<FSRandomAccessFile> file;
+  ASSERT_OK(fs_->NewRandomAccessFile(blob_file_paths.front(), file_options_,
+                                     &file, /*dbg=*/nullptr));
+  BlobLogSequentialReader reader(
+      std::make_unique<RandomAccessFileReader>(std::move(file),
+                                               blob_file_paths.front(), clock_),
+      clock_, /*statistics=*/nullptr);
+  BlobLogHeader header;
+  ASSERT_OK(reader.ReadHeader(&header));
+  EXPECT_EQ(header.version, kVersion1);
+  EXPECT_FALSE(header.has_ttl);
+  BlobLogRecord record;
+  uint64_t blob_offset = 0;
+  ASSERT_OK(reader.ReadRecord(
+      &record, BlobLogSequentialReader::kReadHeaderKeyBlob, &blob_offset));
+  EXPECT_EQ(blob_offset, blob_index.original_value_offset());
+  EXPECT_EQ(record.value, value);
+  BlobLogFooter footer;
+  ASSERT_OK(reader.ReadFooter(&footer));
+  EXPECT_EQ(footer.blob_count, 1U);
+  EXPECT_EQ(footer.expiration_range, ExpirationRange());
+}
+
 TEST_F(BlobFileBuilderTest, BuildAndCheckMultipleFiles) {
   // Build multiple blob files: file size limit is set to the size of a single
   // value, so each blob ends up in a file of its own
