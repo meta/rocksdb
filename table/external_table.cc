@@ -84,6 +84,9 @@ Status GetValueType(EntryType entry_type, ValueType* value_type) {
     case kEntryWideColumnEntity:
       *value_type = kTypeWideColumnEntity;
       return Status::OK();
+    case kEntryMergeEntity:
+      *value_type = kTypeMergeEntity;
+      return Status::OK();
     case kEntryRangeDeletion:
     case kEntryDeleteWithTimestamp:
     case kEntryTimedPut:
@@ -1059,6 +1062,8 @@ class ExternalTableBuilderAdapter : public TableBuilder {
     properties.num_deletions = properties_.num_deletions;
     properties.num_range_deletions = properties_.num_range_deletions;
     properties.num_merge_operands = properties_.num_merge_operands;
+    properties.num_entity_merge_operands =
+        properties_.num_entity_merge_operands;
     properties.oldest_key_time = properties_.oldest_key_time;
     properties.newest_key_time = properties_.newest_key_time;
     properties.file_creation_time = properties_.file_creation_time;
@@ -1162,8 +1167,11 @@ class ExternalTableBuilderAdapter : public TableBuilder {
     } else if (value_type == kTypeRangeDeletion) {
       properties_.num_deletions++;
       properties_.num_range_deletions++;
-    } else if (value_type == kTypeMerge) {
+    } else if (IsMergeOperandType(value_type)) {
       properties_.num_merge_operands++;
+      if (value_type == kTypeMergeEntity) {
+        properties_.num_entity_merge_operands++;
+      }
     }
     NotifyCollectTableCollectorsOnAdd(key, value, /*file_size=*/0,
                                       table_properties_collectors_,

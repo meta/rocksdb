@@ -69,6 +69,7 @@ struct TablePropertiesNames {
   static const std::string kNumFilterEntries;
   static const std::string kDeletedKeys;
   static const std::string kMergeOperands;
+  static const std::string kEntityMergeOperands;
   static const std::string kNumRangeDeletions;
   static const std::string kFormatVersion;
   static const std::string kFixedKeyLen;
@@ -333,6 +334,12 @@ struct TableProperties {
   uint64_t num_deletions = 0;
   // the number of merge operands in the table
   uint64_t num_merge_operands = 0;
+  // the number of entity merge operands in the table (merge operands whose
+  // value is a wide-column entity; see
+  // MergeOperator::SupportsEntityOperands()). They are also counted in
+  // num_merge_operands. The table property is written only when the count is
+  // not zero, so a table without entity merge operands does not have it.
+  uint64_t num_entity_merge_operands = 0;
   // the number of range deletions in this table
   uint64_t num_range_deletions = 0;
   // format version, reserved for backward compatibility
