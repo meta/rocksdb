@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -109,6 +110,22 @@ inline std::string CompressibleString(Random* rnd,
 }
 
 #ifndef NDEBUG
+// Runs `leader` in this thread and `follower` in a second thread, so that the
+// follower writes while the leader waits at the head of the write queue. If the
+// write of the follower can join a write group, both writes form one group.
+// Tests check this with the ticker WRITE_DONE_BY_OTHER.
+//
+// The leader waits until the follower is in the write queue or has returned. So
+// a follower that returns early does not hang the test. If the leader returns
+// before it reaches the write queue, the follower does not run.
+//
+// `leader` and `follower` do one write each. No other thread may write during
+// the call, also not to another DB. On return, sync point processing is off and
+// all sync point callbacks are cleared.
+void RunInOneWriteGroup(const std::function<Status()>& leader,
+                        const std::function<Status()>& follower,
+                        Status* leader_status, Status* follower_status);
+
 // An internal comparator that just forward comparing results from the
 // user comparator in it. Can be used to test entities that have no dependency
 // on internal key structure but consumes InternalKeyComparator, like
