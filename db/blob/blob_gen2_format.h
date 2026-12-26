@@ -7,14 +7,18 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
+#include <string>
 
 #include "cache/cache_key.h"
 #include "rocksdb/compression_type.h"
 #include "rocksdb/io_status.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
+#include "util/aligned_buffer.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -48,6 +52,28 @@ enum ChecksumType : char;
 // the byte source (a RandomAccessFileReader) and the checksum inputs (checksum
 // type and SimpleGen2ChecksumContext), both passed in by the caller.
 inline constexpr size_t kSimpleGen2BlobTrailerSize = 5;
+
+// Chunk size for streaming the record of one stored value (in a normal blob
+// file, also the record header and the user key): 256 KB. The size is a choice,
+// not a measurement. Indirect blob GC streams only records that are too large
+// for one batch read, so a streamed record takes a few chunk reads instead of
+// many small ones. The cost is memory: each stream uses one chunk buffer.
+// Memory use does not depend on the size of the record.
+inline constexpr size_t kBlobRelocationStreamChunkSize = 256 * 1024;
+
+// Receives each chunk of a streamed value. The Slice is valid only during the
+// call. The consumer's output is valid only if the stream returns OK.
+using BlobChunkConsumer = std::function<Status(const Slice&)>;
+
+// A source streams one stored payload to a consumer in chunks. When it returns
+// OK, it has delivered exactly the declared payload, checked it with the
+// record checks of the file it read, and set `*record_checksum` to the 4-byte
+// record checksum that the new record gets (for a relocation file, see
+// BlobRelocationRecordChecksum() in db/blob/blob_relocation_file.h). When the
+// consumer returns an error, the source must stop at once and keep no chunk
+// Slice.
+using VerifiedBlobStoredSource = std::function<Status(
+    const BlobChunkConsumer& consumer, uint32_t* record_checksum)>;
 // Largest payload size a SimpleGen2Blob record may have. It is UINT32_MAX, the
 // 32-bit value size limit of the table format, or less when size_t cannot hold
 // the payload plus the trailer. Writers and readers reject larger sizes.
@@ -188,6 +214,48 @@ void ReadSimpleGen2BlobRanges(const ReadOptions& read_options,
                               RandomAccessFileReader* file, size_t num_records,
                               SimpleGen2RangeReadRequest* reqs);
 
+// Holds the bytes that ReadCoalescedRanges() results point into.
+struct CoalescedReadBuffers {
+  std::unique_ptr<char[]> buffer;
+  AlignedBuffer direct_io_buffer;
+};
+
+// Reads `num_ranges` byte ranges of `file` with one MultiRead. The ranges are
+// sorted by offset.
+//   - Merging: with `coalesce_bytes` > 0, a range whose gap (the bytes between
+//     it and the end of the previous read) is at most `coalesce_bytes` joins
+//     that read, while the read stays at most `max_read_bytes`.
+//   - Buffer limit: reads are issued in offset order while their buffer bytes
+//     (direct-I/O alignment included) stay at most `max_total_bytes`. The first
+//     read is always issued. The ranges of later reads get Incomplete, and the
+//     caller reads them in a later call.
+//   - Errors: a range that starts before the end of an earlier range (out of
+//     order or overlapping), or whose end does not fit in uint64_t, fails with
+//     InvalidArgument, because it is a caller error and not bad file data. If
+//     the bytes of the issued reads do not fit in size_t, every range that did
+//     not fail with InvalidArgument gets MemoryLimit.
+// On success results[i] points into `buffers`. statuses[i] is the outcome of
+// range i. `num_reads` and `read_bytes`, when set, receive the number of reads
+// issued and their bytes (merged gaps included).
+void ReadCoalescedRanges(const ReadOptions& read_options,
+                         RandomAccessFileReader* file, uint64_t coalesce_bytes,
+                         uint64_t max_read_bytes, uint64_t max_total_bytes,
+                         size_t num_ranges, const uint64_t* offsets,
+                         const size_t* lengths, Slice* results,
+                         Status* statuses, CoalescedReadBuffers* buffers,
+                         size_t* num_reads, uint64_t* read_bytes);
+
+// Checks one whole SimpleGen2Blob record already read into memory: its size,
+// its compression marker and its context-modified record checksum, with the
+// record's checksum context `context` (see SimpleGen2ChecksumContext).
+// `record_offset` is the record's file offset, for the error message.
+Status VerifySimpleGen2BlobRecord(ChecksumType checksum_type,
+                                  const SimpleGen2ChecksumContext& context,
+                                  const Slice& record, size_t payload_size,
+                                  uint64_t record_offset,
+                                  CompressionType expected_compression,
+                                  const std::string& file_name);
+
 // Writes a SimpleGen2Blob record for `payload` at the current end of `file`.
 // Appends the payload bytes followed by the 5-byte trailer (compression marker
 // + context-modified builtin checksum), mirroring
@@ -206,5 +274,39 @@ IOStatus WriteSimpleGen2BlobRecord(WritableFileWriter* file,
                                    const SimpleGen2ChecksumContext& context,
                                    const Slice& payload,
                                    CompressionType compression);
+
+// Like WriteSimpleGen2BlobRecord(), but writes the 4-byte `record_checksum`
+// that the caller computed earlier instead of hashing `payload` again. The
+// caller must have checked the payload with it (for example, indirect blob GC
+// copies a checked record).
+IOStatus WriteSimpleGen2BlobRecordWithChecksum(
+    WritableFileWriter* file, const WriteOptions& write_options,
+    const Slice& payload, CompressionType compression,
+    uint32_t record_checksum);
+
+// Reads the `payload_size` bytes at `payload_offset` in chunks of
+// kBlobRelocationStreamChunkSize (256 KB), so memory use does not depend on
+// the value size, gives each chunk to `consumer`, and sets `*payload_crc32c`
+// to the CRC32C (crc32c::Value, not masked) of all the bytes. It checks
+// nothing: the caller compares the CRC with the record checks of its file.
+// The caller checks the file bounds. The consumer receives bytes before the
+// check, so its output must not be published unless the caller's check
+// passes.
+Status StreamBlobStoredPayload(const ReadOptions& read_options,
+                               RandomAccessFileReader* file,
+                               uint64_t payload_offset, uint64_t payload_size,
+                               const BlobChunkConsumer& consumer,
+                               uint32_t* payload_crc32c);
+
+// Writes a record from a verified source without holding the whole payload in
+// memory: the payload chunks, then the trailer (`compression` and the record
+// checksum that the source returns). If the source fails, or delivers too few
+// or too many bytes, the function returns an error and the partial file must
+// not be published.
+Status WriteSimpleGen2BlobRecordStream(WritableFileWriter* file,
+                                       const WriteOptions& write_options,
+                                       uint64_t payload_size,
+                                       CompressionType compression,
+                                       const VerifiedBlobStoredSource& source);
 
 }  // namespace ROCKSDB_NAMESPACE
