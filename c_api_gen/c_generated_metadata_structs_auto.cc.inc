@@ -300,6 +300,12 @@ const char* rocksdb_table_properties_blob_reference_descriptor(
   return props->rep.blob_reference_descriptor.data();
 }
 
+const char* rocksdb_table_properties_blob_reference_classification(
+    const rocksdb_table_properties_t* props, size_t* size) {
+  *size = props->rep.blob_reference_classification.size();
+  return props->rep.blob_reference_classification.data();
+}
+
 /* CompactionJobStats */
 
 uint64_t rocksdb_compaction_job_stats_elapsed_micros(
