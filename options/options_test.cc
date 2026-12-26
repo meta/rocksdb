@@ -167,6 +167,7 @@ TEST_F(OptionsTest, GetOptionsFromMapTest) {
       {"enable_blob_files", "true"},
       {"enable_blob_indirection", "true"},
       {"pin_blob_relocation_location_blocks", "true"},
+      {"blob_indirection_max_references_per_sst", "8192"},
       {"min_blob_size", "1K"},
       {"blob_file_size", "1G"},
       {"blob_file_writable_file_max_buffer_size", "128K"},
@@ -331,6 +332,7 @@ TEST_F(OptionsTest, GetOptionsFromMapTest) {
   ASSERT_EQ(new_cf_opt.enable_blob_files, true);
   ASSERT_EQ(new_cf_opt.enable_blob_indirection, true);
   ASSERT_EQ(new_cf_opt.pin_blob_relocation_location_blocks, true);
+  ASSERT_EQ(new_cf_opt.blob_indirection_max_references_per_sst, 8192U);
   ASSERT_EQ(new_cf_opt.min_blob_size, 1ULL << 10);
   ASSERT_EQ(new_cf_opt.blob_file_size, 1ULL << 30);
   ASSERT_EQ(new_cf_opt.blob_file_writable_file_max_buffer_size, 128ULL << 10);
@@ -2796,6 +2798,7 @@ TEST_F(OptionsOldApiTest, GetOptionsFromMapTest) {
       {"enable_blob_files", "true"},
       {"enable_blob_indirection", "true"},
       {"pin_blob_relocation_location_blocks", "true"},
+      {"blob_indirection_max_references_per_sst", "8192"},
       {"min_blob_size", "1K"},
       {"blob_file_size", "1G"},
       {"blob_file_writable_file_max_buffer_size", "128K"},
@@ -2957,6 +2960,7 @@ TEST_F(OptionsOldApiTest, GetOptionsFromMapTest) {
   ASSERT_EQ(new_cf_opt.enable_blob_files, true);
   ASSERT_EQ(new_cf_opt.enable_blob_indirection, true);
   ASSERT_EQ(new_cf_opt.pin_blob_relocation_location_blocks, true);
+  ASSERT_EQ(new_cf_opt.blob_indirection_max_references_per_sst, 8192U);
   ASSERT_EQ(new_cf_opt.min_blob_size, 1ULL << 10);
   ASSERT_EQ(new_cf_opt.blob_file_size, 1ULL << 30);
   ASSERT_EQ(new_cf_opt.blob_file_writable_file_max_buffer_size, 128ULL << 10);

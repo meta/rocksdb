@@ -5598,6 +5598,12 @@ const char* rocksdb_table_properties_blob_reference_descriptor(
   return props->rep.blob_reference_descriptor.data();
 }
 
+const char* rocksdb_table_properties_blob_reference_classification(
+    const rocksdb_table_properties_t* props, size_t* size) {
+  *size = props->rep.blob_reference_classification.size();
+  return props->rep.blob_reference_classification.data();
+}
+
 /* CompactionJobStats */
 
 uint64_t rocksdb_compaction_job_stats_elapsed_micros(
@@ -10947,6 +10953,16 @@ void rocksdb_options_set_pin_blob_relocation_location_blocks(
 unsigned char rocksdb_options_get_pin_blob_relocation_location_blocks(
     rocksdb_options_t* opt) {
   return opt->rep.pin_blob_relocation_location_blocks;
+}
+
+void rocksdb_options_set_blob_indirection_max_references_per_sst(
+    rocksdb_options_t* opt, uint64_t v) {
+  opt->rep.blob_indirection_max_references_per_sst = v;
+}
+
+uint64_t rocksdb_options_get_blob_indirection_max_references_per_sst(
+    rocksdb_options_t* opt) {
+  return opt->rep.blob_indirection_max_references_per_sst;
 }
 
 void rocksdb_options_set_min_blob_size(rocksdb_options_t* opt, uint64_t v) {
