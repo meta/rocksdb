@@ -102,6 +102,9 @@ struct TablePropertiesNames {
   static const std::string kSeparateKeyValueInDataBlock;
   static const std::string kUncompressedDataSize;
   static const std::string kLsmInfoAtCreation;
+  // Reserved for RocksDB: the name of the field blob_reference_descriptor in
+  // TableProperties. A user property collector must not emit it.
+  static const std::string kBlobReferenceDescriptorProperty;
 };
 
 // `TablePropertiesCollector` provides the mechanism for users to collect
@@ -486,6 +489,17 @@ struct TableProperties {
 
   // Sequence number to time mapping, delta encoded.
   std::string seqno_to_time_mapping;
+
+  // Internal to blob indirection (see enable_blob_indirection in
+  // advanced_options.h): the encoded descriptor of the SST's exact blob
+  // reference metadata, which lists every blob file reference of the SST. The
+  // encoding is internal and may change between releases. Empty means absent;
+  // the writer never writes an empty value. The property name,
+  // TablePropertiesNames::kBlobReferenceDescriptorProperty, is reserved for
+  // RocksDB. A user property collector must not emit it, because RocksDB reads
+  // the value back into this field, and a value that does not match the SST
+  // makes reads of this metadata fail with Corruption.
+  std::string blob_reference_descriptor;
 
   // user collected properties
   UserCollectedProperties user_collected_properties;

@@ -425,6 +425,16 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
 
   std::shared_ptr<const TableProperties> GetTableProperties() const override;
 
+  Status VerifyBlobReferenceMetadata(
+      const ReadOptions& read_options,
+      const Slice& expected_descriptor) const override;
+  Status ForEachBlobReferenceInEntries(
+      const ReadOptions& read_options,
+      const std::function<Status(const BlobReference&)>& visit) const override;
+  Status VerifyBlobReferencesMatchEntries(
+      const ReadOptions& read_options,
+      const Slice& expected_descriptor) const override;
+
   const SeqnoToTimeMapping& GetSeqnoToTimeMapping() const;
 
   size_t ApproximateMemoryUsage() const override;
@@ -925,6 +935,11 @@ struct BlockBasedTable::Rep {
   std::shared_ptr<const TableProperties> table_properties;
   SeqnoToTimeMapping seqno_to_time_mapping;
   BlockHandle index_handle;
+  // Handle of the exact blob reference index block, from the meta-index entry
+  // kBlobReferenceIndexBlockName (db/blob/blob_reference_metadata.h). Null
+  // when the SST has no such entry. It is kept here at open, so a later read
+  // of the metadata does not read the meta-index again.
+  BlockHandle blob_reference_index_handle = BlockHandle::NullBlockHandle();
   BlockBasedTableOptions::IndexType index_type;
   bool whole_key_filtering;
   bool prefix_filtering;
