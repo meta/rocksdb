@@ -2866,6 +2866,27 @@ Status BlockBasedTable::VerifyBlobReferencesMatchEntries(
   return Status::OK();
 }
 
+Status BlockBasedTable::ReadBlobReferenceGroups(
+    const ReadOptions& read_options, const Slice& expected_descriptor,
+    const std::function<Status(size_t buffer_bytes)>& before_allocation,
+    std::vector<BlobReferenceGroup>* groups) const {
+  if (groups == nullptr) {
+    return Status::InvalidArgument("Null blob reference group output");
+  }
+  if (rep_ == nullptr) {
+    return Status::Corruption("Missing block-based table reader state");
+  }
+  // The index holds every group total, so no data block is read. The decoder
+  // checks that the totals add up to the descriptor.
+  BlobReferenceMetadataDescriptor descriptor;
+  BlobReferenceIndex index;
+  Status status = ReadBlobReferenceIndex(
+      *rep_, read_options, expected_descriptor, &descriptor, &index);
+  return status.ok()
+             ? CopyIndirectBlobReferenceGroups(index, before_allocation, groups)
+             : status;
+}
+
 const SeqnoToTimeMapping& BlockBasedTable::GetSeqnoToTimeMapping() const {
   return rep_->seqno_to_time_mapping;
 }
