@@ -1255,6 +1255,21 @@ struct AdvancedColumnFamilyOptions {
   //    direct-write state first; APIs that intentionally skip the flush, or
   //    run while WAL is locked, can return NotSupported.
   //  - not compatible with MemPurge or user-defined timestamps.
+  //  - a failed sync or seal of a blob direct write file sets at least a fatal
+  //    background error: in a flush, also for a retryable error and with
+  //    paranoid_checks=false; in a WAL sync or a write with sync=true, with
+  //    paranoid_checks=true or for an IOFenced error. If a write fails to
+  //    append its values to a blob file, or to seal a full blob file before it
+  //    starts a new one, the write returns the error, and the background error
+  //    is set later: by the next WAL sync that needs that file (under the
+  //    conditions above), or by the flush of its memtable. There is no
+  //    automatic recovery, and the DB must be reopened. An OnBackgroundError
+  //    listener is called for this error, but it cannot suppress or change it.
+  //    The blob file holds the only copy of its values; the reopen replays the
+  //    WALs, but at this commit alone it does not keep blob files that were
+  //    sealed while their memtable was not flushed, so values in them can be
+  //    lost. A failed fsync of the blob directory gets the normal error mapping
+  //    with paranoid_checks=true.
   //  - DB::IngestWriteBatchWithIndex() is not supported while any live column
   //    family enables this option.
   //  - read-only and secondary opens can read flushed/manifest-visible blob
@@ -1269,6 +1284,31 @@ struct AdvancedColumnFamilyOptions {
   // to about blob_file_size * blob_direct_write_partitions for each memtable
   // not flushed yet (up to max_write_buffer_number). Blob files written by
   // flush or compaction instead fail that job and are deleted.
+  //
+  // WAL sync: every WAL sync (a write with sync=true, SyncWAL(),
+  // FlushWAL(true), and the sync of closed WALs before a flush) first syncs the
+  // blob direct write files and the directory entries of new blob files, and
+  // then fsyncs the WALs. So when a WAL sync returns OK, the blob values of all
+  // WAL records written before the sync started are durable. A sync write also
+  // covers its own records. SyncWAL() and FlushWAL(true) do not keep writers
+  // out. After a power loss, a write made while they run can leave a WAL record
+  // that survives while its blob value cannot be read; a read of that key after
+  // recovery can then fail. With manual_wal_flush, FlushWAL(true) first writes
+  // the WAL buffer. It returns any error of that write, or calls SyncWAL() if
+  // the write succeeds.
+  //
+  // IMPORTANT: some callbacks run while their thread holds a lock of the blob
+  // direct write files of this DB: OnBlobFileCreationStarted and
+  // OnBlobFileCreated for blob direct write files (not for blob files that a
+  // flush or compaction builds), and file I/O listener callbacks for blob
+  // direct write files (see EventListener::ShouldBeNotifiedOnFileIO()). From
+  // these callbacks, do not write to the same DB, and do not call SyncWAL() or
+  // FlushWAL(true) on it: such a call can hang. In a callback on a flush thread
+  // (a flush seal), a write with sync=true or a WAL sync hangs, because it
+  // syncs the blob files first. In a callback on a write thread, any write to
+  // the same DB hangs, as it does without blob direct write. A file I/O
+  // callback that runs during the blob sync of a WAL sync also hangs in a WAL
+  // sync of the same DB. RocksDB does not detect these calls.
   //
   // Default: false
   //
