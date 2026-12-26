@@ -685,6 +685,12 @@ struct BackgroundJobPressure {
 // callback, which deadlocks a listener that serializes its callbacks with its
 // own mutex.
 //
+// With blob direct write (ColumnFamilyOptions::enable_blob_direct_write),
+// blob file callbacks and file I/O callbacks for blob direct write files can
+// run while the thread holds a lock of the DB's blob direct write files. A
+// write or a WAL sync of the same DB from such a callback can hang. See
+// enable_blob_direct_write for details.
+//
 // Otherwise, callback functions should not run for an extended period of
 // time before the function returns, because this will slow RocksDB.
 //
@@ -976,6 +982,11 @@ class EventListener : public Customizable {
   // preventing the database from entering read-only mode. We do not provide any
   // guarantee when failed flushes/compactions will be rescheduled if the user
   // suppresses an error.
+  //
+  // Exception: a callback cannot suppress or change the background error that
+  // RocksDB sets for a failed sync or seal of a blob direct write file. RocksDB
+  // sets that error before it calls this function. See
+  // ColumnFamilyOptions::enable_blob_direct_write.
   //
   // Note that this function can run on the same threads as flush, compaction,
   // and user writes. So, it is extremely important not to perform heavy

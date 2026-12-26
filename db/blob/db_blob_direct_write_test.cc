@@ -13,8 +13,10 @@
 #include <atomic>
 #include <cassert>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <initializer_list>
@@ -45,6 +47,7 @@
 #include "db/version_set.h"
 #include "db/wide/wide_column_test_util.h"
 #include "env/composite_env_wrapper.h"
+#include "file/file_util.h"
 #include "file/filename.h"
 #include "file/random_access_file_reader.h"
 #include "port/stack_trace.h"
@@ -69,6 +72,7 @@
 #include "rocksdb/trace_reader_writer.h"
 #include "rocksdb/trace_record.h"
 #include "rocksdb/types.h"
+#include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/replayer.h"
 #include "rocksdb/wide_columns.h"
 #include "rocksdb/write_batch.h"
@@ -80,6 +84,7 @@
 #include "util/compression.h"
 #include "util/defer.h"
 #include "utilities/fault_injection_env.h"
+#include "utilities/fault_injection_fs.h"
 #include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -427,6 +432,16 @@ class RemoteBlobVisibilityFileSystem : public FileSystemWrapper {
   std::unordered_set<std::string> active_blob_paths_;
 };
 
+// Sets `callback` on both blob file sync points: BlobLogWriter::Sync() (a
+// seal, or a sync under the manager mutex) and
+// BlobLogWriter::SyncWithoutFlush() (a sync without the manager mutex, see
+// BlobFilePartitionManager).
+void SetBlobFileSyncCallBack(const std::function<void(void*)>& callback) {
+  SyncPoint::GetInstance()->SetCallBack("BlobLogWriter::Sync", callback);
+  SyncPoint::GetInstance()->SetCallBack("BlobLogWriter::SyncWithoutFlush",
+                                        callback);
+}
+
 }  // namespace
 
 class DBBlobDirectWriteTest : public DBTestBase {
@@ -462,6 +477,19 @@ class DBBlobDirectWriteTest : public DBTestBase {
       }
     }
     return s;
+  }
+
+  // Returns how many times `fn` syncs a blob file (BlobLogWriter::Sync() or
+  // BlobLogWriter::SyncWithoutFlush()).
+  // Sealing a file syncs it once, in AppendFooter().
+  int CountBlobFileSyncs(const std::function<void()>& fn) {
+    std::atomic<int> syncs{0};
+    SetBlobFileSyncCallBack([&](void* /*arg*/) { ++syncs; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    fn();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    return syncs.load();
   }
 
   size_t CountBlobFiles() {
@@ -2626,9 +2654,13 @@ TEST_F(DBBlobDirectWriteTest, FailedBlobSealLeavesMemtableFlushable) {
     Defer close_db([this]() { Close(); });
     const std::string value(1024, 'v');
     ASSERT_OK(Put("key", value));
+    // Sync the blob file now. An atomic flush first syncs the closed WALs and,
+    // before them, the blob files. With nothing left to sync, the first blob
+    // sync of the flush is the footer sync of the seal.
+    ASSERT_OK(db_->SyncWAL());
 
     // The flush fails to sync the footer of the blob file holding "key".
-    SyncPoint::GetInstance()->SetCallBack("BlobLogWriter::Sync", [&](void*) {
+    SetBlobFileSyncCallBack([&](void*) {
       fault_env->SetFilesystemActive(false, Status::NoSpace("injected"));
     });
     SyncPoint::GetInstance()->EnableProcessing();
@@ -2644,6 +2676,145 @@ TEST_F(DBBlobDirectWriteTest, FailedBlobSealLeavesMemtableFlushable) {
   }
 }
 
+// Writes "first", then "second". With a tiny blob_file_size, "second" rolls
+// the file of "first" over, and the seal of that file fails. If
+// `sync_before_seal`, SyncWAL() runs before "second", so the failed file has
+// no unsynced records. Sets `*seal_status` to the error of the failed Put()
+// and returns the status of the SyncWAL() that follows.
+Status SyncWALAfterFailedRolloverSeal(DBTestBase* test, bool sync_before_seal,
+                                      Status* seal_status) {
+  std::unique_ptr<FaultInjectionTestEnv> fault_env(
+      new FaultInjectionTestEnv(test->env_));
+  Options options =
+      wide_column_test_util::GetDirectWriteOptions(test->CurrentOptions());
+  options.env = fault_env.get();
+  options.blob_file_size = 1;
+  options.listeners.emplace_back(
+      std::make_shared<DisableAutoRecoveryListener>());
+  test->DestroyAndReopen(options);
+  Defer close_db([test]() { test->Close(); });
+  const std::string value(1024, 'v');
+  EXPECT_OK(test->Put("first", value));
+  if (sync_before_seal) {
+    EXPECT_OK(test->db_->SyncWAL());
+  }
+
+  // The seal of the full file fails to sync its footer.
+  SetBlobFileSyncCallBack([&](void*) {
+    fault_env->SetFilesystemActive(false, Status::NoSpace("injected"));
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+  *seal_status = test->Put("second", value);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_env->SetFilesystemActive(true);
+  return test->db_->SyncWAL();
+}
+
+// A file whose seal failed cannot be synced again. While it has unsynced
+// records, SyncWAL() must fail with the seal error, so that no WAL record
+// that points to those records becomes durable.
+TEST_F(DBBlobDirectWriteTest, SyncWALReturnsErrorOfFailedRolloverSeal) {
+  Status seal_status;
+  Status s = SyncWALAfterFailedRolloverSeal(this, /*sync_before_seal=*/false,
+                                            &seal_status);
+  ASSERT_TRUE(seal_status.IsNoSpace()) << seal_status.ToString();
+  ASSERT_EQ(s.code(), seal_status.code()) << s.ToString();
+  ASSERT_TRUE(s.IsNoSpace()) << s.ToString();
+}
+
+// An earlier SyncWAL() already synced every record of the file whose seal
+// failed, so the file needs no sync, and the next SyncWAL() succeeds.
+TEST_F(DBBlobDirectWriteTest, SyncWALSkipsFailedSealOfSyncedFile) {
+  Status seal_status;
+  Status s = SyncWALAfterFailedRolloverSeal(this, /*sync_before_seal=*/true,
+                                            &seal_status);
+  ASSERT_TRUE(seal_status.IsNoSpace()) << seal_status.ToString();
+  ASSERT_OK(s);
+}
+
+// A flush of "default" syncs the closed WAL and, before it, the blob files of
+// "other", without the DB mutex. "other" is dropped and its handle destroyed
+// during that blob sync. Its manager and the BlobFileCache that the manager
+// uses must stay alive until the sync ends; ASAN reports a
+// heap-use-after-free otherwise. The blob files of the test Env report a sync
+// that is not thread safe, so this blob sync runs under the manager mutex; see
+// DropColumnFamilyDuringUnlockedBlobFsync for the fsync without it.
+TEST_F(DBBlobDirectWriteTest, DropColumnFamilyDuringBlobSyncBeforeWalSync) {
+  Options options = GetDirectWriteOptions();
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(1, "large", std::string(1024, 'v')));
+  ASSERT_OK(Put(0, "small", "s"));
+
+  std::atomic<bool> dropped{false};
+  SetBlobFileSyncCallBack([&](void*) {
+    if (dropped.exchange(true)) {
+      return;
+    }
+    EXPECT_OK(db_->DropColumnFamily(handles_[1]));
+    EXPECT_OK(db_->DestroyColumnFamilyHandle(handles_[1]));
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+  // The callback captures locals, so clear it also when an assertion fails.
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  ASSERT_OK(Flush(0));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  handles_.resize(1);
+  ASSERT_TRUE(dropped);
+  ASSERT_EQ(Get("small"), "s");
+}
+
+// With the WAL off, no WAL file is ever closed, so the closed-WAL sync before
+// a flush in a DB with 2 column families syncs no WAL. It must then sync no
+// blob file either: "other" keeps its unsynced blob file, and the flush of
+// "default", which has no blob file to seal, syncs no blob file.
+TEST_F(DBBlobDirectWriteTest, ClosedWalSyncWithWalOffSkipsBlobSync) {
+  Options options = GetDirectWriteOptions();
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  WriteOptions no_wal;
+  no_wal.disableWAL = true;
+  ASSERT_OK(db_->Put(no_wal, handles_[1], "large", std::string(1024, 'v')));
+  ASSERT_OK(db_->Put(no_wal, handles_[0], "small", "s"));
+  ASSERT_EQ(CountBlobFileSyncs([&]() { ASSERT_OK(Flush(0)); }), 0);
+}
+
+// An atomic flush runs the closed-WAL sync with any number of column
+// families. With the WAL off it syncs no WAL, so the only blob sync of the
+// flush is the seal of the one blob file.
+TEST_F(DBBlobDirectWriteTest, AtomicFlushWithWalOffSkipsBlobSync) {
+  Options options = GetDirectWriteOptions();
+  options.atomic_flush = true;
+  DestroyAndReopen(options);
+  WriteOptions no_wal;
+  no_wal.disableWAL = true;
+  ASSERT_OK(db_->Put(no_wal, "large", std::string(1024, 'v')));
+  ASSERT_EQ(CountBlobFileSyncs([&]() { ASSERT_OK(Flush()); }), 1);
+}
+
+// The WAL is on. The flush of "default" switches the WAL and syncs the closed
+// WAL. A large value then goes to "other" without a WAL record, so the current
+// WAL stays empty, and the flush of "other" switches no WAL. Its closed-WAL
+// sync finds no WAL left to sync, so the only blob sync of that flush is the
+// seal of the blob file of "other".
+TEST_F(DBBlobDirectWriteTest, ClosedWalSyncOfSyncedWalsSkipsBlobSync) {
+  Options options = GetDirectWriteOptions();
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(0, "a", "s"));
+  ASSERT_OK(Put(1, "b", "s"));
+  ASSERT_OK(Flush(0));
+  WriteOptions no_wal;
+  no_wal.disableWAL = true;
+  ASSERT_OK(db_->Put(no_wal, handles_[1], "large", std::string(1024, 'v')));
+  ASSERT_EQ(CountBlobFileSyncs([&]() { ASSERT_OK(Flush(1)); }), 1);
+}
+
 TEST_F(DBBlobDirectWriteTest, FailedBlobFooterSyncFailsRetriedFlush) {
   std::unique_ptr<FaultInjectionTestEnv> fault_env(
       new FaultInjectionTestEnv(env_));
@@ -2657,7 +2828,7 @@ TEST_F(DBBlobDirectWriteTest, FailedBlobFooterSyncFailsRetriedFlush) {
   ASSERT_OK(Put("key", value));
 
   // The flush fails to sync the footer of the blob file holding "key".
-  SyncPoint::GetInstance()->SetCallBack("BlobLogWriter::Sync", [&](void*) {
+  SetBlobFileSyncCallBack([&](void*) {
     fault_env->SetFilesystemActive(false, Status::NoSpace("injected"));
   });
   SyncPoint::GetInstance()->EnableProcessing();
@@ -2690,7 +2861,7 @@ TEST_F(DBBlobDirectWriteTest, CloseAfterFailedBlobSeal) {
 
     // Sealing the blob file holding "key1" fails, either in the write that
     // does not fit in it or in the flush. The DB closes without retrying.
-    SyncPoint::GetInstance()->SetCallBack("BlobLogWriter::Sync", [&](void*) {
+    SetBlobFileSyncCallBack([&](void*) {
       fault_env->SetFilesystemActive(false, Status::NoSpace("injected"));
     });
     SyncPoint::GetInstance()->EnableProcessing();
@@ -2700,6 +2871,1750 @@ TEST_F(DBBlobDirectWriteTest, CloseAfterFailedBlobSeal) {
     fault_env->SetFilesystemActive(true);
   }
 }
+
+// A write with sync=true marks the WAL files as being synced before it writes
+// its blobs. If a blob write then fails, the write must clear the marks,
+// because every later sync waits for them. The parameter is the step that
+// fails.
+enum class FailedBlobStep {
+  kCreateFile,
+  kAppend,
+  kSealFullFile,
+  kSyncFile,
+  kPutEntityAppend,
+};
+
+class DBBlobDirectWriteSyncHangTest : public DBBlobDirectWriteTest {
+ protected:
+  // Runs `operation` in its own thread. If it does not return, aborts the test
+  // process, because a hung thread cannot be joined.
+  static Status RunOrAbortOnHang(const char* name,
+                                 const std::function<Status()>& operation) {
+    std::promise<Status> done;
+    std::future<Status> result = done.get_future();
+    port::Thread thread([&]() { done.set_value(operation()); });
+    if (result.wait_for(std::chrono::seconds(20)) !=
+        std::future_status::ready) {
+      fprintf(stderr, "%s hangs after a failed blob write\n", name);
+      std::abort();
+    }
+    thread.join();
+    return result.get();
+  }
+};
+
+class DBBlobDirectWriteFailedSyncWriteTest
+    : public DBBlobDirectWriteSyncHangTest,
+      public testing::WithParamInterface<FailedBlobStep> {};
+
+TEST_P(DBBlobDirectWriteFailedSyncWriteTest, LaterSyncsDoNotHang) {
+  const FailedBlobStep step = GetParam();
+  auto fault_fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  fault_fs->SetInjectUnsyncedDataLoss(false);
+  std::unique_ptr<Env> fault_env(new CompositeEnvWrapper(env_, fault_fs));
+  Options options = GetDirectWriteOptions();
+  options.env = fault_env.get();
+  options.listeners.emplace_back(
+      std::make_shared<DisableAutoRecoveryListener>());
+  if (step == FailedBlobStep::kSealFullFile) {
+    // One value fills the blob file, so the next write seals it.
+    options.blob_file_size = 2048;
+  }
+  DestroyAndReopen(options);
+  Defer close_db([this]() {
+    Close();
+    // The test cleanup uses the last options, whose env is gone then.
+    last_options_ = GetDirectWriteOptions();
+  });
+  // A flush syncs the closed WALs only if there are several column families.
+  CreateAndReopenWithCF({"other"}, options);
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  const std::string value(1024, 'v');
+  if (step != FailedBlobStep::kCreateFile) {
+    ASSERT_OK(Put(0, "before", value));
+  }
+
+  // Make one step of the blob write of "failed" fail.
+  const SequenceNumber sequence = db_->GetLatestSequenceNumber();
+  if (step == FailedBlobStep::kSealFullFile ||
+      step == FailedBlobStep::kSyncFile) {
+    // The seal and the sync before the WAL write use different calls.
+    for (const char* sync_point :
+         {"BlobLogWriter::Sync", "BlobLogWriter::SyncWithoutFlush"}) {
+      SyncPoint::GetInstance()->SetCallBack(sync_point, [&](void* /*arg*/) {
+        fault_fs->SetFilesystemActive(false, IOStatus::NoSpace("injected"));
+      });
+    }
+    SyncPoint::GetInstance()->EnableProcessing();
+  } else {
+    fault_fs->SetFilesystemActive(false, IOStatus::NoSpace("injected"));
+  }
+  const Status failed =
+      step == FailedBlobStep::kPutEntityAppend
+          ? db_->PutEntity(sync_write, handles_[0], "failed",
+                           WideColumns{{"column", value}})
+          : db_->Put(sync_write, handles_[0], "failed", value);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_fs->SetFilesystemActive(true);
+  ASSERT_TRUE(failed.IsNoSpace()) << failed.ToString();
+  ASSERT_EQ("NOT_FOUND", Get(0, "failed"));
+  ASSERT_EQ(sequence, db_->GetLatestSequenceNumber());
+
+  if (step != FailedBlobStep::kCreateFile) {
+    // The value of "before" is in the damaged blob file and is not synced. No
+    // WAL sync can make it durable any more, so the next one must stop the DB
+    // instead of hanging. A failed file sync already stopped it.
+    ASSERT_EQ(step == FailedBlobStep::kSyncFile,
+              !dbfull()->TEST_GetBGError().ok());
+    ASSERT_NOK(RunOrAbortOnHang("A write with sync=true", [&]() {
+      return db_->Put(sync_write, handles_[0], "sync", "small");
+    }));
+    ASSERT_EQ(Status::Severity::kFatalError,
+              dbfull()->TEST_GetBGError().severity());
+    ASSERT_NOK(RunOrAbortOnHang("SyncWAL()", [&]() { return db_->SyncWAL(); }));
+    ASSERT_NOK(RunOrAbortOnHang(
+        "Flush()", [&]() { return db_->Flush(FlushOptions(), handles_[1]); }));
+    ASSERT_EQ(value, Get(0, "before"));
+    return;
+  }
+
+  // The write did not reach the WAL, so later writes and syncs work. These
+  // values are too small for a blob file.
+  ASSERT_OK(RunOrAbortOnHang("A write with sync=true", [&]() {
+    return db_->Put(sync_write, handles_[0], "sync", "small");
+  }));
+  ASSERT_OK(RunOrAbortOnHang("SyncWAL()", [&]() { return db_->SyncWAL(); }));
+  // The flush of "other" switches the WAL and syncs the closed one.
+  ASSERT_OK(db_->Put(sync_write, handles_[1], "other", "small"));
+  ASSERT_OK(RunOrAbortOnHang(
+      "Flush()", [&]() { return db_->Flush(FlushOptions(), handles_[1]); }));
+  ASSERT_EQ("small", Get(0, "sync"));
+  ASSERT_EQ("small", Get(1, "other"));
+}
+
+INSTANTIATE_TEST_CASE_P(
+    DBBlobDirectWriteFailedSyncWriteTest, DBBlobDirectWriteFailedSyncWriteTest,
+    ::testing::Values(FailedBlobStep::kCreateFile, FailedBlobStep::kAppend,
+                      FailedBlobStep::kSealFullFile, FailedBlobStep::kSyncFile,
+                      FailedBlobStep::kPutEntityAppend));
+
+// Two sync writes form one write group, and the append of its first blob fails.
+// Both writes get the error, and a later sync does not hang.
+TEST_F(DBBlobDirectWriteSyncHangTest, FailedGroupOfTwoWriters) {
+  auto fault_fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  fault_fs->SetInjectUnsyncedDataLoss(false);
+  std::unique_ptr<Env> fault_env(new CompositeEnvWrapper(env_, fault_fs));
+  Options options = GetDirectWriteOptions();
+  options.env = fault_env.get();
+  options.listeners.emplace_back(
+      std::make_shared<DisableAutoRecoveryListener>());
+  DestroyAndReopen(options);
+  Defer close_db([this]() {
+    Close();
+    last_options_ = GetDirectWriteOptions();
+  });
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  const std::string value(1024, 'v');
+  const SequenceNumber sequence = db_->GetLatestSequenceNumber();
+
+  // The leader waits until the second write is in the queue, and then takes it
+  // into its group.
+  std::promise<void> follower_joined;
+  std::atomic<bool> follower_started{false};
+  std::atomic<size_t> group_size{0};
+  Status follower_status;
+  port::Thread follower;
+  SyncPoint::GetInstance()->SetCallBack("WriteThread::JoinBatchGroup:Wait",
+                                        [&](void* /*arg*/) {
+                                          if (follower_started) {
+                                            follower_joined.set_value();
+                                          }
+                                        });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WriteImpl:BeforeLeaderEnters", [&](void* /*arg*/) {
+        follower_started = true;
+        follower = port::Thread([&]() {
+          follower_status = db_->Put(sync_write, "follower", value);
+        });
+        follower_joined.get_future().wait();
+        fault_fs->SetFilesystemActive(false, IOStatus::NoSpace("injected"));
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "WriteThread::ExitAsBatchGroupLeader:Start", [&](void* arg) {
+        group_size = static_cast<WriteThread::WriteGroup*>(arg)->size;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Status leader_status = db_->Put(sync_write, "leader", value);
+  follower.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_fs->SetFilesystemActive(true);
+
+  ASSERT_EQ(2U, group_size);
+  ASSERT_TRUE(leader_status.IsNoSpace()) << leader_status.ToString();
+  ASSERT_TRUE(follower_status.IsNoSpace()) << follower_status.ToString();
+  ASSERT_EQ(sequence, db_->GetLatestSequenceNumber());
+  ASSERT_OK(RunOrAbortOnHang("A write with sync=true", [&]() {
+    return db_->Put(sync_write, "sync", "small");
+  }));
+  ASSERT_EQ("NOT_FOUND", Get("leader"));
+  ASSERT_EQ("NOT_FOUND", Get("follower"));
+  ASSERT_EQ("small", Get("sync"));
+}
+
+// A blob sync fails, either in a write with sync=true or in SyncWAL(). The
+// blob file of that sync can then never be sealed, so no flush of the
+// memtable that refers to it can succeed. With paranoid_checks=false, the
+// flush error alone does not stop the DB, so a caller that waits for the flush
+// would wait forever: a manual Flush(), or the flush that Close() always runs
+// with blob direct write. The flush error must stop the DB, so that Flush()
+// and Close() return. With paranoid_checks=true, the failed blob sync already
+// stopped the DB, and the flush does not change that error. The single column
+// family flush and the atomic flush have separate code for this, so the test
+// runs both.
+TEST_F(DBBlobDirectWriteTest, FailedBlobSyncDoesNotHangFlushOrClose) {
+  // One env for all cases: DestroyAndReopen() destroys the DB of the previous
+  // case with the options, and so the env, of that case.
+  std::unique_ptr<FaultInjectionTestEnv> fault_env(
+      new FaultInjectionTestEnv(env_));
+  for (bool atomic_flush : {false, true}) {
+    for (bool paranoid_checks : {false, true}) {
+      for (bool use_sync_wal : {false, true}) {
+        for (bool flush_before_close : {false, true}) {
+          SCOPED_TRACE(
+              "atomic_flush=" + std::to_string(atomic_flush) +
+              " paranoid_checks=" + std::to_string(paranoid_checks) +
+              " use_sync_wal=" + std::to_string(use_sync_wal) +
+              " flush_before_close=" + std::to_string(flush_before_close));
+          Options options = GetDirectWriteOptions();
+          options.env = fault_env.get();
+          options.atomic_flush = atomic_flush;
+          options.paranoid_checks = paranoid_checks;
+          options.listeners.emplace_back(
+              std::make_shared<DisableAutoRecoveryListener>());
+          DestroyAndReopen(options);
+          Defer close_db([this]() { Close(); });
+          const std::string value(1024, 'v');
+          ASSERT_OK(Put("key1", value));
+
+          // The first blob sync fails. The blob file holding "key1" keeps the
+          // error.
+          std::atomic<bool> failed{false};
+          SetBlobFileSyncCallBack([&](void* /*arg*/) {
+            if (!failed.exchange(true)) {
+              fault_env->SetFilesystemActive(false,
+                                             Status::NoSpace("injected"));
+            }
+          });
+          SyncPoint::GetInstance()->EnableProcessing();
+          // The callback captures locals, so clear it also when an assertion
+          // fails.
+          Defer clear_sync_points([]() {
+            SyncPoint::GetInstance()->DisableProcessing();
+            SyncPoint::GetInstance()->ClearAllCallBacks();
+          });
+          if (use_sync_wal) {
+            ASSERT_NOK(db_->SyncWAL());
+          } else {
+            WriteOptions sync_write;
+            sync_write.sync = true;
+            ASSERT_NOK(db_->Put(sync_write, "key2", value));
+          }
+          SyncPoint::GetInstance()->DisableProcessing();
+          SyncPoint::GetInstance()->ClearAllCallBacks();
+          fault_env->SetFilesystemActive(true);
+          const Status error_before_flush = dbfull()->TEST_GetBGError();
+          ASSERT_EQ(paranoid_checks, !error_before_flush.ok())
+              << error_before_flush.ToString();
+
+          if (flush_before_close) {
+            ASSERT_NOK(Flush());
+            const Status bg_error = dbfull()->TEST_GetBGError();
+            if (paranoid_checks) {
+              ASSERT_EQ(error_before_flush.ToString(), bg_error.ToString());
+              ASSERT_EQ(error_before_flush.severity(), bg_error.severity());
+            } else {
+              ASSERT_EQ(Status::Severity::kFatalError, bg_error.severity())
+                  << bg_error.ToString();
+            }
+            ASSERT_NOK(Put("key3", value));
+          }
+          Close();
+        }
+      }
+    }
+  }
+}
+
+// Lets one thread wait, without polling, until another thread reports that
+// an event happened.
+class TestEvent {
+ public:
+  TestEvent() : cv_(&mu_) {}
+
+  void Set() {
+    mu_.Lock();
+    set_ = true;
+    cv_.SignalAll();
+    mu_.Unlock();
+  }
+
+  // Returns false if the event is not set within kTimeoutMicros, so that a
+  // broken test fails instead of hanging. The 5 minutes are far more than the
+  // tests need, and less than a typical test runner timeout.
+  bool Wait() {
+    constexpr uint64_t kTimeoutMicros = 5ULL * 60 * 1000 * 1000;
+    const uint64_t deadline =
+        SystemClock::Default()->NowMicros() + kTimeoutMicros;
+    mu_.Lock();
+    while (!set_ && !cv_.TimedWait(deadline)) {
+    }
+    const bool set = set_;
+    mu_.Unlock();
+    return set;
+  }
+
+ private:
+  port::Mutex mu_;
+  port::CondVar cv_;
+  bool set_ = false;
+};
+
+// Runs `fn` on a helper thread and waits for it. If `fn` does not return
+// within TestEvent's timeout (kTimeoutMicros, 5 minutes), the test cannot
+// recover (the hung thread holds DB locks, so closing the DB would hang too),
+// so this reports the failure and aborts the process. A regression then fails
+// the test instead of hanging it.
+void RunOrAbortOnHang(const std::function<void()>& fn) {
+  TestEvent done;
+  port::Thread thread([&]() {
+    fn();
+    done.Set();
+  });
+  if (!done.Wait()) {
+    fprintf(stderr, "The DB call did not return; aborting the test\n");
+    std::abort();
+  }
+  thread.join();
+}
+
+// Fails the next sync of a blob file once fail_next_blob_sync_ is set, with an
+// IOError of file scope.
+class FailBlobSyncFileSystem : public FileSystemWrapper {
+ public:
+  explicit FailBlobSyncFileSystem(const std::shared_ptr<FileSystem>& target)
+      : FileSystemWrapper(target) {}
+
+  const char* Name() const override { return "FailBlobSyncFileSystem"; }
+
+  IOStatus NewWritableFile(const std::string& fname, const FileOptions& opts,
+                           std::unique_ptr<FSWritableFile>* result,
+                           IODebugContext* dbg) override {
+    IOStatus s = target()->NewWritableFile(fname, opts, result, dbg);
+    uint64_t number = 0;
+    FileType type = kWalFile;
+    const size_t separator = fname.rfind(kFilePathSeparator);
+    if (s.ok() && ParseFileName(fname.substr(separator + 1), &number, &type) &&
+        type == kBlobFile) {
+      result->reset(new FailingBlobFile(std::move(*result), this));
+    }
+    return s;
+  }
+
+  std::atomic<bool> fail_next_blob_sync_{false};
+  // Makes the injected error retryable, without a file scope, instead of a
+  // file-scoped error.
+  bool retryable_ = false;
+  // If set, makes the injected status, instead of the IOError above.
+  std::function<IOStatus()> injected_status_;
+
+ private:
+  class FailingBlobFile : public FSWritableFileOwnerWrapper {
+   public:
+    FailingBlobFile(std::unique_ptr<FSWritableFile>&& target,
+                    FailBlobSyncFileSystem* fs)
+        : FSWritableFileOwnerWrapper(std::move(target)), fs_(fs) {}
+
+    IOStatus Sync(const IOOptions& options, IODebugContext* dbg) override {
+      if (fs_->fail_next_blob_sync_.exchange(false)) {
+        if (fs_->injected_status_) {
+          return fs_->injected_status_();
+        }
+        IOStatus error = IOStatus::IOError("injected blob sync error");
+        if (fs_->retryable_) {
+          error.SetRetryable(true);
+        } else {
+          error.SetScope(IOStatus::IOErrorScope::kIOErrorScopeFile);
+        }
+        return error;
+      }
+      return FSWritableFileOwnerWrapper::Sync(options, dbg);
+    }
+    IOStatus Fsync(const IOOptions& options, IODebugContext* dbg) override {
+      return Sync(options, dbg);
+    }
+
+   private:
+    FailBlobSyncFileSystem* const fs_;
+  };
+};
+
+// A blob sync failure in SyncWAL() is a blob error. Even with a file-scope
+// IOError and paranoid_checks=true, it must not quarantine the current WAL,
+// which a WAL error of file scope would do. It still sets a background error.
+TEST_F(DBBlobDirectWriteTest, BlobSyncFailureInSyncWALDoesNotQuarantineWal) {
+  auto fs = std::make_shared<FailBlobSyncFileSystem>(env_->GetFileSystem());
+  std::unique_ptr<Env> fail_env = NewCompositeEnv(fs);
+  Options options = GetDirectWriteOptions();
+  options.env = fail_env.get();
+  options.paranoid_checks = true;
+  options.listeners.emplace_back(
+      std::make_shared<DisableAutoRecoveryListener>());
+  DestroyAndReopen(options);
+  // Close the DB and forget `fail_env` before it is destroyed, also when an
+  // assertion fails, because the test cleanup uses the last options.
+  Defer forget_fail_env([&]() {
+    Close();
+    last_options_ = GetDirectWriteOptions();
+  });
+
+  ASSERT_OK(Put("large", std::string(1024, 'v')));
+  fs->fail_next_blob_sync_ = true;
+  ASSERT_NOK(db_->SyncWAL());
+  ASSERT_EQ(0U, dbfull()->TEST_GetWALRecoveryCutoff());
+  ASSERT_NOK(dbfull()->TEST_GetBGError());
+}
+
+// Counts the automatic recoveries that the DB starts.
+class CountRecoveryBeginListener : public EventListener {
+ public:
+  void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/,
+                            Status /*bg_error*/,
+                            bool* /*auto_recovery*/) override {
+    ++recovery_begins_;
+  }
+  std::atomic<int> recovery_begins_{0};
+};
+
+// A blob file sync fails on the write path, in SyncWAL() or in a write with
+// sync=true, with a retryable error. The file keeps the error, so it can never
+// be synced or sealed again, and an automatic recovery would fail at the flush
+// seal. As in the flush (see FailedBlobSealInFlushIsFatal), the write path sets
+// kFatalError and starts no automatic recovery. (A failed fsync of the blob
+// directory keeps the normal mapping; see FailedBlobDirectorySyncRecovers.)
+TEST_F(DBBlobDirectWriteTest, FailedBlobSyncOnWritePathIsFatal) {
+  for (bool use_sync_wal : {true, false}) {
+    SCOPED_TRACE("use_sync_wal=" + std::to_string(use_sync_wal));
+    auto fs = std::make_shared<FailBlobSyncFileSystem>(env_->GetFileSystem());
+    fs->retryable_ = true;
+    std::unique_ptr<Env> fail_env = NewCompositeEnv(fs);
+    auto listener = std::make_shared<CountRecoveryBeginListener>();
+    Options options = GetDirectWriteOptions();
+    options.env = fail_env.get();
+    options.paranoid_checks = true;
+    options.listeners.emplace_back(listener);
+    options.statistics = CreateDBStatistics();
+    // Automatic recovery is on, with a short wait between attempts.
+    options.max_bgerror_resume_count = 10;
+    options.bgerror_resume_retry_interval = 1000;  // 1 ms
+    DestroyAndReopen(options);
+    // Close the DB and forget `fail_env` before it is destroyed, also when an
+    // assertion fails, because the test cleanup uses the last options.
+    Defer forget_fail_env([&]() {
+      Close();
+      last_options_ = GetDirectWriteOptions();
+    });
+
+    const std::string value(1024, 'v');
+    ASSERT_OK(Put("large", value));
+    fs->fail_next_blob_sync_ = true;
+    if (use_sync_wal) {
+      ASSERT_NOK(db_->SyncWAL());
+    } else {
+      const SequenceNumber seq_before = db_->GetLatestSequenceNumber();
+      WriteOptions sync_write;
+      sync_write.sync = true;
+      ASSERT_NOK(db_->Put(sync_write, "large2", value));
+      // The failed write left no WAL record, so its sequence number is not
+      // used.
+      ASSERT_EQ(db_->GetLatestSequenceNumber(), seq_before);
+    }
+    const Status bg_error = dbfull()->TEST_GetBGError();
+    ASSERT_EQ(Status::Severity::kFatalError, bg_error.severity())
+        << bg_error.ToString();
+    ASSERT_FALSE(dbfull()->TEST_IsRecoveryInProgress());
+    ASSERT_EQ(listener->recovery_begins_.load(), 0);
+    // The IO error is counted in both error counters.
+    ASSERT_EQ(options.statistics->getTickerCount(ERROR_HANDLER_BG_ERROR_COUNT),
+              1U);
+    ASSERT_EQ(
+        options.statistics->getTickerCount(ERROR_HANDLER_BG_IO_ERROR_COUNT),
+        1U);
+    ASSERT_EQ(Get("large"), value);
+  }
+}
+
+// A blob file fails to seal in a flush with a file-scoped IOError, which
+// ErrorHandler treats as retryable and would recover from automatically. The
+// blob file holds the only copy of its values, so a retry cannot fix it: the
+// flush sets kFatalError, starts no automatic recovery, and DB::Resume()
+// fails. With paranoid_checks on and off, Flush() returns the error instead of
+// waiting.
+TEST_F(DBBlobDirectWriteTest, FailedBlobSealInFlushIsFatal) {
+  for (bool paranoid_checks : {true, false}) {
+    SCOPED_TRACE("paranoid_checks=" + std::to_string(paranoid_checks));
+    auto fs = std::make_shared<FailBlobSyncFileSystem>(env_->GetFileSystem());
+    std::unique_ptr<Env> fail_env = NewCompositeEnv(fs);
+    Options options = GetDirectWriteOptions();
+    options.env = fail_env.get();
+    options.paranoid_checks = paranoid_checks;
+    // Automatic recovery is on, with a short wait between attempts.
+    options.max_bgerror_resume_count = 10;
+    options.bgerror_resume_retry_interval = 1000;  // 1 ms
+    DestroyAndReopen(options);
+    // Close the DB and forget `fail_env` before it is destroyed, also when an
+    // assertion fails, because the test cleanup uses the last options.
+    Defer forget_fail_env([&]() {
+      Close();
+      last_options_ = GetDirectWriteOptions();
+    });
+
+    const std::string value(1024, 'v');
+    ASSERT_OK(Put("large", value));
+    // The only blob sync in this flush is the footer sync of the seal.
+    fs->fail_next_blob_sync_ = true;
+    Status flush_status;
+    RunOrAbortOnHang([&]() { flush_status = Flush(); });
+    ASSERT_NOK(flush_status);
+    const Status bg_error = dbfull()->TEST_GetBGError();
+    ASSERT_EQ(Status::Severity::kFatalError, bg_error.severity())
+        << bg_error.ToString();
+    ASSERT_FALSE(dbfull()->TEST_IsRecoveryInProgress());
+    ASSERT_NOK(dbfull()->Resume());
+    ASSERT_NOK(Put("after", value));
+    ASSERT_EQ(Get("large"), value);
+  }
+}
+
+// Gives every directory the default FSDirectory::Close(), which returns
+// NotSupported.
+class NoDirCloseFileSystem : public FileSystemWrapper {
+ public:
+  explicit NoDirCloseFileSystem(const std::shared_ptr<FileSystem>& target)
+      : FileSystemWrapper(target) {}
+
+  const char* Name() const override { return "NoDirCloseFileSystem"; }
+
+  IOStatus NewDirectory(const std::string& name, const IOOptions& io_opts,
+                        std::unique_ptr<FSDirectory>* result,
+                        IODebugContext* dbg) override {
+    IOStatus s = target()->NewDirectory(name, io_opts, result, dbg);
+    if (s.ok()) {
+      result->reset(new NoCloseDirectory(std::move(*result)));
+    }
+    return s;
+  }
+
+ private:
+  class NoCloseDirectory : public FSDirectoryWrapper {
+   public:
+    explicit NoCloseDirectory(std::unique_ptr<FSDirectory>&& target)
+        : FSDirectoryWrapper(std::move(target)) {}
+
+    IOStatus Close(const IOOptions& /*options*/,
+                   IODebugContext* /*dbg*/) override {
+      return IOStatus::NotSupported("Close");
+    }
+  };
+};
+
+// FSDirectory::Close() is optional, and its default returns NotSupported. The
+// blob directory sync must accept that, so sync writes and SyncWAL() work on
+// such a file system.
+TEST_F(DBBlobDirectWriteTest, BlobDirectorySyncAcceptsUnsupportedClose) {
+  auto fs = std::make_shared<NoDirCloseFileSystem>(env_->GetFileSystem());
+  std::unique_ptr<Env> no_close_env = NewCompositeEnv(fs);
+  Options options = GetDirectWriteOptions();
+  options.env = no_close_env.get();
+  DestroyAndReopen(options);
+  // Close the DB and forget `no_close_env` before it is destroyed, also when
+  // an assertion fails, because the test cleanup uses the last options.
+  Defer forget_env([&]() {
+    Close();
+    last_options_ = GetDirectWriteOptions();
+  });
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  // Each write creates a blob file in a new partition, so each sync also
+  // syncs the blob directory.
+  ASSERT_OK(db_->Put(sync_write, "large1", std::string(1024, 'a')));
+  ASSERT_OK(Put("large2", std::string(1024, 'b')));
+  ASSERT_OK(db_->SyncWAL());
+  ASSERT_EQ(Get("large1"), std::string(1024, 'a'));
+}
+
+// Fails the next directory fsync once fail_next_dir_fsync_ is set.
+class FailDirFsyncFileSystem : public FileSystemWrapper {
+ public:
+  explicit FailDirFsyncFileSystem(const std::shared_ptr<FileSystem>& target)
+      : FileSystemWrapper(target) {}
+
+  const char* Name() const override { return "FailDirFsyncFileSystem"; }
+
+  IOStatus NewDirectory(const std::string& name, const IOOptions& io_opts,
+                        std::unique_ptr<FSDirectory>* result,
+                        IODebugContext* dbg) override {
+    IOStatus s = target()->NewDirectory(name, io_opts, result, dbg);
+    if (s.ok()) {
+      result->reset(new FailingDirectory(std::move(*result), this));
+    }
+    return s;
+  }
+
+  std::atomic<bool> fail_next_dir_fsync_{false};
+  std::atomic<int> failed_dir_fsyncs_{0};
+  // Makes the injected error retryable.
+  bool retryable_ = false;
+  // If set, makes the injected status, instead of the IOError above.
+  std::function<IOStatus()> injected_status_;
+
+ private:
+  class FailingDirectory : public FSDirectoryWrapper {
+   public:
+    FailingDirectory(std::unique_ptr<FSDirectory>&& target,
+                     FailDirFsyncFileSystem* fs)
+        : FSDirectoryWrapper(std::move(target)), fs_(fs) {}
+
+    IOStatus FsyncWithDirOptions(const IOOptions& options, IODebugContext* dbg,
+                                 const DirFsyncOptions& dir_options) override {
+      if (fs_->fail_next_dir_fsync_.exchange(false)) {
+        ++fs_->failed_dir_fsyncs_;
+        if (fs_->injected_status_) {
+          return fs_->injected_status_();
+        }
+        IOStatus s = IOStatus::IOError("injected directory fsync error");
+        s.SetRetryable(fs_->retryable_);
+        return s;
+      }
+      return FSDirectoryWrapper::FsyncWithDirOptions(options, dbg, dir_options);
+    }
+
+   private:
+    FailDirFsyncFileSystem* const fs_;
+  };
+};
+
+// A failed fsync of the blob directory does not leave a blob file writer in a
+// failed state. But with paranoid_checks=false, the failed flush is not tried
+// again by itself, so a Flush() that waits for it would wait forever. The flush
+// whose closed-WAL sync hits the error must stop the DB instead, as for a
+// failed file sync. With paranoid_checks=true, see
+// FailedBlobDirectorySyncRecovers.
+TEST_F(DBBlobDirectWriteTest, FailedBlobDirectorySyncStopsDB) {
+  auto fs = std::make_shared<FailDirFsyncFileSystem>(env_->GetFileSystem());
+  std::unique_ptr<Env> fail_env = NewCompositeEnv(fs);
+  Options options = GetDirectWriteOptions();
+  options.env = fail_env.get();
+  options.paranoid_checks = false;
+  DestroyAndReopen(options);
+  // Close the DB and forget `fail_env` before it is destroyed, also when an
+  // assertion fails, because the test cleanup uses the last options.
+  Defer forget_fail_env([&]() {
+    Close();
+    last_options_ = GetDirectWriteOptions();
+  });
+  CreateAndReopenWithCF({"other"}, options);
+
+  // "other" creates a blob file, so its blob directory needs a sync. The
+  // flush of "default" syncs the closed WAL and, before it, the blob files and
+  // the blob directory of "other".
+  const std::string value(1024, 'v');
+  ASSERT_OK(Put(1, "large", value));
+  ASSERT_OK(Put(0, "small", "s"));
+  fs->fail_next_dir_fsync_ = true;
+  Status flush_status;
+  RunOrAbortOnHang([&]() { flush_status = Flush(0); });
+  ASSERT_EQ(1, fs->failed_dir_fsyncs_.load());
+  ASSERT_NOK(flush_status);
+  ASSERT_EQ(Status::Severity::kFatalError,
+            dbfull()->TEST_GetBGError().severity());
+  ASSERT_NOK(dbfull()->Resume());
+  ASSERT_EQ(Get(1, "large"), value);
+}
+
+// With paranoid_checks=true, a failed fsync of the blob directory gets the
+// normal background error mapping, as for a failed WAL sync: a retryable error
+// becomes a hard error, and automatic recovery runs the flush again, which
+// syncs the directory again. The DB then accepts writes, and the flushed
+// value is readable.
+TEST_F(DBBlobDirectWriteTest, FailedBlobDirectorySyncRecovers) {
+  auto fs = std::make_shared<FailDirFsyncFileSystem>(env_->GetFileSystem());
+  fs->retryable_ = true;
+  std::unique_ptr<Env> fail_env = NewCompositeEnv(fs);
+  Options options = GetDirectWriteOptions();
+  options.env = fail_env.get();
+  options.paranoid_checks = true;
+  DestroyAndReopen(options);
+  Defer forget_fail_env([&]() {
+    Close();
+    last_options_ = GetDirectWriteOptions();
+  });
+  CreateAndReopenWithCF({"other"}, options);
+
+  const std::string value(1024, 'v');
+  ASSERT_OK(Put(1, "large", value));
+  ASSERT_OK(Put(0, "small", "s"));
+  // Automatic recovery starts only after Flush(0) returned and the error was
+  // checked. Otherwise a recovery that finishes first can make Flush(0)
+  // return OK.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"FailedBlobDirectorySyncRecovers:Checked",
+        "RecoverFromRetryableBGIOError:BeforeStart"},
+       {"RecoverFromRetryableBGIOError:RecoverSuccess",
+        "FailedBlobDirectorySyncRecovers:Recovered"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    SyncPoint::GetInstance()->LoadDependency({});
+  });
+  fs->fail_next_dir_fsync_ = true;
+  Status flush_status;
+  RunOrAbortOnHang([&]() { flush_status = Flush(0); });
+  ASSERT_EQ(1, fs->failed_dir_fsyncs_.load());
+  ASSERT_NOK(flush_status);
+  // A fatal error would stop the DB with no recovery to wait for.
+  ASSERT_EQ(dbfull()->TEST_GetBGError().severity(),
+            Status::Severity::kHardError);
+  TEST_SYNC_POINT("FailedBlobDirectorySyncRecovers:Checked");
+  RunOrAbortOnHang(
+      [&]() { TEST_SYNC_POINT("FailedBlobDirectorySyncRecovers:Recovered"); });
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+  ASSERT_OK(Put(0, "after", "a"));
+  ASSERT_OK(Flush(1));
+  ASSERT_EQ(Get(1, "large"), value);
+  ASSERT_EQ(Get(0, "after"), "a");
+  ASSERT_EQ(1, fs->failed_dir_fsyncs_.load());
+}
+
+// A failed fsync of the blob directory on the write path, in SyncWAL() or a
+// write with sync=true, with paranoid_checks=true, keeps the normal background
+// error mapping: a retryable error is not fatal, and DB::Resume() recovers.
+// (A failed blob file sync is fatal; see FailedBlobSyncOnWritePathIsFatal.)
+TEST_F(DBBlobDirectWriteTest, FailedBlobDirectorySyncOnWritePathIsRetryable) {
+  for (bool use_sync_wal : {true, false}) {
+    SCOPED_TRACE("use_sync_wal=" + std::to_string(use_sync_wal));
+    auto fs = std::make_shared<FailDirFsyncFileSystem>(env_->GetFileSystem());
+    fs->retryable_ = true;
+    std::unique_ptr<Env> fail_env = NewCompositeEnv(fs);
+    Options options = GetDirectWriteOptions();
+    options.env = fail_env.get();
+    options.paranoid_checks = true;
+    // No automatic recovery: the test resumes the DB itself.
+    options.max_bgerror_resume_count = 0;
+    DestroyAndReopen(options);
+    Defer forget_fail_env([&]() {
+      Close();
+      last_options_ = GetDirectWriteOptions();
+    });
+
+    // The write creates a blob file, so the next WAL sync fsyncs the blob
+    // directory.
+    const std::string value(1024, 'v');
+    ASSERT_OK(Put("large", value));
+    fs->fail_next_dir_fsync_ = true;
+    if (use_sync_wal) {
+      ASSERT_NOK(db_->SyncWAL());
+    } else {
+      WriteOptions sync_write;
+      sync_write.sync = true;
+      ASSERT_NOK(db_->Put(sync_write, "small", "s"));
+    }
+    ASSERT_EQ(1, fs->failed_dir_fsyncs_.load());
+    const Status bg_error = dbfull()->TEST_GetBGError();
+    ASSERT_NOK(bg_error);
+    ASSERT_LT(bg_error.severity(), Status::Severity::kFatalError)
+        << bg_error.ToString();
+    ASSERT_OK(dbfull()->Resume());
+    ASSERT_OK(db_->SyncWAL());
+    ASSERT_EQ(Get("large"), value);
+  }
+}
+
+// A failed fsync of the blob directory leaves the directory marked for a sync,
+// so the next blob sync must run and fsync it again, although no blob file has
+// unsynced records then. The blob sync runs in the flush of DB::Resume() or in
+// the next SyncWAL(). Otherwise that call would return OK while the new blob
+// file's directory entry is still not durable.
+TEST_F(DBBlobDirectWriteTest, FailedBlobDirectorySyncIsRetried) {
+  for (bool resume : {true, false}) {
+    SCOPED_TRACE("resume=" + std::to_string(resume));
+    auto fs = std::make_shared<FailDirFsyncFileSystem>(env_->GetFileSystem());
+    fs->retryable_ = true;
+    std::unique_ptr<Env> fail_env = NewCompositeEnv(fs);
+    Options options = GetDirectWriteOptions();
+    options.env = fail_env.get();
+    options.paranoid_checks = true;
+    // No automatic recovery, which would sync the directory by itself.
+    options.max_bgerror_resume_count = 0;
+    DestroyAndReopen(options);
+    Defer forget_fail_env([&]() {
+      Close();
+      last_options_ = GetDirectWriteOptions();
+    });
+    ASSERT_OK(Put("large", std::string(1024, 'v')));
+    fs->fail_next_dir_fsync_ = true;
+    ASSERT_NOK(db_->SyncWAL());
+    ASSERT_EQ(1, fs->failed_dir_fsyncs_.load());
+
+    std::atomic<int> dir_syncs{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "BlobFilePartitionManager::SyncBlobDirectory",
+        [&](void* /*arg*/) { ++dir_syncs; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    Defer clear_sync_points([]() {
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    });
+    if (resume) {
+      ASSERT_OK(dbfull()->Resume());
+    } else {
+      ASSERT_OK(db_->SyncWAL());
+    }
+    ASSERT_EQ(dir_syncs.load(), 1);
+  }
+}
+
+// Calls SyncWAL() from the first OnBackgroundError.
+class SyncWALOnBackgroundErrorListener : public EventListener {
+ public:
+  void OnBackgroundError(BackgroundErrorReason /*reason*/,
+                         Status* /*bg_error*/) override {
+    if (db_ != nullptr && !called_.exchange(true)) {
+      sync_status_ = db_->SyncWAL();
+    }
+  }
+  DB* db_ = nullptr;
+  std::atomic<bool> called_{false};
+  Status sync_status_;
+};
+
+// The blob sync of a write with sync=true fails, and an OnBackgroundError
+// listener calls SyncWAL(). The listener runs on the write's own thread. The
+// write marked its WALs as being synced, and SyncWAL() waits for such marks,
+// so the write must clear them before it reports the error. A failed file sync
+// fails again in the listener's SyncWAL(); a failed directory fsync is retried
+// there and succeeds.
+TEST_F(DBBlobDirectWriteTest, SyncWALInListenerOfFailedBlobSyncDoesNotHang) {
+  for (bool fail_dir : {false, true}) {
+    SCOPED_TRACE("fail_dir=" + std::to_string(fail_dir));
+    auto dir_fs =
+        std::make_shared<FailDirFsyncFileSystem>(env_->GetFileSystem());
+    dir_fs->retryable_ = true;
+    auto fs = std::make_shared<FailBlobSyncFileSystem>(dir_fs);
+    std::unique_ptr<Env> fail_env = NewCompositeEnv(fs);
+    auto listener = std::make_shared<SyncWALOnBackgroundErrorListener>();
+    Options options = GetDirectWriteOptions();
+    options.env = fail_env.get();
+    options.paranoid_checks = true;
+    options.max_bgerror_resume_count = 0;
+    options.listeners.emplace_back(listener);
+    DestroyAndReopen(options);
+    Defer forget_fail_env([&]() {
+      Close();
+      last_options_ = GetDirectWriteOptions();
+    });
+    listener->db_ = db_.get();
+
+    const SequenceNumber seq_before = db_->GetLatestSequenceNumber();
+    fs->fail_next_blob_sync_ = !fail_dir;
+    dir_fs->fail_next_dir_fsync_ = fail_dir;
+    WriteOptions sync_write;
+    sync_write.sync = true;
+    Status write_status;
+    RunOrAbortOnHang([&]() {
+      write_status = db_->Put(sync_write, "large", std::string(1024, 'v'));
+    });
+    ASSERT_NOK(write_status);
+    ASSERT_TRUE(listener->called_);
+    if (fail_dir) {
+      ASSERT_OK(listener->sync_status_);
+    } else {
+      ASSERT_NOK(listener->sync_status_);
+    }
+    ASSERT_NOK(dbfull()->TEST_GetBGError());
+    ASSERT_EQ(db_->GetLatestSequenceNumber(), seq_before);
+  }
+}
+
+// Which blob sync errors on the write path set a background error.
+// - IOFenced sets one also with paranoid_checks=false, as for a WAL error:
+//   another process owns the files now, so this DB must stop.
+// - Busy from a blob file sync is fatal with paranoid_checks=true, as every
+//   error of a file sync: the file writer keeps any error, so the file can
+//   never be synced again.
+// - Busy from the fsync of the blob directory sets none, as for a WAL error:
+//   the directory stays marked, and the next WAL sync tries it again.
+TEST_F(DBBlobDirectWriteTest, BlobSyncErrorsThatSetBackgroundError) {
+  struct TestCase {
+    bool fail_dir;
+    bool fenced;  // IOFenced, otherwise Busy
+    bool paranoid_checks;
+    bool stops_db;
+  };
+  for (const TestCase& c :
+       {TestCase{false, true, false, true}, TestCase{true, true, false, true},
+        TestCase{false, false, true, true}, TestCase{true, false, true, false},
+        TestCase{false, false, false, false}}) {
+    for (bool use_sync_wal : {true, false}) {
+      SCOPED_TRACE("fail_dir=" + std::to_string(c.fail_dir) +
+                   " fenced=" + std::to_string(c.fenced) +
+                   " paranoid_checks=" + std::to_string(c.paranoid_checks) +
+                   " use_sync_wal=" + std::to_string(use_sync_wal));
+      const auto injected = [&c]() {
+        return c.fenced ? IOStatus::IOFenced("injected")
+                        : IOStatus::Busy("injected");
+      };
+      auto dir_fs =
+          std::make_shared<FailDirFsyncFileSystem>(env_->GetFileSystem());
+      dir_fs->injected_status_ = injected;
+      auto fs = std::make_shared<FailBlobSyncFileSystem>(dir_fs);
+      fs->injected_status_ = injected;
+      std::unique_ptr<Env> fail_env = NewCompositeEnv(fs);
+      Options options = GetDirectWriteOptions();
+      options.env = fail_env.get();
+      options.paranoid_checks = c.paranoid_checks;
+      options.max_bgerror_resume_count = 0;
+      DestroyAndReopen(options);
+      Defer forget_fail_env([&]() {
+        Close();
+        last_options_ = GetDirectWriteOptions();
+      });
+
+      ASSERT_OK(Put("large", std::string(1024, 'v')));
+      fs->fail_next_blob_sync_ = !c.fail_dir;
+      dir_fs->fail_next_dir_fsync_ = c.fail_dir;
+      if (use_sync_wal) {
+        ASSERT_NOK(db_->SyncWAL());
+      } else {
+        WriteOptions sync_write;
+        sync_write.sync = true;
+        ASSERT_NOK(db_->Put(sync_write, "small", "s"));
+      }
+      const Status bg_error = dbfull()->TEST_GetBGError();
+      if (c.stops_db) {
+        ASSERT_NOK(bg_error);
+        ASSERT_GE(bg_error.severity(), Status::Severity::kFatalError)
+            << bg_error.ToString();
+      } else {
+        ASSERT_OK(bg_error);
+      }
+      if (c.fail_dir) {
+        // The failed fsync is tried again and succeeds.
+        ASSERT_OK(db_->SyncWAL());
+      } else {
+        // The file cannot be synced any more, whatever the error was.
+        ASSERT_NOK(db_->SyncWAL());
+      }
+    }
+  }
+}
+
+namespace {
+// Wraps writable blob files so that IsSyncThreadSafe() returns `thread_safe`.
+// Other files keep their own answer: SyncWAL() needs a WAL file with a
+// thread-safe sync.
+class SyncThreadSafetyFileSystem : public FileSystemWrapper {
+ public:
+  SyncThreadSafetyFileSystem(const std::shared_ptr<FileSystem>& target,
+                             bool thread_safe)
+      : FileSystemWrapper(target), thread_safe_(thread_safe) {}
+
+  const char* Name() const override { return "SyncThreadSafetyFileSystem"; }
+
+  IOStatus NewWritableFile(const std::string& name, const FileOptions& options,
+                           std::unique_ptr<FSWritableFile>* result,
+                           IODebugContext* dbg) override {
+    IOStatus s = target()->NewWritableFile(name, options, result, dbg);
+    // Blob file names end with ".blob" (see BlobFileName()).
+    const Slice suffix(".blob");
+    if (s.ok() && Slice(name).ends_with(suffix)) {
+      result->reset(new File(std::move(*result), thread_safe_));
+    }
+    return s;
+  }
+
+ private:
+  class File : public FSWritableFileOwnerWrapper {
+   public:
+    File(std::unique_ptr<FSWritableFile>&& target, bool thread_safe)
+        : FSWritableFileOwnerWrapper(std::move(target)),
+          thread_safe_(thread_safe) {}
+    bool IsSyncThreadSafe() const override { return thread_safe_; }
+
+   private:
+    const bool thread_safe_;
+  };
+
+  const bool thread_safe_;
+};
+}  // namespace
+
+// Runs a DB whose blob files have a thread-safe sync, so the blob sync runs
+// without the manager mutex. The blob files of the test Env (SpecialEnv)
+// report IsSyncThreadSafe() as false, although SpecialEnv only passes Append()
+// and Sync() through to the base file, whose sync is thread safe. So these
+// tests wrap the test Env's file system (also the encrypted one of the
+// ENCRYPTED_ENV build) and make its blob files report a thread-safe sync.
+class DBBlobDirectWriteUnlockedSyncTest : public DBBlobDirectWriteTest {
+ protected:
+  DBBlobDirectWriteUnlockedSyncTest()
+      : env_with_thread_safe_sync_(
+            NewCompositeEnv(std::make_shared<SyncThreadSafetyFileSystem>(
+                env_->GetFileSystem(), /*thread_safe=*/true))) {}
+
+  ~DBBlobDirectWriteUnlockedSyncTest() override {
+    Close();
+    last_options_ = GetDirectWriteOptions();
+  }
+
+  Options GetUnlockedSyncOptions() {
+    Options options = GetDirectWriteOptions();
+    options.env = env_with_thread_safe_sync_.get();
+    return options;
+  }
+
+  std::unique_ptr<Env> env_with_thread_safe_sync_;
+};
+
+// The blob sync of SyncWAL() runs its file fsync without the manager mutex. A
+// memtable switch, which takes the manager mutex while it holds the DB mutex,
+// completes while that fsync is blocked.
+TEST_F(DBBlobDirectWriteUnlockedSyncTest,
+       MemtableSwitchDoesNotWaitForBlobFsync) {
+  Options options = GetUnlockedSyncOptions();
+  DestroyAndReopen(options);
+  const std::string value(1024, 'v');
+  ASSERT_OK(Put("key", value));
+
+  std::atomic<int> unlocked_syncs{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlobLogWriter::SyncWithoutFlush",
+      [&](void* /*arg*/) { ++unlocked_syncs; });
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"BlobFilePartitionManager::SyncAllOpenFiles:Unlocked",
+        "MemtableSwitchDoesNotWaitForBlobFsync:Switch"},
+       {"MemtableSwitchDoesNotWaitForBlobFsync:Switched",
+        "BlobLogWriter::SyncWithoutFlush"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    SyncPoint::GetInstance()->LoadDependency({});
+  });
+  Status sync_status;
+  port::Thread syncer([&]() { sync_status = db_->SyncWAL(); });
+  TEST_SYNC_POINT("MemtableSwitchDoesNotWaitForBlobFsync:Switch");
+  RunOrAbortOnHang([&]() { ASSERT_OK(dbfull()->TEST_SwitchMemtable()); });
+  TEST_SYNC_POINT("MemtableSwitchDoesNotWaitForBlobFsync:Switched");
+  syncer.join();
+  ASSERT_OK(sync_status);
+  ASSERT_EQ(unlocked_syncs.load(), 1);
+  SyncPoint::GetInstance()->DisableProcessing();
+  ASSERT_OK(Flush());
+  ASSERT_EQ(Get("key"), value);
+}
+
+// A rollover seal closes the writer of the file, so it waits while the blob
+// sync of SyncWAL() fsyncs that file without the manager mutex. The fsync
+// below finishes only after the seal waits, and both calls then complete.
+TEST_F(DBBlobDirectWriteUnlockedSyncTest, SealWaitsForBlobFsync) {
+  Options options = GetUnlockedSyncOptions();
+  // The second value does not fit in the file of the first one, so its write
+  // seals that file.
+  options.blob_file_size = 1500;
+  DestroyAndReopen(options);
+  const std::string value(1024, 'v');
+  ASSERT_OK(Put("key1", value));
+
+  std::atomic<int> waits{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlobFilePartitionManager::WaitForSyncLocked:Wait",
+      [&](void* /*arg*/) { ++waits; });
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"BlobFilePartitionManager::SyncAllOpenFiles:Unlocked",
+        "SealWaitsForBlobFsync:Write"},
+       {"BlobFilePartitionManager::WaitForSyncLocked:Wait",
+        "BlobFilePartitionManager::SyncAllOpenFiles:AfterUnlockedSync"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    SyncPoint::GetInstance()->LoadDependency({});
+  });
+  Status sync_status;
+  port::Thread syncer([&]() { sync_status = db_->SyncWAL(); });
+  TEST_SYNC_POINT("SealWaitsForBlobFsync:Write");
+  RunOrAbortOnHang([&]() { ASSERT_OK(Put("key2", value)); });
+  syncer.join();
+  ASSERT_OK(sync_status);
+  ASSERT_GE(waits.load(), 1);
+  SyncPoint::GetInstance()->DisableProcessing();
+  ASSERT_OK(Flush());
+  ASSERT_EQ(Get("key1"), value);
+  ASSERT_EQ(Get("key2"), value);
+}
+
+// A write creates a blob file in another partition while the blob sync of
+// SyncWAL() fsyncs the blob directory without the manager mutex. That fsync
+// may not cover the new file's directory entry, so the sync must leave the
+// directory marked, and the next SyncWAL() fsyncs the directory again.
+TEST_F(DBBlobDirectWriteUnlockedSyncTest,
+       FileCreatedDuringDirFsyncKeepsDirFlag) {
+  Options options = GetUnlockedSyncOptions();
+  // The default strategy picks the partitions in turn, so the second write
+  // creates a second blob file.
+  options.blob_direct_write_partitions = 2;
+  DestroyAndReopen(options);
+  const std::string value(1024, 'v');
+  ASSERT_OK(Put("first", value));
+
+  bool written = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlobFilePartitionManager::SyncBlobDirectory", [&](void* /*arg*/) {
+        if (written) {
+          return;
+        }
+        written = true;
+        port::Thread writer([&]() { EXPECT_OK(Put("second", value)); });
+        writer.join();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  ASSERT_OK(db_->SyncWAL());
+  ASSERT_TRUE(written);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  std::atomic<int> dir_syncs{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlobFilePartitionManager::SyncBlobDirectory",
+      [&](void* /*arg*/) { ++dir_syncs; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(db_->SyncWAL());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(dir_syncs.load(), 1);
+  ASSERT_EQ(Get("first"), value);
+  ASSERT_EQ(Get("second"), value);
+}
+
+// While the blob sync of SyncWAL() fsyncs a blob file without the manager
+// mutex, a write appends to that file, and a memtable switch then moves the
+// file to a pending generation. The fsync may not cover the append, so the next
+// SyncWAL() must sync the file again, although no active file is unsynced.
+TEST_F(DBBlobDirectWriteUnlockedSyncTest,
+       AppendAndMemtableSwitchDuringBlobFsync) {
+  Options options = GetUnlockedSyncOptions();
+  DestroyAndReopen(options);
+  const std::string value(1024, 'v');
+  ASSERT_OK(Put("key1", value));
+
+  bool switched = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlobFilePartitionManager::SyncAllOpenFiles:Unlocked",
+      [&](void* /*arg*/) {
+        if (switched) {
+          return;
+        }
+        switched = true;
+        port::Thread writer([&]() {
+          EXPECT_OK(Put("key2", value));
+          EXPECT_OK(dbfull()->TEST_SwitchMemtable());
+        });
+        writer.join();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  ASSERT_OK(db_->SyncWAL());
+  ASSERT_TRUE(switched);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(CountBlobFileSyncs([&]() { ASSERT_OK(db_->SyncWAL()); }), 1);
+  ASSERT_OK(Flush());
+  ASSERT_EQ(Get("key1"), value);
+  ASSERT_EQ(Get("key2"), value);
+}
+
+// A flush seal closes the writer of the file, so it waits while the blob sync
+// of SyncWAL() fsyncs that file without the manager mutex. The writes skip the
+// WAL, so the flush has no closed WAL to sync and does not wait for the sync
+// of SyncWAL() before its seal. The fsync below finishes only after the seal
+// waits, and both calls then complete.
+TEST_F(DBBlobDirectWriteUnlockedSyncTest, FlushSealWaitsForBlobFsync) {
+  Options options = GetUnlockedSyncOptions();
+  DestroyAndReopen(options);
+  const std::string value(1024, 'v');
+  WriteOptions no_wal;
+  no_wal.disableWAL = true;
+  ASSERT_OK(db_->Put(no_wal, "key", value));
+
+  std::atomic<int> waits{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlobFilePartitionManager::WaitForSyncLocked:Wait",
+      [&](void* /*arg*/) { ++waits; });
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"BlobFilePartitionManager::SyncAllOpenFiles:Unlocked",
+        "FlushSealWaitsForBlobFsync:Flush"},
+       {"BlobFilePartitionManager::WaitForSyncLocked:Wait",
+        "BlobFilePartitionManager::SyncAllOpenFiles:AfterUnlockedSync"}});
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    SyncPoint::GetInstance()->LoadDependency({});
+  });
+  Status sync_status;
+  port::Thread syncer([&]() { sync_status = db_->SyncWAL(); });
+  TEST_SYNC_POINT("FlushSealWaitsForBlobFsync:Flush");
+  RunOrAbortOnHang([&]() { ASSERT_OK(Flush()); });
+  syncer.join();
+  ASSERT_OK(sync_status);
+  ASSERT_GE(waits.load(), 1);
+  SyncPoint::GetInstance()->DisableProcessing();
+  ASSERT_EQ(Get("key"), value);
+}
+
+// As DropColumnFamilyDuringBlobSyncBeforeWalSync, but "other" is dropped and
+// its handle destroyed while its blob file is fsynced without the manager
+// mutex. The manager and the writer must stay alive until the fsync ends.
+TEST_F(DBBlobDirectWriteUnlockedSyncTest,
+       DropColumnFamilyDuringUnlockedBlobFsync) {
+  Options options = GetUnlockedSyncOptions();
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(1, "large", std::string(1024, 'v')));
+  ASSERT_OK(Put(0, "small", "s"));
+
+  std::atomic<bool> dropped{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlobLogWriter::SyncWithoutFlush", [&](void* /*arg*/) {
+        if (dropped.exchange(true)) {
+          return;
+        }
+        EXPECT_OK(db_->DropColumnFamily(handles_[1]));
+        EXPECT_OK(db_->DestroyColumnFamilyHandle(handles_[1]));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  ASSERT_OK(Flush(0));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  handles_.resize(1);
+  ASSERT_TRUE(dropped);
+  ASSERT_EQ(Get("small"), "s");
+}
+
+// A blob file whose sync is thread safe is synced without the manager mutex
+// (BlobLogWriter::SyncWithoutFlush()). A file whose sync is not thread safe is
+// synced under it (BlobLogWriter::Sync()).
+TEST_F(DBBlobDirectWriteUnlockedSyncTest, BlobSyncPathDependsOnThreadSafety) {
+  for (bool thread_safe : {true, false}) {
+    SCOPED_TRACE("thread_safe=" + std::to_string(thread_safe));
+    std::unique_ptr<Env> env =
+        NewCompositeEnv(std::make_shared<SyncThreadSafetyFileSystem>(
+            env_->GetFileSystem(), thread_safe));
+    Options options = GetDirectWriteOptions();
+    options.env = env.get();
+    DestroyAndReopen(options);
+    Defer forget_env([&]() {
+      Close();
+      last_options_ = GetDirectWriteOptions();
+    });
+    const std::string value(1024, 'v');
+    ASSERT_OK(Put("key", value));
+
+    std::atomic<int> locked_syncs{0};
+    std::atomic<int> unlocked_syncs{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "BlobLogWriter::Sync", [&](void* /*arg*/) { ++locked_syncs; });
+    SyncPoint::GetInstance()->SetCallBack(
+        "BlobLogWriter::SyncWithoutFlush",
+        [&](void* /*arg*/) { ++unlocked_syncs; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_OK(db_->SyncWAL());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_EQ(locked_syncs.load(), thread_safe ? 0 : 1);
+    ASSERT_EQ(unlocked_syncs.load(), thread_safe ? 1 : 0);
+    Reopen(options);
+    ASSERT_EQ(Get("key"), value);
+  }
+}
+
+// Runs the DB on FaultInjectionTestFS. SimulatePowerLoss() closes the DB,
+// drops all data that was not synced, and deletes files whose directory entry
+// was not synced. A value that survives was durable before the power loss.
+class DBBlobDirectWritePowerLossTest : public DBBlobDirectWriteTest {
+ public:
+  ~DBBlobDirectWritePowerLossTest() override { Close(); }
+
+ protected:
+  DBBlobDirectWritePowerLossTest()
+      : fault_fs_(
+            std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem())),
+        fault_env_(NewCompositeEnv(fault_fs_)) {
+    fault_fs_->SetInjectUnsyncedDataLoss(true);
+  }
+
+  Options GetPowerLossOptions() {
+    Options options = GetDirectWriteOptions();
+    options.env = fault_env_.get();
+    return options;
+  }
+
+  void SimulatePowerLoss() {
+    fault_fs_->SetFilesystemActive(false);
+    Close();
+    fault_fs_->SetFilesystemActive(true);
+    ASSERT_OK(fault_fs_->DropUnsyncedFileData());
+    ASSERT_OK(
+        fault_fs_->DeleteFilesCreatedAfterLastDirSync(IOOptions(), nullptr));
+  }
+
+  void AssertDefaultColumnFamilyScanOk() {
+    std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    }
+    ASSERT_OK(iter->status());
+  }
+
+  // After a power loss, WAL replay inserts BlobIndex entries that point into
+  // blob files that are not in the MANIFEST. Close() checks that no obsolete
+  // file is still in the table cache, and it would report these files, so
+  // disable file deletions first.
+  void CloseKeepingRecoveredBlobFiles() {
+    ASSERT_OK(db_->DisableFileDeletions());
+    Close();
+  }
+
+  std::shared_ptr<FaultInjectionTestFS> fault_fs_;
+  std::unique_ptr<Env> fault_env_;
+};
+
+// SyncWAL() does not keep writers out. In this test a write ("overlap") runs
+// between the blob sync and the WAL fsync of SyncWAL(): its blob value is
+// appended after the blob sync, and its WAL record is appended before the WAL
+// fsync. The write does not wait for SyncWAL(), and after a power loss the
+// write made before SyncWAL() started survives. The blob value of "overlap"
+// can be lost, because the sync does not cover it.
+TEST_F(DBBlobDirectWritePowerLossTest, WriteDuringSyncWALIsNotCovered) {
+  Options options = GetPowerLossOptions();
+  DestroyAndReopen(options);
+  const std::string value(200, 'v');
+  ASSERT_OK(Put("before", value));
+
+  bool overlap_written = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SyncWalImpl:BeforeSyncWAL", [&](void* /*arg*/) {
+        if (overlap_written) {
+          return;
+        }
+        overlap_written = true;
+        // The write does not wait for SyncWAL(), so join it here, before the
+        // WAL fsync.
+        port::Thread writer([&]() { EXPECT_OK(Put("overlap", value)); });
+        writer.join();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  Status sync_status;
+  RunOrAbortOnHang([&]() { sync_status = db_->SyncWAL(); });
+  ASSERT_OK(sync_status);
+  ASSERT_TRUE(overlap_written);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  SimulatePowerLoss();
+  Reopen(options);
+  ASSERT_EQ(Get("before"), value);
+  CloseKeepingRecoveredBlobFiles();
+}
+
+// A WAL sync skips a blob file manager that has nothing to sync. A write that
+// appends to a blob file which an earlier WAL sync already synced must make the
+// next WAL sync sync that file again. Otherwise SyncWAL() returns OK, and a
+// power loss loses the value.
+TEST_F(DBBlobDirectWritePowerLossTest, AppendToSyncedBlobFileIsSynced) {
+  Options options = GetPowerLossOptions();
+  DestroyAndReopen(options);
+  const std::string value(200, 'v');
+  ASSERT_OK(Put("first", value));
+  ASSERT_OK(db_->SyncWAL());
+  ASSERT_OK(Put("second", value));
+  ASSERT_EQ(CountBlobFiles(), 1U);
+  ASSERT_OK(db_->SyncWAL());
+
+  SimulatePowerLoss();
+  Reopen(options);
+  ASSERT_EQ(Get("first"), value);
+  ASSERT_EQ(Get("second"), value);
+  CloseKeepingRecoveredBlobFiles();
+}
+
+// A write ("second") appends to the blob file while the blob sync of SyncWAL()
+// fsyncs that file without the manager mutex. The sync must leave the file
+// marked as not synced, so the next SyncWAL() syncs it again, and "second"
+// survives a power loss after that.
+TEST_F(DBBlobDirectWritePowerLossTest, AppendDuringBlobFsyncIsSyncedLater) {
+  Options options = GetPowerLossOptions();
+  DestroyAndReopen(options);
+  const std::string value(200, 'v');
+  ASSERT_OK(Put("first", value));
+
+  bool written = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlobFilePartitionManager::SyncAllOpenFiles:Unlocked",
+      [&](void* /*arg*/) {
+        if (written) {
+          return;
+        }
+        written = true;
+        port::Thread writer([&]() { EXPECT_OK(Put("second", value)); });
+        writer.join();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+  ASSERT_OK(db_->SyncWAL());
+  ASSERT_TRUE(written);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  std::atomic<int> blob_syncs{0};
+  SetBlobFileSyncCallBack([&](void* /*arg*/) { ++blob_syncs; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(db_->SyncWAL());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(blob_syncs.load(), 1);
+
+  SimulatePowerLoss();
+  Reopen(options);
+  ASSERT_EQ(Get("first"), value);
+  ASSERT_EQ(Get("second"), value);
+  CloseKeepingRecoveredBlobFiles();
+}
+
+enum class WalSyncTrigger {
+  kSyncWAL,
+  kFlushWALWithSync,
+  kSyncWriteWithoutBlob,
+  kSyncWriteToOtherColumnFamily,
+  kFlushOtherColumnFamily,
+};
+
+class DBBlobDirectWriteWalSyncTest
+    : public DBBlobDirectWritePowerLossTest,
+      public testing::WithParamInterface<WalSyncTrigger> {};
+
+TEST_P(DBBlobDirectWriteWalSyncTest, PersistsEarlierDirectWrite) {
+  const WalSyncTrigger trigger = GetParam();
+  Options options = GetPowerLossOptions();
+  options.manual_wal_flush = trigger == WalSyncTrigger::kFlushWALWithSync;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+
+  const std::string value(200, 'v');
+  ASSERT_OK(Put(0, "key", value));
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  switch (trigger) {
+    case WalSyncTrigger::kSyncWAL:
+      ASSERT_OK(db_->SyncWAL());
+      break;
+    case WalSyncTrigger::kFlushWALWithSync:
+      ASSERT_OK(db_->FlushWAL(/*sync=*/true));
+      break;
+    case WalSyncTrigger::kSyncWriteWithoutBlob:
+      ASSERT_OK(db_->Put(sync_write, handles_[0], "small", "s"));
+      break;
+    case WalSyncTrigger::kSyncWriteToOtherColumnFamily:
+      ASSERT_OK(db_->Put(sync_write, handles_[1], "other", value));
+      break;
+    case WalSyncTrigger::kFlushOtherColumnFamily:
+      ASSERT_OK(Put(1, "other", value));
+      ASSERT_OK(Flush(1));
+      break;
+  }
+  SimulatePowerLoss();
+
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+  ASSERT_EQ(Get(0, "key"), value);
+  AssertDefaultColumnFamilyScanOk();
+  CloseKeepingRecoveredBlobFiles();
+}
+
+INSTANTIATE_TEST_CASE_P(
+    DBBlobDirectWriteWalSyncTest, DBBlobDirectWriteWalSyncTest,
+    ::testing::Values(WalSyncTrigger::kSyncWAL,
+                      WalSyncTrigger::kFlushWALWithSync,
+                      WalSyncTrigger::kSyncWriteWithoutBlob,
+                      WalSyncTrigger::kSyncWriteToOtherColumnFamily,
+                      WalSyncTrigger::kFlushOtherColumnFamily));
+
+// A sync write whose blob sync fails must write no WAL record. Otherwise,
+// with paranoid_checks=false, the next write reuses the sequence numbers of
+// the failed write in the same WAL, a later WAL sync makes both records
+// durable, and the next open fails on the sequence numbers going back. Here a
+// blob directory fsync fails once for a sync batch with two large values, and
+// the next sync write succeeds.
+TEST_F(DBBlobDirectWritePowerLossTest, FailedBlobSyncWritesNoWalRecord) {
+  auto fail_fs = std::make_shared<FailDirFsyncFileSystem>(fault_fs_);
+  std::unique_ptr<Env> fail_env = NewCompositeEnv(fail_fs);
+  Options options = GetPowerLossOptions();
+  options.env = fail_env.get();
+  options.paranoid_checks = false;
+  DestroyAndReopen(options);
+  // Close the DB and forget `fail_env` before it is destroyed, also when an
+  // assertion fails, because the test cleanup uses the last options.
+  Defer forget_fail_env([&]() {
+    Close();
+    last_options_ = GetPowerLossOptions();
+  });
+
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  // The batch creates the first blob file, so the blob sync also fsyncs the
+  // blob directory, and that fsync fails.
+  WriteBatch failed_batch;
+  ASSERT_OK(failed_batch.Put("large1", std::string(1024, 'a')));
+  ASSERT_OK(failed_batch.Put("large2", std::string(1024, 'b')));
+  fail_fs->fail_next_dir_fsync_ = true;
+  ASSERT_NOK(db_->Write(sync_write, &failed_batch));
+  ASSERT_EQ(1, fail_fs->failed_dir_fsyncs_.load());
+  ASSERT_OK(db_->Put(sync_write, "small", "s"));
+
+  SimulatePowerLoss();
+  options.env = fault_env_.get();
+  ASSERT_OK(TryReopen(options));
+  ASSERT_EQ(Get("small"), "s");
+  ASSERT_EQ(Get("large1"), "NOT_FOUND");
+  ASSERT_EQ(Get("large2"), "NOT_FOUND");
+}
+
+TEST_F(DBBlobDirectWritePowerLossTest,
+       SyncWritePersistsBlobFileRotatedAtMemtableSwitch) {
+  Options options = GetPowerLossOptions();
+  options.max_write_buffer_number = 4;
+  DestroyAndReopen(options);
+
+  test::SleepingBackgroundTask blocked_flush;
+  env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask, &blocked_flush,
+                 Env::Priority::HIGH);
+  blocked_flush.WaitUntilSleeping();
+  const std::string rotated_value(200, 'r');
+  const std::string synced_value(200, 's');
+  ASSERT_OK(Put("rotated", rotated_value));
+  ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  ASSERT_OK(db_->Put(sync_write, "synced", synced_value));
+
+  // The rotated file of the switched memtable is a deferred file. The blocked
+  // flush did not seal it, so only the sync write can have synced it.
+  // Deactivate the file system before the flush runs, so the flush cannot
+  // seal and sync the file either.
+  fault_fs_->SetFilesystemActive(false);
+  blocked_flush.WakeUp();
+  blocked_flush.WaitUntilDone();
+  SimulatePowerLoss();
+
+  Reopen(options);
+  ASSERT_EQ(Get("rotated"), rotated_value);
+  ASSERT_EQ(Get("synced"), synced_value);
+  AssertDefaultColumnFamilyScanOk();
+  CloseKeepingRecoveredBlobFiles();
+}
+
+TEST_F(DBBlobDirectWritePowerLossTest,
+       SyncWritePersistsNewBlobFileWithSeparateWalDir) {
+  Options options = GetPowerLossOptions();
+  options.wal_dir = alternative_wal_dir_;
+  DestroyAndReopen(options);
+
+  const std::string value(200, 'v');
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  ASSERT_OK(db_->Put(sync_write, "key", value));
+  SimulatePowerLoss();
+
+  Reopen(options);
+  ASSERT_EQ(Get("key"), value);
+  AssertDefaultColumnFamilyScanOk();
+  CloseKeepingRecoveredBlobFiles();
+}
+
+// Blob direct write with a non-default first path for the column family:
+// cf_paths={alt} (GetParam() is true) or db_paths={alt} (false). Its blob
+// files must be written, synced, read and purged in that directory.
+// Checkpoints stay unsupported for such a DB.
+class DBBlobDirectWritePathTest : public DBBlobDirectWritePowerLossTest,
+                                  public testing::WithParamInterface<bool> {
+ protected:
+  // Only a power-loss test uses the fault injection file system. Other tests
+  // read blob files that are still open for writing, which that file system
+  // does not support for unsynced data.
+  Options GetPathOptions(bool power_loss = false) {
+    Options options =
+        power_loss ? GetPowerLossOptions() : GetDirectWriteOptions();
+    alt_dir_ = dbname_ + "_blob_path";
+    // DestroyDB() does not clean this directory, so remove the files that an
+    // earlier test left there.
+    DestroyDir(env_, alt_dir_).PermitUncheckedError();
+    if (GetParam()) {
+      options.cf_paths = {{alt_dir_, std::numeric_limits<uint64_t>::max()}};
+    } else {
+      options.db_paths = {{alt_dir_, std::numeric_limits<uint64_t>::max()}};
+    }
+    return options;
+  }
+
+  std::set<uint64_t> BlobFilesIn(const std::string& dir) {
+    std::vector<std::string> files;
+    EXPECT_OK(env_->GetChildren(dir, &files));
+    std::set<uint64_t> result;
+    for (const auto& file : files) {
+      uint64_t number = 0;
+      FileType type = kWalFile;
+      if (ParseFileName(file, &number, &type) && type == kBlobFile) {
+        result.insert(number);
+      }
+    }
+    return result;
+  }
+
+  // Checks "key" and "entity" with Get(), MultiGet(), GetEntity() and an
+  // iterator.
+  void VerifyValues(DB* db, const std::string& value,
+                    const WideColumns& columns) {
+    std::string result;
+    ASSERT_OK(db->Get(ReadOptions(), "key", &result));
+    ASSERT_EQ(result, value);
+    std::vector<std::string> keys{"key"};
+    std::vector<Slice> key_slices(keys.begin(), keys.end());
+    std::vector<std::string> values;
+    std::vector<Status> statuses =
+        db->MultiGet(ReadOptions(), key_slices, &values);
+    ASSERT_OK(statuses[0]);
+    ASSERT_EQ(values[0], value);
+    PinnableWideColumns entity;
+    ASSERT_OK(db->GetEntity(ReadOptions(), db->DefaultColumnFamily(), "entity",
+                            &entity));
+    ASSERT_EQ(entity.columns(), columns);
+    std::unique_ptr<Iterator> iter(db->NewIterator(ReadOptions()));
+    iter->Seek("key");
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(iter->value(), value);
+    ASSERT_OK(iter->status());
+  }
+
+  std::string alt_dir_;
+};
+
+TEST_P(DBBlobDirectWritePathTest, ReadsFromFirstPath) {
+  Options options = GetPathOptions();
+  DestroyAndReopen(options);
+  const std::string value(200, 'v');
+  const std::string column_value(200, 'c');
+  const WideColumns columns{{kDefaultWideColumnName, column_value},
+                            {"small", "s"}};
+  ASSERT_OK(Put("key", value));
+  ASSERT_OK(db_->PutEntity(WriteOptions(), db_->DefaultColumnFamily(), "entity",
+                           columns));
+  VerifyValues(db_.get(), value, columns);
+  ASSERT_FALSE(BlobFilesIn(alt_dir_).empty());
+  ASSERT_TRUE(BlobFilesIn(dbname_).empty());
+
+  ASSERT_OK(Flush());
+  VerifyValues(db_.get(), value, columns);
+  Reopen(options);
+  VerifyValues(db_.get(), value, columns);
+  ASSERT_TRUE(BlobFilesIn(dbname_).empty());
+}
+
+// A sync write syncs the blob file and the directory entry in alt, so both
+// survive a power loss.
+TEST_P(DBBlobDirectWritePathTest, SyncWriteSurvivesPowerLoss) {
+  Options options = GetPathOptions(/*power_loss=*/true);
+  DestroyAndReopen(options);
+  const std::string value(200, 'v');
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  ASSERT_OK(db_->Put(sync_write, "key", value));
+  SimulatePowerLoss();
+
+  Reopen(options);
+  ASSERT_EQ(Get("key"), value);
+  CloseKeepingRecoveredBlobFiles();
+}
+
+// The blob files of a dropped column family are obsolete. The purge must find
+// and delete them in alt.
+TEST_P(DBBlobDirectWritePathTest, ObsoleteBlobFilesArePurged) {
+  Options options = GetPathOptions();
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(1, "key", std::string(200, 'v')));
+  ASSERT_OK(Flush(1));
+  const std::set<uint64_t> dropped_files = BlobFilesIn(alt_dir_);
+  ASSERT_FALSE(dropped_files.empty());
+
+  ASSERT_OK(db_->DropColumnFamily(handles_[1]));
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(handles_[1]));
+  handles_.resize(1);
+  dbfull()->TEST_DeleteObsoleteFiles();
+  for (uint64_t file_number : dropped_files) {
+    ASSERT_EQ(BlobFilesIn(alt_dir_).count(file_number), 0U) << file_number;
+  }
+}
+
+// Checkpoints do not support db_paths or cf_paths, also with blob direct
+// write.
+TEST_P(DBBlobDirectWritePathTest, CheckpointIsNotSupported) {
+  Options options = GetPathOptions();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("key", std::string(200, 'v')));
+
+  const std::string checkpoint_dir = dbname_ + "_checkpoint";
+  Checkpoint* raw_checkpoint = nullptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &raw_checkpoint));
+  std::unique_ptr<Checkpoint> checkpoint(raw_checkpoint);
+  Status s = checkpoint->CreateCheckpoint(checkpoint_dir,
+                                          /*log_size_for_flush=*/0);
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+}
+
+INSTANTIATE_TEST_CASE_P(DBBlobDirectWritePathTest, DBBlobDirectWritePathTest,
+                        ::testing::Bool());
 
 class DBBlobDirectWriteWithTimestampTest : public DBBasicTestWithTimestampBase {
  protected:

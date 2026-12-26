@@ -1,0 +1,1 @@
+Fixed a hang with blob direct write: after a write with `sync=true` failed to create, append to, seal or sync a blob file, later writes with `sync=true`, `SyncWAL()`, `FlushWAL(true)` and flushes could wait forever.
