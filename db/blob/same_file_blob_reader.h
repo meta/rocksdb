@@ -7,16 +7,39 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
 
 #include "db/blob/blob_constants.h"
+#include "db/blob/blob_gen2_format.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
 
+class BlobContents;
 class BlobIndex;
+class MemoryAllocator;
 class PinnableSlice;
 struct ReadOptions;
+
+// The inputs and outputs of one SameFileBlobReadRequest that only a
+// BlockBasedTable without a BlobSource uses, that is, a standalone table reader
+// such as the relocation file reader. Other readers ignore it. The caller owns
+// one per request and points the request's `standalone` at it. A request with
+// a non-null `standalone` gets its value in `contents` instead of in `result`.
+struct SameFileBlobStandaloneRead {
+  // Input: allocates the read and decompress buffers. May be null.
+  MemoryAllocator* allocator = nullptr;
+  // Input: the checksum context of the record (see SimpleGen2ChecksumContext).
+  // A relocation file sets it to the value's stable identity. Unset means the
+  // file's base context checksum and the record's file offset.
+  std::optional<SimpleGen2ChecksumContext> checksum_context;
+  // Output: the value or range as an owned buffer, so a caller can hand the
+  // buffer to a cache without a copy.
+  std::unique_ptr<BlobContents> contents;
+};
 
 // One request for SameFileBlobReader::MultiGetSameFileBlob (the batched
 // counterpart of GetSameFileBlob). See GetSameFileBlob for the per-field
@@ -28,6 +51,26 @@ struct SameFileBlobReadRequest {
   BlobVerifyPolicy verify_policy = BlobVerifyPolicy::kVerifyIfNoAmplification;
   PinnableSlice* result = nullptr;
   Status* status = nullptr;
+  // Standalone readers only (see SameFileBlobStandaloneRead); not owned. May be
+  // null.
+  SameFileBlobStandaloneRead* standalone = nullptr;
+};
+
+// One stored-byte read, used when indirect blob GC copies a value out of a
+// relocation file. The read checks the record checksum in the SimpleGen2
+// trailer with `checksum_context`, the value's stable identity (see
+// SimpleGen2ChecksumContext). It never decompresses the value. When
+// stored_payload is not null, it receives the exact stored bytes (which may be
+// compressed or not). It points into the call's CoalescedReadBuffers. When
+// stored_payload is null, the read only checks the value. On success,
+// `record_checksum` receives the checked trailer checksum, which the new
+// record copies unchanged.
+struct StoredSameFileBlobReadRequest {
+  const BlobIndex& blob_index;
+  Slice* stored_payload = nullptr;
+  Status& status;
+  SimpleGen2ChecksumContext checksum_context;
+  uint32_t record_checksum = 0;
 };
 
 // Narrow interface for resolving a same-file ("embedded") blob reference
