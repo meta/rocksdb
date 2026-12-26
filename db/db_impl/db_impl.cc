@@ -2750,9 +2750,19 @@ Status DBImpl::SyncWALAndApplyToManifest(uint64_t written_wal_number,
   TEST_SYNC_POINT("DBImpl::SyncWAL:Begin");
   WriteOptions write_options;
   VersionEdit synced_wals;
-  Status s = SyncWalImpl(/*include_current_wal=*/true, write_options,
-                         /*job_context=*/nullptr, &synced_wals,
-                         /*retry_failed_wals=*/false);
+  bool wal_dir_sync_failed = false;
+  IOStatus io_s =
+      SyncWalImpl(/*include_current_wal=*/true, write_options,
+                  /*job_context=*/nullptr, &synced_wals,
+                  /*retry_failed_wals=*/false, &wal_dir_sync_failed);
+  if (wal_dir_sync_failed && written_wal_number != 0) {
+    // The write fails, but its record is in the WAL, and a reopen can replay
+    // it. So record a background error, as WriteImpl() does with a single write
+    // queue. The WAL files are synced, so the current WAL lost no records.
+    WALIOStatusCheck(io_s, CurrentWALState::kHealthy, written_wal_number,
+                     last_sequence, first_sequence);
+  }
+  Status s = io_s;
 
   if (s.ok() && synced_wals.IsWalAddition()) {
     InstrumentedMutexLock l(&mutex_);
@@ -2782,7 +2792,8 @@ Status DBImpl::SyncWALAndApplyToManifest(uint64_t written_wal_number,
 IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
                              const WriteOptions& write_options,
                              JobContext* job_context, VersionEdit* synced_wals,
-                             bool retry_failed_wals) {
+                             bool retry_failed_wals,
+                             bool* wal_dir_sync_failed) {
   autovector<log::Writer*, 1> wals_to_sync;
   bool need_wal_dir_sync;
   // Number of a WAL that was active at the start of call and maybe is by
@@ -2925,6 +2936,9 @@ IOStatus DBImpl::SyncWalImpl(bool include_current_wal,
     io_s = directories_.GetWalDir()->FsyncWithDirOptions(
         IOOptions(), nullptr,
         DirFsyncOptions(DirFsyncOptions::FsyncReason::kNewFileSynced));
+    if (wal_dir_sync_failed != nullptr) {
+      *wal_dir_sync_failed = !io_s.ok();
+    }
   }
   if (include_current_wal) {
     TEST_SYNC_POINT("DBWALTest::SyncWALNotWaitWrite:2");

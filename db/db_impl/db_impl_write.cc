@@ -1430,10 +1430,13 @@ Status DBImpl::WriteImpl(
     if (wal_context.need_wal_sync) {
       VersionEdit synced_wals;
       wal_write_mutex_.Lock();
-      if (status.ok()) {
+      if (status.ok() && !two_write_queues_) {
         MarkLogsSynced(cur_wal_number_, wal_context.need_wal_dir_sync,
                        &synced_wals);
       } else {
+        // The write failed, or two_write_queues_ is on and nothing is synced
+        // yet. ConcurrentWriteGroupToWAL() does not sync. The code below syncs
+        // the WALs and the WAL directory, and then marks them as synced.
         MarkLogsNotSynced(cur_wal_number_);
       }
       wal_write_mutex_.Unlock();
@@ -1449,8 +1452,8 @@ Status DBImpl::WriteImpl(
       // Requesting sync with two_write_queues_ is expected to be very rare. We
       // hence provide a simple implementation that is not necessarily
       // efficient. It does what FlushWAL(true) or SyncWAL() does, but a failed
-      // MANIFEST commit of the synced WAL sizes is handled like the commit
-      // above.
+      // MANIFEST commit of the synced WAL sizes or a failed fsync of the WAL
+      // directory also sets a background error, as with a single write queue.
       if (status.ok() && two_write_queues_) {
         if (manual_wal_flush_) {
           status = FlushWAL(WriteOptions(), /*sync=*/false);

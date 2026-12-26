@@ -3472,7 +3472,9 @@ class DBImpl : public DB
   // SyncWAL(). For a write, it is the WAL file that holds the write group's
   // record, with the sequence numbers `first_sequence` to `last_sequence`. A
   // failed MANIFEST commit then goes through ApplyWALToManifestAfterWALWrite(),
-  // the same as the group's first MANIFEST commit.
+  // and a failed fsync of the WAL directory through WALIOStatusCheck(). Both
+  // set a background error, the second one only if WALErrorBecomesBGError() is
+  // true.
   Status SyncWALAndApplyToManifest(uint64_t written_wal_number,
                                    SequenceNumber first_sequence,
                                    SequenceNumber last_sequence);
@@ -3722,10 +3724,16 @@ class DBImpl : public DB
   void BeginInFlightCompaction(ColumnFamilyData* cfd);
   bool EndInFlightCompaction(ColumnFamilyData* cfd);
 
+  // Syncs the WAL files and, if needed, the WAL directory. If
+  // WALErrorBecomesBGError() is true, a failed WAL file sync is recorded as a
+  // background error, here or by the call that saw the error first. A failed
+  // fsync of the WAL directory is not recorded here. If `wal_dir_sync_failed`
+  // is not null, it is set to true in that case, so that the caller can record
+  // it.
   IOStatus SyncWalImpl(bool include_current_wal,
                        const WriteOptions& write_options,
                        JobContext* job_context, VersionEdit* synced_wals,
-                       bool retry_failed_wals);
+                       bool retry_failed_wals, bool* wal_dir_sync_failed);
 
   // helper function to call after some of the logs_ were synced
   void MarkLogsSynced(uint64_t up_to, bool synced_dir, VersionEdit* edit);

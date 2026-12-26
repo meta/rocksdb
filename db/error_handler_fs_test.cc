@@ -83,15 +83,12 @@ class DBErrorHandlingFSTest : public DBTestBase {
   // of the failed write. The caller enables sync point processing before the
   // call, so that it can hold the recovery that the failure starts.
   //
-  // `failed_commit` says which MANIFEST commit of the write fails. With
-  // two_write_queues, a sync write commits the synced WAL sizes twice, and
-  // `failed_commit` 2 fails the second commit. Otherwise it is 1. With
-  // `wal_termination_point`, the batch has a WAL termination point after its
-  // last entry, as a WriteCommitted transaction commit has. Then the write
+  // With `wal_termination_point`, the batch has a WAL termination point after
+  // its last entry, as a WriteCommitted transaction commit has. Then the write
   // path copies the batch before the WAL write, and the WAL record still holds
   // all three entries.
   Status OpenAndFailWalManifestCommitOfSyncWrite(
-      const Options& options, const IOStatus& error, int failed_commit = 1,
+      const Options& options, const IOStatus& error,
       bool wal_termination_point = false) {
     DestroyAndReopen(options);
     CreateAndReopenWithCF({"pikachu"}, options);
@@ -103,9 +100,8 @@ class DBErrorHandlingFSTest : public DBTestBase {
     SyncPoint::GetInstance()->SetCallBack(
         "DBImpl::ApplyWALToManifestAfterWALWrite:AfterLogAndApply",
         [&](void* arg) {
-          if (++commit_count == failed_commit) {
-            *static_cast<Status*>(arg) = error;
-          }
+          ++commit_count;
+          *static_cast<Status*>(arg) = error;
         });
     WriteBatch batch;
     EXPECT_OK(batch.Put(handles_[0], "b1", "vb1"));
@@ -119,7 +115,7 @@ class DBErrorHandlingFSTest : public DBTestBase {
     Status s = db_->Write(write_options, &batch);
     SyncPoint::GetInstance()->ClearCallBack(
         "DBImpl::ApplyWALToManifestAfterWALWrite:AfterLogAndApply");
-    EXPECT_EQ(commit_count.load(), failed_commit);
+    EXPECT_EQ(commit_count.load(), 1);
     return s;
   }
 
@@ -2498,14 +2494,12 @@ class QuarantineTestListener : public EventListener {
 // and a reopen do not bring back any part of it either. Obsolete WALs are kept
 // in the archive, so GetUpdatesSince() can still read the failed record. The
 // test runs with the default write path, with enable_pipelined_write and with
-// two_write_queues. With two_write_queues, it fails the first and, in another
-// run, the second of the two MANIFEST commits of the sync write. Each mode
-// runs with and without a WAL termination point in the batch.
+// two_write_queues. Each mode runs with and without a WAL termination point in
+// the batch.
 TEST_F(DBErrorHandlingFSTest, FailedWalManifestCommitWriteGoneAfterRecovery) {
-  // Mode 0 is the default write path, mode 1 enable_pipelined_write, mode 2
-  // two_write_queues with a failed first commit, and mode 3 two_write_queues
-  // with a failed second commit.
-  for (int run = 0; run < 8; ++run) {
+  // Mode 0 is the default write path, mode 1 enable_pipelined_write, and mode 2
+  // two_write_queues.
+  for (int run = 0; run < 6; ++run) {
     const int mode = run / 2;
     const bool wal_termination_point = (run % 2) == 1;
     SCOPED_TRACE("mode=" + std::to_string(mode) + " wal_termination_point=" +
@@ -2519,7 +2513,7 @@ TEST_F(DBErrorHandlingFSTest, FailedWalManifestCommitWriteGoneAfterRecovery) {
     options.bgerror_resume_retry_interval = 1000;
     options.WAL_ttl_seconds = 1000;
     options.enable_pipelined_write = (mode == 1);
-    options.two_write_queues = (mode >= 2);
+    options.two_write_queues = (mode == 2);
 
     // Hold the automatic recovery until the test has checked the background
     // error, then wait until the recovery succeeds.
@@ -2534,8 +2528,7 @@ TEST_F(DBErrorHandlingFSTest, FailedWalManifestCommitWriteGoneAfterRecovery) {
     // The helper writes "a" and "c0" with sequence numbers 1 and 2, so the
     // failed write has 3 to 5.
     Status write_status = OpenAndFailWalManifestCommitOfSyncWrite(
-        options, error, /*failed_commit=*/mode == 3 ? 2 : 1,
-        wal_termination_point);
+        options, error, wal_termination_point);
     ASSERT_EQ(write_status.code(), Status::Code::kIOError)
         << write_status.ToString();
     ASSERT_EQ(dbfull()->TEST_GetBGError().severity(),
@@ -6170,44 +6163,48 @@ TEST_F(DBErrorHandlingManualWALFlushHealthyWALTest,
 // directory stays marked as not synced, so FlushWAL(sync=true) tries the
 // directory fsync again.
 TEST_F(DBErrorHandlingManualWALFlushHealthyWALTest, WALDirFsyncError) {
-  Options options = GetHealthyWALOptions();
-  DestroyAndReopen(options);
-  // Only the directory fsync of this thread fails. The thread is the write
-  // group leader, so it runs the directory fsync of the write below.
-  fault_fs_->SetThreadLocalErrorContext(
-      FaultInjectionIOType::kMetadataWrite, /*seed=*/7, /*one_in=*/1,
-      /*retryable=*/false, /*has_data_loss=*/false);
-  fault_fs_->EnableThreadLocalErrorInjection(
-      FaultInjectionIOType::kMetadataWrite);
-  WriteOptions sync_write;
-  sync_write.sync = true;
-  Status s = dbfull()->Put(sync_write, Key(1), "val1");
-  fault_fs_->DisableThreadLocalErrorInjection(
-      FaultInjectionIOType::kMetadataWrite);
-  ASSERT_TRUE(s.IsIOError()) << s.ToString();
-  ASSERT_GE(dbfull()->TEST_GetBGError().severity(),
-            Status::Severity::kHardError);
+  for (bool two_write_queues : {false, true}) {
+    SCOPED_TRACE("two_write_queues=" + std::to_string(two_write_queues));
+    Options options = GetHealthyWALOptions();
+    options.two_write_queues = two_write_queues;
+    DestroyAndReopen(options);
+    // Only the directory fsync of this thread fails. The thread is the write
+    // group leader, so it runs the directory fsync of the write below.
+    fault_fs_->SetThreadLocalErrorContext(
+        FaultInjectionIOType::kMetadataWrite, /*seed=*/7, /*one_in=*/1,
+        /*retryable=*/false, /*has_data_loss=*/false);
+    fault_fs_->EnableThreadLocalErrorInjection(
+        FaultInjectionIOType::kMetadataWrite);
+    WriteOptions sync_write;
+    sync_write.sync = true;
+    Status s = dbfull()->Put(sync_write, Key(1), "val1");
+    fault_fs_->DisableThreadLocalErrorInjection(
+        FaultInjectionIOType::kMetadataWrite);
+    ASSERT_TRUE(s.IsIOError()) << s.ToString();
+    ASSERT_GE(dbfull()->TEST_GetBGError().severity(),
+              Status::Severity::kHardError);
 
-  ASSERT_OK(dbfull()->FlushWAL(/*sync=*/false));
-  // FlushWAL(sync=true) tries the directory fsync again, so it fails while
-  // the directory fsync fails.
-  fault_fs_->EnableThreadLocalErrorInjection(
-      FaultInjectionIOType::kMetadataWrite);
-  s = dbfull()->FlushWAL(/*sync=*/true);
-  fault_fs_->DisableThreadLocalErrorInjection(
-      FaultInjectionIOType::kMetadataWrite);
-  ASSERT_TRUE(s.IsIOError()) << s.ToString();
-  ASSERT_OK(dbfull()->FlushWAL(/*sync=*/true));
-  ASSERT_OK(dbfull()->LockWAL());
-  ASSERT_OK(dbfull()->UnlockWAL());
+    ASSERT_OK(dbfull()->FlushWAL(/*sync=*/false));
+    // FlushWAL(sync=true) tries the directory fsync again, so it fails while
+    // the directory fsync fails.
+    fault_fs_->EnableThreadLocalErrorInjection(
+        FaultInjectionIOType::kMetadataWrite);
+    s = dbfull()->FlushWAL(/*sync=*/true);
+    fault_fs_->DisableThreadLocalErrorInjection(
+        FaultInjectionIOType::kMetadataWrite);
+    ASSERT_TRUE(s.IsIOError()) << s.ToString();
+    ASSERT_OK(dbfull()->FlushWAL(/*sync=*/true));
+    ASSERT_OK(dbfull()->LockWAL());
+    ASSERT_OK(dbfull()->UnlockWAL());
 
-  // The close drops all unsynced data. The record was synced before the
-  // first directory fsync failed.
-  Close();
-  options.env = env_;
-  Reopen(options);
-  ASSERT_EQ("val1", Get(Key(1)));
-  Close();
+    // The close drops all unsynced data. The record was synced before the
+    // first directory fsync failed.
+    Close();
+    options.env = env_;
+    Reopen(options);
+    ASSERT_EQ("val1", Get(Key(1)));
+    Close();
+  }
 }
 
 // A retryable MANIFEST error starts a recovery, and every recovery attempt
