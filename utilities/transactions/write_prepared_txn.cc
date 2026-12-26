@@ -207,6 +207,31 @@ WritePreparedTxn::GetAttributeGroupIterator(
                            "write-prepared/write-unprepared transactions"));
 }
 
+Status WritePreparedTxn::Prepare() {
+  if (PrepareWritesBatch()) {
+    Status s = WriteBatchInternal::FailIfMergeEntityInWritePrepared(
+        *write_batch_.GetWriteBatch());
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return PessimisticTransaction::Prepare();
+}
+
+Status WritePreparedTxn::Commit() {
+  // Only a commit without prepare writes the batch. A prepared transaction
+  // writes only its commit marker, so an entity operand written to its batch
+  // after Prepare() does not block the commit.
+  if (CommitWritesBatch()) {
+    Status s = WriteBatchInternal::FailIfMergeEntityInWritePrepared(
+        *write_batch_.GetWriteBatch());
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return PessimisticTransaction::Commit();
+}
+
 Status WritePreparedTxn::PrepareInternal() {
   WriteOptions write_options = write_options_;
   write_options.disableWAL = false;
@@ -474,6 +499,17 @@ Status WritePreparedTxn::RollbackInternal() {
       } else {
         return Status::OK();
       }
+    }
+
+    // An entity merge operand can be in the batch of a prepared transaction
+    // only if it was written directly to the batch after Prepare(), so it was
+    // never written to the DB, and there is nothing to roll back. The
+    // Rollback() helper above must not run for its key. The helper writes back
+    // the value that Get() reads with a Put() into the rollback batch. That
+    // Put() keeps only the default column of an existing entity.
+    Status MergeEntityCF(uint32_t /*cf*/, const Slice& /*key*/,
+                         const Slice& /*entity*/) override {
+      return Status::OK();
     }
 
     Status MarkNoop(bool) override { return Status::OK(); }

@@ -109,6 +109,16 @@ class DBWithTTLImpl : public DBWithTTLImplBase {
   Status Merge(const WriteOptions& options, ColumnFamilyHandle* column_family,
                const Slice& key, const Slice& value) override;
 
+  // A TTL DB appends a timestamp to each value, and an entity has no place
+  // for it, so entity merge operands are not supported.
+  using StackableDB::MergeEntity;
+  Status MergeEntity(const WriteOptions& /* options */,
+                     ColumnFamilyHandle* /* column_family */,
+                     const Slice& /* key */,
+                     const WideColumns& /* columns */) override {
+    return Status::NotSupported("MergeEntity is not supported in a TTL DB");
+  }
+
   Status Write(const WriteOptions& opts, WriteBatch* updates) override;
 
   using StackableDB::NewIterator;

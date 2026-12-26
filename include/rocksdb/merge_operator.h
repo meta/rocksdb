@@ -216,8 +216,9 @@ class MergeOperator : public Customizable {
   // Background: a merge operand has one of two forms. A plain operand is a
   // byte string written with DB::Merge(). An entity merge operand (entity
   // operand for short) is a merge operand whose value is a wide-column
-  // entity. The APIs below let a merge operator read entity operands. They
-  // are used only when SupportsEntityOperands() returns true.
+  // entity, written with DB::MergeEntity(). The APIs below let a merge operator
+  // read entity operands. They are used only when SupportsEntityOperands()
+  // returns true.
 
   // One merge operand: a plain operand (Slice) or an entity operand
   // (WideColumns, sorted by column name). Both forms point into memory that
@@ -275,7 +276,8 @@ class MergeOperator : public Customizable {
   // Returns true if this merge operator implements FullMergeV4() and
   // PartialMergeMultiV2(), and so accepts entity operands.
   //
-  // When this returns false, RocksDB calls FullMergeV3() and
+  // When this returns false, DB::MergeEntity() and DB::Write() of a batch with
+  // entity operands fail with NotSupported, RocksDB calls FullMergeV3() and
   // PartialMergeMulti() as before, and flush, compaction and MemPurge never
   // turn plain merge operands into entity merge operands. If a key has entity
   // operands (for example, the column family was reopened with a different
@@ -288,7 +290,7 @@ class MergeOperator : public Customizable {
   // operator sees one API for every merge, and the result does not depend on
   // how flush and compaction grouped the operands. A PartialMergeMultiV2()
   // that returns NewColumns makes flush, compaction and MemPurge store entity
-  // operands, even when the application writes only plain merge operands.
+  // operands, even when the application never calls MergeEntity().
   // Before any process uses a merge operator that returns true here, run a
   // release with entity operand support in every process that opens, repairs or
   // follows the DB or runs remote compactions for it, and in every process that
@@ -296,11 +298,11 @@ class MergeOperator : public Customizable {
   // operands.
   //
   // Releases without entity operand support (11.17 and older) normally fail an
-  // ordinary open of a DB while its MANIFEST has a record of an SST file with
-  // an entity operand, or a compaction cursor (kRoundRobin) at the key of one.
-  // Do not run RepairDB() or `ldb repair` of such a release on a DB that holds
-  // entity operands: it gets past this check, and it can lose data or make
-  // reads return old values without an error.
+  // ordinary open of a DB while its WAL holds an entity operand, or its
+  // MANIFEST has a record of an SST file with one or a compaction cursor
+  // (kRoundRobin) at the key of one. Do not run RepairDB() or `ldb repair` of
+  // such a release on a DB that holds entity operands: it gets past this check,
+  // and it can lose data or make reads return old values without an error.
   //
   // Must return the same value for the lifetime of the merge operator. A merge
   // operator that wraps another one must forward this, or, when the wrapped
