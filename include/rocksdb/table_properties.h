@@ -102,9 +102,11 @@ struct TablePropertiesNames {
   static const std::string kSeparateKeyValueInDataBlock;
   static const std::string kUncompressedDataSize;
   static const std::string kLsmInfoAtCreation;
-  // Reserved for RocksDB: the name of the field blob_reference_descriptor in
-  // TableProperties. A user property collector must not emit it.
+  // Reserved for RocksDB: the names of the fields blob_reference_descriptor
+  // and blob_reference_classification in TableProperties. A user property
+  // collector must not emit them.
   static const std::string kBlobReferenceDescriptorProperty;
+  static const std::string kBlobReferenceClassificationProperty;
 };
 
 // `TablePropertiesCollector` provides the mechanism for users to collect
@@ -498,8 +500,22 @@ struct TableProperties {
   // TablePropertiesNames::kBlobReferenceDescriptorProperty, is reserved for
   // RocksDB. A user property collector must not emit it, because RocksDB reads
   // the value back into this field, and a value that does not match the SST
-  // makes reads of this metadata fail with Corruption.
+  // makes reads of this metadata fail with Corruption. An SST has at most one
+  // of blob_reference_descriptor and blob_reference_classification.
   std::string blob_reference_descriptor;
+
+  // Internal to blob indirection: the encoded coarse classification of an SST
+  // that was built without exact reference metadata in a column family that
+  // uses or has used blob indirection. It records the oldest indirect-origin
+  // blob file that the SST may reference through an indirect reference, or 0
+  // when the SST has no indirect reference. The encoding is internal and may
+  // change between releases. Empty means absent; the writer never writes an
+  // empty value. An SST has at most one of blob_reference_descriptor and
+  // blob_reference_classification. The property name,
+  // TablePropertiesNames::kBlobReferenceClassificationProperty, is reserved for
+  // RocksDB. A user property collector must not emit it, because RocksDB reads
+  // the value back into this field.
+  std::string blob_reference_classification;
 
   // user collected properties
   UserCollectedProperties user_collected_properties;
