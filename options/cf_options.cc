@@ -446,6 +446,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct MutableCFOptions, verify_output_flags),
           OptionType::kUInt32T, OptionVerificationType::kNormal,
           OptionTypeFlags::kMutable}},
+        {"verify_output_fill_cache",
+         {offsetof(struct MutableCFOptions, verify_output_fill_cache),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
         {"verify_checksums_in_compaction",
          {0, OptionType::kBoolean, OptionVerificationType::kDeprecated,
           OptionTypeFlags::kMutable}},
@@ -1334,6 +1338,8 @@ void MutableCFOptions::Dump(Logger* log) const {
                  paranoid_file_checks);
   ROCKS_LOG_INFO(log, "                       report_bg_io_stats: %d",
                  report_bg_io_stats);
+  ROCKS_LOG_INFO(log, "                 verify_output_fill_cache: %d",
+                 verify_output_fill_cache);
   ROCKS_LOG_INFO(log, "                              compression: %d",
                  static_cast<int>(compression));
   ROCKS_LOG_INFO(log, "          experimental_mempurge_threshold: %f",
