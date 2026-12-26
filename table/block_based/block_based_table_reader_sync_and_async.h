@@ -593,6 +593,14 @@ DEFINE_SYNC_AND_ASYNC(Status, BlockBasedTable::Get)
 #else
     constexpr bool lookup_data_block_in_cache = false;
 #endif
+    // GetLateHandoffFirstPhase() and GetLateHandoffTailFromCursor() copy this
+    // loop for SstPointLookup. Change them together, or exclude the new case
+    // in SupportsLateHandoff(). The copies do not use
+    // lookup_data_block_in_cache. The first phase looks up each data block with
+    // a kBlockCacheTier copy of the read options, without a coroutine frame.
+    // The tail reads the missed block without a block cache lookup before the
+    // read, and looks up later blocks inside NewDataBlockIterator(), as this
+    // loop does without that flag.
     for (iiter->Seek(key); iiter->Valid() && !done; iiter->Next()) {
       IndexValue v = iiter->value();
 
@@ -1569,5 +1577,93 @@ DEFINE_SYNC_AND_ASYNC(void, BlockBasedTable::MultiGet)
 #endif  // ROCKSDB_ASSERT_STATUS_CHECKED
   }
 }
+
+#if defined(WITH_COROUTINES)
+// The rest of the loop of GetLateHandoffFirstPhase() (and so of the Get()
+// loop), from the missed data block on. Change it together with them.
+folly::coro::Task<Status> BlockBasedTable::GetLateHandoffTailFromCursor(
+    const ReadOptions& read_options, const Slice& key, GetContext* get_context,
+    LateHandoffCursor* cursor) const {
+  assert(SupportsLateHandoff());
+  // The tail reads from storage, so it must get the caller's ReadOptions, not
+  // the kBlockCacheTier copy of the first phase.
+  assert(read_options.read_tier != kBlockCacheTier);
+  TEST_SYNC_POINT("BlockBasedTable::GetLateHandoffTailFromCursor:Start");
+  const uint64_t tracing_get_id = get_context->get_tracing_get_id();
+  InternalIteratorBase<IndexValue>* const iiter = &cursor->index_iter;
+  Status s;
+  bool done = false;
+  bool first_block = true;
+  for (; iiter->Valid() && !done; iiter->Next()) {
+    IndexValue v = iiter->value();
+    // The first block passed this check in the first phase.
+    if (!first_block && !v.first_internal_key.empty() &&
+        UserComparatorWrapper(rep_->internal_comparator.user_comparator())
+                .CompareWithoutTimestamp(ExtractUserKey(key),
+                                         ExtractUserKey(v.first_internal_key)) <
+            0) {
+      break;
+    }
+    BlockCacheLookupContext lookup_data_block_context{
+        TableReaderCaller::kUserGet, tracing_get_id,
+        /*get_from_user_specified_snapshot=*/read_options.snapshot != nullptr};
+    DataBlockIter biter;
+    Status tmp_status;
+    // The first block already missed the block cache in the first phase, so
+    // read it without a cache lookup before the read. Later blocks use the
+    // cache, as in the Get() loop.
+    co_await folly::coro::co_nothrow(NewDataBlockIteratorCoroutine(
+        read_options, v.handle, &biter, BlockType::kData, get_context,
+        &lookup_data_block_context, /*prefetch_buffer=*/nullptr,
+        /*for_compaction=*/false, /*async_read=*/false, tmp_status,
+        /*use_block_cache_for_lookup=*/!first_block));
+    // Another lookup can insert the first block between the first-phase miss
+    // and the read above, for example while this task waits in the read
+    // executor queue. When the cache has strict_capacity_limit and the entries
+    // in use leave no room for a second copy, the insert of the copy read
+    // above fails with MemoryLimit. A Get() that starts after the other
+    // lookup's insert finds the cached block, so look the block up in the block
+    // cache once more, without reading the SST file, and use it if it is there.
+    // If the lookup finds no block (Incomplete), keep the MemoryLimit: no
+    // cached copy is left to use. The tail returns any other error of the
+    // lookup, such as Corruption for a cached block that fails parsing. A Get()
+    // that finds the same block returns the same error. The check takes any
+    // MemoryLimit from the read above, though a failed insert is the usual
+    // cause.
+    if (first_block) {
+      const Status insert_status = biter.status();
+      if (insert_status.IsMemoryLimit()) {
+        ReadOptions cache_only_options = read_options;
+        cache_only_options.read_tier = kBlockCacheTier;
+        Status lookup_status;
+        biter.Invalidate(Status::OK());
+        NewDataBlockIterator<DataBlockIter>(
+            cache_only_options, v.handle, &biter, BlockType::kData, get_context,
+            &lookup_data_block_context,
+            /*prefetch_buffer=*/nullptr, /*for_compaction=*/false,
+            /*async_read=*/false, lookup_status,
+            /*use_block_cache_for_lookup=*/true);
+        if (biter.status().IsIncomplete()) {
+          // No cached block was found: keep the MemoryLimit of the read.
+          biter.Invalidate(insert_status);
+        }
+      }
+    }
+    first_block = false;
+    if (!biter.status().ok()) {
+      s = biter.status();
+      break;
+    }
+    GetLateHandoffFromDataBlock(key, get_context, &biter,
+                                lookup_data_block_context, &cursor->matched,
+                                &done, &s);
+    if (!s.ok() || done) {
+      break;
+    }
+  }
+  FinishLateHandoffLoop(cursor->matched, rep_->filter.get(), iiter, &s);
+  co_return s;
+}
+#endif  // WITH_COROUTINES
 }  // namespace ROCKSDB_NAMESPACE
 #endif

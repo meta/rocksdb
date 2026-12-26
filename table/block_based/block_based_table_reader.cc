@@ -222,6 +222,97 @@ Status CopyBufferToReadScopedBlockContents(
 
 }  // namespace ROCKSDB_NAMESPACE
 
+#if USE_COROUTINES
+namespace ROCKSDB_NAMESPACE {
+
+// The late I/O handoff helpers are defined before their callers, the first
+// phase below and the tail in block_based_table_reader_sync_and_async.h, and
+// forced inline, because a plain `inline` is only a hint. They set the caller's
+// Status through a pointer, as the Get() loop sets its local `s`.
+#if defined(__GNUC__) || defined(__clang__)
+#define ROCKSDB_LATE_HANDOFF_INLINE inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#define ROCKSDB_LATE_HANDOFF_INLINE __forceinline
+#else
+#define ROCKSDB_LATE_HANDOFF_INLINE inline
+#endif
+
+// This is the data block part of the Get() loop, without the branches for
+// embedded blob values and user-defined timestamps, which
+// SupportsLateHandoff() excludes. Change both together.
+ROCKSDB_LATE_HANDOFF_INLINE void BlockBasedTable::GetLateHandoffFromDataBlock(
+    const Slice& key, GetContext* get_context, DataBlockIter* biter,
+    const BlockCacheLookupContext& lookup_context, bool* matched, bool* done,
+    Status* s) const {
+  assert(s->ok());
+  bool does_referenced_key_exist = false;
+  uint64_t referenced_data_size = 0;
+  if (!biter->SeekForGet(key)) {
+    // The hash index of the block says that the key is not in this block, and
+    // so not in the next blocks either.
+    *done = true;
+  } else {
+    for (; biter->Valid(); biter->Next()) {
+      ParsedInternalKey parsed_key;
+      Status pik_status =
+          ParseInternalKey(biter->key(), &parsed_key, false /* log_err_key */);
+      if (!pik_status.ok()) {
+        *s = pik_status;
+        break;
+      }
+      Status read_status;
+      bool ret = get_context->SaveValue(
+          parsed_key, biter->value(), matched, &read_status,
+          biter->IsValuePinned() ? biter : nullptr,
+          /*same_file_reader=*/nullptr);
+      if (!read_status.ok()) {
+        *s = read_status;
+        break;
+      }
+      if (!ret) {
+        if (get_context->State() == GetContext::GetState::kFound) {
+          does_referenced_key_exist = true;
+          referenced_data_size = biter->key().size() + biter->value().size();
+        }
+        *done = true;
+        break;
+      }
+    }
+    if (s->ok()) {
+      *s = biter->status();
+    }
+    if (!s->ok()) {
+      return;
+    }
+  }
+  if (block_cache_tracer_ && block_cache_tracer_->is_tracing_enabled()) {
+    Slice referenced_key = does_referenced_key_exist ? biter->key() : key;
+    FinishTraceRecord(lookup_context, lookup_context.block_key, referenced_key,
+                      does_referenced_key_exist, referenced_data_size);
+  }
+}
+
+ROCKSDB_LATE_HANDOFF_INLINE void BlockBasedTable::FinishLateHandoffLoop(
+    bool matched, const FilterBlockReader* filter,
+    InternalIteratorBase<IndexValue>* iiter, Status* s) const {
+  if (matched && filter != nullptr) {
+    if (rep_->whole_key_filtering) {
+      RecordTick(rep_->ioptions.stats, BLOOM_FILTER_FULL_TRUE_POSITIVE);
+    } else {
+      RecordTick(rep_->ioptions.stats, BLOOM_FILTER_PREFIX_TRUE_POSITIVE);
+    }
+    // Includes prefix stats
+    PERF_COUNTER_BY_LEVEL_ADD(bloom_filter_full_true_positive, 1, rep_->level);
+  }
+  if (s->ok() && !iiter->status().IsNotFound()) {
+    *s = iiter->status();
+  }
+}
+
+#undef ROCKSDB_LATE_HANDOFF_INLINE
+}  // namespace ROCKSDB_NAMESPACE
+#endif  // USE_COROUTINES
+
 // Generate the regular and coroutine versions of some methods by
 // including block_based_table_reader_sync_and_async.h twice
 // Macros in the header will expand differently based on whether
@@ -1221,6 +1312,119 @@ Status BlockBasedTable::ReadPropertiesBlock(
 bool BlockBasedTable::HasEmbeddedBlobRecords() const {
   return rep_->has_embedded_blobs;
 }
+
+#if USE_COROUTINES
+bool BlockBasedTable::SupportsLateHandoff() const {
+  // With cache_index_and_filter_blocks=false, the index reader, the full
+  // filter reader and the uncompression dictionary reader load their blocks at
+  // open and own them. A partitioned index or filter can still read partitions
+  // during a lookup. A user-defined index reader is installed exactly when
+  // udi_block is loaded.
+  return !rep_->table_options.cache_index_and_filter_blocks &&
+         rep_->udi_block.IsEmpty() &&
+         rep_->index_type != BlockBasedTableOptions::kTwoLevelIndexSearch &&
+         rep_->partition_index_reader == nullptr &&
+         rep_->filter_type != Rep::FilterType::kPartitionedFilter &&
+         !rep_->has_embedded_blobs && !rep_->ioptions.allow_mmap_reads &&
+         rep_->internal_comparator.user_comparator()->timestamp_size() == 0;
+}
+
+// This is the Get() loop for the tables that SupportsLateHandoff() accepts,
+// without the branches for partitioned and user-defined indexes, embedded blob
+// values and user-defined timestamps. It stops at a data block cache miss
+// instead of reading the block. Change both together.
+Status BlockBasedTable::GetLateHandoffFirstPhase(
+    const ReadOptions& read_options, const Slice& key, GetContext* get_context,
+    const SliceTransform* prefix_extractor,
+    std::optional<LateHandoffCursor>* cursor, bool* pending) const {
+  assert(SupportsLateHandoff());
+  assert(read_options.read_tier != kBlockCacheTier);
+  assert(key.size() >= 8);  // key must be internal key
+  assert(get_context != nullptr);
+  // Get() first checks TimestampMayMatch(), which is always true without
+  // user-defined timestamps.
+  assert(TimestampMayMatch(read_options));
+  *pending = false;
+  FilterBlockReader* const filter = rep_->filter.get();
+  const uint64_t tracing_get_id = get_context->get_tracing_get_id();
+  BlockCacheLookupContext lookup_context{
+      TableReaderCaller::kUserGet, tracing_get_id,
+      /*get_from_user_specified_snapshot=*/read_options.snapshot != nullptr};
+  if (block_cache_tracer_ && block_cache_tracer_->is_tracing_enabled()) {
+    // Trace the key since it contains both user key and sequence number.
+    lookup_context.referenced_key = key.ToString();
+  }
+  TEST_SYNC_POINT(
+      "BlockBasedTable::GetLateHandoffFirstPhase:BeforeFilterMatch");
+  if (!FullFilterKeyMayMatch(filter, key, prefix_extractor, get_context,
+                             &lookup_context, read_options)) {
+    return Status::OK();
+  }
+  // Data blocks come from the block cache only: on a miss, the no-I/O path of
+  // RetrieveBlock() returns Incomplete, as for a Get() with kBlockCacheTier.
+  // The copy is made only for a key that the filter does not reject.
+  ReadOptions cache_only_options = read_options;
+  cache_only_options.read_tier = kBlockCacheTier;
+
+  LateHandoffCursor& handoff_cursor = cursor->emplace();
+  // If prefix_extractor found in block differs from options, disable
+  // BlockPrefixIndex. Only do this check when index_type is kHashSearch.
+  bool need_upper_bound_check = false;
+  if (rep_->index_type == BlockBasedTableOptions::kHashSearch) {
+    need_upper_bound_check = PrefixExtractorChanged(prefix_extractor);
+  }
+  InternalIteratorBase<IndexValue>* const iiter = NewIndexIterator(
+      read_options, need_upper_bound_check, &handoff_cursor.index_iter,
+      get_context, &lookup_context);
+  // SupportsLateHandoff() rules out the index readers that return their own
+  // iterator.
+  assert(iiter == &handoff_cursor.index_iter);
+  Status s;
+  bool done = false;
+  TEST_SYNC_POINT("BlockBasedTable::GetLateHandoffFirstPhase:IndexSeek");
+  for (iiter->Seek(key); iiter->Valid() && !done; iiter->Next()) {
+    IndexValue v = iiter->value();
+    if (!v.first_internal_key.empty() &&
+        UserComparatorWrapper(rep_->internal_comparator.user_comparator())
+                .CompareWithoutTimestamp(ExtractUserKey(key),
+                                         ExtractUserKey(v.first_internal_key)) <
+            0) {
+      // The requested key falls between highest key in previous block and
+      // lowest key in current block.
+      break;
+    }
+    BlockCacheLookupContext lookup_data_block_context{
+        TableReaderCaller::kUserGet, tracing_get_id,
+        /*get_from_user_specified_snapshot=*/read_options.snapshot != nullptr};
+    DataBlockIter biter;
+    Status tmp_status;
+    NewDataBlockIterator<DataBlockIter>(
+        cache_only_options, v.handle, &biter, BlockType::kData, get_context,
+        &lookup_data_block_context, /*prefetch_buffer=*/nullptr,
+        /*for_compaction=*/false, /*async_read=*/false, tmp_status,
+        /*use_block_cache_for_lookup=*/true);
+    if (biter.status().IsIncomplete()) {
+      // The block is not in the block cache. The tail reads it. `s` is OK
+      // here, because the loop runs only while it is.
+      *pending = true;
+      return s;
+    }
+    if (!biter.status().ok()) {
+      s = biter.status();
+      break;
+    }
+    GetLateHandoffFromDataBlock(key, get_context, &biter,
+                                lookup_data_block_context,
+                                &handoff_cursor.matched, &done, &s);
+    if (!s.ok() || done) {
+      // Avoid the extra Next(), as Get() does.
+      break;
+    }
+  }
+  FinishLateHandoffLoop(handoff_cursor.matched, filter, iiter, &s);
+  return s;
+}
+#endif  // USE_COROUTINES
 
 Status BlockBasedTable::ValidateEmbeddedBlobIndex(const BlobIndex& blob_index,
                                                   size_t* payload_size,
