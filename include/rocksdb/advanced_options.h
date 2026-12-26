@@ -1151,6 +1151,12 @@ struct AdvancedColumnFamilyOptions {
   //     DB::OpenAsSecondary() and opens with best_efforts_recovery = true
   //     reject such a column family with FIFO or with one level.
   //
+  // After the option is turned off, compactions with
+  // enable_blob_garbage_collection on rewrite the indirect values that they
+  // meet, without readahead. The age cutoff
+  // (blob_garbage_collection_age_cutoff) applies only to some L0 outputs. This
+  // adds blob reads and writes until these values are gone.
+  //
   // Default: false
   //
   // Dynamically changeable through the SetOptions() API
