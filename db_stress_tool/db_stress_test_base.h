@@ -25,6 +25,9 @@
 #include "utilities/fault_injection_fs.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+// Defined in db_stress_common.h, which can include this header first.
+enum class WideColumnMergeKind;
 class SystemClock;
 class Transaction;
 class TransactionDB;
@@ -428,6 +431,24 @@ class StressTest {
                                 const std::vector<int>& rand_column_families,
                                 const std::vector<int64_t>& rand_keys) = 0;
 
+  // Writes a wide-column value base with --use_merge_entity, as `kind` says
+  // (see GetWideColumnMergeKind()): a MergeEntity of the generated columns or
+  // a plain Merge of `value`, in a transaction with --use_txn. Counts the
+  // successful writes. `thread` can be nullptr (see ExecuteTransaction()).
+  Status WriteWideColumnMerge(WriteOptions& write_opts, ThreadState* thread,
+                              ColumnFamilyHandle* cfh, const Slice& key,
+                              uint32_t value_base, const Slice& value,
+                              WideColumnMergeKind kind);
+
+  // Writes an entity merge operand that the DB must reject in the write group
+  // with NotSupported (see --rejected_merge_entity_one_in), and counts it. Any
+  // other result ends the run, except an injected error, which the write can
+  // get from its write group or from a stopped DB, a remote IO error that this
+  // run tolerates, and an expected transaction error. These are not counted.
+  void TestRejectedMergeEntity(ThreadState* thread,
+                               const WriteOptions& write_opts,
+                               int rand_column_family, int64_t rand_key);
+
   virtual Status TestPut(ThreadState* thread, WriteOptions& write_opts,
                          const ReadOptions& read_opts,
                          const std::vector<int>& cf_ids,
@@ -747,6 +768,8 @@ class StressTest {
   std::unique_ptr<DB> secondary_db_;
   std::vector<ColumnFamilyHandle*> secondary_cfhs_;
   bool is_db_stopped_;
+  // Writes that TestRejectedMergeEntity() sent and the DB rejected.
+  std::atomic<uint64_t> num_rejected_merge_entity_writes_{0};
 
   std::unique_ptr<CheckpointEngine> checkpoint_engine_;
 

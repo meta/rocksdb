@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <iomanip>
 #include <ios>
@@ -2184,9 +2185,94 @@ std::string StressTest::DebugString(const Slice& value,
   return oss.str();
 }
 
+Status StressTest::WriteWideColumnMerge(WriteOptions& write_opts,
+                                        ThreadState* thread,
+                                        ColumnFamilyHandle* cfh,
+                                        const Slice& key, uint32_t value_base,
+                                        const Slice& value,
+                                        WideColumnMergeKind kind) {
+  assert(kind != WideColumnMergeKind::kNone);
+  Status s;
+  if (FLAGS_use_txn) {
+    s = ExecuteTransaction(write_opts, thread, [&](Transaction& txn) {
+      return kind == WideColumnMergeKind::kMergeEntity
+                 ? txn.MergeEntity(cfh, key,
+                                   GenerateWideColumns(value_base, value))
+                 : txn.Merge(cfh, key, value);
+    });
+  } else {
+    s = kind == WideColumnMergeKind::kMergeEntity
+            ? db_->MergeEntity(write_opts, cfh, key,
+                               GenerateWideColumns(value_base, value))
+            : db_->Merge(write_opts, cfh, key, value);
+  }
+  if (s.ok()) {
+    GetDbStressEntityMergeCounters().AddWrites(kind, 1);
+  }
+  return s;
+}
+
+void StressTest::TestRejectedMergeEntity(ThreadState* thread,
+                                         const WriteOptions& write_opts,
+                                         int rand_column_family,
+                                         int64_t rand_key) {
+  // The lock keeps the column family handle valid (see
+  // TestClearColumnFamily()). The batched test never clears a column family and
+  // has no key locks.
+  std::unique_ptr<MutexLock> lock;
+  if (!FLAGS_test_batches_snapshots) {
+    lock = std::make_unique<MutexLock>(
+        thread->shared->GetMutexForKey(rand_column_family, rand_key));
+  }
+
+  // DB::Write() sends the batch to the write group. The transaction APIs would
+  // reject the operand before that.
+  WriteBatch batch(/*reserved_bytes=*/0, /*max_bytes=*/0,
+                   write_opts.protection_bytes_per_key,
+                   /*default_cf_ts_sz=*/0);
+  Status s =
+      batch.MergeEntity(column_families_[rand_column_family], Key(rand_key),
+                        WideColumns{{kDefaultWideColumnName, "rejected"}});
+  if (s.ok()) {
+    s = db_->Write(write_opts, &batch);
+  }
+  // Count only the rejection in the write group. Its message names the column
+  // family. The check in the memtable insert has a similar message without the
+  // name, and this write must not get that far.
+  if (s.IsNotSupported() && s.getState() != nullptr &&
+      std::strstr(s.getState(),
+                  "MergeEntity requires a merge operator that supports entity "
+                  "operands, column family: ") != nullptr) {
+    num_rejected_merge_entity_writes_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  // The write gets the error of its write group, also a fatal one, and later
+  // the background error of a stopped DB. Both normally keep the text of the
+  // injected error. A pessimistic transaction DB locks the key first, and that
+  // can fail too.
+  if (!s.ok() &&
+      (FaultInjectionTestFS::IsInjectedError(s) ||
+       IsTolerableNonInjectedRemoteIOError(s) ||
+       (FLAGS_use_txn && !FLAGS_use_optimistic_txn && IsExpectedTxnError(s)))) {
+    return;
+  }
+  fprintf(stderr,
+          "A write of an unsupported entity merge operand was not rejected in "
+          "the write group. It returned: %s\n",
+          s.ToString().c_str());
+  thread->shared->SafeTerminate();
+}
+
 void StressTest::PrintStatistics() {
+  if (FLAGS_rejected_merge_entity_one_in > 0) {
+    fprintf(stdout, "Rejected entity merge writes: %" PRIu64 "\n",
+            num_rejected_merge_entity_writes_.load(std::memory_order_relaxed));
+  }
   if (FLAGS_merge_before_compaction_filter) {
     GetDbStressMergeFilterCounters().Print();
+  }
+  if (FLAGS_use_merge_entity) {
+    GetDbStressEntityMergeCounters().Print();
   }
   // Print statistics from the DB instance instead of global dbstats
   if (db_) {
@@ -2234,8 +2320,13 @@ void StressTest::PreloadDbAndReopenAsReadOnly(int64_t number_of_keys,
         ts = GetNowNanos();
       }
 
-      if (FLAGS_use_put_entity_one_in > 0 &&
-          (value_base % FLAGS_use_put_entity_one_in) == 0) {
+      const WideColumnMergeKind wide_merge =
+          GetWideColumnMergeKind(value_base, FLAGS_use_merge);
+      if (wide_merge != WideColumnMergeKind::kNone) {
+        s = WriteWideColumnMerge(write_opts, /*thread=*/nullptr, cfh, key,
+                                 value_base, v, wide_merge);
+      } else if (FLAGS_use_put_entity_one_in > 0 &&
+                 (value_base % FLAGS_use_put_entity_one_in) == 0) {
         if (!FLAGS_use_txn) {
           if (FLAGS_use_attribute_group) {
             s = db_->PutEntity(write_opts, key,
@@ -3165,6 +3256,12 @@ void StressTest::OperateDb(ThreadState* thread) {
                                     rand_column_families, rand_keys);
         if (disable_fault_injection_during_user_write) {
           db_fault_injection_fs_->DisableAllThreadLocalErrorInjection();
+        }
+        if (FLAGS_rejected_merge_entity_one_in > 0 &&
+            thread->rand.OneIn(
+                static_cast<int>(FLAGS_rejected_merge_entity_one_in))) {
+          TestRejectedMergeEntity(thread, write_opts, rand_column_families[0],
+                                  rand_keys[0]);
         }
         TestPut(thread, write_opts, read_opts, rand_column_families, rand_keys,
                 value);
@@ -6966,6 +7063,11 @@ void StressTest::Reopen(ThreadState* thread) {
   auto now = clock_->NowMicros();
   fprintf(stdout, "%s Reopening database for the %dth time\n",
           clock_->TimeToString(now / 1000000).c_str(), num_times_reopened_);
+  // Killed crash test runs never reach PrintStatistics(), so the counts so far
+  // are also printed at each reopen.
+  if (FLAGS_use_merge_entity) {
+    GetDbStressEntityMergeCounters().Print();
+  }
 
   // Record MANIFEST state before reopen for verification
   RecordManifestStateBeforeReopen();

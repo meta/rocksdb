@@ -816,6 +816,43 @@ int db_stress_tool(int argc, char** argv) {
         "transaction test, and user-defined timestamps");
   }
 
+  // Entity merge operands need the wide-column stress merge operator
+  // (use_put_entity_one_in), have no user-defined timestamp support, and are
+  // not supported by WritePrepared or WriteUnprepared transactions, TTL DBs or
+  // stacked BlobDB. With options_file, StressTest::Open() builds the options
+  // with InitializeOptionsFromFile() and never sets the stress merge
+  // operator, so that combination is rejected too.
+  if (FLAGS_use_merge_entity &&
+      (FLAGS_use_put_entity_one_in == 0 || FLAGS_use_full_merge_v1 ||
+       !FLAGS_options_file.empty() || FLAGS_user_timestamp_size > 0 ||
+       FLAGS_test_multi_ops_txns ||
+       (FLAGS_use_txn && !FLAGS_use_optimistic_txn &&
+        FLAGS_txn_write_policy != 0) ||
+       FLAGS_ttl != -1 || FLAGS_use_blob_db || FLAGS_test_cf_lifecycle)) {
+    return ReturnValidationError(
+        "use_merge_entity requires use_put_entity_one_in > 0 and is "
+        "incompatible with V1 Merge, user-defined timestamps, the multi-op "
+        "transaction test, WritePrepared or WriteUnprepared transactions, "
+        "ttl, use_blob_db, test_cf_lifecycle and options_file");
+  }
+
+  // The rejected write must fail in the write group, because the merge operator
+  // does not support entity merge operands. In the modes below, it would
+  // succeed, fail earlier or fail with another status.
+  if (FLAGS_rejected_merge_entity_one_in > 0 &&
+      (FLAGS_use_merge_entity || FLAGS_read_only ||
+       !FLAGS_options_file.empty() || FLAGS_user_timestamp_size > 0 ||
+       FLAGS_test_multi_ops_txns ||
+       (FLAGS_use_txn && !FLAGS_use_optimistic_txn &&
+        FLAGS_txn_write_policy != 0) ||
+       FLAGS_ttl != -1 || FLAGS_use_blob_db || FLAGS_test_cf_lifecycle)) {
+    return ReturnValidationError(
+        "rejected_merge_entity_one_in is incompatible with use_merge_entity, "
+        "read_only, options_file, user-defined timestamps, the multi-op "
+        "transaction test, WritePrepared or WriteUnprepared transactions, "
+        "ttl, use_blob_db and test_cf_lifecycle");
+  }
+
 #ifndef NDEBUG
   KillPoint* kp = KillPoint::GetInstance();
   kp->rocksdb_kill_odds = FLAGS_kill_random_test;
