@@ -3753,6 +3753,106 @@ TEST_F(DBFlushTest, AtomicFlushRollsBackOnDirSyncError) {
   }
 }
 
+TEST_P(DBAtomicFlushTest, ListenerWaitWhenAnotherThreadLeadsTheBatch) {
+  // Flush(wait=true, listener_wait=true) waits until the flushed memtables are
+  // removed and no flush-completion notification is pending. An atomic flush
+  // removes its memtables in a LogAndApply writer callback, and another thread
+  // can lead the MANIFEST batch and run that callback. Then the leader holds
+  // the DB mutex when its LogAndApply() returns, and the flush thread has not
+  // run yet. At that point a notification must already be pending, or a
+  // waiter that wakes up next could return before OnFlushCompleted runs.
+  //
+  // Setup: a first LogAndApply call (thread w0) blocks in its MANIFEST write.
+  // A second call (thread y) and the atomic flush queue behind it. When w0
+  // finishes, y leads one batch that holds the flush, and y checks the state
+  // before it releases the DB mutex.
+  if (!GetParam()) {
+    return;
+  }
+  class CountingListener : public EventListener {
+   public:
+    void OnFlushCompleted(DB* /*db*/, const FlushJobInfo& /*info*/) override {
+      completed.fetch_add(1);
+    }
+    std::atomic<int> completed{0};
+  };
+  auto listener = std::make_shared<CountingListener>();
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.atomic_flush = true;
+  options.listeners.push_back(listener);
+  CreateAndReopenWithCF({"pikachu"}, options);
+  WriteOptions write_options;
+  write_options.disableWAL = true;
+  ASSERT_OK(Put(1, "key", "value", write_options));
+
+  ManifestWriteBlocker manifest_write_blocker;
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  manifest_write_blocker.Install();
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  ColumnFamilyData* const default_cfd =
+      static_cast<ColumnFamilyHandleImpl*>(handles_[0])->cfd();
+  ColumnFamilyData* const cfd1 =
+      static_cast<ColumnFamilyHandleImpl*>(handles_[1])->cfd();
+  const auto apply_empty_edit = [&] {
+    VersionEdit edit;
+    edit.SetColumnFamily(default_cfd->GetID());
+    dbfull()->TEST_LockMutex();
+    const Status s = dbfull()->GetVersionSet()->LogAndApply(
+        default_cfd, ReadOptions(), WriteOptions(), &edit,
+        dbfull()->TEST_Mutex(), /*dir_contains_current_file=*/nullptr);
+    return s;
+  };
+  int not_flushed_at_y_return = -1;
+  int pending_at_y_return = -1;
+  int completed_at_flush_return = -1;
+  // Holds the threads w0 and y and the flush thread. They use the locals above,
+  // so they must end before this function returns, also when an assertion
+  // fails.
+  std::vector<port::Thread> threads;
+  const auto release_and_join = [&] {
+    manifest_write_blocker.ReleaseFirstWrite();
+    for (port::Thread& thread : threads) {
+      thread.join();
+    }
+    threads.clear();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  };
+  Defer join_on_failure(release_and_join);
+  threads.emplace_back([&] {
+    EXPECT_OK(apply_empty_edit());
+    dbfull()->TEST_UnlockMutex();
+  });
+  ASSERT_TRUE(manifest_write_blocker.WaitForFirstWriteBlocked());
+  threads.emplace_back([&] {
+    EXPECT_OK(apply_empty_edit());
+    // y still holds the DB mutex of the batch that ran the flush callback.
+    not_flushed_at_y_return = cfd1->imm()->NumNotFlushed();
+    pending_at_y_return = cfd1->imm()->NumPendingFlushNotifications();
+    dbfull()->TEST_UnlockMutex();
+  });
+  ASSERT_TRUE(manifest_write_blocker.WaitForQueuedCallers(2));
+  threads.emplace_back([&] {
+    FlushOptions flush_options;
+    flush_options.wait = true;
+    flush_options.listener_wait = true;
+    EXPECT_OK(dbfull()->Flush(flush_options, handles_[1]));
+    completed_at_flush_return = listener->completed.load();
+  });
+  ASSERT_TRUE(manifest_write_blocker.WaitForQueuedCallers(3));
+  release_and_join();
+
+  // y and the flush shared one batch, so y ran the flush callback.
+  ASSERT_EQ(2, manifest_write_blocker.manifest_writes());
+  ASSERT_EQ(0, not_flushed_at_y_return);
+  EXPECT_GT(pending_at_y_return, 0);
+  EXPECT_EQ(1, completed_at_flush_return);
+  EXPECT_EQ(0, cfd1->imm()->NumPendingFlushNotifications());
+}
+
 INSTANTIATE_TEST_CASE_P(DBFlushDirectIOTest, DBFlushDirectIOTest,
                         testing::Bool());
 
