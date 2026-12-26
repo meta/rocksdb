@@ -986,6 +986,30 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
     }
   });
 
+  // Without DBOptions::atomic_flush, a regular flush of a newer memtable can
+  // end first. It then leaves its result for the flush of the older memtables
+  // to install. The reservations above are made first, because this can release
+  // the DB mutex. Go on after an error, because no other flush would install
+  // the results in the other column families.
+  Status newer_results_status;
+  for (int i = 0; i != num_cfs; ++i) {
+    if (!s.ok() || immutable_db_options_.atomic_flush || cfds[i]->IsDropped() ||
+        jobs[i]->GetMemTables().empty()) {
+      continue;
+    }
+    std::list<std::unique_ptr<FlushJobInfo>> newer_flush_jobs_info;
+    const Status newer_s = cfds[i]->imm()->TryInstallMemtableFlushResults(
+        cfds[i], /*m=*/{}, &logs_with_prep_tracker_, versions_.get(), &mutex_,
+        /*file_number=*/0, &job_context->memtables_to_free,
+        directories_.GetDbDir(), log_buffer, &newer_flush_jobs_info);
+    if (newer_s.ok()) {
+      auto* flush_jobs_info = jobs[i]->GetCommittedFlushJobsInfo();
+      flush_jobs_info->splice(flush_jobs_info->end(), newer_flush_jobs_info);
+    } else if (!newer_s.IsColumnFamilyDropped() && newer_results_status.ok()) {
+      newer_results_status = newer_s;
+    }
+  }
+
   if (!s.ok()) {
     // If the atomic flush's combined MANIFEST write failed, the output files
     // are cached in the table cache (added by BuildTable during FlushJob::Run)
@@ -1095,6 +1119,11 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
         }
       }
     }
+  }
+
+  if (!newer_results_status.ok()) {
+    assert(s.ok());
+    s = newer_results_status;
   }
 
   // Need to undo atomic flush if something went wrong, i.e. s is not OK and

@@ -4616,6 +4616,489 @@ TEST_F(DBFlushTest, FlushAfterReadPathRangeTombstoneInsertion) {
   ASSERT_EQ(Get("f"), "vf");
 }
 
+// Runs regular flushes while a flush with FlushOptions::force_atomic_flush
+// runs, in a DB without DBOptions::atomic_flush. The forced flush has the older
+// memtables of the same column families. It is held until the regular flushes
+// have ended or are waiting for their turn to write the MANIFEST.
+class DBForcedAtomicFlushTest : public DBFlushTest {
+ protected:
+  enum HoldPoint { kTableWrite, kManifestWrite };
+  // What gets a retryable error
+  enum Failure { kNone, kForcedFlush, kInstallOfNewerResults };
+
+  // Records the table files of the flushes that were reported as completed. A
+  // flush without data, for example in DB::Resume(), keeps no file.
+  class CompletedFlushes : public EventListener {
+   public:
+    void OnFlushCompleted(DB* /*db*/, const FlushJobInfo& info) override {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (info.table_properties.num_entries > 0) {
+        file_numbers_.push_back(info.file_number);
+      }
+    }
+
+    // The default implementation leaves its Status copy unchecked, which fails
+    // the ASSERT_STATUS_CHECKED build.
+    void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/, Status bg_error,
+                              bool* /*auto_recovery*/) override {
+      bg_error.PermitUncheckedError();
+    }
+
+    std::vector<uint64_t> Get() {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return file_numbers_;
+    }
+
+   private:
+    std::mutex mutex_;
+    std::vector<uint64_t> file_numbers_;
+  };
+
+  void OpenDB() {
+    options_ = CurrentOptions();
+    options_.atomic_flush = false;
+    options_.disable_auto_compactions = true;
+    options_.max_background_flushes = 3;
+    options_.max_write_buffer_number = 8;
+    // Only DB::Resume() recovers from an error.
+    options_.max_bgerror_resume_count = 0;
+    completed_flushes_ = std::make_shared<CompletedFlushes>();
+    options_.listeners.push_back(completed_flushes_);
+    CreateAndReopenWithCF({"one"}, options_);
+  }
+
+  // Writes and flushes "a" with a forced atomic flush, and "b" with regular
+  // flushes, in both column families. Failure::kForcedFlush is at the hold
+  // point.
+  void RunFlushes(HoldPoint hold_point, Failure failure) {
+    std::promise<void> forced_held;
+    std::promise<void> regular_stopped;
+    std::atomic<int> num_table_writes{0};
+    std::atomic<int> num_regular_stopped{0};
+    std::atomic<bool> held{false};
+    std::atomic<int> num_manifest_writes{0};
+
+    const auto hold = [&]() {
+      forced_held.set_value();
+      regular_stopped.get_future().wait();
+    };
+    const auto regular_flush_stopped = [&](void*) {
+      if (held && num_regular_stopped.fetch_add(1) == 1) {
+        regular_stopped.set_value();
+      }
+    };
+    const auto retryable_error = []() {
+      IOStatus error = IOStatus::IOError("injected error");
+      error.SetRetryable(true);
+      return error;
+    };
+
+    SyncPoint::GetInstance()->SetCallBack(
+        "FlushJob::WriteLevel0Table:s", [&](void* arg) {
+          // The forced flush runs two jobs. The first one has already ended.
+          if (++num_table_writes == 2 && hold_point == kTableWrite) {
+            held = true;
+            hold();
+            if (failure == kForcedFlush) {
+              *static_cast<Status*>(arg) = retryable_error();
+            }
+          }
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+          if (hold_point == kManifestWrite && !held.exchange(true)) {
+            hold();
+          }
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::ProcessManifestWrites:AfterSyncManifest", [&](void* arg) {
+          ++num_manifest_writes;
+          if ((failure == kForcedFlush && num_manifest_writes == 1 &&
+               hold_point == kManifestWrite) ||
+              (failure == kInstallOfNewerResults && num_manifest_writes == 2)) {
+            *static_cast<IOStatus*>(arg) = retryable_error();
+          }
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::BackgroundCallFlush:ContextCleanedUp", regular_flush_stopped);
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:BeforeWriterWaiting", regular_flush_stopped);
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    WriteOptions write_options;
+    write_options.disableWAL = true;
+    FlushOptions flush_options;
+    flush_options.wait = false;
+    flush_options.allow_write_stall = true;
+    for (int cf : {0, 1}) {
+      ASSERT_OK(Put(cf, "a", "v1", write_options));
+    }
+    flush_options.force_atomic_flush = true;
+    ASSERT_OK(db_->Flush(flush_options, handles_));
+    forced_held.get_future().wait();
+
+    for (int cf : {0, 1}) {
+      ASSERT_OK(Put(cf, "b", "v2", write_options));
+    }
+    flush_options.force_atomic_flush = false;
+    ASSERT_OK(db_->Flush(flush_options, handles_));
+    const Status s = dbfull()->TEST_WaitForBackgroundWork();
+    ASSERT_EQ(s.code(),
+              failure == kNone ? Status::Code::kOk : Status::Code::kIOError);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+
+  // All writes are in table files that the MANIFEST lists, and each flush was
+  // reported once.
+  void VerifyFlushed() {
+    // OnFlushCompleted() can still run after DB::Resume() returned.
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    for (int cf : {0, 1}) {
+      uint64_t num_immutable_memtables = 0;
+      ASSERT_TRUE(db_->GetIntProperty(handles_[cf],
+                                      DB::Properties::kNumImmutableMemTable,
+                                      &num_immutable_memtables));
+      ASSERT_EQ(num_immutable_memtables, 0U);
+    }
+    std::vector<LiveFileMetaData> live_files;
+    db_->GetLiveFilesMetaData(&live_files);
+    std::vector<uint64_t> live_file_numbers;
+    live_file_numbers.reserve(live_files.size());
+    for (const auto& file : live_files) {
+      live_file_numbers.push_back(file.file_number);
+    }
+    std::sort(live_file_numbers.begin(), live_file_numbers.end());
+    std::vector<uint64_t> completed = completed_flushes_->Get();
+    std::sort(completed.begin(), completed.end());
+    ASSERT_EQ(completed, live_file_numbers);
+
+    dbfull()->TEST_DeleteObsoleteFiles();
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one"}, options_);
+    for (int cf : {0, 1}) {
+      ASSERT_EQ(Get(cf, "a"), "v1");
+      ASSERT_EQ(Get(cf, "b"), "v2");
+    }
+  }
+
+  Options options_;
+  std::shared_ptr<CompletedFlushes> completed_flushes_;
+};
+
+class DBForcedAtomicFlushHoldTest : public DBForcedAtomicFlushTest,
+                                    public ::testing::WithParamInterface<int> {
+ protected:
+  HoldPoint GetHoldPoint() const { return static_cast<HoldPoint>(GetParam()); }
+};
+
+// The regular flushes cannot install their results before the forced flush
+// installs the older memtables. The forced flush must install them then.
+TEST_P(DBForcedAtomicFlushHoldTest, InstallsResultsOfNewerFlushes) {
+  OpenDB();
+  ASSERT_NO_FATAL_FAILURE(RunFlushes(GetHoldPoint(), kNone));
+  ASSERT_NO_FATAL_FAILURE(VerifyFlushed());
+}
+
+// The forced flush fails, so the results of the regular flushes cannot be
+// installed. DB::Resume() must flush all memtables.
+TEST_P(DBForcedAtomicFlushHoldTest, FailsBeforeNewerFlushesAreInstalled) {
+  OpenDB();
+  ASSERT_NO_FATAL_FAILURE(RunFlushes(GetHoldPoint(), kForcedFlush));
+  ASSERT_TRUE(completed_flushes_->Get().empty());
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_NO_FATAL_FAILURE(VerifyFlushed());
+}
+
+// The forced flush installs its own result, and then fails to install the
+// results of the regular flushes.
+TEST_P(DBForcedAtomicFlushHoldTest, FailsToInstallResultsOfNewerFlushes) {
+  OpenDB();
+  ASSERT_NO_FATAL_FAILURE(RunFlushes(GetHoldPoint(), kInstallOfNewerResults));
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_NO_FATAL_FAILURE(VerifyFlushed());
+}
+
+INSTANTIATE_TEST_CASE_P(DBForcedAtomicFlushHoldTest,
+                        DBForcedAtomicFlushHoldTest, ::testing::Values(0, 1));
+
+// A flush of the older memtable fails, and then the flush of the newer one
+// completes, but cannot be installed. Close() must accept the leftover result.
+TEST_F(DBFlushTest, CloseWithUninstalledFlushResult) {
+  Options options = CurrentOptions();
+  options.atomic_flush = false;
+  options.max_background_flushes = 2;
+  options.max_write_buffer_number = 8;
+  options.avoid_flush_during_shutdown = true;
+  // The error does not stop background work.
+  options.paranoid_checks = false;
+  DestroyAndReopen(options);
+
+  std::promise<void> older_held;
+  std::promise<void> newer_held;
+  std::promise<void> older_rolled_back;
+  std::atomic<int> num_table_writes{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::WriteLevel0Table:s", [&](void* arg) {
+        if (++num_table_writes == 1) {
+          older_held.set_value();
+          newer_held.get_future().wait();
+          *static_cast<Status*>(arg) = Status::IOError("injected error");
+        } else if (num_table_writes == 2) {
+          newer_held.set_value();
+          older_rolled_back.get_future().wait();
+        }
+      });
+  std::atomic<bool> rolled_back{false};
+  SyncPoint::GetInstance()->SetCallBack("RollbackMemtableFlush", [&](void*) {
+    if (!rolled_back.exchange(true)) {
+      older_rolled_back.set_value();
+    }
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  flush_options.allow_write_stall = true;
+  ASSERT_OK(Put("1", "v"));
+  ASSERT_OK(db_->Flush(flush_options));
+  older_held.get_future().wait();
+  ASSERT_OK(Put("2", "v"));
+  ASSERT_OK(db_->Flush(flush_options));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(num_table_writes, 2);
+
+  Reopen(options);
+  ASSERT_EQ(Get("1"), "v");
+  ASSERT_EQ(Get("2"), "v");
+}
+
+// Only regular flushes, with the default error handling. The MANIFEST write of
+// the older flush fails, after the newer flush completed and left its result to
+// the older one. The failed flush deletes the table file of that result. The
+// automatic recovery must flush both memtables again.
+TEST_F(DBFlushTest, RecoverWithUninstalledFlushResult) {
+  for (bool disable_wal : {false, true}) {
+    SCOPED_TRACE("disable_wal=" + std::to_string(disable_wal));
+    Options options = CurrentOptions();
+    options.atomic_flush = false;
+    options.max_background_flushes = 2;
+    options.max_write_buffer_number = 8;
+    options.avoid_flush_during_shutdown = true;
+    options.max_bgerror_resume_count = 2;
+    options.bgerror_resume_retry_interval = 1000;
+    auto recovery_listener = std::make_shared<RecoveryEndListener>();
+    options.listeners.push_back(recovery_listener);
+    DestroyAndReopen(options);
+
+    std::promise<void> older_in_manifest_write;
+    std::promise<void> newer_ended;
+    std::atomic<int> num_manifest_writes{0};
+    std::atomic<int> num_ended{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::ProcessManifestWrites:AfterSyncManifest", [&](void* arg) {
+          if (++num_manifest_writes == 1) {
+            older_in_manifest_write.set_value();
+            newer_ended.get_future().wait();
+            IOStatus error = IOStatus::IOError("injected error");
+            error.SetRetryable(true);
+            *static_cast<IOStatus*>(arg) = error;
+          }
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::BackgroundCallFlush:ContextCleanedUp", [&](void*) {
+          if (++num_ended == 1) {
+            newer_ended.set_value();
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    WriteOptions write_options;
+    write_options.disableWAL = disable_wal;
+    FlushOptions flush_options;
+    flush_options.wait = false;
+    flush_options.allow_write_stall = true;
+    ASSERT_OK(Put("1", "v", write_options));
+    ASSERT_OK(db_->Flush(flush_options));
+    older_in_manifest_write.get_future().wait();
+    ASSERT_OK(Put("2", "v", write_options));
+    ASSERT_OK(db_->Flush(flush_options));
+    ASSERT_TRUE(recovery_listener->GetResult().get());
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    Reopen(options);
+    ASSERT_EQ(Get("1"), "v");
+    ASSERT_EQ(Get("2"), "v");
+  }
+}
+
+// Flush A of memtable 1 fails while flush B of memtable 2 runs. Flush C takes
+// memtable 1 again. Then flush B completes and leaves its result to flush C. No
+// running flush protects the table file of flush B any more, but a full scan
+// must not delete it.
+TEST_F(DBFlushTest, FullScanKeepsUninstalledFlushResult) {
+  Options options = CurrentOptions();
+  options.atomic_flush = false;
+  options.disable_auto_compactions = true;
+  options.max_background_flushes = 2;
+  options.max_write_buffer_number = 8;
+  options.avoid_flush_during_shutdown = true;
+  // The error does not stop background work.
+  options.paranoid_checks = false;
+  DestroyAndReopen(options);
+
+  std::promise<void> held[3];
+  std::promise<void> release[3];
+  std::promise<void> ended[2];
+  std::atomic<int> num_table_writes{0};
+  std::atomic<int> num_ended{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::WriteLevel0Table:s", [&](void* arg) {
+        const int n = num_table_writes++;
+        if (n < 3) {
+          held[n].set_value();
+          release[n].get_future().wait();
+        }
+        if (n == 0) {
+          *static_cast<Status*>(arg) = Status::IOError("injected error");
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundCallFlush:ContextCleanedUp", [&](void*) {
+        const int n = num_ended++;
+        if (n < 2) {
+          ended[n].set_value();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  WriteOptions write_options;
+  write_options.disableWAL = true;
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  flush_options.allow_write_stall = true;
+  const auto write_and_flush = [&](const std::string& key) {
+    ASSERT_OK(Put(key, "v", write_options));
+    ASSERT_OK(db_->Flush(flush_options));
+  };
+  ASSERT_NO_FATAL_FAILURE(write_and_flush("1"));
+  held[0].get_future().wait();
+  ASSERT_NO_FATAL_FAILURE(write_and_flush("2"));
+  held[1].get_future().wait();
+  release[0].set_value();
+  ended[0].get_future().wait();
+  ASSERT_NO_FATAL_FAILURE(write_and_flush("3"));
+  held[2].get_future().wait();
+  release[1].set_value();
+  ended[1].get_future().wait();
+  dbfull()->TEST_DeleteObsoleteFiles();
+  release[2].set_value();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(Get("1"), "v");
+  ASSERT_EQ(Get("2"), "v");
+  Reopen(options);
+  ASSERT_EQ(Get("1"), "v");
+  ASSERT_EQ(Get("2"), "v");
+}
+
+// Flush A of memtable 1 fails, and then flush B of memtables 2 and 3 completes,
+// but cannot be installed. Flush C started before memtable 3 existed, so it can
+// flush only up to memtable 2. It must not take memtable 2 out of the result of
+// flush B, because the table file has the data of memtable 3 too.
+TEST_F(DBFlushTest, PickDoesNotSplitUninstalledFlushResult) {
+  Options options = CurrentOptions();
+  options.atomic_flush = false;
+  options.disable_auto_compactions = true;
+  options.max_background_flushes = 3;
+  options.max_write_buffer_number = 8;
+  // The error of flush A does not stop background work.
+  options.paranoid_checks = false;
+  CreateAndReopenWithCF({"one"}, options);
+
+  std::promise<void> a_held;
+  std::promise<void> a_release;
+  std::promise<void> b_held;
+  std::promise<void> b_release;
+  std::promise<void> c_held;
+  std::promise<void> c_release;
+  std::atomic<int> num_wal_syncs{0};
+  std::atomic<int> num_table_writes{0};
+  std::atomic<int> num_ended{0};
+  std::promise<void> b_ended;
+  SyncPoint::GetInstance()->SetCallBack("DBImpl::SyncClosedWals:Start",
+                                        [&](void*) {
+                                          if (++num_wal_syncs == 2) {
+                                            c_held.set_value();
+                                            c_release.get_future().wait();
+                                          }
+                                        });
+  SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::WriteLevel0Table:s", [&](void* arg) {
+        const int n = ++num_table_writes;
+        if (n == 1) {
+          a_held.set_value();
+          a_release.get_future().wait();
+          *static_cast<Status*>(arg) = Status::IOError("injected error");
+        } else if (n == 2) {
+          b_held.set_value();
+          b_release.get_future().wait();
+        }
+      });
+  std::promise<void> rolled_back;
+  std::atomic<int> num_rollbacks{0};
+  SyncPoint::GetInstance()->SetCallBack("RollbackMemtableFlush", [&](void*) {
+    if (++num_rollbacks == 1) {
+      rolled_back.set_value();
+    }
+  });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundCallFlush:ContextCleanedUp", [&](void*) {
+        // Flushes A and B
+        if (++num_ended == 2) {
+          b_ended.set_value();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  WriteOptions write_options;
+  write_options.disableWAL = true;
+  FlushOptions flush_options;
+  flush_options.wait = false;
+  flush_options.allow_write_stall = true;
+  const auto write_and_flush = [&](const std::string& key) {
+    ASSERT_OK(Put(key, "v", write_options));
+    ASSERT_OK(db_->Flush(flush_options));
+  };
+  ASSERT_NO_FATAL_FAILURE(write_and_flush("1"));
+  a_held.get_future().wait();
+  ASSERT_NO_FATAL_FAILURE(write_and_flush("2"));
+  c_held.get_future().wait();
+  ASSERT_NO_FATAL_FAILURE(write_and_flush("3"));
+  b_held.get_future().wait();
+  a_release.set_value();
+  // Flush A rolls back while it holds the DB mutex, which flush B needs next.
+  rolled_back.get_future().wait();
+  b_release.set_value();
+  b_ended.get_future().wait();
+  c_release.set_value();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  dbfull()->TEST_DeleteObsoleteFiles();
+  options.avoid_flush_during_shutdown = true;
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one"}, options);
+  for (const char* key : {"1", "2", "3"}) {
+    ASSERT_EQ(Get(key), "v");
+  }
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

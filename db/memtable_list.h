@@ -362,9 +362,13 @@ class MemTableList {
   bool IsFlushPendingOrRunning() const;
 
   // Returns the earliest memtables that needs to be flushed. The returned
-  // memtables are guaranteed to be in the ascending order of created time.
+  // memtables are guaranteed to be in the ascending order of created time. They
+  // can include memtables whose flush completed but could not be installed,
+  // because the flush of older memtables failed. The table files of those
+  // flushes are not used any more, and are added to `dropped_files`.
   void PickMemtablesToFlush(uint64_t max_memtable_id,
                             autovector<ReadOnlyMemTable*>* mems,
+                            autovector<uint64_t>* dropped_files,
                             uint64_t* max_next_log_number = nullptr);
 
   // Reset status of the given memtable list back to pending state so that
@@ -386,6 +390,7 @@ class MemTableList {
 
   // Try commit a successful flush in the manifest file. It might just return
   // Status::OK letting a concurrent flush to do the actual the recording.
+  // With an empty `m`, it only commits the results that other flushes left.
   Status TryInstallMemtableFlushResults(
       ColumnFamilyData* cfd, const autovector<ReadOnlyMemTable*>& m,
       LogsWithPrepTracker* prep_tracker, VersionSet* vset,
@@ -394,6 +399,13 @@ class MemTableList {
       LogBuffer* log_buffer,
       std::list<std::unique_ptr<FlushJobInfo>>* committed_flush_jobs_info,
       bool write_edits = true);
+
+  // Adds the table and blob files of the memtables whose flush is completed.
+  // The flush job may have ended, so its pending output does not protect these
+  // files from deletion any more. The result of the flush can still be
+  // installed. The DB mutex must be held.
+  void AddUninstalledFlushOutputFiles(std::vector<uint64_t>* sst_files,
+                                      std::vector<uint64_t>* blob_files) const;
 
   // New memtables are inserted at the front of the list.
   // Takes ownership of the referenced held on *m by the caller of Add().
