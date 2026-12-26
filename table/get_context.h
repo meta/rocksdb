@@ -278,6 +278,12 @@ class GetContext {
                     PinnableSlice* blob_value, Status* read_status);
 
   void appendToReplayLog(ValueType type, Slice value, Slice ts);
+  void DiscardReplayLog() {
+    if (replay_log_ != nullptr) {
+      replay_log_->clear();
+      replay_log_ = nullptr;
+    }
+  }
 
   const Comparator* ucmp_;
   const MergeOperator* merge_operator_;
