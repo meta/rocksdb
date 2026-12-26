@@ -155,6 +155,19 @@ class BlobCountingIterator : public InternalIterator {
       return;
     }
 
+    if (iter_->IsDeleteRangeSentinelKey()) {
+      // A range tombstone start key from CompactionMergingIterator is not a
+      // blob reference. It can also have the in-memory type kTypeMaxValid,
+      // which ParseInternalKey() rejects (see NewCompactionMergingIterator()).
+      if (current_key_inflow_.has_value()) {
+        current_key_inflow_->Clear();
+      }
+      // The input is valid here, so an error from an earlier position does
+      // not apply any more.
+      status_ = Status::OK();
+      return;
+    }
+
     TEST_SYNC_POINT(
         "BlobCountingIterator::UpdateAndCountBlobIfNeeded:ProcessInFlow");
 

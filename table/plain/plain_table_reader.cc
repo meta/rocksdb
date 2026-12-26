@@ -457,8 +457,8 @@ Status PlainTableReader::GetOffset(PlainTableKeyDecoder* decoder,
   uint32_t high = upper_bound;
   ParsedInternalKey mid_key;
   ParsedInternalKey parsed_target;
-  Status s = ParseInternalKey(target, &parsed_target,
-                              false /* log_err_key */);  // TODO
+  Status s = ParseInMemoryInternalKey(target, &parsed_target,
+                                      false /* log_err_key */);  // TODO
   if (!s.ok()) {
     return s;
   }
@@ -596,8 +596,8 @@ Status PlainTableReader::Get(const ReadOptions& /*ro*/, const Slice& target,
   }
   ParsedInternalKey found_key;
   ParsedInternalKey parsed_target;
-  s = ParseInternalKey(target, &parsed_target,
-                       false /* log_err_key */);  // TODO
+  s = ParseInMemoryInternalKey(target, &parsed_target,
+                               false /* log_err_key */);  // TODO
   if (!s.ok()) {
     return s;
   }

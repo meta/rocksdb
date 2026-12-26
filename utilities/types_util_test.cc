@@ -73,6 +73,20 @@ TEST(ParseEntryTest, Basic) {
   ASSERT_EQ(parsed_entry.type, EntryType::kEntryDelete);
 }
 
+// A seek target can be a range tombstone key that was cut off at a file
+// boundary, with the in-memory type kTypeMaxValid. ParseEntry() accepts it
+// and reports it as kEntryOther.
+TEST(ParseEntryTest, CutOffRangeTombstoneSeekTarget) {
+  const Comparator* ucmp = BytewiseComparator();
+  std::string ikey =
+      IKey("foo", 7, ValueType::kTypeMaxValid, /*timestamp=*/std::nullopt);
+  ParsedEntryInfo parsed_entry;
+  ASSERT_OK(ParseEntry(ikey, ucmp, &parsed_entry));
+  ASSERT_EQ(parsed_entry.user_key, "foo");
+  ASSERT_EQ(parsed_entry.sequence, 7);
+  ASSERT_EQ(parsed_entry.type, EntryType::kEntryOther);
+}
+
 TEST(ParseEntryTest, UserKeyIncludesTimestamp) {
   const Comparator* ucmp = BytewiseComparatorWithU64Ts();
   std::string ikey = IKey("foo", 3, ValueType::kTypeValue, 50);
