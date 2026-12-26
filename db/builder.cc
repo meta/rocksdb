@@ -97,6 +97,33 @@ void ExtractBlobReferenceDescriptorFromTableProperties(
   meta->blob_reference_descriptor = tp.blob_reference_descriptor;
 }
 
+Status ExtractBlobReferenceClassificationFromTableProperties(
+    const TableProperties& tp, FileMetaData* meta) {
+  meta->oldest_coarse_indirect_origin_file_number = kInvalidBlobFileNumber;
+  if (tp.blob_reference_classification.empty()) {
+    return Status::OK();
+  }
+  if (!meta->blob_reference_descriptor.empty()) {
+    return Status::Corruption(
+        "SST has both exact blob reference metadata and a coarse "
+        "classification");
+  }
+  Status status = DecodeBlobReferenceClassification(
+      tp.blob_reference_classification,
+      &meta->oldest_coarse_indirect_origin_file_number);
+  if (status.ok()) {
+    // A classification with frontier 0 means that the SST has no indirect
+    // references (see "Coarse SST" in db/blob/blob_reference_metadata.h). It
+    // needs no pin, so we store it like a legacy SST
+    // (blob_reference_legacy_metadata = true). Recovery then accepts it without
+    // exact metadata.
+    meta->blob_reference_legacy_metadata =
+        meta->oldest_coarse_indirect_origin_file_number ==
+        kInvalidBlobFileNumber;
+  }
+  return status;
+}
+
 Status BuildTable(
     const std::string& dbname, VersionSet* versions,
     const ImmutableDBOptions& db_options, const TableBuilderOptions& tboptions,
@@ -227,7 +254,8 @@ Status BuildTable(
             event_logger, ioptions.listeners, dbname,
             tboptions.column_family_name, fname, job_id, meta->fd,
             kInvalidBlobFileNumber, meta->temperature, tp, tboptions.reason, s,
-            file_checksum, file_checksum_func_name);
+            file_checksum, file_checksum_func_name,
+            /*blob_references=*/nullptr);
         return s;
       }
 
@@ -461,9 +489,10 @@ Status BuildTable(
                ->GetTableProperties();  // refresh now that builder is finished
       ExtractTimestampFromTableProperties(tp, meta);
       ExtractBlobReferenceDescriptorFromTableProperties(tp, meta);
+      s = ExtractBlobReferenceClassificationFromTableProperties(tp, meta);
       meta->blob_reference_summary = builder->GetBlobReferenceSstSummary();
       TEST_SYNC_POINT_CALLBACK("BuildTable:BlobReferenceSummary", meta);
-      if (meta->blob_reference_summary != nullptr &&
+      if (s.ok() && meta->blob_reference_summary != nullptr &&
           meta->blob_reference_summary->file_number != meta->fd.GetNumber()) {
         s = Status::Corruption(
             "Blob reference summary is for another SST file number");
@@ -646,7 +675,8 @@ Status BuildTable(
       event_logger, ioptions.listeners, dbname, tboptions.column_family_name,
       fname, job_id, meta->fd, meta->oldest_blob_file_number, meta->temperature,
       tp, tboptions.reason, status_for_listener, file_checksum,
-      file_checksum_func_name);
+      file_checksum_func_name,
+      /*blob_references=*/nullptr);
 
   return s;
 }

@@ -313,8 +313,8 @@ class Repairer {
     //     marked as an indirect origin; or a new SST record that has a
     //     non-empty exact reference metadata descriptor or a coarse frontier
     //     (the oldest indirect-origin file number a coarse SST may reference).
-    //   - in any SST: a non-empty exact reference metadata descriptor, also one
-    //     that does not decode.
+    //   - in any SST: a non-empty exact reference metadata descriptor or coarse
+    //     classification, also one that does not decode.
     // Blob files keep the base format, so a blob file alone shows no feature
     // evidence: a DB whose only feature data are blob files gets the legacy
     // repair.
@@ -395,6 +395,13 @@ class Repairer {
         // Only blob indirection writes this reserved property, and never with
         // an empty value. So any value is evidence, also one that this binary
         // cannot decode, such as a damaged one or one in a newer format.
+        return UnsupportedBlobIndirectionRepair();
+      }
+      if (!properties->blob_reference_classification.empty()) {
+        // Any classification, also one with frontier 0 or one that this binary
+        // cannot decode, shows that the DB used enable_blob_indirection.
+        // RepairDB cannot rebuild that state, so it refuses the DB instead of
+        // writing a MANIFEST without the blob indirection format marker.
         return UnsupportedBlobIndirectionRepair();
       }
     }
