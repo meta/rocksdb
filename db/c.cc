@@ -5592,6 +5592,12 @@ const char* rocksdb_table_properties_seqno_to_time_mapping(
   return props->rep.seqno_to_time_mapping.data();
 }
 
+const char* rocksdb_table_properties_blob_reference_descriptor(
+    const rocksdb_table_properties_t* props, size_t* size) {
+  *size = props->rep.blob_reference_descriptor.size();
+  return props->rep.blob_reference_descriptor.data();
+}
+
 /* CompactionJobStats */
 
 uint64_t rocksdb_compaction_job_stats_elapsed_micros(
@@ -10921,6 +10927,16 @@ void rocksdb_options_set_enable_blob_files(rocksdb_options_t* opt,
 
 unsigned char rocksdb_options_get_enable_blob_files(rocksdb_options_t* opt) {
   return opt->rep.enable_blob_files;
+}
+
+void rocksdb_options_set_enable_blob_indirection(rocksdb_options_t* opt,
+                                                 unsigned char v) {
+  opt->rep.enable_blob_indirection = v;
+}
+
+unsigned char rocksdb_options_get_enable_blob_indirection(
+    rocksdb_options_t* opt) {
+  return opt->rep.enable_blob_indirection;
 }
 
 void rocksdb_options_set_min_blob_size(rocksdb_options_t* opt, uint64_t v) {
