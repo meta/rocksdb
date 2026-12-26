@@ -66,6 +66,7 @@ Status CompactionOutputs::Finish(
     const TableProperties& tp = builder_->GetTableProperties();
     meta->user_defined_timestamps_persisted =
         static_cast<bool>(tp.user_defined_timestamps_persisted);
+    meta->has_entity_merge_operands = tp.num_entity_merge_operands > 0;
     ExtractTimestampFromTableProperties(tp, meta);
   }
   current_output().finished = true;

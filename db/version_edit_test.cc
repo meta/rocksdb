@@ -1315,6 +1315,85 @@ TEST_F(VersionEditTest, FileOpenMetadataEncodeDecode) {
   ASSERT_TRUE(parsed_files[1].second.file_open_metadata.empty());
 }
 
+// A file that holds entity merge operands gets the NewFile4 custom field
+// kHasEntityMergeOperands. The field has the bit kCustomTagNonSafeIgnoreMask,
+// so a reader that does not know it (an older release) fails to decode the
+// edit and to open the DB. A file without entity merge operands gets no new
+// bytes.
+TEST_F(VersionEditTest, HasEntityMergeOperands) {
+  ASSERT_NE(0u, NewFileCustomTag::kHasEntityMergeOperands &
+                    NewFileCustomTag::kCustomTagNonSafeIgnoreMask);
+
+  static const uint64_t kBig = 1ull << 50;
+  auto encode = [&](bool has_entity_merge_operands) {
+    VersionEdit edit;
+    edit.AddFile(3, 300, 0, 100, InternalKey("foo", kBig + 500, kTypeValue),
+                 InternalKey("zoo", kBig + 600, kTypeDeletion), kBig + 500,
+                 kBig + 600, false, Temperature::kUnknown,
+                 kInvalidBlobFileNumber, kUnknownOldestAncestorTime,
+                 kUnknownFileCreationTime, 300 /* epoch_number */,
+                 kUnknownFileChecksum, kUnknownFileChecksumFuncName,
+                 kNullUniqueId64x2, 0, 0, true);
+    edit.GetMutableNewFiles()[0].second.has_entity_merge_operands =
+        has_entity_merge_operands;
+    std::string encoded;
+    EXPECT_TRUE(edit.EncodeTo(&encoded, 0 /* ts_sz */));
+    return encoded;
+  };
+
+  const std::string with_flag = encode(true);
+  const std::string without_flag = encode(false);
+  // The tag (one varint byte), the length (1) and the value (1).
+  ASSERT_EQ(without_flag.size() + 3, with_flag.size());
+
+  for (const std::string* encoded : {&with_flag, &without_flag}) {
+    VersionEdit parsed;
+    ASSERT_OK(parsed.DecodeFrom(*encoded));
+    ASSERT_EQ(1u, parsed.GetNewFiles().size());
+    ASSERT_EQ(encoded == &with_flag,
+              parsed.GetNewFiles()[0].second.has_entity_merge_operands);
+  }
+
+  // A reader that does not know a NewFile4 field with the non-skip bit fails,
+  // as an older release does for kHasEntityMergeOperands. Here the unknown
+  // field is the next tag value. A known field with a bad value fails too.
+  for (const bool bad_value : {false, true}) {
+    SCOPED_TRACE("bad_value=" + std::to_string(bad_value));
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionEdit::EncodeTo:NewFile4:CustomizeFields", [&](void* arg) {
+          std::string* str = static_cast<std::string*>(arg);
+          if (bad_value) {
+            PutVarint32(str, NewFileCustomTag::kHasEntityMergeOperands);
+            PutLengthPrefixedSlice(str, std::string(1, '\x02'));
+          } else {
+            PutVarint32(str, NewFileCustomTag::kHasEntityMergeOperands + 1);
+            PutLengthPrefixedSlice(str, std::string(1, '\x01'));
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    const std::string encoded = encode(false);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    VersionEdit rejected;
+    const Status s = rejected.DecodeFrom(encoded);
+    ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+    ASSERT_NE(
+        std::string::npos,
+        s.ToString().find(bad_value ? "invalid has-entity-merge-operands field"
+                                    : "new-file4 custom field not supported"))
+        << s.ToString();
+  }
+
+  // AddExistingFile(), used to move a file and to write a new MANIFEST, keeps
+  // the flag.
+  VersionEdit parsed;
+  ASSERT_OK(parsed.DecodeFrom(with_flag));
+  VersionEdit moved;
+  moved.AddExistingFile(4, parsed.GetNewFiles()[0].second,
+                        /*provenance_flags_to_set=*/0);
+  ASSERT_TRUE(moved.GetNewFiles()[0].second.has_entity_merge_operands);
+}
+
 TEST_F(VersionEditTest, FileOpenMetadataForwardCompatibility) {
   // Test that a VersionEdit with kFileOpenMetadata can be decoded even if the
   // reader doesn't know the tag. Tag 17 < kCustomTagNonSafeIgnoreMask (64),

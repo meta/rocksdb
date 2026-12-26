@@ -2367,7 +2367,8 @@ void InternalDumpCommand::DoCommand() {
       std::string key = ikey.DebugString(is_key_hex_, ucmp);
       Slice value(key_version.value);
       if (!decode_blob_index_ || value_type != kTypeBlobIndex) {
-        if (value_type == kTypeWideColumnEntity) {
+        if (value_type == kTypeWideColumnEntity ||
+            value_type == kTypeMergeEntity) {
           std::ostringstream oss;
           const Status s = WideColumnsHelper::DumpSliceAsWideColumns(
               value, oss, is_value_hex_);
