@@ -1086,7 +1086,10 @@ class MetaBlockIter final : public BlockIter<Slice> {
 
 class IndexBlockIter final : public BlockIter<IndexValue> {
  public:
-  IndexBlockIter() : BlockIter(), prefix_index_(nullptr) {}
+  IndexBlockIter() : BlockIter(), prefix_index_(nullptr) {
+    // Lets tests count IndexBlockIter constructions.
+    TEST_SYNC_POINT("IndexBlockIter::IndexBlockIter");
+  }
 
   // key_includes_seq, default true, means that the keys are in internal key
   // format.
