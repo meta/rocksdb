@@ -21,6 +21,23 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+// The fields of an indirect BlobIndex that describe its value bytes: the stored
+// size and the compression type. They never change, even when indirect blob GC
+// moves the value. The stable blob cache keeps the fingerprint with each cached
+// value (see StableBlobContents), so that a value saved to a secondary cache
+// can be checked when it comes back. A cache hit does not compare the cached
+// fingerprint with the fingerprint of the BlobIndex (see
+// BlobSource::GetIndirectBlobFromCache()).
+struct StableBlobFingerprint {
+  uint64_t stored_value_size = 0;
+  CompressionType compression = kNoCompression;
+
+  bool operator==(const StableBlobFingerprint& other) const {
+    return stored_value_size == other.stored_value_size &&
+           compression == other.compression;
+  }
+};
+
 // BlobIndex is a pointer to the blob and metadata of the blob. The index is
 // stored in base DB as ValueType::kTypeBlobIndex.
 // There are five types of blob index. The fields of the two indirect types
@@ -142,6 +159,14 @@ class BlobIndex {
   // values and a new value here.
   static constexpr uint32_t kIndirectBlobFormatVersion = 1;
 
+  // The largest valid file number, 2^62 - 1. It equals kFileNumberMask in
+  // db/version_edit.h, which this header does not include (blob_source.cc
+  // checks that the two are equal). DecodeFrom() rejects an indirect index
+  // with a larger file number, so the stable cache key (see
+  // GetStableBlobCacheKey() in db/blob/blob_source.cc) can use the top two
+  // bits of a file number for other data.
+  static constexpr uint64_t kMaxFileNumber = 0x3FFFFFFFFFFFFFFFULL;
+
   // True for a built-in or custom compression type that a blob may be stored
   // with.
   static bool IsValidCompression(CompressionType compression) {
@@ -236,6 +261,10 @@ class BlobIndex {
     return offset_;
   }
 
+  StableBlobFingerprint fingerprint() const {
+    assert(IsIndirect());
+    return StableBlobFingerprint{size_, compression_};
+  }
   // Checks the decoded fields. The type must be known, and then an inlined
   // index always passes. Other types need a nonzero file number (except a
   // same-file index) and a valid compression type, and an indirect index also
@@ -456,6 +485,10 @@ class BlobIndex {
     }
     if (flattened && file_number_ <= origin_file_number_) {
       return DecodeError("Flattened blob generation is not above its origin");
+    }
+    // The generation is at least the origin, so this also bounds the origin.
+    if (file_number_ > kMaxFileNumber) {
+      return DecodeError("Indirect blob file number is too large");
     }
     if (slice.empty()) {
       return DecodeError("Missing indirect blob compression");
