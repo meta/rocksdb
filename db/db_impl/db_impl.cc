@@ -35,6 +35,7 @@
 #include "db/blob/blob_file_partition_manager.h"
 #include "db/blob/blob_index.h"
 #include "db/blob/blob_reference_census.h"
+#include "db/blob/blob_reference_metadata.h"
 #include "db/builder.h"
 #include "db/coalescing_iterator.h"
 #include "db/compaction/compaction_job.h"
@@ -10582,6 +10583,155 @@ Status DBImpl::VerifyChecksum(const ReadOptions& _read_options) {
   }
   return VerifyChecksumInternal(read_options,
                                 /*use_file_checksum=*/false);
+}
+
+namespace {
+
+// Checks one SST for VerifyBlobReferenceMetadataMatchesSsts(). See its comment
+// in db_impl.h. VerifyBlobReferenceMetadataOfSst() below adds the live SST
+// number to every error.
+Status CheckBlobReferenceMetadataOfSst(const ReadOptions& read_options,
+                                       const FileMetaData& file,
+                                       const TableReader& reader) {
+  const std::string sst = "SST #" + std::to_string(file.fd.GetNumber());
+  const std::shared_ptr<const TableProperties> props =
+      reader.GetTableProperties();
+  if (props == nullptr) {
+    return Status::Corruption(sst + " has no table properties");
+  }
+  if (!file.blob_reference_descriptor.empty()) {
+    if (props->blob_reference_descriptor != file.blob_reference_descriptor) {
+      return Status::Corruption(
+          sst + ": the descriptor property does not match the MANIFEST");
+    }
+    if (!props->blob_reference_classification.empty()) {
+      return Status::Corruption(
+          sst + " has both a descriptor and a coarse classification");
+    }
+    return reader.VerifyBlobReferencesMatchEntries(
+        read_options, file.blob_reference_descriptor);
+  }
+  if (!props->blob_reference_descriptor.empty()) {
+    return Status::Corruption(
+        sst + " has a descriptor property that the MANIFEST does not have");
+  }
+  const uint64_t frontier = file.oldest_coarse_indirect_origin_file_number;
+  // A coarse SST must have a classification. Any other SST may have one only
+  // with frontier 0 (kInvalidBlobFileNumber): it has no indirect reference.
+  if (frontier != kInvalidBlobFileNumber ||
+      !props->blob_reference_classification.empty()) {
+    uint64_t stored_frontier = kInvalidBlobFileNumber;
+    Status s = DecodeBlobReferenceClassification(
+        props->blob_reference_classification, &stored_frontier);
+    if (!s.ok()) {
+      return Status::Corruption(sst + ": bad coarse classification",
+                                s.ToString());
+    }
+    if (stored_frontier != frontier) {
+      return Status::Corruption(
+          sst + ": the coarse frontier does not match the MANIFEST");
+    }
+  }
+  return reader.ForEachBlobReferenceInEntries(
+      read_options, [&](const BlobReference& reference) {
+        if (reference.encoding_class == BlobReferenceEncodingClass::kDirect) {
+          return Status::OK();
+        }
+        const std::string where =
+            sst + ", origin #" + std::to_string(reference.origin_file_number) +
+            ", offset " + std::to_string(reference.original_value_offset);
+        if (frontier == kInvalidBlobFileNumber) {
+          return Status::Corruption(
+              sst + " has no exact or coarse metadata " +
+              "but holds an indirect reference: " + where);
+        }
+        if (reference.generation_file_number != reference.origin_file_number ||
+            reference.origin_file_number < frontier) {
+          return Status::Corruption(
+              "Coarse SST holds a reference outside its frontier: " + where);
+        }
+        return Status::OK();
+      });
+}
+
+// Runs CheckBlobReferenceMetadataOfSst() and appends the column family and
+// the live SST number to any error. Some inner errors name no SST (for example
+// a block checksum error), and the exact compare names the file number that the
+// SST was built with, which differs from the live number for a remote
+// compaction output. The result keeps the code, subcode, severity, message and
+// I/O flags (retryable, data loss and scope) of the error, because db_stress
+// uses the retryable and data loss flags to decide if it can ignore an injected
+// I/O error.
+Status VerifyBlobReferenceMetadataOfSst(const ReadOptions& read_options,
+                                        const std::string& cf_name,
+                                        const FileMetaData& file,
+                                        const TableReader& reader) {
+  Status s = CheckBlobReferenceMetadataOfSst(read_options, file, reader);
+  if (s.ok()) {
+    return s;
+  }
+  return Status::CopyAppendMessage(s, "; ",
+                                   "column family " + cf_name + ", live SST #" +
+                                       std::to_string(file.fd.GetNumber()));
+}
+
+}  // namespace
+
+Status DBImpl::VerifyBlobReferenceMetadataMatchesSsts() {
+  ReadOptions read_options;
+  read_options.fill_cache = false;
+  read_options.verify_checksums = true;
+  std::vector<ColumnFamilyData*> cfds;
+  {
+    InstrumentedMutexLock lock(&mutex_);
+    for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+      if (!cfd->IsDropped() && cfd->initialized()) {
+        cfd->Ref();
+        cfds.push_back(cfd);
+      }
+    }
+  }
+  Status status;
+  for (ColumnFamilyData* cfd : cfds) {
+    if (!status.ok()) {
+      break;
+    }
+    SuperVersion* const sv = cfd->GetReferencedSuperVersion(this);
+    const VersionStorageInfo* const storage = sv->current->storage_info();
+    for (int level = 0; status.ok() && level < storage->num_levels(); ++level) {
+      for (const FileMetaData* file : storage->LevelFiles(level)) {
+        TableCache::TypedHandle* handle = nullptr;
+        TableReader* reader = nullptr;
+        status = cfd->table_cache()->FindTable(
+            read_options, file_options_, cfd->internal_comparator(), *file,
+            &handle, sv->mutable_cf_options, &reader);
+        if (status.ok()) {
+          assert(reader != nullptr);
+          status = VerifyBlobReferenceMetadataOfSst(
+              read_options, cfd->GetName(), *file, *reader);
+        } else {
+          status = Status::CopyAppendMessage(
+              status, "; ",
+              "column family " + cfd->GetName() + ", live SST #" +
+                  std::to_string(file->fd.GetNumber()));
+        }
+        if (handle != nullptr) {
+          cfd->table_cache()->get_cache().Release(handle);
+        }
+        if (!status.ok()) {
+          break;
+        }
+      }
+    }
+    CleanupSuperVersion(sv);
+  }
+  {
+    InstrumentedMutexLock lock(&mutex_);
+    for (ColumnFamilyData* cfd : cfds) {
+      cfd->UnrefAndTryDelete();
+    }
+  }
+  return status;
 }
 
 Status DBImpl::VerifyChecksumInternal(const ReadOptions& read_options,

@@ -215,6 +215,8 @@ bool RunStressTestImpl(SharedState* shared) {
         Status s = stress->EnableAutoCompaction();
         DB_STRESS_ASSERT_OK(s);
       }
+      stress->ReportBlobIndirectionState(shared);
+      stress->VerifyBlobReferenceMetadata(shared);
       fprintf(stdout, "%s %sStarting database operations\n",
               clock->TimeToString(now / 1000000).c_str(), db_label.c_str());
 
@@ -273,6 +275,13 @@ bool RunStressTestImpl(SharedState* shared) {
             clock->TimeToString(now / 1000000).c_str(), db_label.c_str());
   }
 
+  if (!FLAGS_verification_only) {
+    stress->ReportBlobIndirectionGc(shared);
+  }
+  // Also for a verification_only run. The crash test ends a blackbox series
+  // with such a run, and every run before it is killed, so this is the only
+  // check of the final DB state.
+  stress->VerifyBlobReferenceMetadata(shared);
   if (!FLAGS_verification_only) {
     stress->PrintStatistics();
   }

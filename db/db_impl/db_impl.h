@@ -882,6 +882,30 @@ class DBImpl : public DB
   Status VerifyChecksumInternal(const ReadOptions& read_options,
                                 bool use_file_checksum);
 
+  // Checks the blob reference metadata of every live SST of every column
+  // family against the SST itself. db_stress calls it to find metadata bugs
+  // early: indirect blob GC trusts the exact reference metadata, so a wrong
+  // entry would be found only at read time, after GC has retired the origin.
+  // For each SST of the current Version it checks:
+  // - Exact SST (FileMetaData::blob_reference_descriptor is set): the table
+  //   property holds the same descriptor byte for byte, there is no coarse
+  //   classification, and the reference metadata lists exactly the references
+  //   of the table's entries (TableReader::VerifyBlobReferencesMatchEntries()).
+  // - Coarse SST (a coarse frontier is set; see "Coarse SST" in
+  //   db/blob/blob_reference_metadata.h): the classification property holds
+  //   the same frontier, and every indirect reference in the entries is
+  //   unflattened (generation number == origin) with an origin at or above the
+  //   frontier.
+  // - Other SSTs: no descriptor property, a classification only with frontier
+  //   0, and no indirect reference in the entries.
+  // A mismatch is Corruption. Every error (also an I/O or block checksum
+  // error) names the column family and the live SST number. It reads every
+  // data block of every SST (one full scan each) and does not hold the DB
+  // mutex during I/O. Its data block reads do not fill the block cache; an SST
+  // that is not in the table cache is opened as usual, which can load its
+  // index and filter blocks. It is for stress tests, not for production use.
+  Status VerifyBlobReferenceMetadataMatchesSsts();
+
   Status VerifyFullFileChecksum(const std::string& file_checksum_expected,
                                 const std::string& func_name_expected,
                                 const std::string& fpath,

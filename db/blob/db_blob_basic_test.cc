@@ -12239,6 +12239,9 @@ TEST_F(DBBlobBasicTest, FlattenedCompactionUsesBridgeAfterTargetRelocation) {
   ASSERT_GT(after_install_census->GetSstCount(first_relocation_file), 0U);
   ASSERT_EQ(after_install_census->GetSstCount(second_origin), 0U);
   ASSERT_EQ(Get(second_keys.back()), second_value);
+  // The exact metadata must list the flattened reference as the SST stores it:
+  // the verify compares the two.
+  ASSERT_OK(dbfull()->VerifyBlobReferenceMetadataMatchesSsts());
 }
 
 TEST_F(DBBlobBasicTest, IndirectBlobGCCorruptionIsCandidateLocal) {
@@ -19291,6 +19294,492 @@ TEST_F(DBBlobBasicTest, BlobReferenceMetadataCompareFindsDamagedEntry) {
       reader->VerifyBlobReferencesMatchEntries(ReadOptions(), descriptor);
   ASSERT_TRUE(s.IsCorruption()) << s.ToString();
   EXPECT_NE(s.ToString().find("differs from the entries"), std::string::npos);
+}
+
+// The tests below call DBImpl::VerifyBlobReferenceMetadataMatchesSsts(), the
+// check that db_stress runs (--verify_blob_reference_metadata_one_in). It
+// compares the reference metadata of each live SST with the entries of the
+// SST. These tests make sure that it accepts every valid kind of SST, and that
+// it finds damaged metadata and names the SST.
+
+TEST_F(DBBlobBasicTest, VerifyBlobReferenceMetadataAcceptsAllSstKinds) {
+  // A DB can hold four kinds of SSTs at the same time. This test builds one of
+  // each, plus a column family without blob indirection, and checks that
+  // the verify returns OK:
+  // - Legacy SST: written before blob indirection was turned on. It has no
+  //   reference metadata, and its blob references are direct.
+  // - Exact SST: a compaction output. It has exact reference metadata.
+  // - Coarse SST: a flush output. It has only the coarse frontier.
+  // - Inline-only SST: a flush output with no blob reference. Its table
+  //   property holds a coarse classification with frontier 0, and the MANIFEST
+  //   stores it like a legacy SST.
+  Options legacy_options = GetDefaultOptions();
+  legacy_options.create_if_missing = true;
+  legacy_options.enable_blob_files = true;
+  legacy_options.min_blob_size = 0;
+  legacy_options.disable_auto_compactions = true;
+  DestroyAndReopen(legacy_options);
+  CreateAndReopenWithCF({"plain"}, legacy_options);
+  ASSERT_OK(Put(0, "a1", "legacy_value_a1"));
+  ASSERT_OK(Flush(0));
+  // Moves the legacy SST out of L0, so the later L0 compaction does not
+  // rewrite it.
+  ASSERT_OK(
+      db_->CompactRange(CompactRangeOptions(), handles_[0], nullptr, nullptr));
+  ASSERT_OK(Put(1, "p1", "plain_value_p1"));
+  ASSERT_OK(Flush(1));
+
+  Options options = legacy_options;
+  options.enable_blob_indirection = true;
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "plain"},
+                           std::vector<Options>{options, legacy_options});
+  // The exact SST also holds a wide-column entity with two blob columns.
+  ASSERT_OK(Put(0, "b1", "exact_value_b1"));
+  ASSERT_OK(db_->PutEntity(WriteOptions(), handles_[0], "b2",
+                           {{kDefaultWideColumnName, "default_blob"},
+                            {"secondary", "secondary_blob"}}));
+  ASSERT_OK(Flush(0));
+  ASSERT_NO_FATAL_FAILURE(CompactL0FilesTo(/*level=*/1));
+  ASSERT_OK(Put(0, "c1", "coarse_value_c1"));
+  ASSERT_OK(db_->PutEntity(WriteOptions(), handles_[0], "c2",
+                           {{kDefaultWideColumnName, "default_blob"},
+                            {"secondary", "secondary_blob"}}));
+  ASSERT_OK(Flush(0));
+  // Keep the next value in the SST.
+  ASSERT_OK(db_->SetOptions(handles_[0], {{"min_blob_size", "1048576"}}));
+  ASSERT_OK(Put(0, "d1", "inline_value_d1"));
+  ASSERT_OK(Flush(0));
+
+  // Checks that the default column family has one SST of each kind. The
+  // MANIFEST does not tell a legacy SST from an inline-only SST, but only the
+  // coarse and the inline-only SST have a classification in the property.
+  int exact = 0;
+  int coarse = 0;
+  int legacy = 0;
+  const VersionStorageInfo* const storage = CurrentStorage();
+  for (int level = 0; level < storage->num_levels(); ++level) {
+    for (const FileMetaData* file : storage->LevelFiles(level)) {
+      if (!file->blob_reference_descriptor.empty()) {
+        ++exact;
+      } else if (file->oldest_coarse_indirect_origin_file_number !=
+                 kInvalidBlobFileNumber) {
+        ++coarse;
+      } else {
+        ++legacy;
+      }
+    }
+  }
+  EXPECT_EQ(exact, 1);
+  EXPECT_EQ(coarse, 1);
+  EXPECT_EQ(legacy, 2);
+  TablePropertiesCollection properties;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(handles_[0], &properties));
+  int classified = 0;
+  for (const auto& entry : properties) {
+    if (!entry.second->blob_reference_classification.empty()) {
+      ++classified;
+    }
+  }
+  EXPECT_EQ(classified, 2);
+
+  ASSERT_OK(dbfull()->VerifyBlobReferenceMetadataMatchesSsts());
+  ASSERT_EQ(Get(0, "a1"), "legacy_value_a1");
+  ASSERT_EQ(Get(0, "b1"), "exact_value_b1");
+  ASSERT_EQ(Get(0, "c1"), "coarse_value_c1");
+  ASSERT_EQ(Get(0, "d1"), "inline_value_d1");
+  ASSERT_EQ(Get(1, "p1"), "plain_value_p1");
+}
+
+TEST_F(DBBlobBasicTest, VerifyBlobReferenceMetadataFindsDamagedExactSst) {
+  // A sync point damages the stored size of one reference before the
+  // collector of a compaction output encodes it. The metadata stays well
+  // formed, so only the compare with the entries finds the damage. The verify
+  // must return Corruption that names the damaged SST.
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = true;
+  options.min_blob_size = 0;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("a", "blob_value_a"));
+  ASSERT_OK(Put("b", "blob_value_b"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->VerifyBlobReferenceMetadataMatchesSsts());
+  int seen = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlobReferenceMetadataCollector::Add:Reference", [&](void* arg) {
+        if (seen++ == 1) {
+          static_cast<BlobReference*>(arg)->stored_value_size += 1;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  CompactToExactMetadataForTest(db_.get());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(seen, 2);
+
+  ASSERT_EQ(CurrentStorage()->LevelFiles(1).size(), 1U);
+  const FileMetaData* const file = CurrentStorage()->LevelFiles(1)[0];
+  ASSERT_FALSE(file->blob_reference_descriptor.empty());
+  const Status s = dbfull()->VerifyBlobReferenceMetadataMatchesSsts();
+  ASSERT_EQ(s.code(), Status::kCorruption) << s.ToString();
+  EXPECT_NE(s.ToString().find("SST #" + std::to_string(file->fd.GetNumber())),
+            std::string::npos)
+      << s.ToString();
+  EXPECT_NE(s.ToString().find("differs from the entries"), std::string::npos)
+      << s.ToString();
+}
+
+namespace {
+
+// Sets a sync point callback that raises the coarse frontier in the table
+// properties of the next SST by 1, just before the table builder writes them.
+// The flush then copies the raised frontier into the MANIFEST too. So the
+// frontier of the SST is above the origin of its own reference. `raised`
+// counts the changed SSTs.
+void RaiseCoarseFrontierInTableProperties(int* raised) {
+  SyncPoint::GetInstance()->SetCallBack(
+      "PropertyBlockBuilder::AddTableProperty:Start", [raised](void* arg) {
+        auto* const props = static_cast<TableProperties*>(arg);
+        if (props->blob_reference_classification.empty()) {
+          return;
+        }
+        uint64_t frontier = kInvalidBlobFileNumber;
+        ASSERT_OK(DecodeBlobReferenceClassification(
+            props->blob_reference_classification, &frontier));
+        ASSERT_NE(frontier, kInvalidBlobFileNumber);
+        props->blob_reference_classification.clear();
+        EncodeBlobReferenceClassification(
+            frontier + 1, &props->blob_reference_classification);
+        ++*raised;
+      });
+}
+
+}  // namespace
+
+TEST_F(DBBlobBasicTest, VerifyBlobReferenceMetadataFindsOriginBelowFrontier) {
+  // A coarse SST may hold only indirect references with an origin at or above
+  // its frontier. A sync point raises the frontier of a flush output above the
+  // origin of its only reference, in both the table property and the
+  // MANIFEST. The verify must return Corruption that names the SST.
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = true;
+  options.min_blob_size = 0;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("a", "blob_value_a"));
+  int raised = 0;
+  RaiseCoarseFrontierInTableProperties(&raised);
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Flush());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(raised, 1);
+
+  ASSERT_EQ(CurrentStorage()->LevelFiles(0).size(), 1U);
+  ASSERT_EQ(CurrentStorage()->GetBlobFiles().size(), 1U);
+  const FileMetaData* const file = CurrentStorage()->LevelFiles(0)[0];
+  const uint64_t origin =
+      CurrentStorage()->GetBlobFiles()[0]->GetBlobFileNumber();
+  ASSERT_EQ(file->oldest_coarse_indirect_origin_file_number, origin + 1);
+  const Status s = dbfull()->VerifyBlobReferenceMetadataMatchesSsts();
+  ASSERT_EQ(s.code(), Status::kCorruption) << s.ToString();
+  EXPECT_NE(s.ToString().find("SST #" + std::to_string(file->fd.GetNumber())),
+            std::string::npos)
+      << s.ToString();
+  EXPECT_NE(s.ToString().find("outside its frontier"), std::string::npos)
+      << s.ToString();
+}
+
+TEST_F(DBBlobBasicTest, VerifyBlobReferenceMetadataFindsFrontierMismatch) {
+  // The frontier of a coarse SST is stored twice: in the table property and
+  // in the MANIFEST. A sync point raises only the MANIFEST copy of a flush
+  // output. The verify must return Corruption that names the SST.
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = true;
+  options.min_blob_size = 0;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("a", "blob_value_a"));
+  int raised = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "BuildTable:BlobReferenceSummary", [&](void* arg) {
+        auto* const meta = static_cast<FileMetaData*>(arg);
+        ASSERT_NE(meta->oldest_coarse_indirect_origin_file_number,
+                  kInvalidBlobFileNumber);
+        ++meta->oldest_coarse_indirect_origin_file_number;
+        ++raised;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Flush());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(raised, 1);
+
+  ASSERT_EQ(CurrentStorage()->LevelFiles(0).size(), 1U);
+  const FileMetaData* const file = CurrentStorage()->LevelFiles(0)[0];
+  const Status s = dbfull()->VerifyBlobReferenceMetadataMatchesSsts();
+  ASSERT_EQ(s.code(), Status::kCorruption) << s.ToString();
+  EXPECT_NE(s.ToString().find("SST #" + std::to_string(file->fd.GetNumber())),
+            std::string::npos)
+      << s.ToString();
+  EXPECT_NE(s.ToString().find("does not match the MANIFEST"), std::string::npos)
+      << s.ToString();
+}
+
+namespace {
+
+// Runs DBImpl::VerifyBlobReferenceMetadataMatchesSsts() on a DB with one live
+// SST in the default column family. Expects Corruption whose message contains
+// `reason`, and also names the column family and the live SST, so a person who
+// reads a db_stress failure knows which file to look at.
+void ExpectVerifyFindsBadSstForTest(DB* db, const std::string& reason) {
+  std::vector<LiveFileMetaData> files;
+  db->GetLiveFilesMetaData(&files);
+  ASSERT_EQ(files.size(), 1U);
+  const Status s = static_cast_with_check<DBImpl>(db)
+                       ->VerifyBlobReferenceMetadataMatchesSsts();
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  EXPECT_NE(s.ToString().find(reason), std::string::npos) << s.ToString();
+  EXPECT_NE(s.ToString().find("column family default, live SST #" +
+                              std::to_string(files[0].file_number)),
+            std::string::npos)
+      << s.ToString();
+}
+
+// Flushes the memtable of `db` into one SST with damaged blob reference
+// metadata. `change_properties` changes the table properties just before the
+// table builder writes them. `change_manifest` changes the file metadata just
+// before the flush adds it to the MANIFEST. Either one can be null. With
+// `exact`, the flush writes exact reference metadata. A normal flush writes
+// only a coarse classification.
+void FlushDamagedSstForTest(
+    DB* db, bool exact,
+    const std::function<void(TableProperties*)>& change_properties,
+    const std::function<void(FileMetaData*)>& change_manifest) {
+  SyncPoint* const sync_point = SyncPoint::GetInstance();
+  int built = 0;
+  if (exact) {
+    sync_point->SetCallBack("FlushJob::WriteLevel0Table:TableBuilderOptions",
+                            [](void* arg) {
+                              static_cast<TableBuilderOptions*>(arg)
+                                  ->collect_blob_reference_metadata = true;
+                            });
+  }
+  if (change_properties) {
+    sync_point->SetCallBack(
+        "PropertyBlockBuilder::AddTableProperty:Start",
+        [&change_properties](void* arg) {
+          change_properties(static_cast<TableProperties*>(arg));
+        });
+  }
+  sync_point->SetCallBack("BuildTable:BlobReferenceSummary", [&](void* arg) {
+    ++built;
+    if (change_manifest) {
+      change_manifest(static_cast<FileMetaData*>(arg));
+    }
+  });
+  // The flush itself rejects an SST with both kinds of metadata. Clear that
+  // error, so the SST gets into the DB and the verify can see it.
+  sync_point->SetCallBack(
+      "ExtractBlobReferenceClassificationFromTableProperties:BothProperties",
+      [](void* arg) { *static_cast<Status*>(arg) = Status::OK(); });
+  sync_point->EnableProcessing();
+  const Defer cleanup([sync_point] {
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+  });
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ASSERT_EQ(built, 1);
+}
+
+// Options for the tests that use FlushDamagedSstForTest(). Every value goes to
+// a blob file, and no automatic compaction rewrites the damaged SST.
+Options DamagedSstOptionsForTest(Options options) {
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = true;
+  options.min_blob_size = 0;
+  options.disable_auto_compactions = true;
+  return options;
+}
+
+}  // namespace
+
+TEST_F(DBBlobBasicTest, VerifyBlobReferenceMetadataFindsIndirectInLegacySst) {
+  // A legacy SST has no exact metadata and no coarse frontier, so nothing
+  // tells indirect blob GC that the SST uses an indirect origin. GC could then
+  // remove a blob file that the SST still needs. So a legacy SST must not hold
+  // an indirect reference. The test removes the classification of a flush
+  // output and marks the SST as legacy in the MANIFEST.
+  Reopen(DamagedSstOptionsForTest(GetDefaultOptions()));
+  ASSERT_OK(Put("a", "blob_value_a"));
+  ASSERT_NO_FATAL_FAILURE(FlushDamagedSstForTest(
+      db_.get(), /*exact=*/false,
+      [](TableProperties* props) {
+        ASSERT_FALSE(props->blob_reference_classification.empty());
+        props->blob_reference_classification.clear();
+      },
+      [](FileMetaData* meta) { meta->blob_reference_legacy_metadata = true; }));
+
+  ASSERT_EQ(CurrentStorage()->LevelFiles(0).size(), 1U);
+  const FileMetaData* const file = CurrentStorage()->LevelFiles(0)[0];
+  ASSERT_TRUE(file->blob_reference_descriptor.empty());
+  ASSERT_EQ(file->oldest_coarse_indirect_origin_file_number,
+            kInvalidBlobFileNumber);
+  ExpectVerifyFindsBadSstForTest(
+      db_.get(),
+      "has no exact or coarse metadata but holds an indirect reference");
+}
+
+TEST_F(DBBlobBasicTest, VerifyBlobReferenceMetadataFindsFlattenedInCoarseSst) {
+  // A coarse SST may hold only unflattened references, where the generation
+  // number equals the origin. A flattened reference names a relocation file,
+  // which the coarse frontier does not protect from indirect blob GC. The table
+  // builder never writes such an SST. So the test writes one flattened
+  // reference with exact metadata, and then replaces the descriptor property
+  // with a coarse classification. The frontier equals the origin, so only the
+  // check for flattened references can find the problem.
+  Reopen(DamagedSstOptionsForTest(GetDefaultOptions()));
+  // Example file numbers. The files do not exist, and the verify does not read
+  // blob files.
+  static constexpr uint64_t kOrigin = 12;
+  static constexpr uint64_t kGeneration = 13;
+  std::string blob_index;
+  BlobIndex::EncodeIndirectBlob(&blob_index, kGeneration,
+                                {.origin_file_number = kOrigin,
+                                 .original_value_offset = 100,
+                                 .stored_value_size = 10,
+                                 .compression = kNoCompression});
+  WriteBatch batch;
+  ASSERT_OK(WriteBatchInternal::PutBlobIndex(&batch, 0, "a", blob_index));
+  ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  ASSERT_NO_FATAL_FAILURE(FlushDamagedSstForTest(
+      db_.get(), /*exact=*/true,
+      [](TableProperties* props) {
+        ASSERT_FALSE(props->blob_reference_descriptor.empty());
+        props->blob_reference_descriptor.clear();
+        EncodeBlobReferenceClassification(
+            kOrigin, &props->blob_reference_classification);
+      },
+      /*change_manifest=*/nullptr));
+
+  ASSERT_EQ(CurrentStorage()->LevelFiles(0).size(), 1U);
+  const FileMetaData* const file = CurrentStorage()->LevelFiles(0)[0];
+  ASSERT_TRUE(file->blob_reference_descriptor.empty());
+  ASSERT_EQ(file->oldest_coarse_indirect_origin_file_number, kOrigin);
+  ExpectVerifyFindsBadSstForTest(
+      db_.get(), "Coarse SST holds a reference outside its frontier");
+}
+
+TEST_F(DBBlobBasicTest, VerifyBlobReferenceMetadataFindsLostDescriptor) {
+  // The descriptor of an exact SST is stored twice: in the table property and
+  // in the MANIFEST. If the MANIFEST loses it, the census does not count the
+  // references of the SST, and indirect blob GC could remove blob files that
+  // the SST still needs. The test drops only the MANIFEST copy.
+  Reopen(DamagedSstOptionsForTest(GetDefaultOptions()));
+  ASSERT_OK(Put("a", "blob_value_a"));
+  ASSERT_NO_FATAL_FAILURE(FlushDamagedSstForTest(
+      db_.get(), /*exact=*/true, /*change_properties=*/nullptr,
+      [](FileMetaData* meta) {
+        ASSERT_FALSE(meta->blob_reference_descriptor.empty());
+        meta->blob_reference_descriptor.clear();
+        meta->blob_reference_summary.reset();
+        meta->blob_reference_legacy_metadata = true;
+      }));
+
+  ASSERT_EQ(CurrentStorage()->LevelFiles(0).size(), 1U);
+  ASSERT_TRUE(
+      CurrentStorage()->LevelFiles(0)[0]->blob_reference_descriptor.empty());
+  ExpectVerifyFindsBadSstForTest(
+      db_.get(), "has a descriptor property that the MANIFEST does not have");
+}
+
+TEST_F(DBBlobBasicTest, VerifyBlobReferenceMetadataFindsDescriptorMismatch) {
+  // Readers of the exact metadata compare the two copies of the descriptor
+  // and fail if they differ. The verify must find this before indirect blob GC
+  // or a compaction reads the metadata. The test changes the total of the
+  // stored bytes in the MANIFEST copy only. That copy is still well formed, so
+  // only the compare with the table property can find the change.
+  Reopen(DamagedSstOptionsForTest(GetDefaultOptions()));
+  ASSERT_OK(Put("a", "blob_value_a"));
+  ASSERT_NO_FATAL_FAILURE(FlushDamagedSstForTest(
+      db_.get(), /*exact=*/true, /*change_properties=*/nullptr,
+      [](FileMetaData* meta) {
+        BlobReferenceMetadataDescriptor descriptor;
+        ASSERT_OK(BlobReferenceMetadataDescriptor::DecodeFrom(
+            meta->blob_reference_descriptor, &descriptor));
+        ++descriptor.stored_value_bytes;
+        meta->blob_reference_descriptor.clear();
+        descriptor.EncodeTo(&meta->blob_reference_descriptor);
+      }));
+
+  ASSERT_EQ(CurrentStorage()->LevelFiles(0).size(), 1U);
+  ASSERT_FALSE(
+      CurrentStorage()->LevelFiles(0)[0]->blob_reference_descriptor.empty());
+  ExpectVerifyFindsBadSstForTest(
+      db_.get(), "the descriptor property does not match the MANIFEST");
+}
+
+TEST_F(DBBlobBasicTest, VerifyBlobReferenceMetadataFindsBothMetadataKinds) {
+  // An SST is either exact or coarse, never both. With both, two readers could
+  // treat the same SST in two different ways. The test adds a coarse
+  // classification to an exact SST. The exact metadata itself is correct, so
+  // only the check for both kinds can find the problem.
+  Reopen(DamagedSstOptionsForTest(GetDefaultOptions()));
+  ASSERT_OK(Put("a", "blob_value_a"));
+  ASSERT_NO_FATAL_FAILURE(FlushDamagedSstForTest(
+      db_.get(), /*exact=*/true,
+      [](TableProperties* props) {
+        ASSERT_FALSE(props->blob_reference_descriptor.empty());
+        ASSERT_TRUE(props->blob_reference_classification.empty());
+        EncodeBlobReferenceClassification(
+            kInvalidBlobFileNumber, &props->blob_reference_classification);
+      },
+      /*change_manifest=*/nullptr));
+
+  ASSERT_EQ(CurrentStorage()->LevelFiles(0).size(), 1U);
+  ASSERT_FALSE(
+      CurrentStorage()->LevelFiles(0)[0]->blob_reference_descriptor.empty());
+  ExpectVerifyFindsBadSstForTest(
+      db_.get(), "has both a descriptor and a coarse classification");
+}
+
+TEST_F(DBBlobBasicTest, VerifyBlobReferenceMetadataFindsFrontierInLegacySst) {
+  // The table property of an SST says that it is coarse, but the MANIFEST says
+  // that it is legacy (frontier 0). If the property is right, the MANIFEST has
+  // lost the frontier that protects the blob files of the SST from indirect
+  // blob GC. The value of this SST is stored inline, so the SST has no indirect
+  // reference and only the compare of the two frontiers can find the problem.
+  Options options = DamagedSstOptionsForTest(GetDefaultOptions());
+  options.min_blob_size = 1 << 20;
+  Reopen(options);
+  ASSERT_OK(Put("a", "inline_value_a"));
+  // An example frontier. Any number above 0 works.
+  static constexpr uint64_t kPropertyFrontier = 12;
+  ASSERT_NO_FATAL_FAILURE(FlushDamagedSstForTest(
+      db_.get(), /*exact=*/false,
+      [](TableProperties* props) {
+        props->blob_reference_classification.clear();
+        EncodeBlobReferenceClassification(
+            kPropertyFrontier, &props->blob_reference_classification);
+      },
+      [](FileMetaData* meta) {
+        ASSERT_EQ(meta->oldest_coarse_indirect_origin_file_number,
+                  kPropertyFrontier);
+        meta->oldest_coarse_indirect_origin_file_number =
+            kInvalidBlobFileNumber;
+        meta->blob_reference_legacy_metadata = true;
+      }));
+
+  ASSERT_EQ(CurrentStorage()->LevelFiles(0).size(), 1U);
+  ASSERT_EQ(CurrentStorage()
+                ->LevelFiles(0)[0]
+                ->oldest_coarse_indirect_origin_file_number,
+            kInvalidBlobFileNumber);
+  ExpectVerifyFindsBadSstForTest(
+      db_.get(), "the coarse frontier does not match the MANIFEST");
 }
 
 TEST_F(DBBlobBasicTest, VerifyChecksumRejectsDescriptorWithoutIndexBlock) {
@@ -28454,6 +28943,9 @@ TEST_F(DBBlobBasicTest, CoarseIntraL0CompactionUsesAgeBasedBlobGc) {
       original_blob);
   ASSERT_TRUE(storage->GetBlobRelocationFiles().empty());
   ASSERT_EQ(Get("key"), "blob_value");
+  // The coarse output must have the same frontier in its table property and in
+  // the MANIFEST, and its reference must not be below the frontier.
+  ASSERT_OK(dbfull()->VerifyBlobReferenceMetadataMatchesSsts());
 }
 
 TEST_F(DBBlobBasicTest, RelocatingOldestRootPreservesUnlinkedIndirectOrigins) {
