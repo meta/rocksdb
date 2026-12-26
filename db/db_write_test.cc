@@ -17,12 +17,15 @@
 #include "file/file_util.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
+#include "rocksdb/cache.h"
 #include "test_util/sync_point.h"
+#include "util/coding.h"
 #include "util/defer.h"
 #include "util/random.h"
 #include "util/string_util.h"
 #include "utilities/fault_injection_env.h"
 #include "utilities/fault_injection_fs.h"
+#include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -1205,6 +1208,61 @@ TEST_F(DBWriteTestUnparameterized, IngestAndImportAfterFailedUnorderedWrite) {
 
   ASSERT_OK(DestroyDB(source_dbname, source_options));
   ASSERT_OK(DestroyDir(env_, export_dir));
+}
+
+// A WriteCommitted transaction without prepare writes a batch that starts with
+// a no-op record. An application can read a copy of it with GetUpdatesSince()
+// and write it to another DB. The copy has the same content flags as other
+// batches, and the write path depends on them:
+// - A batch with a merge is not inserted into the memtable concurrently. With
+//   max_successive_merges, a concurrent insert can lose merges without an
+//   error, or make the writes hang.
+// - A batch with a range deletion fails if the DB has a row cache.
+TEST_F(DBWriteTestUnparameterized, CopiedBatchThatStartsWithNoop) {
+  Options options = CurrentOptions();
+  options.merge_operator = MergeOperators::CreateUInt64AddOperator();
+  options.max_successive_merges = 2;
+  DestroyAndReopen(options);
+
+  std::string one;
+  PutFixed64(&one, 1);
+  WriteBatch merge;
+  ASSERT_OK(WriteBatchInternal::InsertNoop(&merge));
+  ASSERT_OK(merge.Merge("counter", one));
+  const std::string merge_data = merge.Data();
+  // Checked before the writes, so that a wrong flag fails the test here and
+  // does not hang it.
+  ASSERT_TRUE(WriteBatch(merge_data).HasMerge());
+
+  constexpr int kNumThreads = 4;
+  constexpr int kWritesPerThread = 1000;
+  std::vector<port::Thread> threads;
+  threads.reserve(kNumThreads);
+  for (int i = 0; i < kNumThreads; ++i) {
+    threads.emplace_back([&] {
+      for (int j = 0; j < kWritesPerThread; ++j) {
+        WriteBatch copy(merge_data);
+        EXPECT_OK(db_->Write(WriteOptions(), &copy));
+      }
+    });
+  }
+  for (port::Thread& thread : threads) {
+    thread.join();
+  }
+  std::string value;
+  ASSERT_OK(db_->Get(ReadOptions(), "counter", &value));
+  ASSERT_EQ(sizeof(uint64_t), value.size());
+  ASSERT_EQ(kNumThreads * kWritesPerThread, DecodeFixed64(value.data()));
+
+  options.row_cache = NewLRUCache(1 << 20);
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("b", one));
+  WriteBatch delete_range;
+  ASSERT_OK(WriteBatchInternal::InsertNoop(&delete_range));
+  ASSERT_OK(delete_range.DeleteRange("a", "c"));
+  WriteBatch copy(delete_range.Data());
+  ASSERT_TRUE(db_->Write(WriteOptions(), &copy).IsNotSupported());
+  ASSERT_EQ(one, Get("b"));
 }
 
 INSTANTIATE_TEST_CASE_P(DBWriteTestInstance, DBWriteTest,
