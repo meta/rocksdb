@@ -59,6 +59,7 @@
 #include "rocksdb/perf_context.h"
 #include "rocksdb/slice_transform.h"
 #include "rocksdb/sst_file_reader.h"
+#include "rocksdb/sst_partitioner.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/table_properties.h"
 #include "rocksdb/trace_record.h"
@@ -9866,6 +9867,81 @@ TEST_F(ExternalTableTest, BasicModeRecordsFileCreationTime) {
   ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
   ASSERT_EQ(properties.size(), 1);
   EXPECT_GE(properties.begin()->second->file_creation_time, start_time);
+}
+
+// A merging iterator can seek an older level to a range tombstone key that
+// was cut off at a file boundary. Such a key has the in-memory type
+// kTypeMaxValid. Here a newer level holds a tombstone whose start was cut off
+// at its file's smallest key, and the last level holds an ingested full-mode
+// external table with a global sequence number, so its iterator rewrites the
+// seek target. The seeks and scans must not fail on that type.
+TEST_F(ExternalTableTest, FullModeSeekToCutOffTombstoneKey) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+  Options options = GetDefaultOptions();
+  options.disable_auto_compactions = true;
+  options.num_levels = 7;
+  // Puts each first byte of the user key in its own output file, so the
+  // compaction below cuts the tombstone [b2, c3) at the start of the "c" file.
+  options.sst_partitioner_factory = NewSstPartitionerFixedPrefixFactory(1);
+  options.table_factory = NewExternalTableFactory(
+      std::make_shared<SimpleFullExternalTableFactory>());
+  Reopen(options);
+
+  ASSERT_OK(Put("z", "z"));
+  ASSERT_OK(Flush());
+  // The snapshots keep the keys under the tombstone, so the compaction keeps
+  // the tombstone and its cut-off start in the "c" file.
+  const Snapshot* s0 = db_->GetSnapshot();
+  const std::string file_path = dbname_ + "/external.sst";
+  {
+    SstFileWriter writer(EnvOptions(options), options);
+    ASSERT_OK(writer.Open(file_path));
+    for (const std::string key : {"b5", "c2", "c5"}) {
+      ASSERT_OK(writer.Put(key, "ext-" + key));
+    }
+    ASSERT_OK(writer.Finish());
+  }
+  ASSERT_OK(db_->IngestExternalFile({file_path}, IngestExternalFileOptions()));
+  ASSERT_OK(Put("b1", "v"));
+  ASSERT_OK(Put("c1", "v"));
+  const Snapshot* s1 = db_->GetSnapshot();
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "b2", "c3"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr));
+
+  // Forward directions.
+  std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+  std::vector<std::string> keys;
+  for (it->SeekToFirst(); it->Valid(); it->Next()) {
+    keys.push_back(it->key().ToString());
+  }
+  ASSERT_OK(it->status());
+  ASSERT_EQ((std::vector<std::string>{"b1", "c5", "z"}), keys);
+  it->Seek("b2");
+  ASSERT_OK(it->status());
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ("c5", it->key());
+
+  // Backward directions. "c2" and "b5" are under the tombstone, so the largest
+  // key at or before "c4" is "b1".
+  it->SeekForPrev("c4");
+  ASSERT_OK(it->status());
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ("b1", it->key());
+  ASSERT_EQ("v", it->value());
+  keys.clear();
+  for (it->SeekToLast(); it->Valid(); it->Prev()) {
+    keys.push_back(it->key().ToString());
+  }
+  ASSERT_OK(it->status());
+  ASSERT_EQ((std::vector<std::string>{"z", "c5", "b1"}), keys);
+  it.reset();
+  db_->ReleaseSnapshot(s1);
+  db_->ReleaseSnapshot(s0);
 }
 
 TEST_F(ExternalTableTest, FullModePropagatesCollectorCompactionMark) {

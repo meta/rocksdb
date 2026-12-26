@@ -335,6 +335,13 @@ std::string TableProperties::ToString(const std::string& prop_delim,
                  s.ok() ? seq_time_mapping.ToHumanString() : "N/A", prop_delim,
                  kv_delim);
 
+  // Shown only when not zero, and last, so the output for other tables is
+  // unchanged.
+  if (num_entity_merge_operands > 0) {
+    AppendProperty(result, "# entity merge operands", num_entity_merge_operands,
+                   prop_delim, kv_delim);
+  }
+
   return result;
 }
 
@@ -364,6 +371,7 @@ void TableProperties::Add(const TableProperties& tp) {
   num_filter_entries += tp.num_filter_entries;
   num_deletions += tp.num_deletions;
   num_merge_operands += tp.num_merge_operands;
+  num_entity_merge_operands += tp.num_entity_merge_operands;
   num_range_deletions += tp.num_range_deletions;
   slow_compression_estimated_data_size +=
       tp.slow_compression_estimated_data_size;
@@ -394,6 +402,7 @@ TableProperties::GetAggregatablePropertiesAsMap() const {
   rv["num_filter_entries"] = num_filter_entries;
   rv["num_deletions"] = num_deletions;
   rv["num_merge_operands"] = num_merge_operands;
+  rv["num_entity_merge_operands"] = num_entity_merge_operands;
   rv["num_range_deletions"] = num_range_deletions;
   rv["slow_compression_estimated_data_size"] =
       slow_compression_estimated_data_size;
@@ -475,6 +484,8 @@ const std::string TablePropertiesNames::kNumFilterEntries =
 const std::string TablePropertiesNames::kDeletedKeys = "rocksdb.deleted.keys";
 const std::string TablePropertiesNames::kMergeOperands =
     "rocksdb.merge.operands";
+const std::string TablePropertiesNames::kEntityMergeOperands =
+    "rocksdb.entity.merge.operands";
 const std::string TablePropertiesNames::kNumRangeDeletions =
     "rocksdb.num.range-deletions";
 const std::string TablePropertiesNames::kFilterPolicy = "rocksdb.filter.policy";
@@ -640,6 +651,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
           OptionVerificationType::kNormal, OptionTypeFlags::kNone}},
         {"num_merge_operands",
          {offsetof(struct TableProperties, num_merge_operands),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"num_entity_merge_operands",
+         {offsetof(struct TableProperties, num_entity_merge_operands),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
         {"num_range_deletions",

@@ -6,17 +6,26 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "db/db_impl/db_impl.h"
+#include "db/post_memtable_callback.h"
+#include "db/write_batch_internal.h"
 #include "port/port.h"
 #include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/statistics.h"
 #include "rocksdb/user_write_callback.h"
 #include "rocksdb/write_batch.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
+#include "test_util/testutil.h"
+#include "util/cast_util.h"
 #include "util/random.h"
 
 using std::string;
@@ -485,6 +494,473 @@ TEST_F(WriteCallbackTest, WriteCallBackTest) {
 
   db.reset();
   ASSERT_OK(DestroyDB(dbname, options));
+}
+
+Status WriteWithRejectingCallback(DB* db, const WriteOptions& write_options,
+                                  const Slice& key, const Slice& value) {
+  WriteBatch batch;
+  Status s = batch.Put(key, value);
+  if (!s.ok()) {
+    return s;
+  }
+  WriteCallbackTestWriteCallback2 callback;
+  return static_cast_with_check<DBImpl>(db)->WriteWithCallback(
+      write_options, &batch, &callback);
+}
+
+// When a write group fails, a writer whose callback failed gets the error of
+// the group too, as the leader and as a follower.
+TEST_F(WriteCallbackTest, RejectedWriterInFailedGroup) {
+  for (const bool pipelined : {false, true}) {
+    for (const bool rejected_leads : {false, true}) {
+      SCOPED_TRACE("pipelined=" + std::to_string(pipelined) +
+                   " rejected_leads=" + std::to_string(rejected_leads));
+      Options options;
+      options.create_if_missing = true;
+      options.enable_pipelined_write = pipelined;
+      options.statistics = CreateDBStatistics();
+      ASSERT_OK(DestroyDB(dbname, options));
+      std::unique_ptr<DB> db;
+      ASSERT_OK(DB::Open(options, dbname, &db));
+      const auto good = [&] { return db->Put(WriteOptions(), "good", "v"); };
+      const auto rejected = [&] {
+        return WriteWithRejectingCallback(db.get(), WriteOptions(), "bad", "v");
+      };
+      SyncPoint::GetInstance()->SetCallBack(
+          "DBImpl::WriteToWAL:AfterAddRecord", [](void* arg) {
+            *static_cast<IOStatus*>(arg) = IOStatus::IOError("injected");
+          });
+      Status leader_status;
+      Status follower_status;
+      if (rejected_leads) {
+        test::RunInOneWriteGroup(rejected, good, &leader_status,
+                                 &follower_status);
+      } else {
+        test::RunInOneWriteGroup(good, rejected, &leader_status,
+                                 &follower_status);
+      }
+      ASSERT_TRUE(leader_status.IsIOError()) << leader_status.ToString();
+      ASSERT_TRUE(follower_status.IsIOError()) << follower_status.ToString();
+      ASSERT_EQ(1, options.statistics->getTickerCount(WRITE_DONE_BY_OTHER));
+      db.reset();
+      ASSERT_OK(DestroyDB(dbname, options));
+    }
+  }
+}
+
+// Keeps the DB writable after a failed memtable insert.
+class IgnoreMemTableErrorListener : public EventListener {
+ public:
+  void OnBackgroundError(BackgroundErrorReason reason,
+                         Status* bg_error) override {
+    if (reason == BackgroundErrorReason::kMemTable) {
+      *bg_error = Status::OK();
+    }
+  }
+};
+
+// With blob direct write, the group leader writes the blobs of all writers.
+// - A writer whose callback fails gets no blob, as the leader and as a
+//   follower, and the blob of the other writer stays live.
+// - If the group fails after its blobs were written, or if the memtable insert
+//   of the group fails, they become garbage, also when the callback of the
+//   leader failed.
+TEST_F(WriteCallbackTest, RejectedWriterAndBlobsOfWriteGroup) {
+  enum class Failure { kNone, kAfterBlobWrite, kMemtableInsert };
+  for (const bool rejected_leads : {false, true}) {
+    for (const Failure failure :
+         {Failure::kNone, Failure::kAfterBlobWrite, Failure::kMemtableInsert}) {
+      SCOPED_TRACE("rejected_leads=" + std::to_string(rejected_leads) +
+                   " failure=" + std::to_string(static_cast<int>(failure)));
+      Options options;
+      options.create_if_missing = true;
+      options.enable_blob_files = true;
+      options.enable_blob_direct_write = true;
+      options.min_blob_size = 100;
+      // Blob direct write does not support concurrent memtable writes.
+      options.allow_concurrent_memtable_write = false;
+      if (failure == Failure::kMemtableInsert) {
+        // The DB goes on after the failed insert, so that the flush below can
+        // save the garbage count.
+        options.listeners.push_back(
+            std::make_shared<IgnoreMemTableErrorListener>());
+      }
+      options.statistics = CreateDBStatistics();
+      ASSERT_OK(DestroyDB(dbname, options));
+      std::unique_ptr<DB> db;
+      ASSERT_OK(DB::Open(options, dbname, &db));
+      const std::string blob_value(1000, 'b');
+      const auto good = [&]() -> Status {
+        WriteBatch batch;
+        if (failure == Failure::kMemtableInsert) {
+          // No column family has this id, so the insert stops here.
+          constexpr uint32_t kUnknownColumnFamilyId = 77;
+          Status s = WriteBatchInternal::Put(&batch, kUnknownColumnFamilyId,
+                                             "unknown", "v");
+          if (!s.ok()) {
+            return s;
+          }
+        }
+        Status s = batch.Put("good", blob_value);
+        if (!s.ok()) {
+          return s;
+        }
+        return db->Write(WriteOptions(), &batch);
+      };
+      const auto rejected = [&] {
+        return WriteWithRejectingCallback(db.get(), WriteOptions(), "bad",
+                                          blob_value);
+      };
+      if (failure == Failure::kAfterBlobWrite) {
+        SyncPoint::GetInstance()->SetCallBack(
+            "DBImpl::WriteImpl:AfterBlobDirectWrite", [](void* arg) {
+              *static_cast<Status*>(arg) = Status::Aborted("injected");
+            });
+      }
+      Status leader_status;
+      Status follower_status;
+      if (rejected_leads) {
+        test::RunInOneWriteGroup(rejected, good, &leader_status,
+                                 &follower_status);
+      } else {
+        test::RunInOneWriteGroup(good, rejected, &leader_status,
+                                 &follower_status);
+      }
+      const Status& good_status =
+          rejected_leads ? follower_status : leader_status;
+      const Status& rejected_status =
+          rejected_leads ? leader_status : follower_status;
+      if (failure == Failure::kAfterBlobWrite) {
+        // Both writers get the error of the group.
+        ASSERT_TRUE(good_status.IsAborted()) << good_status.ToString();
+        ASSERT_TRUE(rejected_status.IsAborted()) << rejected_status.ToString();
+      } else if (failure == Failure::kMemtableInsert) {
+        ASSERT_TRUE(leader_status.IsInvalidArgument())
+            << leader_status.ToString();
+        // A failed serial memtable insert may not reach the followers, so the
+        // good writer can return OK, and the rejected writer its own error.
+        ASSERT_TRUE(
+            follower_status.IsInvalidArgument() ||
+            (rejected_leads ? follower_status.ok() : follower_status.IsBusy()))
+            << follower_status.ToString();
+        ASSERT_EQ(1, options.statistics->getTickerCount(WRITE_DONE_BY_OTHER));
+      } else {
+        ASSERT_OK(good_status);
+        ASSERT_TRUE(rejected_status.IsBusy()) << rejected_status.ToString();
+        ASSERT_EQ(1, options.statistics->getTickerCount(WRITE_DONE_BY_OTHER));
+      }
+
+      // One more live blob, because a blob file with only garbage is not added.
+      ASSERT_OK(db->Put(WriteOptions(), "last", blob_value));
+      ASSERT_OK(db->Flush(FlushOptions()));
+      ColumnFamilyMetaData metadata;
+      db->GetColumnFamilyMetaData(&metadata);
+      uint64_t total_blobs = 0;
+      uint64_t garbage_blobs = 0;
+      for (const auto& blob_file : metadata.blob_files) {
+        total_blobs += blob_file.total_blob_count;
+        garbage_blobs += blob_file.garbage_blob_count;
+      }
+      ASSERT_EQ(2, total_blobs);
+      ASSERT_EQ(failure == Failure::kNone ? 0 : 1, garbage_blobs);
+
+      db.reset();
+      ASSERT_OK(DB::Open(options, dbname, &db));
+      std::string value;
+      if (failure != Failure::kNone) {
+        ASSERT_TRUE(db->Get(ReadOptions(), "good", &value).IsNotFound());
+      } else {
+        ASSERT_OK(db->Get(ReadOptions(), "good", &value));
+        ASSERT_EQ(blob_value, value);
+      }
+      ASSERT_TRUE(db->Get(ReadOptions(), "bad", &value).IsNotFound());
+      db.reset();
+      ASSERT_OK(DestroyDB(dbname, options));
+    }
+  }
+}
+
+// If the callbacks of all writers of a group fail, no key and no blob is
+// written (the WAL gets an empty batch), every writer gets the error of its own
+// callback, and later writes work.
+TEST_F(WriteCallbackTest, WriteGroupWithOnlyRejectedWriters) {
+  Options options;
+  options.create_if_missing = true;
+  options.enable_blob_files = true;
+  options.enable_blob_direct_write = true;
+  options.min_blob_size = 100;
+  // Blob direct write does not support concurrent memtable writes.
+  options.allow_concurrent_memtable_write = false;
+  options.statistics = CreateDBStatistics();
+  ASSERT_OK(DestroyDB(dbname, options));
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(options, dbname, &db));
+  const std::string blob_value(1000, 'b');
+  const auto rejected = [&] {
+    return WriteWithRejectingCallback(db.get(), WriteOptions(), "bad",
+                                      blob_value);
+  };
+  const SequenceNumber sequence = db->GetLatestSequenceNumber();
+  Status leader_status;
+  Status follower_status;
+  test::RunInOneWriteGroup(rejected, rejected, &leader_status,
+                           &follower_status);
+  ASSERT_TRUE(leader_status.IsBusy()) << leader_status.ToString();
+  ASSERT_TRUE(follower_status.IsBusy()) << follower_status.ToString();
+  ASSERT_EQ(1, options.statistics->getTickerCount(WRITE_DONE_BY_OTHER));
+  ASSERT_EQ(sequence, db->GetLatestSequenceNumber());
+
+  ASSERT_OK(db->Put(WriteOptions(), "good", blob_value));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  ColumnFamilyMetaData metadata;
+  db->GetColumnFamilyMetaData(&metadata);
+  ASSERT_EQ(1, metadata.blob_files.size());
+  ASSERT_EQ(1, metadata.blob_files[0].total_blob_count);
+  ASSERT_EQ(0, metadata.blob_files[0].garbage_blob_count);
+  db.reset();
+  ASSERT_OK(DB::Open(options, dbname, &db));
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "good", &value));
+  ASSERT_EQ(blob_value, value);
+  ASSERT_TRUE(db->Get(ReadOptions(), "bad", &value).IsNotFound());
+  db.reset();
+  ASSERT_OK(DestroyDB(dbname, options));
+}
+
+// A group of writes with protection bytes leaves protection info in the merged
+// batch that the DB reuses. A writer whose callback fails, alone in its group,
+// then writes that batch without records to the WAL. In builds with
+// ASSERT_STATUS_CHECKED, this must not leave a status unchecked.
+TEST_F(WriteCallbackTest, RejectedWriteAfterGroupWithProtectionInfo) {
+  Options options;
+  options.create_if_missing = true;
+  options.statistics = CreateDBStatistics();
+  ASSERT_OK(DestroyDB(dbname, options));
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(options, dbname, &db));
+  WriteOptions protected_write;
+  protected_write.protection_bytes_per_key = 8;
+  Status leader_status;
+  Status follower_status;
+  test::RunInOneWriteGroup([&] { return db->Put(protected_write, "a", "v"); },
+                           [&] { return db->Put(protected_write, "b", "v"); },
+                           &leader_status, &follower_status);
+  ASSERT_OK(leader_status);
+  ASSERT_OK(follower_status);
+  ASSERT_EQ(1, options.statistics->getTickerCount(WRITE_DONE_BY_OTHER));
+  ASSERT_TRUE(WriteWithRejectingCallback(db.get(), WriteOptions(), "bad", "v")
+                  .IsBusy());
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "b", &value));
+  ASSERT_TRUE(db->Get(ReadOptions(), "bad", &value).IsNotFound());
+  db.reset();
+  ASSERT_OK(DestroyDB(dbname, options));
+}
+
+// A writer gets the number of the WAL that holds its batch, also when the
+// callback of the other writer in its group fails. Writer::wal_used of the
+// rejected writer stays 0. Covers both functions that write the WAL record of a
+// group: unordered_write uses ConcurrentWriteGroupToWAL().
+TEST_F(WriteCallbackTest, WalNumberInGroupWithRejectedWriter) {
+  for (const bool unordered : {false, true}) {
+    for (const bool rejected_leads : {false, true}) {
+      SCOPED_TRACE("unordered=" + std::to_string(unordered) +
+                   " rejected_leads=" + std::to_string(rejected_leads));
+      Options options;
+      options.create_if_missing = true;
+      options.unordered_write = unordered;
+      options.statistics = CreateDBStatistics();
+      ASSERT_OK(DestroyDB(dbname, options));
+      std::unique_ptr<DB> db;
+      ASSERT_OK(DB::Open(options, dbname, &db));
+      auto* const db_impl = static_cast_with_check<DBImpl>(db.get());
+      // Records the WAL number that each writer has when it leaves the group.
+      std::atomic<uint64_t> good_wal{0};
+      std::atomic<uint64_t> rejected_wal{0};
+      SyncPoint::GetInstance()->SetCallBack(
+          "WriteThread::ExitAsBatchGroupLeader:Start", [&](void* arg) {
+            for (auto* writer : *static_cast<WriteThread::WriteGroup*>(arg)) {
+              (writer->CallbackFailed() ? rejected_wal : good_wal) =
+                  writer->wal_used;
+            }
+          });
+      uint64_t good_wal_used = 0;
+      const auto good = [&] {
+        WriteBatch batch;
+        Status s = batch.Put("good", "v");
+        if (!s.ok()) {
+          return s;
+        }
+        return db_impl->WriteImpl(WriteOptions(), &batch, /*callback=*/nullptr,
+                                  /*user_write_cb=*/nullptr, &good_wal_used);
+      };
+      const auto rejected = [&] {
+        return WriteWithRejectingCallback(db.get(), WriteOptions(), "bad", "v");
+      };
+      Status leader_status;
+      Status follower_status;
+      if (rejected_leads) {
+        test::RunInOneWriteGroup(rejected, good, &leader_status,
+                                 &follower_status);
+      } else {
+        test::RunInOneWriteGroup(good, rejected, &leader_status,
+                                 &follower_status);
+      }
+      ASSERT_OK(rejected_leads ? follower_status : leader_status);
+      ASSERT_TRUE((rejected_leads ? leader_status : follower_status).IsBusy());
+      ASSERT_EQ(1, options.statistics->getTickerCount(WRITE_DONE_BY_OTHER));
+      ASSERT_GT(good_wal_used, 0);
+      ASSERT_EQ(good_wal_used, good_wal.load());
+      ASSERT_EQ(0, rejected_wal.load());
+      db.reset();
+      ASSERT_OK(DestroyDB(dbname, options));
+    }
+  }
+}
+
+// The callback that runs after the memtable insert is called only for writers
+// that wrote something.
+TEST_F(WriteCallbackTest, RejectedWriterSkipsPostMemTableCallback) {
+  class CountingCallback : public PostMemTableCallback {
+   public:
+    Status operator()(SequenceNumber /*seq*/,
+                      bool /*disable_memtable*/) override {
+      ++num_calls;
+      return Status::OK();
+    }
+    std::atomic<int> num_calls{0};
+  };
+  for (const bool parallel : {false, true}) {
+    for (const bool rejected_leads : {false, true}) {
+      SCOPED_TRACE("parallel=" + std::to_string(parallel) +
+                   " rejected_leads=" + std::to_string(rejected_leads));
+      Options options;
+      options.create_if_missing = true;
+      options.allow_concurrent_memtable_write = parallel;
+      options.statistics = CreateDBStatistics();
+      ASSERT_OK(DestroyDB(dbname, options));
+      std::unique_ptr<DB> db;
+      ASSERT_OK(DB::Open(options, dbname, &db));
+      auto* const db_impl = static_cast_with_check<DBImpl>(db.get());
+      CountingCallback good_post;
+      CountingCallback rejected_post;
+      const auto write = [&](const Slice& key, WriteCallback* callback,
+                             CountingCallback* post) {
+        WriteBatch batch;
+        Status s = batch.Put(key, "v");
+        if (!s.ok()) {
+          return s;
+        }
+        return db_impl->WriteImpl(
+            WriteOptions(), &batch, callback, /*user_write_cb=*/nullptr,
+            /*wal_used=*/nullptr, /*log_ref=*/0, /*disable_memtable=*/false,
+            /*seq_used=*/nullptr, /*batch_cnt=*/0,
+            /*pre_release_callback=*/nullptr, post);
+      };
+      const auto good = [&] { return write("good", nullptr, &good_post); };
+      const auto rejected = [&] {
+        WriteCallbackTestWriteCallback2 callback;
+        return write("bad", &callback, &rejected_post);
+      };
+      Status leader_status;
+      Status follower_status;
+      if (rejected_leads) {
+        test::RunInOneWriteGroup(rejected, good, &leader_status,
+                                 &follower_status);
+      } else {
+        test::RunInOneWriteGroup(good, rejected, &leader_status,
+                                 &follower_status);
+      }
+      ASSERT_OK(rejected_leads ? follower_status : leader_status);
+      ASSERT_TRUE((rejected_leads ? leader_status : follower_status).IsBusy());
+      ASSERT_EQ(1, options.statistics->getTickerCount(WRITE_DONE_BY_OTHER));
+      ASSERT_EQ(1, good_post.num_calls.load());
+      ASSERT_EQ(0, rejected_post.num_calls.load());
+      db.reset();
+      ASSERT_OK(DestroyDB(dbname, options));
+    }
+  }
+}
+
+// With unordered_write, a sync write whose WAL directory sync fails stops the
+// DB, also when the callback of the group leader failed: the record of the
+// other writer is in the WAL, but not in the memtable.
+TEST_F(WriteCallbackTest, RejectedLeaderAndFailedWalDirSync) {
+  // Fails the sync of directories while `fail_dir_sync` is set.
+  class FailingDirSyncFS : public FileSystemWrapper {
+   public:
+    explicit FailingDirSyncFS(const std::shared_ptr<FileSystem>& target)
+        : FileSystemWrapper(target) {}
+    const char* Name() const override { return "FailingDirSyncFS"; }
+    IOStatus NewDirectory(const std::string& name, const IOOptions& io_opts,
+                          std::unique_ptr<FSDirectory>* result,
+                          IODebugContext* dbg) override {
+      std::unique_ptr<FSDirectory> directory;
+      IOStatus io_s = target()->NewDirectory(name, io_opts, &directory, dbg);
+      if (io_s.ok()) {
+        result->reset(new Directory(std::move(directory), this));
+      }
+      return io_s;
+    }
+    std::atomic<bool> fail_dir_sync{false};
+
+   private:
+    class Directory : public FSDirectoryWrapper {
+     public:
+      Directory(std::unique_ptr<FSDirectory>&& target, FailingDirSyncFS* fs)
+          : FSDirectoryWrapper(std::move(target)), fs_(fs) {}
+      IOStatus FsyncWithDirOptions(
+          const IOOptions& options, IODebugContext* dbg,
+          const DirFsyncOptions& dir_options) override {
+        if (fs_->fail_dir_sync) {
+          return IOStatus::IOError("injected directory sync error");
+        }
+        return FSDirectoryWrapper::FsyncWithDirOptions(options, dbg,
+                                                       dir_options);
+      }
+
+     private:
+      FailingDirSyncFS* const fs_;
+    };
+  };
+  for (const bool rejected_leads : {false, true}) {
+    SCOPED_TRACE("rejected_leads=" + std::to_string(rejected_leads));
+    auto fs = std::make_shared<FailingDirSyncFS>(FileSystem::Default());
+    const std::unique_ptr<Env> env = NewCompositeEnv(fs);
+    Options options;
+    options.env = env.get();
+    options.create_if_missing = true;
+    options.unordered_write = true;
+    options.statistics = CreateDBStatistics();
+    ASSERT_OK(DestroyDB(dbname, options));
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DB::Open(options, dbname, &db));
+    WriteOptions sync_write;
+    sync_write.sync = true;
+    const auto good = [&] { return db->Put(sync_write, "good", "v"); };
+    const auto rejected = [&] {
+      return WriteWithRejectingCallback(db.get(), sync_write, "bad", "v");
+    };
+    // The first sync write of a WAL also syncs the WAL directory.
+    fs->fail_dir_sync = true;
+    Status leader_status;
+    Status follower_status;
+    if (rejected_leads) {
+      test::RunInOneWriteGroup(rejected, good, &leader_status,
+                               &follower_status);
+    } else {
+      test::RunInOneWriteGroup(good, rejected, &leader_status,
+                               &follower_status);
+    }
+    fs->fail_dir_sync = false;
+    ASSERT_TRUE(leader_status.IsIOError()) << leader_status.ToString();
+    ASSERT_TRUE(follower_status.IsIOError()) << follower_status.ToString();
+    ASSERT_EQ(1, options.statistics->getTickerCount(WRITE_DONE_BY_OTHER));
+    ASSERT_NOK(static_cast_with_check<DBImpl>(db.get())->TEST_GetBGError());
+    ASSERT_NOK(db->Put(WriteOptions(), "later", "v"));
+    db.reset();
+    ASSERT_OK(DestroyDB(dbname, options));
+  }
 }
 
 }  // namespace ROCKSDB_NAMESPACE

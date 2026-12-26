@@ -13,6 +13,7 @@
 
 #include "cache/cache_reservation_manager.h"
 #include "db/forward_iterator.h"
+#include "db/wide/wide_columns_helper.h"
 #include "env/fs_readonly.h"
 #include "env/mock_env.h"
 #include "file/file_util.h"
@@ -1195,6 +1196,14 @@ std::string DBTestBase::AllEntriesFor(const Slice& user_key, int cf) {
             // keep it the same as kTypeValue for testing kMergePut
             result += iter->value().ToString();
             break;
+          case kTypeMergeEntity: {
+            std::ostringstream oss;
+            const Status s = WideColumnsHelper::DumpSliceAsWideColumns(
+                iter->value(), oss, false /* hex */);
+            result += s.ok() ? "MERGE_ENTITY(" + oss.str() + ")"
+                             : "CORRUPTED_MERGE_ENTITY";
+            break;
+          }
           case kTypeDeletion:
             result += "DEL";
             break;
