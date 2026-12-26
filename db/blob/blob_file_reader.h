@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 
+#include "db/blob/blob_gen2_format.h"
 #include "db/blob/blob_read_request.h"
 #include "db/blob/blob_relocation_file.h"
 #include "db/dbformat.h"
@@ -20,6 +21,7 @@
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 #include "rocksdb/system_clock.h"
+#include "table/internal_iterator.h"
 #include "trace_replay/io_tracer.h"
 #include "util/aligned_buffer.h"
 #include "util/autovector.h"
@@ -39,6 +41,72 @@ class BlockBasedTable;
 class BlockCacheTracer;
 class BlobRelocationFileReader;
 class TableReader;
+
+// One value that indirect blob GC reads from a normal blob file with
+// MultiGetStoredBlobsForRelocation(). GC fills the input fields from a
+// BlobRelocationLiveValue of its live set (see db/blob/blob_relocation_gc.h).
+// For a value in a relocation file, see StoredRelocationFileReadRequest.
+//
+// The read covers the whole blob log record: header, user key and stored
+// value. It checks the record header CRC, then that the record's key size and
+// value size are `user_key_size` and `stored_value_size`, then the record's
+// blob CRC (key and value). A request has no user key, so the key itself is
+// not compared.
+struct StoredNormalBlobReadRequest {
+  // Offset of the stored value in the blob file (not of its record header).
+  uint64_t offset = 0;
+  uint64_t stored_value_size = 0;
+  // Size of the user key in the value's record, from the reference metadata
+  // (BlobRelocationLiveValue::record_overhead minus
+  // BlobLogRecord::kHeaderSize). The record starts at offset -
+  // BlobLogRecord::kHeaderSize - user_key_size.
+  uint64_t user_key_size = 0;
+  CompressionType compression = kNoCompression;
+
+  // Output: set to the stored bytes, which live in the call's
+  // CoalescedReadBuffers. If null, the value is read and checked, but its bytes
+  // are not kept. Indirect blob GC always passes a non-null pointer.
+  Slice* stored_payload = nullptr;
+
+  // Output: the result of this request. A null `status` skips the request.
+  Status* status = nullptr;
+
+  // Output on success: the CRC32C (crc32c::Value, not masked) of the stored
+  // bytes, checked as part of the blob CRC. GC builds the new record checksum
+  // from it (BlobRelocationRecordChecksum()).
+  uint32_t value_crc32c = 0;
+
+  // Output: true when the Corruption comes from metadata that does not match
+  // the file: the header CRC is good, but its key size or value size is not
+  // the one the request gives; the record range is outside the file or starts
+  // before the end of the previous record; or the compression type is not the
+  // one in the blob file header. Indirect blob GC treats that as corrupt exact
+  // SST metadata, not as corrupt blob data.
+  bool metadata_mismatch = false;
+};
+
+// One value to read from a relocation file in
+// BlobRelocationFileReader::MultiGetStoredBlobs(). The read finds the value by
+// its stable identity (origin, original offset).
+// The read checks the record checksum with the value's stable identity (see
+// "Record" in db/blob/blob_relocation_file.h).
+struct StoredRelocationFileReadRequest {
+  uint64_t origin_file_number = 0;
+  uint64_t original_value_offset = 0;
+  uint64_t stored_value_size = 0;
+  CompressionType compression = kNoCompression;
+
+  // Output: set to the stored bytes, which live in the call's
+  // CoalescedReadBuffers. If null, the value is only checked.
+  Slice* stored_payload = nullptr;
+
+  // Output: the result of this request. A null `status` skips the request.
+  Status* status = nullptr;
+
+  // Output on success: the checked record checksum, which the new record
+  // copies unchanged (the context is the same stable identity).
+  uint32_t record_checksum = 0;
+};
 
 // Reads one blob file of either kind. BlobFileCache stores both kinds under one
 // cache entry type.
@@ -104,6 +172,69 @@ class BlobFileReader {
                       MemoryAllocator* allocator,
                       std::unique_ptr<BlobContents>* result,
                       uint64_t* bytes_read) const;
+
+  // Streams the exact stored bytes of a value in a normal blob file to
+  // `consumer` in bounded chunks. It never decompresses and never fills a
+  // cache. It checks the record like MultiGetStoredBlobsForRelocation(): it
+  // reads the record header and the user key (`user_key_size` bytes) first and
+  // checks the header CRC and the sizes, then streams the value and checks the
+  // blob CRC. No read asks for more than kBlobRelocationStreamChunkSize
+  // (256 KB; direct I/O can read a little more, to align the read): the header
+  // and a small key share one read, and a larger key takes more reads. On OK,
+  // `*value_crc32c` is the CRC32C of the stored bytes. When the metadata does
+  // not match the file (see StoredNormalBlobReadRequest::metadata_mismatch),
+  // `*metadata_mismatch` is set to true.
+  // The consumer's output is valid only if the final status is OK. For
+  // relocation files, see BlobRelocationFileReader::StreamStoredBlob.
+  //
+  // Counters: it adds the record bytes (the header, the user key and the
+  // stored value) to BLOB_DB_BLOB_FILE_BYTES_READ and blob_read_byte, and 1 to
+  // blob_read_count, before it reads, so a stream that fails also counts the
+  // whole record. The reads and the consumer calls take turns, so
+  // blob_read_time also includes the time spent in `consumer`.
+  Status StreamStoredBlobForRelocation(const ReadOptions& read_options,
+                                       const BlobIndex& blob_index,
+                                       uint64_t user_key_size,
+                                       const BlobChunkConsumer& consumer,
+                                       uint32_t* value_crc32c,
+                                       bool* metadata_mismatch) const;
+
+  // Reads the exact stored bytes of values in a normal blob file for indirect
+  // blob GC, without decompressing. Each request reads the whole blob log
+  // record and runs the record checks described at
+  // StoredNormalBlobReadRequest. On OK, the request returns the CRC32C of the
+  // stored bytes.
+  //   - Order: requests must be sorted by offset, and each offset may appear
+  //     only once.
+  //   - Value limit: a request whose stored size is larger than
+  //     `max_stored_value_size` gets MemoryLimit.
+  //   - Merging: neighbor records share one read when the gap between them is
+  //     at most `coalesce_bytes`, and one merged read is at most
+  //     `max_stored_value_size`. A single record that is larger gets a read of
+  //     its own (see ReadCoalescedRanges()).
+  //   - Buffer limit: the requested bytes plus `max_stored_value_size`. A
+  //     request whose read would go past it is not read and gets
+  //     Status::Incomplete. The caller retries it in a later call.
+  //   - Null payload: a request with a null stored_payload is only checked;
+  //     its stored bytes are not returned. Other payloads point into `buffers`.
+  //   - Counters: BLOB_DB_BLOB_FILE_BYTES_READ and blob_read_byte count the
+  //     bytes read, merged gaps included. blob_read_count counts file reads,
+  //     not values, so one merged read of several values counts once.
+  //   - Bytes read: `*bytes_read` is the sum of the stored sizes of the
+  //     requests that succeeded. It does not count record headers, user keys,
+  //     merged gaps or failed requests; the counters above count those.
+  //   - Order errors: a debug build asserts the order. In a release build, a
+  //     request out of order gets InvalidArgument, because it is a caller
+  //     error and not bad file data. In every build, a request that repeats
+  //     the offset of an earlier request that is read also gets
+  //     InvalidArgument.
+  void MultiGetStoredBlobsForRelocation(const ReadOptions& read_options,
+                                        uint64_t coalesce_bytes,
+                                        size_t num_requests,
+                                        StoredNormalBlobReadRequest* requests,
+                                        uint64_t max_stored_value_size,
+                                        CoalescedReadBuffers* buffers,
+                                        uint64_t* bytes_read) const;
 
   // offsets must be sorted in ascending order by caller.
   void MultiGetBlob(
@@ -294,6 +425,47 @@ class BlobRelocationFileReader {
                     size_t num_reads, RelocationBlobReadRequest* requests,
                     uint64_t* bytes_read) const;
 
+  // Reads values by their stable identity (origin, original offset). When
+  // stored_payload is set, it returns their exact stored bytes, for indirect
+  // blob GC to copy into a new relocation file. A request with a null
+  // stored_payload is only checked. Returned payloads point into `buffers`.
+  //   - Order: requests can be in any order; the read sorts them.
+  //   - Records: each read covers whole records, trailer included. Neighbor
+  //     records share one read when the gap between them is at most
+  //     `coalesce_bytes` (see ReadCoalescedRanges()).
+  //   - Origin: a request with origin 0 is a caller error and gets
+  //     InvalidArgument.
+  //   - Limits: `max_stored_value_size` has more uses here than in
+  //     BlobFileReader::MultiGetStoredBlobsForRelocation(). A request whose
+  //     stored size is larger than it gets MemoryLimit, and so does a request
+  //     that would bring the total stored bytes of the call past it. It is
+  //     also the limit of one read and sets the buffer limit (see
+  //     BlockBasedTable::MultiGetStoredSameFileBlob(), where it is named
+  //     `max_stored_bytes`). A request past the buffer limit gets
+  //     Status::Incomplete, and the caller retries it in a later call.
+  //   - Bytes read: `*bytes_read` is the sum of the record sizes (stored size
+  //     + kSimpleGen2BlobTrailerSize) of the requests that succeeded, also of
+  //     requests that are only checked. It does not count merged gaps, failed
+  //     requests or the reads of location blocks. The normal-file read counts
+  //     only the stored sizes.
+  //   - Counters: unlike the normal-file read, these reads update no blob read
+  //     ticker (BLOB_DB_BLOB_FILE_BYTES_READ) and no blob_read_* perf counter.
+  void MultiGetStoredBlobs(const ReadOptions& read_options,
+                           uint64_t coalesce_bytes, size_t num_requests,
+                           StoredRelocationFileReadRequest* requests,
+                           uint64_t max_stored_value_size,
+                           CoalescedReadBuffers* buffers,
+                           uint64_t* bytes_read) const;
+
+  // Like BlobFileReader::StreamStoredBlobForRelocation, for the value of
+  // indirect `blob_index` in this file. It checks the record checksum with the
+  // value's stable identity. On OK, `*record_checksum` is the checked record
+  // checksum, which the new record copies unchanged.
+  Status StreamStoredBlob(const ReadOptions& read_options,
+                          const BlobIndex& blob_index,
+                          const BlobChunkConsumer& consumer,
+                          uint32_t* record_checksum) const;
+
   uint32_t column_family_id() const { return column_family_id_; }
   uint64_t file_size() const { return file_size_; }
   uint64_t tail_size() const { return tail_size_; }
@@ -308,6 +480,36 @@ class BlobRelocationFileReader {
   BlobRelocationFileReader(uint32_t column_family_id, uint64_t file_size);
   // The location blocks that Open() keeps; defined in the .cc file.
   struct PinnedLocationBlocks;
+
+  // Returns an iterator over the table that yields the raw location entries
+  // (packed groups, see db/blob/blob_relocation_file.h). Adjusts
+  // `*lookup_options` (no bounds, no readahead, no async I/O).
+  // `*lookup_options` must outlive the iterator.
+  std::unique_ptr<InternalIterator> NewLookupIterator(
+      ReadOptions* lookup_options) const;
+
+  // The last location entry that CheckEntry() decoded, so that a batch of
+  // sorted lookups decodes each entry once.
+  struct DecodedGroupCache {
+    bool valid = false;
+    std::string internal_key;
+    // The origin of the entry, from its key.
+    uint64_t origin_file_number = 0;
+    BlobRelocationGroup group;
+  };
+
+  // Finds the location entry of `stable_blob_index` and builds the same-file
+  // BlobIndex of its record in `*same_file_blob_index` (see CheckEntry()).
+  // When `cache` holds an entry of the same origin whose offsets cover the
+  // requested one, it uses that entry and does not seek. Returns the
+  // PrepareLookup() error when the request is not valid. Returns Corruption
+  // when the value is not in the file ("Blob relocation entry is missing"),
+  // when the entry is malformed, or when its stored size does not match.
+  // Returns the iterator status on an I/O error.
+  Status FindBlobIndex(InternalIterator* iterator,
+                       const BlobIndex& stable_blob_index,
+                       BlobIndex* same_file_blob_index,
+                       DecodedGroupCache* cache) const;
 
   BlockBasedTable* table() const;
 
@@ -325,15 +527,6 @@ class BlobRelocationFileReader {
   // lookup key.
   static void EncodeLookupKey(const BlobIndex& stable_blob_index,
                               char* lookup_key);
-
-  // Not a shared cache: it holds only the last location entry that
-  // CheckEntry() decoded in this batch, so that a batch of sorted lookups
-  // decodes each entry once.
-  struct DecodedGroupCache {
-    bool valid = false;
-    std::string internal_key;
-    BlobRelocationGroup group;
-  };
 
   // Checks after the lookup: the location entry found (the first entry at or
   // after the lookup key) has the requested origin and holds the requested

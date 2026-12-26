@@ -9,6 +9,8 @@
 #include <limits>
 
 #include "db/blob/blob_gen2_format.h"
+#include "table/format.h"
+#include "util/cast_util.h"
 #include "util/coding.h"
 #include "util/compression.h"
 #include "util/crc32c.h"
@@ -380,6 +382,17 @@ uint32_t BlobRelocationChecksumSeed(uint64_t origin_file_number) {
   h *= 0xc2b2ae35U;
   h ^= h >> 16;
   return h != 0 ? h : 0x9e3779b9U;
+}
+
+uint32_t BlobRelocationRecordChecksum(uint32_t payload_crc32c,
+                                      CompressionType compression,
+                                      uint64_t origin_file_number,
+                                      uint64_t original_value_offset) {
+  const char compression_byte = lossless_cast<char>(compression);
+  return crc32c::Mask(crc32c::Extend(payload_crc32c, &compression_byte, 1)) +
+         ChecksumModifierForContext(
+             BlobRelocationChecksumSeed(origin_file_number),
+             original_value_offset);
 }
 
 BlockBasedTableOptions MakeBlobRelocationTableOptions(
