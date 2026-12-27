@@ -11,11 +11,13 @@
 #include "port/stack_trace.h"
 #include "rocksdb/perf_context.h"
 #include "rocksdb/utilities/debug.h"
+#include "rocksdb/utilities/write_batch_with_index.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_builder.h"
 #include "test_util/sync_point.h"
 #include "test_util/testutil.h"
 #include "utilities/fault_injection_env.h"
+#include "utilities/merge_operators/string_append/stringappend.h"
 #include "utilities/merge_operators/string_append/stringappend2.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -31,6 +33,46 @@ class DBBasicTestWithTimestamp : public DBBasicTestWithTimestampBase {
   DBBasicTestWithTimestamp()
       : DBBasicTestWithTimestampBase("db_basic_test_with_timestamp") {}
 };
+
+TEST_F(DBBasicTestWithTimestamp, GetWithMetadataTimestampAndNewerVersion) {
+  Options options = CurrentOptions();
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+
+  const std::string old_timestamp = EncodeAsUint64(1);
+  const std::string new_timestamp = EncodeAsUint64(2);
+  ASSERT_OK(db_->Put(WriteOptions(), "key", old_timestamp, "old"));
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->Put(WriteOptions(), "key", new_timestamp, "new"));
+  ASSERT_OK(Flush());
+
+  Slice read_timestamp(new_timestamp);
+  ReadOptions read_options;
+  read_options.snapshot = snapshot;
+  read_options.timestamp = &read_timestamp;
+
+  OutputMetadata output_metadata;
+  output_metadata.WantTimestamp().WantNewerVersionPresent();
+  std::string value;
+  ASSERT_OK(
+      db_->GetWithMetadata(read_options, "key", &value, &output_metadata));
+  ASSERT_EQ("old", value);
+  ASSERT_EQ(old_timestamp, *output_metadata.timestamp);
+  ASSERT_TRUE(*output_metadata.newer_version_present);
+
+  MultiGetOutputMetadata multiget_output_metadata;
+  multiget_output_metadata.WantTimestamps().WantNewerVersionPresent();
+  std::vector<Slice> keys{"key"};
+  std::vector<std::string> values;
+  const std::vector<Status> statuses = db_->MultiGetWithMetadata(
+      read_options, keys, &values, &multiget_output_metadata);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ("old", values[0]);
+  ASSERT_EQ(old_timestamp, (*multiget_output_metadata.timestamps)[0]);
+  ASSERT_TRUE((*multiget_output_metadata.newer_version_present)[0]);
+
+  db_->ReleaseSnapshot(snapshot);
+}
 
 TEST_F(DBBasicTestWithTimestamp, SanityChecks) {
   Options options = CurrentOptions();
@@ -210,8 +252,8 @@ TEST_F(DBBasicTestWithTimestamp, MultiGetMultipleCfs) {
   std::vector<Slice> keys;
   std::vector<std::string> expected_values;
   for (int i = 0; i < num_keys; i++) {
-    keys.push_back("a");
-    expected_values.push_back("value");
+    keys.emplace_back("a");
+    expected_values.emplace_back("value");
   }
   std::vector<ColumnFamilyHandle*> handles;
   handles.push_back(db_->DefaultColumnFamily());
@@ -263,7 +305,8 @@ TEST_F(DBBasicTestWithTimestamp, CompactRangeWithSpecifiedRange) {
 
   std::string start_str = "foo";
   std::string end_str = "foo2";
-  Slice start(start_str), end(end_str);
+  Slice start(start_str);
+  Slice end(end_str);
   ASSERT_OK(db_->CompactRange(CompactRangeOptions(), &start, &end));
 
   Close();
@@ -402,7 +445,8 @@ TEST_F(DBBasicTestWithTimestamp, UpdateFullHistoryTsLow) {
   }
 
   // Test invalid compaction with range
-  Slice start(kKey), end(kKey);
+  Slice start(kKey);
+  Slice end(kKey);
   Status s = db_->CompactRange(comp_opts, &start, &end);
   ASSERT_TRUE(s.IsInvalidArgument());
   s = db_->CompactRange(comp_opts, &start, nullptr);
@@ -545,6 +589,21 @@ TEST_F(DBBasicTestWithTimestamp, GetApproximateSizes) {
       db_->GetApproximateSizes(size_approx_options, default_cf, &r, 1, &size));
   ASSERT_EQ(size, 0);
 
+  // Flush to SST and verify sub-block estimation works with user-defined
+  // timestamps.
+  ASSERT_OK(Flush());
+  start = Key(50);
+  end = Key(52);
+  r = Range(start, end);
+  SizeApproximationOptions sub_block_opts;
+  sub_block_opts.include_files = true;
+  sub_block_opts.sub_block_estimation_mode =
+      SizeApproximationOptions::SubBlockEstimationMode::kReadDataBlocks;
+  uint64_t sub_block_size = 0;
+  ASSERT_OK(db_->GetApproximateSizes(sub_block_opts, default_cf, &r, 1,
+                                     &sub_block_size));
+  ASSERT_GT(sub_block_size, 0U);
+
   Close();
 }
 
@@ -632,6 +691,87 @@ TEST_F(DBBasicTestWithTimestamp, SimpleIterate) {
   Close();
 }
 
+TEST_F(DBBasicTestWithTimestamp,
+       CompactionKeepsMergeOperandCoveredByNewerRangeTombstone) {
+  // One key per case, all written at ts 1, with the value a read at ts 2 must
+  // return:
+  // - Key1(1): merge operand only ("a").
+  // - Key1(2): base value, then merge operand ("v,m").
+  // - Key1(3): base value, range tombstone, then merge operand ("m").
+  // A range tombstone at ts 3 then covers Key1(1) and Key1(2).
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.create_if_missing = true;
+  options.disable_auto_compactions = true;
+  options.merge_operator = std::make_shared<StringAppendTESTOperator>(',');
+  const size_t kTimestampSize = Timestamp(0, 0).size();
+  TestComparator test_cmp(kTimestampSize);
+  options.comparator = &test_cmp;
+  DestroyAndReopen(options);
+
+  WriteOptions wo;
+  // Key1(2) and Key1(3) have a base value at the same ts as their merge
+  // operand. Flush them separately so that compaction, not flush, merges them.
+  ASSERT_OK(db_->Put(wo, Key1(2), Timestamp(1, 0), "v"));
+  ASSERT_OK(db_->Put(wo, Key1(3), Timestamp(1, 0), "v"));
+  // This ts 1 tombstone hides Key1(3)'s base value from every read, but not its
+  // later merge operand.
+  ASSERT_OK(db_->DeleteRange(wo, db_->DefaultColumnFamily(), Key1(3), Key1(4),
+                             Timestamp(1, 0)));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->Merge(wo, db_->DefaultColumnFamily(), Key1(1), Timestamp(1, 0),
+                       "a"));
+  ASSERT_OK(db_->Merge(wo, db_->DefaultColumnFamily(), Key1(2), Timestamp(1, 0),
+                       "m"));
+  ASSERT_OK(db_->Merge(wo, db_->DefaultColumnFamily(), Key1(3), Timestamp(1, 0),
+                       "m"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->DeleteRange(wo, db_->DefaultColumnFamily(), Key1(0), Key1(3),
+                             Timestamp(3, 0)));
+  ASSERT_OK(Flush());
+
+  const std::vector<std::pair<std::string, std::string>> expected_at_ts2 = {
+      {Key1(1), "a"}, {Key1(2), "v,m"}, {Key1(3), "m"}};
+  auto verify = [&]() {
+    const std::string read_ts = Timestamp(2, 0);
+    Slice read_ts_slice = read_ts;
+    ReadOptions ro;
+    ro.timestamp = &read_ts_slice;
+    std::string value;
+    std::string ts;
+    for (const auto& [key, expected] : expected_at_ts2) {
+      ASSERT_OK(db_->Get(ro, key, &value, &ts));
+      ASSERT_EQ(expected, value);
+    }
+    std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+    it->Seek(Key1(0));
+    for (const auto& [key, expected] : expected_at_ts2) {
+      ASSERT_TRUE(it->Valid());
+      ASSERT_EQ(key, it->key());
+      ASSERT_EQ(expected, it->value());
+      it->Next();
+    }
+    ASSERT_FALSE(it->Valid());
+    ASSERT_OK(it->status());
+
+    // A read at or after ts 3 still sees Key1(1) and Key1(2) deleted.
+    const std::string newer_ts = Timestamp(4, 0);
+    Slice newer_ts_slice = newer_ts;
+    ro.timestamp = &newer_ts_slice;
+    ASSERT_EQ(Status::Code::kNotFound,
+              db_->Get(ro, Key1(1), &value, &ts).code());
+    ASSERT_EQ(Status::Code::kNotFound,
+              db_->Get(ro, Key1(2), &value, &ts).code());
+  };
+
+  verify();
+  // Without full_history_ts_low, compaction must not change what a read at
+  // ts 2 sees, even though the ts 3 tombstone covers Key1(1) and Key1(2).
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  verify();
+  Close();
+}
+
 TEST_F(DBBasicTestWithTimestamp, TrimHistoryTest) {
   Options options = CurrentOptions();
   options.env = env_;
@@ -640,23 +780,23 @@ TEST_F(DBBasicTestWithTimestamp, TrimHistoryTest) {
   TestComparator test_cmp(kTimestampSize);
   options.comparator = &test_cmp;
   DestroyAndReopen(options);
-  auto check_value_by_ts = [](DB* db, Slice key, std::string readTs,
-                              Status status, std::string checkValue,
-                              std::string expected_ts) {
-    ReadOptions ropts;
-    Slice ts = readTs;
-    ropts.timestamp = &ts;
-    std::string value;
-    std::string key_ts;
-    Status s = db->Get(ropts, key, &value, &key_ts);
-    ASSERT_TRUE(s == status);
-    if (s.ok()) {
-      ASSERT_EQ(checkValue, value);
-    }
-    if (s.ok() || s.IsNotFound()) {
-      ASSERT_EQ(expected_ts, key_ts);
-    }
-  };
+  auto check_value_by_ts =
+      [](DB* db, Slice key, const std::string& readTs, const Status& status,
+         const std::string& checkValue, const std::string& expected_ts) {
+        ReadOptions ropts;
+        Slice ts = readTs;
+        ropts.timestamp = &ts;
+        std::string value;
+        std::string key_ts;
+        Status s = db->Get(ropts, key, &value, &key_ts);
+        ASSERT_TRUE(s == status);
+        if (s.ok()) {
+          ASSERT_EQ(checkValue, value);
+        }
+        if (s.ok() || s.IsNotFound()) {
+          ASSERT_EQ(expected_ts, key_ts);
+        }
+      };
   // Construct data of different versions with different ts
   ASSERT_OK(db_->Put(WriteOptions(), "k1", Timestamp(2, 0), "v1"));
   ASSERT_OK(db_->Put(WriteOptions(), "k1", Timestamp(4, 0), "v2"));
@@ -814,9 +954,11 @@ TEST_P(DBBasicTestWithTimestampTableOptions, GetAndMultiGet) {
     for (uint64_t k = 0; k < kNumKeys; k += 2) {
       std::vector<std::string> key_strs;
       std::vector<Slice> keys;
+      key_strs.reserve(step);
       for (size_t i = 0; i < step; ++i) {
         key_strs.push_back(Key1(k + i));
       }
+      keys.reserve(step);
       for (size_t i = 0; i < step; ++i) {
         keys.emplace_back(key_strs[i]);
       }
@@ -1317,7 +1459,7 @@ TEST_F(DBBasicTestWithTimestamp, SimpleBackwardIterateLowerTsBound) {
   Close();
 }
 
-TEST_F(DBBasicTestWithTimestamp, BackwardIterateLowerTsBound_Reseek) {
+TEST_F(DBBasicTestWithTimestamp, BackwardIterateLowerTsBoundReseek) {
   Options options = CurrentOptions();
   options.env = env_;
   options.create_if_missing = true;
@@ -2296,9 +2438,9 @@ class DataVisibilityTest : public DBBasicTestWithTimestampBase {
   struct TestData {
     std::string key;
     std::string value;
-    int ts;
+    int ts = 0;
     std::string timestamp;
-    SequenceNumber seq_num;
+    SequenceNumber seq_num = 0;
   };
 
   constexpr static int kTestDataSize = 3;
@@ -4032,6 +4174,7 @@ TEST_F(DBBasicTestWithTimestamp, FullHistoryTsLowSanityCheckFail) {
     std::vector<std::string> key_vals = {"foo", "foo"};
     std::vector<Slice> keys;
     std::vector<std::string> values;
+    keys.reserve(2);
     for (size_t j = 0; j < 2; ++j) {
       keys.emplace_back(key_vals[j]);
     }
@@ -4049,6 +4192,7 @@ TEST_F(DBBasicTestWithTimestamp, FullHistoryTsLowSanityCheckFail) {
     std::vector<std::string> key_vals = {"foo"};
     std::vector<Slice> keys;
     std::vector<std::string> values;
+    keys.reserve(1);
     for (size_t j = 0; j < 1; ++j) {
       keys.emplace_back(key_vals[j]);
     }
@@ -4086,6 +4230,71 @@ TEST_F(DBBasicTestWithTimestamp, FullHistoryTsLowSanityCheckFail) {
     }
   }
 
+  // MultiGetEntity() with multiple column families
+  {
+    Slice keys[] = {"foo", "foo"};
+    PinnableWideColumns results[2];
+    Status statuses[2];
+    db_->MultiGetEntity(read_opts, /*num_keys=*/2, &column_families[0],
+                        &keys[0], &results[0], &statuses[0],
+                        /*sorted_input=*/false);
+    for (const auto& status : statuses) {
+      EXPECT_TRUE(status.IsInvalidArgument()) << status.ToString();
+    }
+  }
+
+  // MultiGetEntity() with one column family
+  {
+    Slice keys[] = {"foo"};
+    PinnableWideColumns results[1];
+    Status statuses[1];
+    db_->MultiGetEntity(read_opts, db_->DefaultColumnFamily(), /*num_keys=*/1,
+                        &keys[0], &results[0], &statuses[0],
+                        /*sorted_input=*/false);
+    EXPECT_TRUE(statuses[0].IsInvalidArgument()) << statuses[0].ToString();
+  }
+
+  // WriteBatchWithIndex::MultiGetFromBatchAndDB() and
+  // MultiGetEntityFromBatchAndDB(), with one key that the batch resolves and
+  // two keys that must be read from the DB. Only the two DB keys get the error;
+  // the batch key keeps its value.
+  for (bool entity : {false, true}) {
+    SCOPED_TRACE(entity ? "MultiGetEntityFromBatchAndDB"
+                        : "MultiGetFromBatchAndDB");
+    WriteBatchWithIndex batch(options.comparator, /*reserved_bytes=*/0,
+                              /*overwrite_key=*/true);
+    // WriteBatchWithIndex::Put() with a timestamp is not implemented; the batch
+    // index lookup uses the user key without a timestamp.
+    ASSERT_OK(batch.Put(db_->DefaultColumnFamily(), "bar", "batch_val"));
+    Slice keys[] = {"bar", "foo", "zoo"};
+    Status statuses[3];
+    std::string bar_value;
+    if (entity) {
+      PinnableWideColumns results[3];
+      batch.MultiGetEntityFromBatchAndDB(
+          db_.get(), read_opts, db_->DefaultColumnFamily(), /*num_keys=*/3,
+          &keys[0], &results[0], &statuses[0], /*sorted_input=*/false);
+      if (statuses[0].ok()) {
+        bar_value = results[0].columns().empty()
+                        ? std::string()
+                        : results[0].columns()[0].value().ToString();
+      }
+    } else {
+      PinnableSlice values[3];
+      batch.MultiGetFromBatchAndDB(db_.get(), read_opts,
+                                   db_->DefaultColumnFamily(), /*num_keys=*/3,
+                                   &keys[0], &values[0], &statuses[0],
+                                   /*sorted_input=*/false);
+      if (statuses[0].ok()) {
+        bar_value = values[0].ToString();
+      }
+    }
+    EXPECT_OK(statuses[0]);
+    EXPECT_EQ("batch_val", bar_value);
+    EXPECT_TRUE(statuses[1].IsInvalidArgument()) << statuses[1].ToString();
+    EXPECT_TRUE(statuses[2].IsInvalidArgument()) << statuses[2].ToString();
+  }
+
   // NewIterator()
   std::unique_ptr<Iterator> iter(
       db_->NewIterator(read_opts, db_->DefaultColumnFamily()));
@@ -4098,6 +4307,809 @@ TEST_F(DBBasicTestWithTimestamp, FullHistoryTsLowSanityCheckFail) {
   ASSERT_TRUE(
       db_->NewIterators(read_opts, cfhs, &iterators).IsInvalidArgument());
   delete handle2;
+  Close();
+}
+
+// Verifies that reading with a snapshot and a FRESH timestamp succeeds even
+// after full_history_ts_low advances past the snapshot's original timestamp.
+// This models the db_stress scenario where a long-running snapshot's saved
+// timestamp becomes stale due to concurrent flushes advancing
+// full_history_ts_low (persist_user_defined_timestamps=false).
+TEST_F(DBBasicTestWithTimestamp,
+       SnapshotReadWithFreshTimestampAfterTsLowAdvances) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  options.persist_user_defined_timestamps = false;
+  options.allow_concurrent_memtable_write = false;
+  DestroyAndReopen(options);
+
+  // Write a key at timestamp 100.
+  std::string write_ts;
+  PutFixed64(&write_ts, 100);
+  ASSERT_OK(db_->Put(WriteOptions(), "key1", write_ts, "value1"));
+
+  // Take a snapshot (pins the data at this sequence number).
+  const Snapshot* snap = db_->GetSnapshot();
+  ASSERT_NE(snap, nullptr);
+
+  // Simulate what happens in the stress test: the original read timestamp at
+  // snapshot time would have been ~100. Now advance full_history_ts_low well
+  // past 100 by writing more data and flushing.
+  std::string write_ts2;
+  PutFixed64(&write_ts2, 500);
+  ASSERT_OK(db_->Put(WriteOptions(), "key1", write_ts2, "value2"));
+
+  // Advance full_history_ts_low to 400 (past the original timestamp 100).
+  std::string ts_low;
+  PutFixed64(&ts_low, 400);
+  ASSERT_OK(db_->IncreaseFullHistoryTsLow(db_->DefaultColumnFamily(), ts_low));
+  ASSERT_OK(Flush());
+
+  // Omitting ReadOptions.timestamp is not a valid way to bypass the stale
+  // timestamp check because this column family enables user-defined timestamps.
+  {
+    ReadOptions read_opts;
+    read_opts.snapshot = snap;
+    std::string value;
+    Status s = db_->Get(read_opts, "key1", &value);
+    ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  }
+
+  // With persist_user_defined_timestamps=false and the flush,
+  // full_history_ts_low auto-advances past 500 (the highest write). Reading
+  // with the snapshot but the OLD (stale) timestamp of 100, which is below the
+  // auto-advanced threshold, should fail with InvalidArgument because
+  // read_ts < full_history_ts_low.
+  {
+    ReadOptions read_opts;
+    read_opts.snapshot = snap;
+    std::string stale_ts;
+    PutFixed64(&stale_ts, 100);
+    Slice stale_ts_slice = stale_ts;
+    read_opts.timestamp = &stale_ts_slice;
+    std::string value;
+    Status s = db_->Get(read_opts, "key1", &value);
+    ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  }
+
+  // Reading with the snapshot but a FRESH timestamp (>= full_history_ts_low)
+  // should succeed. The snapshot pins data visibility by sequence number, so
+  // the fresh timestamp only needs to pass the full_history_ts_low check.
+  // When persist_user_defined_timestamps=false and we flush,
+  // full_history_ts_low automatically advances to just above the newest write
+  // timestamp in the flushed memtable (i.e. just above 500). So we use 1000 to
+  // have comfortable margin above 500.
+  {
+    ReadOptions read_opts;
+    read_opts.snapshot = snap;
+    std::string fresh_ts;
+    PutFixed64(&fresh_ts, 1000);
+    Slice fresh_ts_slice = fresh_ts;
+    read_opts.timestamp = &fresh_ts_slice;
+    std::string value;
+    Status s = db_->Get(read_opts, "key1", &value);
+    ASSERT_OK(s);
+    ASSERT_EQ(value, "value1");
+  }
+
+  db_->ReleaseSnapshot(snap);
+  Close();
+}
+
+// An iterator with ReadOptions::timestamp can move to a new SuperVersion in
+// two ways: an explicit Refresh(), and an automatic refresh of an iterator with
+// a snapshot and ReadOptions::auto_refresh_iterator_with_snapshot. Neither may
+// move to a new SuperVersion that has collapsed the history below the read
+// timestamp, because the iterator would then read collapsed data. Refresh()
+// fails with InvalidArgument, as DB::NewIterator() does. The automatic refresh
+// keeps the old SuperVersion and the iterator reports no error. In this
+// example, k has v5 at timestamp 5 and v15 at timestamp 15, and the iterators
+// read at timestamp 10. After full_history_ts_low moves to 20 and a compaction,
+// timestamp 15 is collapsed to the minimum timestamp, so a read at timestamp 10
+// on the new SuperVersion would return v15.
+TEST_F(DBBasicTestWithTimestamp, RefreshFailsAfterReadTimestampCollapsed) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+
+  std::string ts5;
+  PutFixed64(&ts5, 5);
+  std::string ts15;
+  PutFixed64(&ts15, 15);
+  ASSERT_OK(db_->Put(WriteOptions(), "k", ts5, "v5"));
+  ASSERT_OK(db_->Put(WriteOptions(), "k", ts15, "v15"));
+
+  std::string read_ts;
+  PutFixed64(&read_ts, 10);
+  Slice read_ts_slice = read_ts;
+  ReadOptions read_opts;
+  read_opts.timestamp = &read_ts_slice;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read_opts));
+
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ReadOptions auto_refresh_read_opts = read_opts;
+  auto_refresh_read_opts.snapshot = snapshot;
+  auto_refresh_read_opts.auto_refresh_iterator_with_snapshot = true;
+  std::unique_ptr<Iterator> auto_refresh_iter(
+      db_->NewIterator(auto_refresh_read_opts));
+
+  for (Iterator* it : {iter.get(), auto_refresh_iter.get()}) {
+    it->SeekToFirst();
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ("k", it->key().ToString());
+    ASSERT_EQ("v5", it->value().ToString());
+  }
+
+  std::string ts_low;
+  PutFixed64(&ts_low, 20);
+  ASSERT_OK(db_->IncreaseFullHistoryTsLow(db_->DefaultColumnFamily(), ts_low));
+  ASSERT_OK(Flush());
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+
+  // A new iterator with the same read options fails.
+  {
+    std::unique_ptr<Iterator> new_iter(db_->NewIterator(read_opts));
+    ASSERT_TRUE(new_iter->status().IsInvalidArgument())
+        << new_iter->status().ToString();
+  }
+
+  // Refresh() fails the same way, and the iterator keeps its old SuperVersion.
+  Status s = iter->Refresh();
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  iter->SeekToFirst();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ("k", iter->key().ToString());
+  ASSERT_EQ("v5", iter->value().ToString());
+
+  // The automatic refresh at the start of Seek() fails. The iterator keeps
+  // reading its old SuperVersion, which is still correct for the snapshot and
+  // the read timestamp.
+  auto_refresh_iter->Seek("k");
+  ASSERT_TRUE(auto_refresh_iter->Valid());
+  ASSERT_OK(auto_refresh_iter->status());
+  ASSERT_EQ("k", auto_refresh_iter->key().ToString());
+  ASSERT_EQ("v5", auto_refresh_iter->value().ToString());
+
+  iter.reset();
+  auto_refresh_iter.reset();
+  db_->ReleaseSnapshot(snapshot);
+  Close();
+}
+
+namespace {
+// Returns the "key=value" pairs of a full forward scan, separated by ",".
+std::string ScanToString(Iterator* iter) {
+  std::string result;
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    if (!result.empty()) {
+      result += ",";
+    }
+    result += iter->key().ToString() + "=" + iter->value().ToString();
+  }
+  return result;
+}
+}  // namespace
+
+// Refresh() has an in-place path: if the SuperVersion did not change, it keeps
+// the internal iterator, replaces the memtable range tombstone iterator with
+// one at the latest sequence number, and checks the SuperVersion number again.
+// If the SuperVersion changed in the meantime, Refresh() rebuilds the iterator
+// with DoRefresh(). When DoRefresh() fails the read timestamp check, the old
+// iterator must keep its old memtable range tombstones. These two tests install
+// a new SuperVersion with a raised full_history_ts_low at two points of the
+// in-place path.
+//
+// In this test, the new SuperVersion is installed before Refresh() reads the
+// memtable range tombstones. The in-place path reads the tombstones of the
+// memtable that the old iterator holds, not of the new memtable, so it does not
+// read the tombstone [a, b) that is written into the new memtable. The test
+// checks that the failed Refresh() leaves the old view, also after the new
+// memtable is flushed and freed.
+TEST_F(DBBasicTestWithTimestamp,
+       FailedRefreshKeepsTombstonesWhenSuperVersionChangesEarly) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+
+  std::string ts1;
+  PutFixed64(&ts1, 1);
+  std::string ts5;
+  PutFixed64(&ts5, 5);
+  std::string ts_low;
+  PutFixed64(&ts_low, 20);
+  // The range tombstone [x, y) makes the iterator hold a memtable range
+  // tombstone iterator, which the in-place path replaces.
+  ASSERT_OK(db_->Put(WriteOptions(), "a", ts1, "va"));
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "x",
+                             "y", ts1));
+
+  std::string read_ts;
+  PutFixed64(&read_ts, 10);
+  Slice read_ts_slice = read_ts;
+  ReadOptions read_opts;
+  read_opts.timestamp = &read_ts_slice;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read_opts));
+  ASSERT_EQ("a=va", ScanToString(iter.get()));
+  ASSERT_OK(iter->status());
+
+  // Before Refresh() reads the memtable range tombstones, raise
+  // full_history_ts_low, flush to install a new SuperVersion, and write a
+  // range tombstone that covers a into the new memtable.
+  int callback_count = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "ArenaWrappedDBIter::Refresh:2", [&](void* /*arg*/) {
+        if (callback_count++ > 0) {
+          return;
+        }
+        ASSERT_OK(
+            db_->IncreaseFullHistoryTsLow(db_->DefaultColumnFamily(), ts_low));
+        ASSERT_OK(Flush());
+        ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                                   "a", "b", ts5));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  Status s = iter->Refresh();
+  ASSERT_EQ(1, callback_count);
+  ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  // The old iterator does not see the tombstone [a, b) written after it was
+  // created. EXPECT_EQ lets the test go on to the read after the flush below.
+  EXPECT_EQ("a=va", ScanToString(iter.get()));
+  ASSERT_OK(iter->status());
+
+  // Flush the memtable that holds [a, b), and wait until the background flush
+  // has freed it. The old iterator never referenced it, so it must still read
+  // its own data.
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ("a=va", ScanToString(iter.get()));
+  ASSERT_OK(iter->status());
+
+  iter.reset();
+  Close();
+}
+
+// See FailedRefreshKeepsTombstonesWhenSuperVersionChangesEarly. In this test,
+// the new SuperVersion is installed after Refresh() reads the memtable range
+// tombstones, so the tombstones come from the memtable of the old iterator,
+// but at the latest sequence number. The old iterator must not apply them.
+// Data visible to the old iterator: k. Written later: m, and the tombstone
+// [k, l), which covers k.
+TEST_F(DBBasicTestWithTimestamp,
+       FailedRefreshKeepsTombstonesWhenSuperVersionChangesLate) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+
+  std::string ts1;
+  PutFixed64(&ts1, 1);
+  std::string ts5;
+  PutFixed64(&ts5, 5);
+  std::string ts_low;
+  PutFixed64(&ts_low, 20);
+  // The range tombstone [a, b) makes the iterator hold a memtable range
+  // tombstone iterator, which the in-place path replaces.
+  ASSERT_OK(db_->Put(WriteOptions(), "k", ts1, "vk"));
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "a",
+                             "b", ts1));
+
+  std::string read_ts;
+  PutFixed64(&read_ts, 10);
+  Slice read_ts_slice = read_ts;
+  ReadOptions read_opts;
+  read_opts.timestamp = &read_ts_slice;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read_opts));
+  ASSERT_EQ("k=vk", ScanToString(iter.get()));
+  ASSERT_OK(iter->status());
+
+  ASSERT_OK(db_->Put(WriteOptions(), "m", ts5, "vm"));
+  ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "k",
+                             "l", ts5));
+
+  // After Refresh() reads the memtable range tombstones, raise
+  // full_history_ts_low and flush to install a new SuperVersion.
+  int callback_count = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "ArenaWrappedDBIter::Refresh:SV", [&](void* /*arg*/) {
+        if (callback_count++ > 0) {
+          return;
+        }
+        ASSERT_OK(
+            db_->IncreaseFullHistoryTsLow(db_->DefaultColumnFamily(), ts_low));
+        ASSERT_OK(Flush());
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  Status s = iter->Refresh();
+  ASSERT_EQ(1, callback_count);
+  ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ("k=vk", ScanToString(iter.get()));
+  ASSERT_OK(iter->status());
+
+  iter.reset();
+  Close();
+}
+
+// Refresh() rebuilds the iterator with DoRefresh() when the iterator has no
+// memtable range tombstone iterator, but the current memtable has range
+// tombstones. Here a new SuperVersion with a raised full_history_ts_low is
+// installed before Refresh() reads the memtable, so DoRefresh() fails and the
+// iterator keeps its old view.
+TEST_F(DBBasicTestWithTimestamp, FailedRefreshFromRangeTombstoneBranch) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+
+  std::string ts1;
+  PutFixed64(&ts1, 1);
+  std::string ts5;
+  PutFixed64(&ts5, 5);
+  std::string ts_low;
+  PutFixed64(&ts_low, 20);
+  // With only one memtable and no range tombstone, the iterator has no
+  // memtable range tombstone iterator.
+  ASSERT_OK(db_->Put(WriteOptions(), "a", ts1, "va"));
+
+  std::string read_ts;
+  PutFixed64(&read_ts, 10);
+  Slice read_ts_slice = read_ts;
+  ReadOptions read_opts;
+  read_opts.timestamp = &read_ts_slice;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read_opts));
+  ASSERT_EQ("a=va", ScanToString(iter.get()));
+  ASSERT_OK(iter->status());
+
+  int callback_count = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "ArenaWrappedDBIter::Refresh:2", [&](void* /*arg*/) {
+        if (callback_count++ > 0) {
+          return;
+        }
+        ASSERT_OK(
+            db_->IncreaseFullHistoryTsLow(db_->DefaultColumnFamily(), ts_low));
+        ASSERT_OK(Flush());
+        ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                                   "a", "b", ts5));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  Status s = iter->Refresh();
+  ASSERT_EQ(1, callback_count);
+  ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ("a=va", ScanToString(iter.get()));
+  ASSERT_OK(iter->status());
+  ASSERT_OK(Flush());
+  ASSERT_EQ("a=va", ScanToString(iter.get()));
+  ASSERT_OK(iter->status());
+
+  iter.reset();
+  Close();
+}
+
+// After a failed automatic refresh, the iterator keeps reading its old
+// SuperVersion and stops refreshing automatically. full_history_ts_low never
+// decreases, so every later refresh would fail too. The test checks this for
+// each operation that refreshes: Next(), Prev(), Seek() and SeekForPrev().
+// Keys: a@5, b@5, b@15 and c@5. At read timestamp 10 the old view has b=b5.
+// After the history of b is collapsed, a new view would return b=b15.
+// Each failed automatic refresh references the latest SuperVersion and
+// releases it again, so the NUMBER_SUPERVERSION_RELEASES ticker counts the
+// automatic refresh attempts.
+TEST_F(DBBasicTestWithTimestamp, FailedAutoRefreshKeepsOldView) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  options.statistics = CreateDBStatistics();
+  DestroyAndReopen(options);
+
+  std::string ts5;
+  PutFixed64(&ts5, 5);
+  std::string ts15;
+  PutFixed64(&ts15, 15);
+  ASSERT_OK(db_->Put(WriteOptions(), "a", ts5, "a5"));
+  ASSERT_OK(db_->Put(WriteOptions(), "b", ts5, "b5"));
+  ASSERT_OK(db_->Put(WriteOptions(), "b", ts15, "b15"));
+  ASSERT_OK(db_->Put(WriteOptions(), "c", ts5, "c5"));
+
+  std::string read_ts;
+  PutFixed64(&read_ts, 10);
+  Slice read_ts_slice = read_ts;
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ReadOptions read_opts;
+  read_opts.timestamp = &read_ts_slice;
+  read_opts.snapshot = snapshot;
+  read_opts.auto_refresh_iterator_with_snapshot = true;
+
+  // One iterator for each operation that runs the first automatic refresh.
+  enum class FirstOp { kNext, kPrev, kSeek, kSeekForPrev };
+  const std::vector<FirstOp> first_ops = {
+      FirstOp::kNext, FirstOp::kPrev, FirstOp::kSeek, FirstOp::kSeekForPrev};
+  std::vector<std::unique_ptr<Iterator>> iters;
+  std::string old_sv_number;
+  for (size_t i = 0; i < first_ops.size(); ++i) {
+    iters.emplace_back(db_->NewIterator(read_opts));
+    Iterator* it = iters.back().get();
+    it->Seek("b");
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ("b5", it->value().ToString());
+    std::string sv_number;
+    ASSERT_OK(
+        it->GetProperty("rocksdb.iterator.super-version-number", &sv_number));
+    if (i == 0) {
+      old_sv_number = sv_number;
+    }
+    ASSERT_EQ(old_sv_number, sv_number);
+  }
+
+  std::string ts_low;
+  PutFixed64(&ts_low, 20);
+  ASSERT_OK(db_->IncreaseFullHistoryTsLow(db_->DefaultColumnFamily(), ts_low));
+  ASSERT_OK(Flush());
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  {
+    std::unique_ptr<Iterator> new_iter(db_->NewIterator(read_opts));
+    ASSERT_EQ(Status::Code::kInvalidArgument, new_iter->status().code())
+        << new_iter->status().ToString();
+  }
+
+  auto check_entry = [](Iterator* it, const std::string& key,
+                        const std::string& value) {
+    ASSERT_TRUE(it->Valid()) << it->status().ToString();
+    ASSERT_OK(it->status());
+    ASSERT_EQ(key, it->key().ToString());
+    ASSERT_EQ(value, it->value().ToString());
+  };
+  auto check_end = [](Iterator* it) {
+    ASSERT_FALSE(it->Valid());
+    ASSERT_OK(it->status());
+  };
+
+  for (size_t i = 0; i < first_ops.size(); ++i) {
+    SCOPED_TRACE("first op " + std::to_string(i));
+    Iterator* it = iters[i].get();
+    // The first operation after the collapse tries the automatic refresh,
+    // which fails.
+    TestGetAndResetTickerCount(options, NUMBER_SUPERVERSION_RELEASES);
+    switch (first_ops[i]) {
+      case FirstOp::kNext:
+        it->Next();
+        ASSERT_NO_FATAL_FAILURE(check_entry(it, "c", "c5"));
+        break;
+      case FirstOp::kPrev:
+        it->Prev();
+        ASSERT_NO_FATAL_FAILURE(check_entry(it, "a", "a5"));
+        break;
+      case FirstOp::kSeek:
+        it->Seek("b");
+        ASSERT_NO_FATAL_FAILURE(check_entry(it, "b", "b5"));
+        break;
+      case FirstOp::kSeekForPrev:
+        it->SeekForPrev("b");
+        ASSERT_NO_FATAL_FAILURE(check_entry(it, "b", "b5"));
+        break;
+    }
+    ASSERT_EQ(
+        1, TestGetAndResetTickerCount(options, NUMBER_SUPERVERSION_RELEASES));
+
+    // Later operations read the same old view without errors, and they do not
+    // try the automatic refresh again.
+    for (int round = 0; round < 2; ++round) {
+      it->Seek("a");
+      ASSERT_NO_FATAL_FAILURE(check_entry(it, "a", "a5"));
+      it->Next();
+      ASSERT_NO_FATAL_FAILURE(check_entry(it, "b", "b5"));
+      it->Next();
+      ASSERT_NO_FATAL_FAILURE(check_entry(it, "c", "c5"));
+      it->Next();
+      ASSERT_NO_FATAL_FAILURE(check_end(it));
+      it->SeekForPrev("c");
+      ASSERT_NO_FATAL_FAILURE(check_entry(it, "c", "c5"));
+      it->Prev();
+      ASSERT_NO_FATAL_FAILURE(check_entry(it, "b", "b5"));
+      it->Prev();
+      ASSERT_NO_FATAL_FAILURE(check_entry(it, "a", "a5"));
+      it->Prev();
+      ASSERT_NO_FATAL_FAILURE(check_end(it));
+    }
+    ASSERT_EQ(
+        0, TestGetAndResetTickerCount(options, NUMBER_SUPERVERSION_RELEASES));
+    std::string sv_number;
+    ASSERT_OK(
+        it->GetProperty("rocksdb.iterator.super-version-number", &sv_number));
+    ASSERT_EQ(old_sv_number, sv_number);
+
+    // An explicit Refresh() reports the error and leaves the iterator at its
+    // position.
+    it->Seek("b");
+    ASSERT_NO_FATAL_FAILURE(check_entry(it, "b", "b5"));
+    Status s = it->Refresh();
+    ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
+    ASSERT_NO_FATAL_FAILURE(check_entry(it, "b", "b5"));
+  }
+
+  iters.clear();
+  db_->ReleaseSnapshot(snapshot);
+  Close();
+}
+
+// Only a rejection for the read timestamp stops the automatic refresh. When
+// the rebuild itself fails, the old iterator is already destroyed, so the
+// iterator reports the error through status(). The automatic refresh skips an
+// iterator in error, but stays on: after an explicit Refresh() rebuilds the
+// iterator, a later SuperVersion change refreshes it automatically again. The
+// rebuild error is injected with both an IOError and an InvalidArgument, the
+// code of the read timestamp rejection.
+TEST_F(DBBasicTestWithTimestamp, FailedAutoRefreshBuildErrorKeepsAutoRefresh) {
+  for (const Status& injected :
+       {Status::IOError("injected"), Status::InvalidArgument("injected")}) {
+    SCOPED_TRACE(injected.ToString());
+    Options options = CurrentOptions();
+    options.env = env_;
+    options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+    DestroyAndReopen(options);
+
+    std::string ts5;
+    PutFixed64(&ts5, 5);
+    ASSERT_OK(db_->Put(WriteOptions(), "a", ts5, "a5"));
+
+    std::string read_ts;
+    PutFixed64(&read_ts, 10);
+    Slice read_ts_slice = read_ts;
+    const Snapshot* snapshot = db_->GetSnapshot();
+    ReadOptions read_opts;
+    read_opts.timestamp = &read_ts_slice;
+    read_opts.snapshot = snapshot;
+    read_opts.auto_refresh_iterator_with_snapshot = true;
+    std::unique_ptr<Iterator> it(db_->NewIterator(read_opts));
+    it->Seek("a");
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ("a5", it->value().ToString());
+
+    // The flush installs a new SuperVersion, so the next Seek() refreshes
+    // automatically, and the rebuild fails.
+    ASSERT_OK(Flush());
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::NewInternalIterator:StatusCallback",
+        [&](void* arg) { *static_cast<Status*>(arg) = injected; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    it->Seek("a");
+    ASSERT_FALSE(it->Valid());
+    ASSERT_EQ(injected.code(), it->status().code()) << it->status().ToString();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    // An explicit Refresh() with the same snapshot rebuilds the iterator in
+    // error.
+    ASSERT_OK(it->Refresh(snapshot));
+    it->Seek("a");
+    ASSERT_TRUE(it->Valid()) << it->status().ToString();
+    ASSERT_EQ("a5", it->value().ToString());
+
+    // After another SuperVersion change, the next Seek() refreshes the
+    // iterator automatically onto the current SuperVersion.
+    std::string ts6;
+    PutFixed64(&ts6, 6);
+    ASSERT_OK(db_->Put(WriteOptions(), "b", ts6, "b6"));
+    ASSERT_OK(Flush());
+    it->Seek("a");
+    ASSERT_TRUE(it->Valid()) << it->status().ToString();
+    ASSERT_OK(it->status());
+    ASSERT_EQ("a5", it->value().ToString());
+    std::string iter_sv_number;
+    ASSERT_OK(it->GetProperty("rocksdb.iterator.super-version-number",
+                              &iter_sv_number));
+    uint64_t current_sv_number = 0;
+    ASSERT_TRUE(db_->GetIntProperty(db_->DefaultColumnFamily(),
+                                    "rocksdb.current-super-version-number",
+                                    &current_sv_number));
+    ASSERT_EQ(std::to_string(current_sv_number), iter_sv_number);
+
+    it.reset();
+    db_->ReleaseSnapshot(snapshot);
+    Close();
+  }
+}
+
+// A failed Refresh(snapshot) keeps the old snapshot: a key written between the
+// old and the new snapshot stays invisible.
+TEST_F(DBBasicTestWithTimestamp, FailedRefreshWithSnapshotKeepsOldSnapshot) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+
+  std::string ts5;
+  PutFixed64(&ts5, 5);
+  ASSERT_OK(db_->Put(WriteOptions(), "a", ts5, "a5"));
+  const Snapshot* snapshot1 = db_->GetSnapshot();
+
+  std::string read_ts;
+  PutFixed64(&read_ts, 10);
+  Slice read_ts_slice = read_ts;
+  ReadOptions read_opts;
+  read_opts.timestamp = &read_ts_slice;
+  read_opts.snapshot = snapshot1;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read_opts));
+  ASSERT_EQ("a=a5", ScanToString(iter.get()));
+  ASSERT_OK(iter->status());
+
+  ASSERT_OK(db_->Put(WriteOptions(), "b", ts5, "b5"));
+  const Snapshot* snapshot2 = db_->GetSnapshot();
+
+  std::string ts_low;
+  PutFixed64(&ts_low, 20);
+  ASSERT_OK(db_->IncreaseFullHistoryTsLow(db_->DefaultColumnFamily(), ts_low));
+  ASSERT_OK(Flush());
+
+  Status s = iter->Refresh(snapshot2);
+  ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
+  ASSERT_EQ("a=a5", ScanToString(iter.get()));
+  ASSERT_OK(iter->status());
+
+  iter.reset();
+  db_->ReleaseSnapshot(snapshot2);
+  db_->ReleaseSnapshot(snapshot1);
+  Close();
+}
+
+// A failed Refresh(snapshot2) leaves the iterator on its old view. The caller
+// may then release both snapshots: the iterator keeps the sequence number of
+// its view, and a later automatic refresh must not read a released snapshot.
+// The automatic refresh fails the read timestamp check before it reads any
+// snapshot, because full_history_ts_low never decreases. In this example, a@5
+// is written before snapshot1 and b@5 before snapshot2, and the iterator reads
+// at timestamp 10, below full_history_ts_low (20). Under ASAN, a refresh that
+// reads the snapshot before the timestamp check reports a heap-use-after-free.
+TEST_F(DBBasicTestWithTimestamp, FailedRefreshThenReleasedSnapshots) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+
+  std::string ts5;
+  PutFixed64(&ts5, 5);
+  ASSERT_OK(db_->Put(WriteOptions(), "a", ts5, "a5"));
+  const Snapshot* snapshot1 = db_->GetSnapshot();
+
+  std::string read_ts;
+  PutFixed64(&read_ts, 10);
+  Slice read_ts_slice = read_ts;
+  ReadOptions read_opts;
+  read_opts.timestamp = &read_ts_slice;
+  read_opts.snapshot = snapshot1;
+  read_opts.auto_refresh_iterator_with_snapshot = true;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read_opts));
+  ASSERT_EQ("a=a5", ScanToString(iter.get()));
+  ASSERT_OK(iter->status());
+  std::string old_sv_number;
+  ASSERT_OK(iter->GetProperty("rocksdb.iterator.super-version-number",
+                              &old_sv_number));
+
+  ASSERT_OK(db_->Put(WriteOptions(), "b", ts5, "b5"));
+  const Snapshot* snapshot2 = db_->GetSnapshot();
+
+  std::string ts_low;
+  PutFixed64(&ts_low, 20);
+  ASSERT_OK(db_->IncreaseFullHistoryTsLow(db_->DefaultColumnFamily(), ts_low));
+  ASSERT_OK(Flush());
+
+  Status s = iter->Refresh(snapshot2);
+  ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
+  db_->ReleaseSnapshot(snapshot1);
+  db_->ReleaseSnapshot(snapshot2);
+
+  // The SuperVersion changed, so Seek() runs an automatic refresh, which is
+  // rejected again. The iterator keeps its old view: b stays invisible.
+  iter->Seek("a");
+  ASSERT_TRUE(iter->Valid()) << iter->status().ToString();
+  ASSERT_EQ("a", iter->key().ToString());
+  ASSERT_EQ("a5", iter->value().ToString());
+  iter->Next();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+  std::string new_sv_number;
+  ASSERT_OK(iter->GetProperty("rocksdb.iterator.super-version-number",
+                              &new_sv_number));
+  ASSERT_EQ(old_sv_number, new_sv_number);
+
+  iter.reset();
+  Close();
+}
+
+// With persist_user_defined_timestamps=false, a flush removes the timestamps
+// from the flushed data and raises full_history_ts_low above the newest
+// flushed timestamp. So an automatic refresh can fail without any call to
+// IncreaseFullHistoryTsLow(). The old SuperVersion is then the only correct
+// source of data for the iterator. In this example, k has v5 at timestamp 5 and
+// v15 at timestamp 15, and the iterators read at timestamp 10. One flush
+// raises full_history_ts_low to 16.
+TEST_F(DBBasicTestWithTimestamp, FailedAutoRefreshWithMemtableOnlyTimestamps) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  options.persist_user_defined_timestamps = false;
+  options.allow_concurrent_memtable_write = false;
+  options.statistics = CreateDBStatistics();
+  DestroyAndReopen(options);
+
+  std::string ts5;
+  PutFixed64(&ts5, 5);
+  std::string ts15;
+  PutFixed64(&ts15, 15);
+  ASSERT_OK(db_->Put(WriteOptions(), "k", ts5, "v5"));
+  ASSERT_OK(db_->Put(WriteOptions(), "k", ts15, "v15"));
+
+  std::string read_ts;
+  PutFixed64(&read_ts, 10);
+  Slice read_ts_slice = read_ts;
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ReadOptions read_opts;
+  read_opts.timestamp = &read_ts_slice;
+  read_opts.snapshot = snapshot;
+  read_opts.auto_refresh_iterator_with_snapshot = true;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read_opts));
+  // Seek() runs the automatic refresh before it reads, so the checks read the
+  // view that the iterator has after the refresh attempt.
+  auto check_old_view = [&iter]() {
+    iter->Seek("k");
+    ASSERT_TRUE(iter->Valid()) << iter->status().ToString();
+    ASSERT_OK(iter->status());
+    ASSERT_EQ("k", iter->key().ToString());
+    ASSERT_EQ("v5", iter->value().ToString());
+    iter->Next();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_OK(iter->status());
+  };
+  ASSERT_NO_FATAL_FAILURE(check_old_view());
+
+  ASSERT_OK(Flush());
+  {
+    std::unique_ptr<Iterator> new_iter(db_->NewIterator(read_opts));
+    ASSERT_EQ(Status::Code::kInvalidArgument, new_iter->status().code())
+        << new_iter->status().ToString();
+  }
+
+  // The first operation tries the automatic refresh, which fails. The ticker
+  // counts the release of the SuperVersion that the failed refresh referenced.
+  TestGetAndResetTickerCount(options, NUMBER_SUPERVERSION_RELEASES);
+  ASSERT_NO_FATAL_FAILURE(check_old_view());
+  ASSERT_EQ(1,
+            TestGetAndResetTickerCount(options, NUMBER_SUPERVERSION_RELEASES));
+
+  // More flushes install new SuperVersions. The iterator keeps its old view and
+  // does not try the automatic refresh again.
+  for (int i = 0; i < 3; ++i) {
+    SCOPED_TRACE("flush " + std::to_string(i));
+    std::string write_ts;
+    PutFixed64(&write_ts, 20 + i);
+    ASSERT_OK(db_->Put(WriteOptions(), "k" + std::to_string(i), write_ts,
+                       "x" + std::to_string(i)));
+    ASSERT_OK(Flush());
+    ASSERT_NO_FATAL_FAILURE(check_old_view());
+    ASSERT_EQ(
+        0, TestGetAndResetTickerCount(options, NUMBER_SUPERVERSION_RELEASES));
+  }
+
+  iter.reset();
+  db_->ReleaseSnapshot(snapshot);
   Close();
 }
 
@@ -4126,7 +5138,8 @@ TEST_F(DBBasicTestWithTimestamp,
   ropts.timestamp = &ts;
   CompactRangeOptions cro;
   cro.full_history_ts_low = nullptr;
-  std::string value, key_ts;
+  std::string value;
+  std::string key_ts;
   Status s;
   auto verify = [&] {
     s = db_->Get(ropts, "k1", &value);
@@ -4218,7 +5231,8 @@ TEST_F(DBBasicTestWithTimestamp,
   cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
   ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
   ropts.timestamp = &compaction_ts;
-  std::string value, ts;
+  std::string value;
+  std::string ts;
   ASSERT_OK(db_->Get(ropts, "k1", &value, &ts));
   ASSERT_EQ(value, "v1");
   // timestamp is below full_history_ts_low, zeroed out as the key goes into
@@ -4272,7 +5286,10 @@ INSTANTIATE_TEST_CASE_P(
             test::UserDefinedTimestampTestMode::kStripUserDefinedTimestamp)));
 
 TEST_P(DeleteRangeWithTimestampTableOptions, BasicReadAndIterate) {
-  const int kNum = 200, kRangeBegin = 50, kRangeEnd = 150, kNumPerFile = 25;
+  const int kNum = 200;
+  const int kRangeBegin = 50;
+  const int kRangeEnd = 150;
+  const int kNumPerFile = 25;
   Options options = CurrentOptions();
   options.disable_auto_compactions = true;
   options.prefix_extractor.reset(NewFixedPrefixTransform(3));
@@ -4376,7 +5393,8 @@ TEST_P(DeleteRangeWithTimestampTableOptions, BasicReadAndIterate) {
   PutFixed64(&read_ts, kNum);
   read_ts_slice = read_ts;
   read_opts.timestamp = &read_ts_slice;
-  std::string value, timestamp;
+  std::string value;
+  std::string timestamp;
   Status s;
   std::string expected_ts;
   int int_expected_ts;
@@ -4462,7 +5480,10 @@ TEST_F(DBBasicTestWithTimestamp, DeleteRangeGetIteratorWithSnapshot) {
   DestroyAndReopen(options);
   WriteOptions write_opts;
   std::string put_ts = Timestamp(0, 0);
-  const int kNum = 4, kNumPerFile = 1, kRangeBegin = 1, kRangeEnd = 3;
+  const int kNum = 4;
+  const int kNumPerFile = 1;
+  const int kRangeBegin = 1;
+  const int kRangeEnd = 3;
   options.memtable_factory.reset(test::NewSpecialSkipListFactory(kNumPerFile));
   const Snapshot* before_tombstone = nullptr;
   const Snapshot* after_tombstone = nullptr;
@@ -4509,7 +5530,8 @@ TEST_F(DBBasicTestWithTimestamp, DeleteRangeGetIteratorWithSnapshot) {
     db_->MultiGet(read_opts, db_->DefaultColumnFamily(), batch_size,
                   keys.data(), values.data(), timestamps.data(),
                   statuses.data(), true /* sorted_input */);
-    std::string value, timestamp;
+    std::string value;
+    std::string timestamp;
     Status s;
     for (int i = 0; i < kNum; ++i) {
       s = db_->Get(read_opts, Key1(i), &value, &timestamp);
@@ -4690,7 +5712,7 @@ TEST_F(DBBasicTestWithTimestamp, MergeBasic) {
       ASSERT_OK(it->status());
       ASSERT_EQ(std::numeric_limits<size_t>::max(), key_int_val);
 
-      value_suffix = value_suffix + "." + std::to_string(i + 1);
+      value_suffix += "." + std::to_string(i + 1);
     }
   };
 
@@ -4773,6 +5795,252 @@ TEST_F(DBBasicTestWithTimestamp, MergeAfterDeletion) {
 
   verify_db();
 
+  Close();
+}
+
+// The tests below cover MergeHelper::MergeUntil() with user-defined timestamps.
+// A version of a user key is eligible for GC when its timestamp is below
+// full_history_ts_low; without full_history_ts_low, no version is eligible.
+// MergeUntil() may combine merge operands with the same timestamp, and operands
+// below full_history_ts_low. It must not let a version that is not eligible for
+// GC absorb an older version, because a read at a timestamp between the two
+// must still see the older version. Each test also checks the values that reads
+// return.
+
+// Reads `key` at timestamp `ts` and returns the value, or the status text if
+// the read fails.
+namespace {
+std::string GetAtTimestamp(DB* db, const std::string& key, uint64_t ts) {
+  const std::string read_ts = EncodeAsUint64(ts);
+  const Slice read_ts_slice = read_ts;
+  ReadOptions ropts;
+  ropts.timestamp = &read_ts_slice;
+  std::string value;
+  const Status s = db->Get(ropts, key, &value);
+  return s.ok() ? value : s.ToString();
+}
+}  // namespace
+
+// Covers flushes where MergeUntil() may combine two merge operands of key "k".
+// Each case writes the operands "a" and "b" at the timestamps `ts1` and `ts2`,
+// flushes, and reads "k" at `read_ts`.
+// - With UDT in memtable only (`persist_udt` false), a flush reads the memtable
+//   through an iterator that replaces the timestamp of every key with the
+//   minimum timestamp, so operands at timestamps 1 and 2 reach MergeUntil()
+//   with the same timestamp. The flush during WAL recovery (`recovery_flush`)
+//   always gets no full_history_ts_low. A regular flush gets none when the
+//   column family has not set one (`ts_low` 0 here). The case "both eligible"
+//   sets full_history_ts_low to 3, above both timestamps, so both operands are
+//   eligible for GC and may be combined.
+// - Two writes with the same timestamp are allowed by the public API. A read at
+//   that timestamp sees both operands.
+TEST_F(DBBasicTestWithTimestamp, MergeOperandsInFlush) {
+  struct Case {
+    const char* name;
+    bool persist_udt;
+    bool recovery_flush;
+    uint64_t ts_low;  // 0 means full_history_ts_low is not set.
+    uint64_t ts1;
+    uint64_t ts2;
+    uint64_t read_ts;
+  };
+  const Case cases[] = {
+      {"UDT in memtable only, recovery flush", false, true, 0, 1, 2, 3},
+      {"UDT in memtable only, regular flush", false, false, 0, 1, 2, 3},
+      {"UDT in memtable only, both eligible", false, false, 3, 1, 2, 3},
+      {"persisted UDT, same timestamp", true, false, 0, 1, 1, 1},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    Options options = CurrentOptions();
+    options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+    options.persist_user_defined_timestamps = c.persist_udt;
+    // UDT in memtable only requires allow_concurrent_memtable_write = false.
+    options.allow_concurrent_memtable_write = c.persist_udt;
+    options.avoid_flush_during_recovery = false;
+    options.merge_operator = std::make_shared<StringAppendTESTOperator>('.');
+    DestroyAndReopen(options);
+
+    ColumnFamilyHandle* const cf = db_->DefaultColumnFamily();
+    ASSERT_OK(db_->Merge(WriteOptions(), cf, "k", EncodeAsUint64(c.ts1), "a"));
+    ASSERT_OK(db_->Merge(WriteOptions(), cf, "k", EncodeAsUint64(c.ts2), "b"));
+    if (c.ts_low > 0) {
+      ASSERT_OK(db_->IncreaseFullHistoryTsLow(cf, EncodeAsUint64(c.ts_low)));
+    }
+    if (c.recovery_flush) {
+      // Close without a flush, so that recovery replays the WAL and flushes.
+      options.avoid_flush_during_shutdown = true;
+      Reopen(options);
+    } else {
+      ASSERT_OK(Flush());
+    }
+    // The flush, either during recovery or a regular one, wrote one L0 file.
+    // So the operands went through MergeUntil(). The file has the session ID of
+    // the open DB, so a flush in the current session wrote it, not a flush at
+    // shutdown.
+    ASSERT_EQ(1, NumTableFilesAtLevel(0));
+    std::string db_session_id;
+    ASSERT_OK(db_->GetDbSessionId(db_session_id));
+    TablePropertiesCollection props;
+    ASSERT_OK(db_->GetPropertiesOfAllTables(&props));
+    ASSERT_EQ(1, props.size());
+    ASSERT_EQ(db_session_id, props.begin()->second->db_session_id);
+
+    ASSERT_EQ("a.b", GetAtTimestamp(db_.get(), "k", c.read_ts));
+    Close();
+  }
+}
+
+// The eligibility of the next user key must not decide how MergeUntil() treats
+// the operands of the current user key. In this example full_history_ts_low is
+// 5. Key "a" has merge operands at timestamps 3 and 2, both eligible for GC.
+// MergeUntil() then reads "b" at timestamp 7, which is not eligible, and stops
+// because the user key changed.
+TEST_F(DBBasicTestWithTimestamp, MergeBelowTsLowFollowedByKeyAboveTsLow) {
+  Options options = CurrentOptions();
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  options.merge_operator = std::make_shared<StringAppendTESTOperator>('.');
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+
+  ColumnFamilyHandle* const cf = db_->DefaultColumnFamily();
+  // Two L0 files, so that CompactRange() runs a real compaction instead of a
+  // trivial move.
+  ASSERT_OK(db_->Merge(WriteOptions(), cf, "a", EncodeAsUint64(2), "x"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->Merge(WriteOptions(), cf, "a", EncodeAsUint64(3), "y"));
+  ASSERT_OK(db_->Put(WriteOptions(), cf, "b", EncodeAsUint64(7), "v"));
+  ASSERT_OK(Flush());
+
+  ASSERT_OK(db_->IncreaseFullHistoryTsLow(cf, EncodeAsUint64(5)));
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+
+  ASSERT_EQ("x.y", GetAtTimestamp(db_.get(), "a", 5));
+  ASSERT_EQ("v", GetAtTimestamp(db_.get(), "b", 7));
+  Close();
+}
+
+// Returns the internal entries of the DB as "<key>@<ts>:<type>:<value>", for
+// keys with a timestamp of 8 bytes.
+namespace {
+std::vector<std::string> GetEntriesWithTimestamp(DB* db) {
+  std::vector<KeyVersion> versions;
+  EXPECT_OK(GetAllKeyVersions(db, {}, {}, /*max_num_ikeys=*/100, &versions));
+  std::vector<std::string> entries;
+  for (const KeyVersion& v : versions) {
+    const size_t key_size = v.user_key.size() - sizeof(uint64_t);
+    const uint64_t ts = DecodeFixed64(v.user_key.data() + key_size);
+    entries.push_back(v.user_key.substr(0, key_size) + "@" +
+                      std::to_string(ts) + ":" + v.GetTypeName() + ":" +
+                      v.value);
+  }
+  return entries;
+}
+}  // namespace
+
+// A merge operand that is not eligible for GC must not absorb an older version
+// of the same user key. In this example full_history_ts_low is 5. Key "a" has a
+// merge operand "y" at timestamp 6 over older versions below 5. A read at
+// timestamp 5 must return the same result after the compaction as before it.
+TEST_F(DBBasicTestWithTimestamp, MergeAboveTsLowKeepsOlderVersion) {
+  // `older` says what is below full_history_ts_low. The expected entries are
+  // the ones after the compaction. A value below full_history_ts_low gets
+  // timestamp 0 at the bottommost level, and a Delete below it is dropped
+  // together with the Put it hides.
+  enum class Older { kMerge, kPut, kDeleteOverPut };
+  struct Case {
+    const char* name;
+    Older older;
+    std::vector<std::string> expected_entries;
+    std::string expected_at_5;
+    std::string expected_at_7;
+  };
+  const Case cases[] = {
+      {"merge operand x at 3",
+       Older::kMerge,
+       {"a@6:TypeMerge:y", "a@0:TypeValue:x"},
+       "x",
+       "x.y"},
+      {"put x at 3",
+       Older::kPut,
+       {"a@6:TypeMerge:y", "a@0:TypeValue:x"},
+       "x",
+       "x.y"},
+      {"delete at 3 over put z at 1",
+       Older::kDeleteOverPut,
+       {"a@6:TypeMerge:y"},
+       "NotFound: ",
+       "y"},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    Options options = CurrentOptions();
+    options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+    options.merge_operator = std::make_shared<StringAppendTESTOperator>('.');
+    options.disable_auto_compactions = true;
+    DestroyAndReopen(options);
+
+    ColumnFamilyHandle* const cf = db_->DefaultColumnFamily();
+    // Two L0 files, so that CompactRange() runs a real compaction instead of a
+    // trivial move.
+    switch (c.older) {
+      case Older::kMerge:
+        ASSERT_OK(db_->Merge(WriteOptions(), cf, "a", EncodeAsUint64(3), "x"));
+        break;
+      case Older::kPut:
+        ASSERT_OK(db_->Put(WriteOptions(), cf, "a", EncodeAsUint64(3), "x"));
+        break;
+      case Older::kDeleteOverPut:
+        ASSERT_OK(db_->Put(WriteOptions(), cf, "a", EncodeAsUint64(1), "z"));
+        ASSERT_OK(db_->Delete(WriteOptions(), cf, "a", EncodeAsUint64(3)));
+        break;
+    }
+    ASSERT_OK(Flush());
+    ASSERT_OK(db_->Merge(WriteOptions(), cf, "a", EncodeAsUint64(6), "y"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(db_->IncreaseFullHistoryTsLow(cf, EncodeAsUint64(5)));
+    ASSERT_EQ(c.expected_at_5, GetAtTimestamp(db_.get(), "a", 5));
+    ASSERT_EQ(c.expected_at_7, GetAtTimestamp(db_.get(), "a", 7));
+
+    CompactRangeOptions cro;
+    cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+
+    ASSERT_EQ(c.expected_entries, GetEntriesWithTimestamp(db_.get()));
+    ASSERT_EQ(c.expected_at_5, GetAtTimestamp(db_.get(), "a", 5));
+    ASSERT_EQ(c.expected_at_7, GetAtTimestamp(db_.get(), "a", 7));
+    Close();
+  }
+}
+
+// A version at or above full_history_ts_low must not absorb an older version.
+// This must also hold when MergeUntil() combines operands with a partial merge
+// instead of a full merge. StringAppendOperator can do a partial merge; the
+// tests above use StringAppendTESTOperator, which cannot. In this example
+// timestamps are persisted and full_history_ts_low is 5. A flush must keep the
+// operand "x" at timestamp 3 separate from the operand "y" at timestamp 6, so
+// that a read at timestamp 5 still returns "x".
+TEST_F(DBBasicTestWithTimestamp, PartialMergeAboveTsLowKeepsOlderOperand) {
+  Options options = CurrentOptions();
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  options.merge_operator = std::make_shared<StringAppendOperator>('.');
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+
+  ColumnFamilyHandle* const cf = db_->DefaultColumnFamily();
+  ASSERT_OK(db_->Merge(WriteOptions(), cf, "a", EncodeAsUint64(3), "x"));
+  ASSERT_OK(db_->Merge(WriteOptions(), cf, "a", EncodeAsUint64(6), "y"));
+  ASSERT_OK(db_->IncreaseFullHistoryTsLow(cf, EncodeAsUint64(5)));
+  ASSERT_EQ("x", GetAtTimestamp(db_.get(), "a", 5));
+  ASSERT_OK(Flush());
+
+  const std::vector<std::string> expected_entries = {"a@6:TypeMerge:y",
+                                                     "a@3:TypeMerge:x"};
+  ASSERT_EQ(expected_entries, GetEntriesWithTimestamp(db_.get()));
+  ASSERT_EQ("x", GetAtTimestamp(db_.get(), "a", 5));
+  ASSERT_EQ("x.y", GetAtTimestamp(db_.get(), "a", 7));
   Close();
 }
 

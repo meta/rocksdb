@@ -7,9 +7,13 @@
 
 #include <cassert>
 #include <cinttypes>
+#include <climits>
+#include <cstdio>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <string>
+#include <utility>
 
 #include "logging/logging.h"
 #include "options/configurable_helper.h"
@@ -27,9 +31,9 @@
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/options.h"
 #include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
-#include "util/cast_util.h"
 #include "util/string_util.h"
 
 // NOTE: in this file, many option flags that were deprecated
@@ -134,6 +138,22 @@ static Status ParseCompressionOptions(const std::string& value,
   return Status::OK();
 }
 
+static Status CloneTableFactoryForOptionsUpdate(
+    TableFactory* table_factory,
+    std::shared_ptr<TableFactory>* cloned_factory) {
+  assert(table_factory != nullptr);
+  assert(cloned_factory != nullptr);
+
+  std::unique_ptr<TableFactory> clone = table_factory->Clone();
+  if (clone == nullptr) {
+    return Status::InvalidArgument(
+        "Table factory does not support option updates: " +
+        std::string(table_factory->Name()));
+  }
+  *cloned_factory = std::move(clone);
+  return Status::OK();
+}
+
 static Status TableFactoryParseFn(const ConfigOptions& opts,
                                   const std::string& name,
                                   const std::string& value, void* addr) {
@@ -170,7 +190,11 @@ static Status TableFactoryParseFn(const ConfigOptions& opts,
     if (table_factory->get() != nullptr) {
       std::string factory_name = table_factory->get()->Name();
       if (factory_name == TableFactory::kBlockBasedTableName()) {
-        new_factory = table_factory->get()->Clone();
+        s = CloneTableFactoryForOptionsUpdate(table_factory->get(),
+                                              &new_factory);
+        if (!s.ok()) {
+          return s;
+        }
       } else {
         s = Status::InvalidArgument("Cannot modify " + factory_name + " as " +
                                     name);
@@ -185,7 +209,11 @@ static Status TableFactoryParseFn(const ConfigOptions& opts,
     if (table_factory->get() != nullptr) {
       std::string factory_name = table_factory->get()->Name();
       if (factory_name == TableFactory::kPlainTableName()) {
-        new_factory = table_factory->get()->Clone();
+        s = CloneTableFactoryForOptionsUpdate(table_factory->get(),
+                                              &new_factory);
+        if (!s.ok()) {
+          return s;
+        }
       } else {
         s = Status::InvalidArgument("Cannot modify " + factory_name + " as " +
                                     name);
@@ -204,7 +232,10 @@ static Status TableFactoryParseFn(const ConfigOptions& opts,
       s = TableFactory::CreateFromString(opts, value, &new_factory);
     }
   } else if (table_factory->get() != nullptr) {
-    new_factory = table_factory->get()->Clone();
+    s = CloneTableFactoryForOptionsUpdate(table_factory->get(), &new_factory);
+    if (!s.ok()) {
+      return s;
+    }
     // Presumably passing a value for a specific field of the table factory
     s = new_factory->ConfigureOption(opts, name, value);
   } else {
@@ -237,6 +268,13 @@ static std::unordered_map<std::string, OptionTypeInfo>
           OptionVerificationType::kNormal, OptionTypeFlags::kMutable}},
         {"max_compressed_bytes_per_kb",
          {offsetof(struct CompressionOptions, max_compressed_bytes_per_kb),
+          OptionType::kInt, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
+        {"auto_skip",
+         {offsetof(struct CompressionOptions, auto_skip), OptionType::kBoolean,
+          OptionVerificationType::kNormal, OptionTypeFlags::kMutable}},
+        {"auto_skip_min_sample_every",
+         {offsetof(struct CompressionOptions, auto_skip_min_sample_every),
           OptionType::kInt, OptionVerificationType::kNormal,
           OptionTypeFlags::kMutable}},
         {"max_dict_bytes",
@@ -618,6 +656,11 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct MutableCFOptions, blob_file_size),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
           OptionTypeFlags::kMutable}},
+        {"blob_file_writable_file_max_buffer_size",
+         {offsetof(struct MutableCFOptions,
+                   blob_file_writable_file_max_buffer_size),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
         {"blob_compression_type",
          {offsetof(struct MutableCFOptions, blob_compression_type),
           OptionType::kCompressionType, OptionVerificationType::kNormal,
@@ -774,6 +817,11 @@ static std::unordered_map<std::string, OptionTypeInfo>
         {"min_tombstones_for_range_conversion",
          {offsetof(struct MutableCFOptions,
                    min_tombstones_for_range_conversion),
+          OptionType::kUInt32T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
+        {"range_tombstone_conversion_cache_invalidation_threshold",
+         {offsetof(struct MutableCFOptions,
+                   range_tombstone_conversion_cache_invalidation_threshold),
           OptionType::kUInt32T, OptionVerificationType::kNormal,
           OptionTypeFlags::kMutable}},
 };
@@ -1300,6 +1348,11 @@ void MutableCFOptions::Dump(Logger* log) const {
                  memtable_avg_op_scan_flush_trigger);
   ROCKS_LOG_INFO(log, "         min_tombstones_for_range_conversion: %" PRIu32,
                  min_tombstones_for_range_conversion);
+  ROCKS_LOG_INFO(
+      log,
+      "          range_tombstone_conversion_cache_invalidation_threshold: "
+      "%" PRIu32,
+      range_tombstone_conversion_cache_invalidation_threshold);
   // Universal Compaction Options
   ROCKS_LOG_INFO(log, "compaction_options_universal.size_ratio : %d",
                  compaction_options_universal.size_ratio);
@@ -1342,6 +1395,8 @@ void MutableCFOptions::Dump(Logger* log) const {
                  min_blob_size);
   ROCKS_LOG_INFO(log, "                           blob_file_size: %" PRIu64,
                  blob_file_size);
+  ROCKS_LOG_INFO(log, "  blob_file_writable_file_max_buffer_size: %" PRIu64,
+                 blob_file_writable_file_max_buffer_size);
   ROCKS_LOG_INFO(log, "                    blob_compression_type: %s",
                  CompressionTypeToString(blob_compression_type).c_str());
   ROCKS_LOG_INFO(log, "             blob_compression_opts.level: %d",
@@ -1380,6 +1435,25 @@ Status GetMutableOptionsFromStrings(
     *new_options = base_options;
   }
   return s;
+}
+
+bool MutableCFOptionsUnchangedByMap(
+    const MutableCFOptions& base_options,
+    const std::unordered_map<std::string, std::string>& options_map) {
+  for (const auto& opt : options_map) {
+    std::string elem_name;
+    const OptionTypeInfo* opt_info = OptionTypeInfo::Find(
+        opt.first, cf_mutable_options_type_info, &elem_name);
+    if (opt_info == nullptr || !opt_info->IsMutable() ||
+        opt_info->IsConfigurable()) {
+      return false;
+    }
+  }
+  MutableCFOptions new_options;
+  return GetMutableOptionsFromStrings(base_options, options_map,
+                                      /*info_log=*/nullptr, &new_options)
+             .ok() &&
+         new_options == base_options;
 }
 
 Status GetStringFromMutableCFOptions(const ConfigOptions& config_options,

@@ -5,8 +5,12 @@
 
 #pragma once
 
+#include <cstddef>
 #include <memory>
 
+#include "rocksdb/cache.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "table/block_based/block_type.h"
 #include "table/format.h"
 

@@ -7,29 +7,65 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
-#include <cctype>
+#include "rocksdb/options.h"
+
+#include <array>
+#include <atomic>
+#include <cassert>
 #include <cinttypes>
+#include <cstddef>
+#include <cstdio>
 #include <cstring>
+#include <initializer_list>
+#include <limits>
+#include <map>
+#include <memory>
+#include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "cache/lru_cache.h"
 #include "cache/sharded_cache.h"
+#include "options/cf_options.h"
+#include "options/db_options.h"
 #include "options/options_helper.h"
 #include "options/options_parser.h"
-#include "port/port.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/cache.h"
+#include "rocksdb/compaction_filter.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/configurable.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/env.h"
 #include "rocksdb/file_checksum.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/filter_policy.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/listener.h"
 #include "rocksdb/memtablerep.h"
+#include "rocksdb/merge_operator.h"
+#include "rocksdb/rate_limiter.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/sst_partitioner.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
+#include "rocksdb/types.h"
+#include "rocksdb/universal_compaction.h"
 #include "rocksdb/utilities/leveldb_options.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
+#include "rocksdb/version.h"
 #include "table/block_based/filter_policy_internal.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "util/random.h"
-#include "util/stderr_logger.h"
 #include "util/string_util.h"
 #include "utilities/merge_operators/bytesxor.h"
 #include "utilities/merge_operators/sortlist.h"
@@ -131,6 +167,7 @@ TEST_F(OptionsTest, GetOptionsFromMapTest) {
       {"enable_blob_files", "true"},
       {"min_blob_size", "1K"},
       {"blob_file_size", "1G"},
+      {"blob_file_writable_file_max_buffer_size", "128K"},
       {"blob_compression_type", "kZSTD"},
       {"blob_compression_opts", "-14:1:0:0:0:true"},
       {"enable_blob_garbage_collection", "true"},
@@ -198,7 +235,8 @@ TEST_F(OptionsTest, GetOptionsFromMapTest) {
 
   ColumnFamilyOptions base_cf_opt;
   ColumnFamilyOptions new_cf_opt;
-  ConfigOptions exact, loose;
+  ConfigOptions exact;
+  ConfigOptions loose;
   exact.input_strings_escaped = false;
   exact.ignore_unknown_options = false;
   exact.sanity_level = ConfigOptions::kSanityLevelExactMatch;
@@ -291,6 +329,7 @@ TEST_F(OptionsTest, GetOptionsFromMapTest) {
   ASSERT_EQ(new_cf_opt.enable_blob_files, true);
   ASSERT_EQ(new_cf_opt.min_blob_size, 1ULL << 10);
   ASSERT_EQ(new_cf_opt.blob_file_size, 1ULL << 30);
+  ASSERT_EQ(new_cf_opt.blob_file_writable_file_max_buffer_size, 128ULL << 10);
   ASSERT_EQ(new_cf_opt.blob_compression_type, kZSTD);
   ASSERT_EQ(new_cf_opt.blob_compression_opts.level, 1);
   ASSERT_EQ(new_cf_opt.enable_blob_garbage_collection, true);
@@ -1395,7 +1434,8 @@ class CustomEnv : public EnvWrapper {
 };
 
 TEST_F(OptionsTest, GetOptionsFromStringTest) {
-  Options base_options, new_options;
+  Options base_options;
+  Options new_options;
   ConfigOptions config_options;
   config_options.input_strings_escaped = false;
   config_options.ignore_unknown_options = false;
@@ -1513,7 +1553,8 @@ TEST_F(OptionsTest, GetOptionsFromStringTest) {
 }
 
 TEST_F(OptionsTest, DBOptionsSerialization) {
-  Options base_options, new_options;
+  Options base_options;
+  Options new_options;
   Random rnd(301);
   ConfigOptions config_options;
   config_options.input_strings_escaped = false;
@@ -1533,6 +1574,72 @@ TEST_F(OptionsTest, DBOptionsSerialization) {
                                    base_options_file_content, &new_options));
   ASSERT_OK(RocksDBOptionsParser::VerifyDBOptions(config_options, base_options,
                                                   new_options));
+}
+
+TEST_F(OptionsTest, RemoteCompactionPoolNotSerialized) {
+  ConfigOptions config_options;
+  config_options.input_strings_escaped = false;
+  DBOptions options;
+  ASSERT_OK(GetDBOptionsFromString(config_options, DBOptions(),
+                                   "use_separate_remote_compaction_pool=true",
+                                   &options));
+  ASSERT_TRUE(options.use_separate_remote_compaction_pool);
+  std::string serialized;
+  ASSERT_OK(GetStringFromDBOptions(config_options, options, &serialized));
+  ASSERT_EQ(serialized.find("use_separate_remote_compaction_pool"),
+            std::string::npos);
+  DBOptions restored;
+  ASSERT_OK(GetDBOptionsFromString(config_options, DBOptions(), serialized,
+                                   &restored));
+  ASSERT_FALSE(restored.use_separate_remote_compaction_pool);
+  config_options.sanity_level = ConfigOptions::kSanityLevelExactMatch;
+  ASSERT_OK(
+      RocksDBOptionsParser::VerifyDBOptions(config_options, options, restored));
+  ASSERT_OK(GetStringFromMutableDBOptions(
+      config_options, MutableDBOptions(options), &serialized));
+  ASSERT_EQ(serialized.find("use_separate_remote_compaction_pool"),
+            std::string::npos);
+}
+
+TEST_F(OptionsTest, BestEffortsBlobDbRepairNotSerialized) {
+  ConfigOptions config_options;
+  config_options.input_strings_escaped = false;
+  DBOptions options;
+  ASSERT_OK(GetDBOptionsFromString(config_options, DBOptions(),
+                                   "best_efforts_blob_db_repair=true",
+                                   &options));
+  ASSERT_TRUE(options.best_efforts_blob_db_repair);
+  std::string serialized;
+  ASSERT_OK(GetStringFromDBOptions(config_options, options, &serialized));
+  ASSERT_EQ(serialized.find("best_efforts_blob_db_repair"), std::string::npos);
+  DBOptions restored;
+  ASSERT_OK(GetDBOptionsFromString(config_options, DBOptions(), serialized,
+                                   &restored));
+  ASSERT_FALSE(restored.best_efforts_blob_db_repair);
+  config_options.sanity_level = ConfigOptions::kSanityLevelExactMatch;
+  ASSERT_OK(
+      RocksDBOptionsParser::VerifyDBOptions(config_options, options, restored));
+}
+
+TEST_F(OptionsTest, ReadIoExecutorThreadsNotSerialized) {
+  ConfigOptions config_options;
+  config_options.input_strings_escaped = false;
+  DBOptions options;
+  // OPTIONS files written by earlier releases carry the option.
+  ASSERT_OK(GetDBOptionsFromString(config_options, DBOptions(),
+                                   "read_io_executor_threads=4", &options));
+  ASSERT_EQ(options.read_io_executor_threads, 4);
+  std::string serialized;
+  ASSERT_OK(GetStringFromDBOptions(config_options, options, &serialized));
+  ASSERT_EQ(serialized.find("read_io_executor_threads"), std::string::npos);
+  DBOptions restored;
+  ASSERT_OK(GetDBOptionsFromString(config_options, DBOptions(), serialized,
+                                   &restored));
+  ASSERT_EQ(restored.read_io_executor_threads,
+            DBOptions().read_io_executor_threads);
+  config_options.sanity_level = ConfigOptions::kSanityLevelExactMatch;
+  ASSERT_OK(
+      RocksDBOptionsParser::VerifyDBOptions(config_options, options, restored));
 }
 
 TEST_F(OptionsTest, OptionsComposeDecompose) {
@@ -1564,7 +1671,8 @@ TEST_F(OptionsTest, DBOptionsComposeImmutable) {
   // we get same constituent options.
   ConfigOptions config_options;
   Random rnd(301);
-  DBOptions base_opts, new_opts;
+  DBOptions base_opts;
+  DBOptions new_opts;
   test::RandomInitDBOptions(&base_opts, &rnd);
   MutableDBOptions m_opts(base_opts);
   ImmutableDBOptions i_opts(base_opts);
@@ -1596,7 +1704,8 @@ TEST_F(OptionsTest, CFOptionsComposeImmutable) {
   // we get same constituent options.
   ConfigOptions config_options;
   Random rnd(301);
-  ColumnFamilyOptions base_opts, new_opts;
+  ColumnFamilyOptions base_opts;
+  ColumnFamilyOptions new_opts;
   DBOptions dummy;  // Needed to create ImmutableCFOptions
   test::RandomInitCFOptions(&base_opts, dummy, &rnd);
   MutableCFOptions m_opts(base_opts);
@@ -1610,7 +1719,8 @@ TEST_F(OptionsTest, CFOptionsComposeImmutable) {
 
 TEST_F(OptionsTest, GetMutableCFOptions) {
   Random rnd(228);
-  ColumnFamilyOptions base, copy;
+  ColumnFamilyOptions base;
+  ColumnFamilyOptions copy;
   std::string opts_str;
   std::unordered_map<std::string, std::string> opts_map;
   ConfigOptions config_options;
@@ -1618,7 +1728,8 @@ TEST_F(OptionsTest, GetMutableCFOptions) {
 
   test::RandomInitCFOptions(&base, dummy, &rnd);
   ColumnFamilyOptions result;
-  MutableCFOptions m_opts(base), new_opts;
+  MutableCFOptions m_opts(base);
+  MutableCFOptions new_opts;
 
   ASSERT_OK(GetStringFromMutableCFOptions(config_options, m_opts, &opts_str));
   ASSERT_OK(StringToMap(opts_str, &opts_map));
@@ -1632,7 +1743,8 @@ TEST_F(OptionsTest, GetMutableCFOptions) {
 
 TEST_F(OptionsTest, ColumnFamilyOptionsSerialization) {
   Options options;
-  ColumnFamilyOptions base_opt, new_opt;
+  ColumnFamilyOptions base_opt;
+  ColumnFamilyOptions new_opt;
   base_opt.comparator = test::BytewiseComparatorWithU64TsWrapper();
   Random rnd(302);
   ConfigOptions config_options;
@@ -2302,7 +2414,13 @@ TEST_F(OptionsTest, OnlyMutableDBOptions) {
 
   ASSERT_GT(a_names.size(), m_names.size());
   for (const auto& n : m_names) {
-    std::string m, d;
+    std::string m;
+    std::string d;
+    if (n == "use_separate_remote_compaction_pool") {
+      ASSERT_TRUE(mdb_config->GetOption(cfg_opts, n, &m).IsNotSupported());
+      ASSERT_TRUE(db_config->GetOption(cfg_opts, n, &d).IsNotSupported());
+      continue;
+    }
     ASSERT_OK(mdb_config->GetOption(cfg_opts, n, &m));
     ASSERT_OK(db_config->GetOption(cfg_opts, n, &d));
     ASSERT_EQ(m, d);
@@ -2350,7 +2468,8 @@ TEST_F(OptionsTest, OnlyMutableCFOptions) {
 
   ASSERT_GT(a_names.size(), m_names.size());
   for (const auto& n : m_names) {
-    std::string m, d;
+    std::string m;
+    std::string d;
     ASSERT_OK(mcf_config->GetOption(cfg_opts, n, &m));
     ASSERT_OK(cf_config->GetOption(cfg_opts, n, &d));
     ASSERT_EQ(m, d);
@@ -2370,8 +2489,10 @@ TEST_F(OptionsTest, OnlyMutableCFOptions) {
 
 TEST_F(OptionsTest, SstPartitionerTest) {
   ConfigOptions cfg_opts;
-  ColumnFamilyOptions cf_opts, new_opt;
-  std::string opts_str, mismatch;
+  ColumnFamilyOptions cf_opts;
+  ColumnFamilyOptions new_opt;
+  std::string opts_str;
+  std::string mismatch;
 
   ASSERT_OK(SstPartitionerFactory::CreateFromString(
       cfg_opts, SstPartitionerFixedPrefixFactory::kClassName(),
@@ -2405,8 +2526,10 @@ TEST_F(OptionsTest, SstPartitionerTest) {
 
 TEST_F(OptionsTest, FileChecksumGenFactoryTest) {
   ConfigOptions cfg_opts;
-  DBOptions db_opts, new_opt;
-  std::string opts_str, mismatch;
+  DBOptions db_opts;
+  DBOptions new_opt;
+  std::string opts_str;
+  std::string mismatch;
   auto factory = GetFileChecksumGenCrc32cFactory();
 
   cfg_opts.ignore_unsupported_options = false;
@@ -2459,7 +2582,8 @@ class TestTablePropertiesCollectorFactory
 
 TEST_F(OptionsTest, OptionTablePropertiesTest) {
   ConfigOptions cfg_opts;
-  ColumnFamilyOptions orig, copy;
+  ColumnFamilyOptions orig;
+  ColumnFamilyOptions copy;
   orig.table_properties_collector_factories.push_back(
       std::make_shared<TestTablePropertiesCollectorFactory>("1"));
   orig.table_properties_collector_factories.push_back(
@@ -2567,7 +2691,8 @@ static int RegisterTestEventListener(ObjectLibrary& library,
   return 1;
 }
 TEST_F(OptionsTest, OptionsListenerTest) {
-  DBOptions orig, copy;
+  DBOptions orig;
+  DBOptions copy;
   orig.listeners.push_back(std::make_shared<TestEventListener>("1"));
   orig.listeners.push_back(std::make_shared<TestEventListener>("2"));
   orig.listeners.push_back(std::make_shared<TestEventListener>(""));
@@ -2667,6 +2792,7 @@ TEST_F(OptionsOldApiTest, GetOptionsFromMapTest) {
       {"enable_blob_files", "true"},
       {"min_blob_size", "1K"},
       {"blob_file_size", "1G"},
+      {"blob_file_writable_file_max_buffer_size", "128K"},
       {"blob_compression_type", "kZSTD"},
       {"blob_compression_opts", "-14:1:0:0:0:true"},
       {"enable_blob_garbage_collection", "true"},
@@ -2825,6 +2951,7 @@ TEST_F(OptionsOldApiTest, GetOptionsFromMapTest) {
   ASSERT_EQ(new_cf_opt.enable_blob_files, true);
   ASSERT_EQ(new_cf_opt.min_blob_size, 1ULL << 10);
   ASSERT_EQ(new_cf_opt.blob_file_size, 1ULL << 30);
+  ASSERT_EQ(new_cf_opt.blob_file_writable_file_max_buffer_size, 128ULL << 10);
   ASSERT_EQ(new_cf_opt.blob_compression_type, kZSTD);
   ASSERT_EQ(new_cf_opt.blob_compression_opts.level, 1);
   ASSERT_EQ(new_cf_opt.enable_blob_garbage_collection, true);
@@ -2843,7 +2970,8 @@ TEST_F(OptionsOldApiTest, GetOptionsFromMapTest) {
   cf_options_map["write_buffer_size"] = "hello";
   ASSERT_NOK(GetColumnFamilyOptionsFromMap(cf_config_options, base_cf_opt,
                                            cf_options_map, &new_cf_opt));
-  ConfigOptions exact, loose;
+  ConfigOptions exact;
+  ConfigOptions loose;
   exact.sanity_level = ConfigOptions::kSanityLevelExactMatch;
   loose.sanity_level = ConfigOptions::kSanityLevelLooselyCompatible;
 
@@ -3477,7 +3605,8 @@ TEST_F(OptionsOldApiTest, GetPlainTableOptionsFromString) {
 }
 
 TEST_F(OptionsOldApiTest, GetOptionsFromStringTest) {
-  Options base_options, new_options;
+  Options base_options;
+  Options new_options;
   base_options.write_buffer_size = 20;
   base_options.min_write_buffer_number_to_merge = 15;
   BlockBasedTableOptions block_based_table_options;
@@ -3543,7 +3672,8 @@ TEST_F(OptionsOldApiTest, GetOptionsFromStringTest) {
 }
 
 TEST_F(OptionsOldApiTest, DBOptionsSerialization) {
-  Options base_options, new_options;
+  Options base_options;
+  Options new_options;
   Random rnd(301);
 
   // Phase 1: Make big change in base_options
@@ -3568,7 +3698,8 @@ TEST_F(OptionsOldApiTest, DBOptionsSerialization) {
 
 TEST_F(OptionsOldApiTest, ColumnFamilyOptionsSerialization) {
   Options options;
-  ColumnFamilyOptions base_opt, new_opt;
+  ColumnFamilyOptions base_opt;
+  ColumnFamilyOptions new_opt;
   Random rnd(302);
   // Phase 1: randomly assign base_opt
   // custom type options
@@ -3604,7 +3735,9 @@ TEST_F(OptionsOldApiTest, ColumnFamilyOptionsSerialization) {
 
 class OptionsParserTest : public testing::Test {
  public:
-  OptionsParserTest() { fs_.reset(new test::StringFS(FileSystem::Default())); }
+  OptionsParserTest() {
+    fs_ = std::make_shared<test::StringFS>(FileSystem::Default());
+  }
 
  protected:
   std::shared_ptr<test::StringFS> fs_;
@@ -4026,6 +4159,21 @@ void VerifyCFPointerTypedOptions(
   }
 }
 
+TEST_F(OptionsParserTest, RemoteCompactionPoolNotPersisted) {
+  DBOptions options;
+  options.use_separate_remote_compaction_pool = true;
+  const std::string file_name = "remote-compaction-pool-options.ini";
+  ASSERT_OK(PersistRocksDBOptions(WriteOptions(), options, {"default"},
+                                  {ColumnFamilyOptions()}, file_name,
+                                  fs_.get()));
+  RocksDBOptionsParser parser;
+  ConfigOptions config_options;
+  ASSERT_OK(parser.Parse(config_options, file_name, fs_.get()));
+  ASSERT_EQ(parser.db_opt_map()->count("use_separate_remote_compaction_pool"),
+            0U);
+  ASSERT_FALSE(parser.db_opt()->use_separate_remote_compaction_pool);
+}
+
 TEST_F(OptionsParserTest, Readahead) {
   DBOptions base_db_opt;
   std::vector<ColumnFamilyOptions> base_cf_opts;
@@ -4106,7 +4254,7 @@ TEST_F(OptionsParserTest, DumpAndParse) {
     } else if (c == 5) {
       // A table factory that doesn't support deserialization should be
       // supported.
-      cf_opt.table_factory.reset(new UnregisteredTableFactory());
+      cf_opt.table_factory = std::make_shared<UnregisteredTableFactory>();
     }
     base_cf_opts.emplace_back(cf_opt);
   }
@@ -4561,7 +4709,8 @@ TEST_P(OptionsSanityCheckTest, DBOptionsSanityCheck) {
 
     // Okay to change file_checksum_gen_factory form nullptr to non-nullptr
     ASSERT_EQ(opts.file_checksum_gen_factory.get(), nullptr);
-    opts.file_checksum_gen_factory.reset(new MockFileChecksumGenFactory());
+    opts.file_checksum_gen_factory =
+        std::make_shared<MockFileChecksumGenFactory>();
 
     // persist the change
     ASSERT_OK(PersistDBOptions(opts));
@@ -4670,7 +4819,8 @@ static void TestAndCompareOption(const ConfigOptions& config_options,
                                  const OptionTypeInfo& opt_info,
                                  const std::string& opt_name, void* base_ptr,
                                  void* comp_ptr, bool strip = false) {
-  std::string result, mismatch;
+  std::string result;
+  std::string mismatch;
   ASSERT_OK(opt_info.Serialize(config_options, opt_name, base_ptr, &result));
   if (strip) {
     ASSERT_EQ(result.at(0), '{');
@@ -4710,43 +4860,53 @@ class OptionTypeInfoTest : public testing::Test {};
 TEST_F(OptionTypeInfoTest, BasicTypes) {
   ConfigOptions config_options;
   {
-    bool a = true, b = false;
+    bool a = true;
+    bool b = false;
     TestOptInfo(config_options, OptionType::kBoolean, &a, &b);
   }
   {
-    int a = 100, b = 200;
+    int a = 100;
+    int b = 200;
     TestOptInfo(config_options, OptionType::kInt, &a, &b);
   }
   {
-    int32_t a = 100, b = 200;
+    int32_t a = 100;
+    int32_t b = 200;
     TestOptInfo(config_options, OptionType::kInt32T, &a, &b);
   }
   {
-    int64_t a = 100, b = 200;
+    int64_t a = 100;
+    int64_t b = 200;
     TestOptInfo(config_options, OptionType::kInt64T, &a, &b);
   }
   {
-    unsigned int a = 100, b = 200;
+    unsigned int a = 100;
+    unsigned int b = 200;
     TestOptInfo(config_options, OptionType::kUInt, &a, &b);
   }
   {
-    uint32_t a = 100, b = 200;
+    uint32_t a = 100;
+    uint32_t b = 200;
     TestOptInfo(config_options, OptionType::kUInt32T, &a, &b);
   }
   {
-    uint64_t a = 100, b = 200;
+    uint64_t a = 100;
+    uint64_t b = 200;
     TestOptInfo(config_options, OptionType::kUInt64T, &a, &b);
   }
   {
-    size_t a = 100, b = 200;
+    size_t a = 100;
+    size_t b = 200;
     TestOptInfo(config_options, OptionType::kSizeT, &a, &b);
   }
   {
-    std::string a = "100", b = "200";
+    std::string a = "100";
+    std::string b = "200";
     TestOptInfo(config_options, OptionType::kString, &a, &b);
   }
   {
-    double a = 1.0, b = 2.0;
+    double a = 1.0;
+    double b = 2.0;
     TestOptInfo(config_options, OptionType::kDouble, &a, &b);
   }
 }
@@ -4798,6 +4958,40 @@ TEST_F(OptionTypeInfoTest, TestInvalidArgs) {
                            });
   ASSERT_OK(func_info.Parse(config_options, "b", "1", &i));
   ASSERT_NOK(func_info.Parse(config_options, "b", "x", &i));
+}
+
+TEST_F(OptionTypeInfoTest, StringMapRejectsMalformedEntries) {
+  ConfigOptions config_options;
+  OptionTypeInfo string_map = OptionTypeInfo::StringMap(
+      0, OptionVerificationType::kNormal, OptionTypeFlags::kNone);
+  const std::map<std::string, std::string> expected = {{"existing", "value"}};
+
+  for (const char* malformed : {"{00;}", "{00=zz;}"}) {
+    SCOPED_TRACE(malformed);
+    std::map<std::string, std::string> parsed = expected;
+    ASSERT_TRUE(string_map.Parse(config_options, "map", malformed, &parsed)
+                    .IsInvalidArgument());
+    ASSERT_EQ(parsed, expected);
+  }
+}
+
+TEST_F(OptionTypeInfoTest, EncodedStringRejectsMalformedHex) {
+  ConfigOptions config_options;
+  OptionTypeInfo encoded_string(0, OptionType::kEncodedString);
+  const std::string expected = "existing";
+
+  // An odd number of digits, and a digit that is not hex.
+  for (const char* malformed : {"616", "61zz"}) {
+    SCOPED_TRACE(malformed);
+    std::string parsed = expected;
+    ASSERT_TRUE(encoded_string.Parse(config_options, "str", malformed, &parsed)
+                    .IsInvalidArgument());
+    ASSERT_EQ(parsed, expected);
+  }
+
+  std::string parsed;
+  ASSERT_OK(encoded_string.Parse(config_options, "str", "6162", &parsed));
+  ASSERT_EQ(parsed, "ab");
 }
 
 TEST_F(OptionTypeInfoTest, TestParseFunc) {
@@ -4987,9 +5181,11 @@ TEST_F(OptionTypeInfoTest, TestCustomEnum) {
       {"C", TestEnum::kC},
   };
   OptionTypeInfo opt_info = OptionTypeInfo::Enum<TestEnum>(0, &enum_map);
-  TestEnum e1, e2;
+  TestEnum e1;
+  TestEnum e2;
   ConfigOptions config_options;
-  std::string result, mismatch;
+  std::string result;
+  std::string mismatch;
 
   e2 = TestEnum::kA;
 
@@ -5011,42 +5207,48 @@ TEST_F(OptionTypeInfoTest, TestCustomEnum) {
 TEST_F(OptionTypeInfoTest, TestBuiltinEnum) {
   ConfigOptions config_options;
   for (const auto& iter : OptionsHelper::compaction_style_string_map) {
-    CompactionStyle e1, e2;
+    CompactionStyle e1;
+    CompactionStyle e2;
     TestParseAndCompareOption(config_options,
                               OptionTypeInfo(0, OptionType::kCompactionStyle),
                               "CompactionStyle", iter.first, &e1, &e2);
     ASSERT_EQ(e1, iter.second);
   }
   for (const auto& iter : OptionsHelper::compaction_pri_string_map) {
-    CompactionPri e1, e2;
+    CompactionPri e1;
+    CompactionPri e2;
     TestParseAndCompareOption(config_options,
                               OptionTypeInfo(0, OptionType::kCompactionPri),
                               "CompactionPri", iter.first, &e1, &e2);
     ASSERT_EQ(e1, iter.second);
   }
   for (const auto& iter : OptionsHelper::compression_type_string_map) {
-    CompressionType e1, e2;
+    CompressionType e1;
+    CompressionType e2;
     TestParseAndCompareOption(config_options,
                               OptionTypeInfo(0, OptionType::kCompressionType),
                               "CompressionType", iter.first, &e1, &e2);
     ASSERT_EQ(e1, iter.second);
   }
   for (const auto& iter : OptionsHelper::compaction_stop_style_string_map) {
-    CompactionStopStyle e1, e2;
+    CompactionStopStyle e1;
+    CompactionStopStyle e2;
     TestParseAndCompareOption(
         config_options, OptionTypeInfo(0, OptionType::kCompactionStopStyle),
         "CompactionStopStyle", iter.first, &e1, &e2);
     ASSERT_EQ(e1, iter.second);
   }
   for (const auto& iter : OptionsHelper::checksum_type_string_map) {
-    ChecksumType e1, e2;
+    ChecksumType e1;
+    ChecksumType e2;
     TestParseAndCompareOption(config_options,
                               OptionTypeInfo(0, OptionType::kChecksumType),
                               "CheckSumType", iter.first, &e1, &e2);
     ASSERT_EQ(e1, iter.second);
   }
   for (const auto& iter : OptionsHelper::encoding_type_string_map) {
-    EncodingType e1, e2;
+    EncodingType e1;
+    EncodingType e2;
     TestParseAndCompareOption(config_options,
                               OptionTypeInfo(0, OptionType::kEncodingType),
                               "EncodingType", iter.first, &e1, &e2);
@@ -5085,7 +5287,8 @@ TEST_F(OptionTypeInfoTest, TestStruct) {
   OptionTypeInfo extended_info = OptionTypeInfo::Struct(
       "e", &extended_type_map, 0, OptionVerificationType::kNormal,
       OptionTypeFlags::kMutable);
-  Extended e1, e2;
+  Extended e1;
+  Extended e2;
   ConfigOptions config_options;
   std::string mismatch;
   TestParseAndCompareOption(config_options, basic_info, "b", "{i=33;s=33}",
@@ -5142,7 +5345,8 @@ TEST_F(OptionTypeInfoTest, TestArrayType) {
   OptionTypeInfo array_info = OptionTypeInfo::Array<std::string, 4>(
       0, OptionVerificationType::kNormal, OptionTypeFlags::kNone,
       {0, OptionType::kString});
-  std::array<std::string, 4> array1, array2;
+  std::array<std::string, 4> array1;
+  std::array<std::string, 4> array2;
   std::string mismatch;
 
   ConfigOptions config_options;
@@ -5168,7 +5372,8 @@ TEST_F(OptionTypeInfoTest, TestArrayType) {
   ASSERT_EQ(array1[2], "c");
   ASSERT_EQ(array1[3], "d");
 
-  std::array<std::string, 3> array3, array4;
+  std::array<std::string, 3> array3;
+  std::array<std::string, 3> array4;
   OptionTypeInfo bar_info = OptionTypeInfo::Array<std::string, 3>(
       0, OptionVerificationType::kNormal, OptionTypeFlags::kNone,
       {0, OptionType::kString}, '|');
@@ -5204,7 +5409,8 @@ TEST_F(OptionTypeInfoTest, TestVectorType) {
   OptionTypeInfo vec_info = OptionTypeInfo::Vector<std::string>(
       0, OptionVerificationType::kNormal, OptionTypeFlags::kNone,
       {0, OptionType::kString});
-  std::vector<std::string> vec1, vec2;
+  std::vector<std::string> vec1;
+  std::vector<std::string> vec2;
   std::string mismatch;
 
   ConfigOptions config_options;
@@ -5273,10 +5479,12 @@ TEST_F(OptionTypeInfoTest, TestStaticType) {
   };
 
   ConfigOptions config_options;
-  SimpleOptions opts, copy;
+  SimpleOptions opts;
+  SimpleOptions copy;
   opts.size = 12345;
   opts.verify = false;
-  std::string str, mismatch;
+  std::string str;
+  std::string mismatch;
 
   ASSERT_OK(
       OptionTypeInfo::SerializeType(config_options, type_map, &opts, &str));

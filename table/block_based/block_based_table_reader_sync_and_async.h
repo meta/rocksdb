@@ -172,6 +172,7 @@ DEFINE_SYNC_AND_ASYNC(BlocklikeStatus<TBlocklike>,
         if (get_context) {
           switch (TBlocklike::kBlockType) {
             case BlockType::kIndex:
+            case BlockType::kUserDefinedIndex:
               ++get_context->get_context_stats_.num_index_read;
               break;
             case BlockType::kFilter:
@@ -293,6 +294,7 @@ DEFINE_SYNC_AND_ASYNC(BlocklikeStatus<TBlocklike>,
     if (get_context) {
       switch (TBlocklike::kBlockType) {
         case BlockType::kIndex:
+        case BlockType::kUserDefinedIndex:
           ++(get_context->get_context_stats_.num_index_read);
           break;
         case BlockType::kFilter:
@@ -403,6 +405,7 @@ DEFINE_SYNC_AND_ASYNC(TBlockIter*, BlockBasedTable::NewDataBlockIterator)(
   // 2. it's pointing to immortal source. If own_bytes is true then we are
   //    not reading data from the original source, whether immortal or not.
   //    Otherwise, the block is pinned iff the source is immortal.
+  // Relied upon by BlockBasedTableIterator::IsDataBlockFromImmortalSource().
   const bool block_contents_pinned =
       block.IsCached() ||
       (!block.GetValue()->own_bytes() && rep_->immortal_table);
@@ -466,6 +469,7 @@ DEFINE_SYNC_AND_ASYNC(TBlockIter*, BlockBasedTable::NewDataBlockIterator)(
   // 2. it's pointing to immortal source. If own_bytes is true then we are
   //    not reading data from the original source, whether immortal or not.
   //    Otherwise, the block is pinned iff the source is immortal.
+  // Relied upon by BlockBasedTableIterator::IsDataBlockFromImmortalSource().
   const bool block_contents_pinned =
       block.IsCached() ||
       (!block.GetValue()->own_bytes() && rep_->immortal_table);
@@ -536,17 +540,26 @@ DEFINE_SYNC_AND_ASYNC(Status, BlockBasedTable::Get)
   TEST_SYNC_POINT("BlockBasedTable::Get:AfterFilterMatch");
   if (may_match) {
     IndexBlockIter iiter_on_stack;
+    std::optional<FastPartitionIndexGetIter> fast_part_iiter_on_stack;
     // if prefix_extractor found in block differs from options, disable
     // BlockPrefixIndex. Only do this check when index_type is kHashSearch.
     bool need_upper_bound_check = false;
     if (rep_->index_type == BlockBasedTableOptions::kHashSearch) {
       need_upper_bound_check = PrefixExtractorChanged(prefix_extractor);
     }
-    auto iiter =
-        NewIndexIterator(read_options, need_upper_bound_check, &iiter_on_stack,
-                         get_context, &lookup_context);
+    InternalIteratorBase<IndexValue>* iiter = nullptr;
+    if (rep_->partition_index_reader != nullptr) {
+      iiter = rep_->partition_index_reader->TryNewFastGetIterator(
+          read_options, &iiter_on_stack, &fast_part_iiter_on_stack, get_context,
+          &lookup_context);
+    }
+    if (iiter == nullptr) {
+      iiter = NewIndexIterator(read_options, need_upper_bound_check,
+                               &iiter_on_stack, get_context, &lookup_context);
+    }
     std::unique_ptr<InternalIteratorBase<IndexValue>> iiter_unique_ptr;
-    if (iiter != &iiter_on_stack) {
+    if (iiter != &iiter_on_stack && (!fast_part_iiter_on_stack.has_value() ||
+                                     iiter != &(*fast_part_iiter_on_stack))) {
       iiter_unique_ptr.reset(iiter);
     }
 
@@ -568,6 +581,18 @@ DEFINE_SYNC_AND_ASYNC(Status, BlockBasedTable::Get)
     // hit never opens this table and so cannot resolve same-file references.
     const bool defer_embedded_wide_columns =
         embedded_scratch.has_value() && !get_context->HasReplayLog();
+#if defined(WITH_COROUTINES)
+    // Data blocks found in the block cache need no I/O, so look them up here,
+    // without the coroutine frames of NewDataBlockIterator(), which cost more
+    // than the lookup. Blocks of a table with a compression dictionary are
+    // looked up with the dictionary, so they keep the coroutine path.
+    const bool lookup_data_block_in_cache =
+        rep_->uncompression_dict_reader == nullptr &&
+        ShouldUseDataBlockCacheForIterator(rep_->table_options, read_options,
+                                           rep_->ioptions.allow_mmap_reads);
+#else
+    constexpr bool lookup_data_block_in_cache = false;
+#endif
     for (iiter->Seek(key); iiter->Valid() && !done; iiter->Next()) {
       IndexValue v = iiter->value();
 
@@ -589,11 +614,45 @@ DEFINE_SYNC_AND_ASYNC(Status, BlockBasedTable::Get)
       DataBlockIter biter;
       uint64_t referenced_data_size = 0;
       Status tmp_status;
-      CO_AWAIT(NewDataBlockIterator, read_options, v.handle, &biter,
-               BlockType::kData, get_context, &lookup_data_block_context,
-               /*prefetch_buffer=*/nullptr, /*for_compaction=*/false,
-               /*async_read=*/false, tmp_status,
-               /*use_block_cache_for_lookup=*/true);
+      bool block_cache_hit = false;
+      if (lookup_data_block_in_cache) {
+        CachableEntry<Block> block;
+        {
+          // Times the lookup; the overload called below times the iterator
+          // setup. Together they cover what NewDataBlockIterator() times.
+          PERF_TIMER_GUARD(new_table_block_iter_nanos);
+          const CacheKey cache_key =
+              GetCacheKey(rep_->base_cache_key, v.handle);
+          tmp_status = GetDataBlockFromCache(
+              cache_key.AsSlice(),
+              BlockCacheInterface<Block_kData>{
+                  rep_->table_options.block_cache.get()},
+              &block.As<Block_kData>(), get_context, rep_->decompressor.get());
+          block_cache_hit =
+              block.GetValue() != nullptr || block.GetCacheHandle() != nullptr;
+          if (block_cache_hit && block_cache_tracer_ &&
+              block_cache_tracer_->is_tracing_enabled()) {
+            SaveLookupContextOrTraceRecord(
+                cache_key.AsSlice(), /*is_cache_hit=*/true, read_options,
+                block.As<Block_kData>().GetValue(), &lookup_data_block_context);
+          }
+        }
+        if (block_cache_hit) {
+          TEST_SYNC_POINT("BlockBasedTable::Get:DataBlockCacheHit");
+          NewDataBlockIterator<DataBlockIter>(read_options, block, &biter,
+                                              tmp_status);
+        }
+      }
+      if (!block_cache_hit) {
+        // A block the lookup above missed is read without a second lookup, so
+        // the miss is counted once. Without that lookup, NewDataBlockIterator()
+        // looks the block up itself.
+        CO_AWAIT(NewDataBlockIterator, read_options, v.handle, &biter,
+                 BlockType::kData, get_context, &lookup_data_block_context,
+                 /*prefetch_buffer=*/nullptr, /*for_compaction=*/false,
+                 /*async_read=*/false, tmp_status,
+                 /*use_block_cache_for_lookup=*/!lookup_data_block_in_cache);
+      }
 
       if (read_options.read_tier == kBlockCacheTier &&
           biter.status().IsIncomplete()) {
@@ -752,6 +811,15 @@ DEFINE_SYNC_AND_ASYNC(void, BlockBasedTable::RetrieveMultipleBlocks)
     CO_RETURN;
   }
 
+  if (options.read_tier == kBlockCacheTier) {
+    for (size_t i = 0; i < handles->size(); ++i) {
+      if (!(*handles)[i].IsNull()) {
+        statuses[i] = Status::Incomplete("no blocking io");
+      }
+    }
+    CO_RETURN;
+  }
+
   // In direct IO mode, blocks share the direct io buffer.
   // Otherwise, blocks share the scratch buffer.
   const bool use_shared_buffer = file->use_direct_io() || scratch != nullptr;
@@ -776,9 +844,9 @@ DEFINE_SYNC_AND_ASYNC(void, BlockBasedTable::RetrieveMultipleBlocks)
     // If current block is adjacent to the previous one, at the same time,
     // compression is enabled and there is no compressed cache, we combine
     // the two block read as one.
-    // We don't combine block reads here in direct IO mode, because when doing
-    // direct IO read, the block requests will be realigned and merged when
-    // necessary.
+    // We don't combine block reads here in direct IO mode. MultiRead()
+    // realigns and merges direct IO requests when necessary, but the async_io
+    // path below reads each request on its own.
     if ((use_shared_buffer || use_fs_scratch) && !file->use_direct_io() &&
         prev_end == handle.offset()) {
       req_offset_for_block.emplace_back(prev_len);
@@ -835,14 +903,14 @@ DEFINE_SYNC_AND_ASYNC(void, BlockBasedTable::RetrieveMultipleBlocks)
     IOStatus s = file->PrepareIOOptions(options, opts, &dbg);
     if (s.ok()) {
 #if defined(WITH_COROUTINES)
-      // RandomAccessFileReader handles direct IO alignment and delegates to the
-      // file coroutine read path.
+      // RandomAccessFileReader handles direct IO alignment on both paths. On
+      // the async_io path each direct-IO request is aligned and read on its
+      // own, so adjacent blocks can read (and charge the rate limiter for) a
+      // shared aligned page twice. Each request keeps its aligned buffer in
+      // fs_scratch until the blocks below are parsed.
       if (batch->context()->use_coro_read()) {
         s = co_await file->MultiReadCoroutine(
             opts, &read_reqs[0], read_reqs.size(), &direct_io_context, &dbg);
-      } else if (file->use_direct_io()) {
-        s = file->MultiRead(opts, &read_reqs[0], read_reqs.size(),
-                            &direct_io_context, &dbg);
       } else {
         co_await batch->context()->reader().MultiReadAsync(
             file, opts, &read_reqs[0], read_reqs.size(), &dbg);
@@ -944,8 +1012,8 @@ DEFINE_SYNC_AND_ASYNC(void, BlockBasedTable::RetrieveMultipleBlocks)
           IODebugContext dbg;
           IOStatus io_s = file->PrepareIOOptions(options, opts, &dbg);
           opts.verify_and_reconstruct_read = true;
-          io_s = file->Read(opts, handle.offset(), BlockSizeWithTrailer(handle),
-                            &result, const_cast<char*>(data), nullptr, &dbg);
+          io_s = file->Read(handle.offset(), BlockSizeWithTrailer(handle), opts,
+                            &result, const_cast<char*>(data), &dbg);
           if (io_s.ok()) {
             assert(result.data() == data);
             assert(result.size() == BlockSizeWithTrailer(handle));
@@ -1017,17 +1085,27 @@ DEFINE_SYNC_AND_ASYNC(void, BlockBasedTable::MultiGet)
 
   if (!sst_file_range.empty()) {
     IndexBlockIter iiter_on_stack;
+    std::optional<FastPartitionIndexGetIter> fast_part_iiter_on_stack;
     // if prefix_extractor found in block differs from options, disable
     // BlockPrefixIndex. Only do this check when index_type is kHashSearch.
     bool need_upper_bound_check = false;
     if (rep_->index_type == BlockBasedTableOptions::kHashSearch) {
       need_upper_bound_check = PrefixExtractorChanged(prefix_extractor);
     }
-    auto iiter = NewIndexIterator(
-        read_options, need_upper_bound_check, &iiter_on_stack,
-        sst_file_range.begin()->get_context, &metadata_lookup_context);
+    InternalIteratorBase<IndexValue>* iiter = nullptr;
+    if (rep_->partition_index_reader != nullptr) {
+      iiter = rep_->partition_index_reader->TryNewFastGetIterator(
+          read_options, &iiter_on_stack, &fast_part_iiter_on_stack,
+          sst_file_range.begin()->get_context, &metadata_lookup_context);
+    }
+    if (iiter == nullptr) {
+      iiter = NewIndexIterator(
+          read_options, need_upper_bound_check, &iiter_on_stack,
+          sst_file_range.begin()->get_context, &metadata_lookup_context);
+    }
     std::unique_ptr<InternalIteratorBase<IndexValue>> iiter_unique_ptr;
-    if (iiter != &iiter_on_stack) {
+    if (iiter != &iiter_on_stack && (!fast_part_iiter_on_stack.has_value() ||
+                                     iiter != &(*fast_part_iiter_on_stack))) {
       iiter_unique_ptr.reset(iiter);
     }
 
@@ -1040,7 +1118,15 @@ DEFINE_SYNC_AND_ASYNC(void, BlockBasedTable::MultiGet)
     // disabled. (Limited options as element type is not default contructible.)
     std::vector<BlockCacheLookupContext> data_lookup_contexts;
     MultiGetContext::Mask reused_mask = 0;
-    char stack_buf[kMultiGetReadStackBufSize];
+#ifdef WITH_COROUTINES
+    // Coroutine mode allocates scratch on the heap, so allocate the required
+    // size when I/O is needed instead of embedding an 8 KiB buffer in the
+    // frame.
+    constexpr size_t kStackBufSize = 0;
+#else
+    constexpr size_t kStackBufSize = kMultiGetReadStackBufSize;
+#endif
+    std::array<char, kStackBufSize> stack_buf;
     std::unique_ptr<char[]> block_buf;
     if (block_cache_tracer_ && block_cache_tracer_->is_tracing_enabled()) {
       // Awkward because BlockCacheLookupContext is not CopyAssignable
@@ -1215,11 +1301,11 @@ DEFINE_SYNC_AND_ASYNC(void, BlockBasedTable::MultiGet)
         //    alloc heap bufs
         // 2. If blocks are uncompressed, alloc heap bufs
         // 3. If blocks are compressed and no compressed block cache, use
-        //    stack buf
+        //    scratch storage
         if (!use_fs_scratch && !rep_->file->use_direct_io() &&
             rep_->decompressor) {
-          if (total_len <= kMultiGetReadStackBufSize) {
-            scratch = stack_buf;
+          if (total_len <= stack_buf.size()) {
+            scratch = stack_buf.data();
           } else {
             scratch = new char[total_len];
             block_buf.reset(scratch);
@@ -1321,6 +1407,7 @@ DEFINE_SYNC_AND_ASYNC(void, BlockBasedTable::MultiGet)
           // Update Saver.state to Found because we are only looking for
           // whether we can guarantee the key is not there with kBlockCacheTier
           get_context->MarkKeyMayExist();
+          s = biter->status();
           break;
         }
         if (!biter->status().ok()) {

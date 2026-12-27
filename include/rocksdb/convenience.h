@@ -5,18 +5,24 @@
 
 #pragma once
 
+#include <cstddef>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "rocksdb/compression_type.h"
+#include "rocksdb/configurable.h"
 #include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "rocksdb/table.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
-class Env;
-class Logger;
+class MemTableRepFactory;
 class ObjectRegistry;
 
 struct ColumnFamilyOptions;
@@ -324,8 +330,10 @@ Status GetDBOptionsFromMap(
 //       per key and use_block_based_builder enabled.
 //
 // * block_cache / block_cache_compressed:
-//   We currently only support LRU cache in the GetOptions API.  The LRU
-//   cache can be set by directly specifying its size.
+//   The GetOptions API supports an LRUCache, set by its size or by
+//   name-value pairs, and an S3FifoCache, set with an s3fifo_cache:// string
+//   (see Cache::CreateFromString). The LRU cache can be set by directly
+//   specifying its size.
 //   [Example]:
 //   - Passing {"block_cache", "1M"} in GetBlockBasedTableOptionsFromMap is
 //     equivalent to setting block_cache using NewLRUCache(1024 * 1024).

@@ -5,6 +5,8 @@
 
 #include "rocksdb/table_properties.h"
 
+#include <unordered_map>
+
 #include "db/seqno_to_time_mapping.h"
 #include "port/malloc.h"
 #include "port/port.h"
@@ -21,6 +23,10 @@ namespace ROCKSDB_NAMESPACE {
 
 const uint32_t TablePropertiesCollectorFactory::Context::kUnknownColumnFamily =
     std::numeric_limits<int32_t>::max();
+// Out-of-line definitions for these in-class-initialized constants, needed
+// because they are ODR-used (e.g. bound to a const reference).
+const int TablePropertiesCollectorFactory::Context::kUnknownLevelAtCreation;
+const int TablePropertiesCollectorFactory::Context::kUnknownNumLevels;
 
 namespace {
 void AppendProperty(std::string& props, const std::string& key,
@@ -72,7 +78,83 @@ std::string CompressionTypeDisplayName(
   }
   return CompressionTypeToString(compression_type);
 }
+
+// lsm_info_at_creation bit layout (see LsmInfoAtCreation / TableProperties::
+// lsm_info_at_creation). LSB first; low bits are kept stable so the encoding
+// can be extended by defining currently-reserved higher bits, and readers
+// ignore bits they do not recognize.
+//   bits [0..7]  level_at_creation natural value (0..254) when applicable;
+//                0xff means "applicable but level unknown" (e.g. DB repairer)
+//   bits [8..9]  0 = unknown, 1 = applicable & not bottommost,
+//                2 = applicable & bottommost, 3 = not applicable
+//   bits [10..]  reserved for future informational fields
+constexpr int kLsmLevelBits = 8;
+constexpr uint64_t kLsmLevelMask = (uint64_t{1} << kLsmLevelBits) - 1;
+// Sentinel level value (0xff) meaning "applicable but level unknown".
+constexpr uint64_t kLsmLevelUnknown = kLsmLevelMask;
+constexpr int kLsmStateShift = kLsmLevelBits;
+constexpr uint64_t kLsmStateMask = uint64_t{3} << kLsmStateShift;
+// Values for the 2-bit state field (bits [8..9]).
+constexpr uint64_t kLsmStateUnknown = 0;
+constexpr uint64_t kLsmStateNotBottommost = 1;
+constexpr uint64_t kLsmStateBottommost = 2;
+constexpr uint64_t kLsmStateNotApplicable = 3;
 }  // namespace
+
+LsmInfoAtCreation LsmInfoAtCreation::Applicable(int level_at_creation,
+                                                bool is_bottommost) {
+  LsmInfoAtCreation info;
+  info.applicability = Applicability::kApplicable;
+  info.level_at_creation = level_at_creation;
+  info.is_bottommost = is_bottommost;
+  return info;
+}
+
+LsmInfoAtCreation LsmInfoAtCreation::NotApplicable() {
+  LsmInfoAtCreation info;
+  info.applicability = Applicability::kNotApplicable;
+  return info;
+}
+
+uint64_t LsmInfoAtCreation::Encode() const {
+  switch (applicability) {
+    case Applicability::kUnknown:
+      return kLsmStateUnknown << kLsmStateShift;
+    case Applicability::kNotApplicable:
+      return kLsmStateNotApplicable << kLsmStateShift;
+    case Applicability::kApplicable: {
+      // Store the level as its natural value; kLsmLevelUnknown (0xff) encodes
+      // an unknown or out-of-range level.
+      uint64_t level_field =
+          (level_at_creation >= 0 &&
+           static_cast<uint64_t>(level_at_creation) < kLsmLevelUnknown)
+              ? static_cast<uint64_t>(level_at_creation)
+              : kLsmLevelUnknown;
+      uint64_t state =
+          is_bottommost ? kLsmStateBottommost : kLsmStateNotBottommost;
+      return level_field | (state << kLsmStateShift);
+    }
+  }
+  return 0;
+}
+
+LsmInfoAtCreation LsmInfoAtCreation::DecodeFrom(uint64_t encoded) {
+  uint64_t state = (encoded & kLsmStateMask) >> kLsmStateShift;
+  switch (state) {
+    case kLsmStateNotBottommost:
+    case kLsmStateBottommost: {
+      uint64_t level_field = encoded & kLsmLevelMask;
+      int level = level_field == kLsmLevelUnknown
+                      ? kUnknownLevel
+                      : static_cast<int>(level_field);
+      return Applicable(level, state == kLsmStateBottommost);
+    }
+    case kLsmStateNotApplicable:
+      return NotApplicable();
+    default:
+      return LsmInfoAtCreation{};
+  }
+}
 
 std::string TableProperties::ToString(const std::string& prop_delim,
                                       const std::string& kv_delim) const {
@@ -101,6 +183,8 @@ std::string TableProperties::ToString(const std::string& prop_delim,
                  prop_delim, kv_delim);
   AppendProperty(result, "raw value size", raw_value_size, prop_delim,
                  kv_delim);
+  AppendProperty(result, "referenced blob bytes",
+                 referenced_blob_bytes.value_or(0), prop_delim, kv_delim);
   AppendProperty(result, "raw average value size",
                  num_entries != 0 ? 1.0 * raw_value_size / num_entries : 0.0,
                  prop_delim, kv_delim);
@@ -127,6 +211,9 @@ std::string TableProperties::ToString(const std::string& prop_delim,
                  kv_delim);
   AppendProperty(result, "(estimated) table size",
                  data_size + index_size + filter_size, prop_delim, kv_delim);
+  AppendProperty(result, "standard index is stub",
+                 static_cast<int>(standard_index_is_stub), prop_delim,
+                 kv_delim);
 
   AppendProperty(
       result, "filter policy name",
@@ -182,7 +269,8 @@ std::string TableProperties::ToString(const std::string& prop_delim,
       compression_options.empty() ? std::string("N/A") : compression_options,
       prop_delim, kv_delim);
 
-  AppendProperty(result, "creation time", creation_time, prop_delim, kv_delim);
+  AppendProperty(result, "creation time", oldest_ancestor_time, prop_delim,
+                 kv_delim);
 
   AppendProperty(result, "time stamp of earliest key", oldest_key_time,
                  prop_delim, kv_delim);
@@ -191,6 +279,35 @@ std::string TableProperties::ToString(const std::string& prop_delim,
 
   AppendProperty(result, "file creation time", file_creation_time, prop_delim,
                  kv_delim);
+
+  {
+    LsmInfoAtCreation lsm_info =
+        LsmInfoAtCreation::DecodeFrom(lsm_info_at_creation);
+    std::string level_str;
+    std::string bottommost_str;
+    switch (lsm_info.applicability) {
+      case LsmInfoAtCreation::Applicability::kUnknown:
+        level_str = "unknown";
+        bottommost_str = "unknown";
+        break;
+      case LsmInfoAtCreation::Applicability::kNotApplicable:
+        level_str = "N/A";
+        bottommost_str = "N/A";
+        break;
+      case LsmInfoAtCreation::Applicability::kApplicable:
+        level_str =
+            lsm_info.level_at_creation == LsmInfoAtCreation::kUnknownLevel
+                ? std::string("unknown")
+                : std::to_string(lsm_info.level_at_creation);
+        bottommost_str =
+            lsm_info.is_bottommost ? std::string("true") : std::string("false");
+        break;
+    }
+    AppendProperty(result, "level at creation", level_str, prop_delim,
+                   kv_delim);
+    AppendProperty(result, "bottommost at creation", bottommost_str, prop_delim,
+                   kv_delim);
+  }
 
   AppendProperty(result, "slow compression estimated data size",
                  slow_compression_estimated_data_size, prop_delim, kv_delim);
@@ -229,9 +346,14 @@ void TableProperties::Add(const TableProperties& tp) {
   top_level_index_size += tp.top_level_index_size;
   index_key_is_user_key += tp.index_key_is_user_key;
   index_value_is_delta_encoded += tp.index_value_is_delta_encoded;
+  standard_index_is_stub += tp.standard_index_is_stub;
   filter_size += tp.filter_size;
   raw_key_size += tp.raw_key_size;
   raw_value_size += tp.raw_value_size;
+  if (tp.referenced_blob_bytes.has_value()) {
+    referenced_blob_bytes =
+        referenced_blob_bytes.value_or(0) + *tp.referenced_blob_bytes;
+  }
   num_data_blocks += tp.num_data_blocks;
   num_data_blocks_compression_rejected +=
       tp.num_data_blocks_compression_rejected;
@@ -257,9 +379,11 @@ TableProperties::GetAggregatablePropertiesAsMap() const {
   rv["index_size"] = index_size;
   rv["index_partitions"] = index_partitions;
   rv["top_level_index_size"] = top_level_index_size;
+  rv["standard_index_is_stub"] = standard_index_is_stub;
   rv["filter_size"] = filter_size;
   rv["raw_key_size"] = raw_key_size;
   rv["raw_value_size"] = raw_value_size;
+  rv["referenced_blob_bytes"] = referenced_blob_bytes.value_or(0);
   rv["num_data_blocks"] = num_data_blocks;
   rv["num_data_blocks_compression_rejected"] =
       num_data_blocks_compression_rejected;
@@ -327,10 +451,16 @@ const std::string TablePropertiesNames::kIndexValueIsDeltaEncoded =
     "rocksdb.index.value.is.delta.encoded";
 const std::string TablePropertiesNames::kUDIIsPrimaryIndex =
     "rocksdb.udi.is.primary.index";
+// NOLINTNEXTLINE(cert-err58-cpp)
+const std::string TablePropertiesNames::kStandardIndexIsStub =
+    "rocksdb.standard.index.is.stub";
 const std::string TablePropertiesNames::kFilterSize = "rocksdb.filter.size";
 const std::string TablePropertiesNames::kRawKeySize = "rocksdb.raw.key.size";
 const std::string TablePropertiesNames::kRawValueSize =
     "rocksdb.raw.value.size";
+// NOLINTNEXTLINE(cert-err58-cpp)
+const std::string TablePropertiesNames::kReferencedBlobBytes =
+    "rocksdb.referenced.blob.bytes";
 const std::string TablePropertiesNames::kNumDataBlocks =
     "rocksdb.num.data.blocks";
 const std::string TablePropertiesNames::kNumDataBlocksCompressionRejected =
@@ -366,7 +496,10 @@ const std::string TablePropertiesNames::kPropertyCollectors =
 const std::string TablePropertiesNames::kCompression = "rocksdb.compression";
 const std::string TablePropertiesNames::kCompressionOptions =
     "rocksdb.compression_options";
-const std::string TablePropertiesNames::kCreationTime = "rocksdb.creation.time";
+const std::string TablePropertiesNames::kOldestAncestorTime =
+    "rocksdb.creation.time";
+const std::string& TablePropertiesNames::kCreationTime =
+    TablePropertiesNames::kOldestAncestorTime;
 const std::string TablePropertiesNames::kOldestKeyTime =
     "rocksdb.oldest.key.time";
 const std::string TablePropertiesNames::kNewestKeyTime =
@@ -393,6 +526,10 @@ const std::string TablePropertiesNames::kIndexBlockRestartInterval =
     "rocksdb.index.block.restart.interval";
 const std::string TablePropertiesNames::kSeparateKeyValueInDataBlock =
     "rocksdb.separate.key.value.in.data.block";
+const std::string TablePropertiesNames::kUncompressedDataSize =
+    "rocksdb.uncompressed.data.size";
+const std::string TablePropertiesNames::kLsmInfoAtCreation =
+    "rocksdb.lsm.info.at.creation";
 
 static std::unordered_map<std::string, OptionTypeInfo>
     table_properties_type_info = {
@@ -430,6 +567,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct TableProperties, udi_is_primary_index),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
+        {"standard_index_is_stub",
+         {offsetof(struct TableProperties, standard_index_is_stub),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
         {"filter_size",
          {offsetof(struct TableProperties, filter_size), OptionType::kUInt64T,
           OptionVerificationType::kNormal, OptionTypeFlags::kNone}},
@@ -440,6 +581,35 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct TableProperties, raw_value_size),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
+        {"referenced_blob_bytes",
+         OptionTypeInfo(offsetof(struct TableProperties, referenced_blob_bytes),
+                        OptionType::kUInt64T)
+             .SetParseFunc([](const ConfigOptions&, const std::string&,
+                              const std::string& value, void* addr) {
+               auto* referenced_blob_bytes =
+                   static_cast<std::optional<uint64_t>*>(addr);
+               if (value == kNullptrString) {
+                 referenced_blob_bytes->reset();
+               } else {
+                 *referenced_blob_bytes = ParseUint64(value);
+               }
+               return Status::OK();
+             })
+             .SetSerializeFunc([](const ConfigOptions&, const std::string&,
+                                  const void* addr, std::string* value) {
+               const auto* referenced_blob_bytes =
+                   static_cast<const std::optional<uint64_t>*>(addr);
+               *value = referenced_blob_bytes->has_value()
+                            ? std::to_string(**referenced_blob_bytes)
+                            : kNullptrString;
+               return Status::OK();
+             })
+             .SetEqualsFunc([](const ConfigOptions&, const std::string&,
+                               const void* addr1, const void* addr2,
+                               std::string*) {
+               return *static_cast<const std::optional<uint64_t>*>(addr1) ==
+                      *static_cast<const std::optional<uint64_t>*>(addr2);
+             })},
         {"num_data_blocks",
          {offsetof(struct TableProperties, num_data_blocks),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
@@ -487,9 +657,11 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct TableProperties, column_family_id),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
+        // Key retains the old field name for serialization compatibility
         {"creation_time",
-         {offsetof(struct TableProperties, creation_time), OptionType::kUInt64T,
-          OptionVerificationType::kNormal, OptionTypeFlags::kNone}},
+         {offsetof(struct TableProperties, oldest_ancestor_time),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
         {"oldest_key_time",
          {offsetof(struct TableProperties, oldest_key_time),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
@@ -510,11 +682,6 @@ static std::unordered_map<std::string, OptionTypeInfo>
         {"fast_compression_estimated_data_size",
          {offsetof(struct TableProperties,
                    fast_compression_estimated_data_size),
-          OptionType::kUInt64T, OptionVerificationType::kNormal,
-          OptionTypeFlags::kNone}},
-        {"external_sst_file_global_seqno_offset",
-         {offsetof(struct TableProperties,
-                   external_sst_file_global_seqno_offset),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
         {"tail_start_offset",
@@ -543,6 +710,10 @@ static std::unordered_map<std::string, OptionTypeInfo>
           OptionTypeFlags::kNone}},
         {"separate_key_value_in_data_block",
          {offsetof(struct TableProperties, separate_key_value_in_data_block),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"lsm_info_at_creation",
+         {offsetof(struct TableProperties, lsm_info_at_creation),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
         {"db_id",
@@ -589,6 +760,18 @@ static std::unordered_map<std::string, OptionTypeInfo>
              offsetof(struct TableProperties, readable_properties),
              OptionVerificationType::kNormal, OptionTypeFlags::kNone)},
 };
+
+Status SerializeTablePropertiesForPreparedFileInfo(const ConfigOptions& opts,
+                                                   const TableProperties& props,
+                                                   std::string* output) {
+  static const std::unordered_map<std::string, OptionTypeInfo> type_info = [] {
+    std::unordered_map<std::string, OptionTypeInfo> fields =
+        table_properties_type_info;
+    fields.erase("referenced_blob_bytes");
+    return fields;
+  }();
+  return OptionTypeInfo::SerializeType(opts, type_info, &props, output);
+}
 
 Status TableProperties::Serialize(const ConfigOptions& opts,
                                   std::string* output) const {

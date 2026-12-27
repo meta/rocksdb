@@ -4,14 +4,24 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+#include <cstring>
+
 #include "util/coro_utils.h"
-#include "util/defer.h"
 
 #if defined(USE_COROUTINES)
 #include <atomic>
+#include <cassert>
+#include <coroutine>
+#include <memory>
 
-#include "folly/coro/Baton.h"
+#include "folly/Executor.h"
 #include "folly/coro/Coroutine.h"
+#include "folly/coro/WithAsyncStack.h"
+#include "folly/functional/Invoke.h"
+#include "folly/io/async/EventBase.h"
+#include "folly/io/async/Request.h"
+#include "folly/tracing/AsyncStack.h"
+#include "util/async_read_util.h"
 #endif
 
 #if defined(WITHOUT_COROUTINES) || \
@@ -20,43 +30,146 @@
 namespace ROCKSDB_NAMESPACE {
 
 #if defined(WITH_COROUTINES)
-inline folly::coro::Task<void> SubmitMultiReadAsync(
-    FSRandomAccessFile* file, FSReadRequest* fs_reqs, size_t num_fs_reqs,
-    const IOOptions& opts, Statistics* stats, IODebugContext* dbg) {
-  if (num_fs_reqs == 0) {
-    co_return;
-  }
-  folly::Executor* executor = co_await folly::coro::co_current_executor;
-  assert(executor != nullptr);
-  folly::coro::Baton baton;
-  std::atomic<size_t> pending{num_fs_reqs};
-#ifndef NDEBUG
-  // DB async reads are internally driven to completion; exiting while
-  // filesystem callbacks are outstanding would invalidate this stack state.
-  Defer assert_no_pending_reads(
-      [&] { assert(pending.load(std::memory_order_acquire) == 0); });
-#endif  // NDEBUG
-  for (size_t i = 0; i < num_fs_reqs; ++i) {
-    if (!file->SubmitReadAsync(
-            fs_reqs[i], opts,
-            [executor, &baton, &pending](FSReadRequest& /*req*/) {
-              if (pending.fetch_sub(1) == 1) {
-                executor->add([&baton] { baton.post(); });
-              }
-            },
-            dbg)) {
-      RecordTick(stats, FILE_SUBMIT_ASYNC_READ_FALLBACK, 1);
-    }
+// Awaitable that submits reads with FSRandomAccessFile::SubmitReadAsync() and
+// suspends the awaiting coroutine until all of them complete:
+// 1. await_suspend() submits the reads with one extra pending count, so a read
+//    that completes during submission cannot resume the coroutine before it
+//    suspends. If every read completed by then, it does not suspend.
+// 2. The last completion resumes the coroutine with its request context:
+//    directly in the default FileSystem's completion callback when that runs
+//    on the coroutine's executor EventBase (CurrentThreadReadEventBase()),
+//    without a trip through the EventBase loop, and otherwise through that
+//    executor.
+// It must be awaited in a folly::coro::Task, whose co_await supplies the
+// executor through viaIfAsync() and the async stack frame through
+// co_withAsyncStack.
+class SubmitMultiReadAsync {
+ public:
+  SubmitMultiReadAsync(FSRandomAccessFile* file, FSReadRequest* fs_reqs,
+                       size_t num_fs_reqs, const IOOptions& opts,
+                       Statistics* stats, IODebugContext* dbg)
+      : file_(file),
+        fs_reqs_(fs_reqs),
+        num_fs_reqs_(num_fs_reqs),
+        opts_(opts),
+        stats_(stats),
+        dbg_(dbg) {}
+
+  // Moved only before it is awaited.
+  SubmitMultiReadAsync(SubmitMultiReadAsync&& other) noexcept
+      : file_(other.file_),
+        fs_reqs_(other.fs_reqs_),
+        num_fs_reqs_(other.num_fs_reqs_),
+        opts_(other.opts_),
+        stats_(other.stats_),
+        dbg_(other.dbg_),
+        executor_(std::move(other.executor_)) {}
+
+  ~SubmitMultiReadAsync() {
+    // Callbacks reference this awaitable until every read completes.
+    assert(pending_.load(std::memory_order_acquire) == 0);
   }
 
-  co_await baton;
-}
+  // Replaces folly's wrapper that would resume the coroutine through its
+  // executor even when the read completes there.
+  SubmitMultiReadAsync&& viaIfAsync(
+      folly::Executor::KeepAlive<> executor) && noexcept {
+    executor_ = std::move(executor);
+    return std::move(*this);
+  }
+
+  // Saves and restores the awaiting coroutine's AsyncStackFrame itself. Unlike
+  // folly's default wrapper, it registers no suspended leaf frame, so
+  // suspended-coroutine stack traces do not show a coroutine waiting here.
+  friend SubmitMultiReadAsync&& tag_invoke(
+      folly::cpo_t<folly::coro::co_withAsyncStack>,
+      SubmitMultiReadAsync&& awaitable) noexcept {
+    return std::move(awaitable);
+  }
+
+  bool await_ready() const noexcept { return num_fs_reqs_ == 0; }
+
+  // noexcept: a read submitted before a throw would call back into a
+  // destroyed awaitable.
+  template <typename Promise>
+  bool await_suspend(std::coroutine_handle<Promise> continuation) noexcept {
+    assert(executor_);
+    continuation_ = continuation;
+    async_frame_ = &continuation.promise().getAsyncFrame();
+    folly::AsyncStackRoot* stack_root = async_frame_->getStackRoot();
+    context_ = folly::RequestContext::saveContext();
+    // The extra count keeps a read that completes during submission from
+    // resuming the coroutine before it suspends. A relaxed store is enough:
+    // the acq_rel fetch_sub() that drops the extra count publishes the fields
+    // set above to the last completion, which reads them in OnReadDone().
+    pending_.store(num_fs_reqs_ + 1, std::memory_order_relaxed);
+    folly::deactivateAsyncStackFrame(*async_frame_);
+    for (size_t i = 0; i < num_fs_reqs_; ++i) {
+      if (!file_->SubmitReadAsync(
+              fs_reqs_[i], opts_,
+              [this](FSReadRequest& /*req*/) { OnReadDone(); }, dbg_)) {
+        RecordTick(stats_, FILE_SUBMIT_ASYNC_READ_FALLBACK, 1);
+      }
+    }
+    if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      // Every read completed during submission.
+      folly::activateAsyncStackFrame(*stack_root, *async_frame_);
+      return false;
+    }
+    return true;
+  }
+
+  void await_resume() const noexcept {}
+
+ private:
+  void OnReadDone() {
+    if (pending_.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+      return;
+    }
+    // Resuming the coroutine can destroy this awaitable.
+    folly::Executor::KeepAlive<> executor = std::move(executor_);
+    std::shared_ptr<folly::RequestContext> context = std::move(context_);
+    std::coroutine_handle<> continuation = continuation_;
+    folly::AsyncStackFrame* async_frame = async_frame_;
+    folly::EventBase* read_event_base = CurrentThreadReadEventBase();
+    if (read_event_base != nullptr && read_event_base == executor.get()) {
+      folly::RequestContextScopeGuard context_guard(std::move(context));
+      folly::resumeCoroutineWithNewAsyncStackRoot(continuation, *async_frame);
+      return;
+    }
+    // Keep the completing thread's request context out of the resumption.
+    folly::RequestContextScopeGuard null_context{
+        std::shared_ptr<folly::RequestContext>{}};
+    executor->add([continuation, async_frame,
+                   context = std::move(context)]() mutable {
+      folly::RequestContextScopeGuard context_guard(std::move(context));
+      folly::resumeCoroutineWithNewAsyncStackRoot(continuation, *async_frame);
+    });
+  }
+
+  FSRandomAccessFile* const file_;
+  FSReadRequest* const fs_reqs_;
+  const size_t num_fs_reqs_;
+  const IOOptions& opts_;
+  Statistics* const stats_;
+  IODebugContext* const dbg_;
+  folly::Executor::KeepAlive<> executor_;
+  std::shared_ptr<folly::RequestContext> context_;
+  std::coroutine_handle<> continuation_;
+  folly::AsyncStackFrame* async_frame_ = nullptr;
+  std::atomic<size_t> pending_{0};
+};
 #endif  // WITH_COROUTINES
 
-DEFINE_SYNC_AND_ASYNC(IOStatus, RandomAccessFileReader::Read)
-(const IOOptions& opts, uint64_t offset, size_t n, Slice* result, char* scratch,
+DEFINE_SYNC_AND_ASYNC(void, RandomAccessFileReader::Read)
+(const IOOptions& opts, FSReadRequest* read_req,
  AlignedBufferAllocationContext* direct_io_buffer_context, IODebugContext* dbg)
     const {
+  assert(read_req != nullptr);
+  const uint64_t offset = read_req->offset;
+  const size_t n = read_req->len;
+  Slice* result = &read_req->result;
+  char* scratch = read_req->scratch;
   AlignedBuffer* direct_io_buffer = direct_io_buffer_context != nullptr
                                         ? direct_io_buffer_context->buffer
                                         : nullptr;
@@ -135,7 +248,7 @@ DEFINE_SYNC_AND_ASYNC(IOStatus, RandomAccessFileReader::Read)
         // Only user reads are expected to specify a timeout. And user reads
         // are not subjected to rate_limiter and should go through only
         // one iteration of this loop, so we don't need to check and adjust
-        // the opts.timeout before calling file_->Read.
+        // the opts.timeout before issuing the read.
         assert(!opts.timeout.count() || allowed == read_size);
 #if defined(USE_COROUTINES) && defined(WITH_COROUTINES)
         FSReadRequest fs_req;
@@ -195,9 +308,18 @@ DEFINE_SYNC_AND_ASYNC(IOStatus, RandomAccessFileReader::Read)
           if (rate_limiter_->IsRateLimited(RateLimiter::OpType::kRead)) {
             sw.DelayStart();
           }
+          const size_t remaining_bytes = n - pos;
           allowed = rate_limiter_->RequestToken(
-              n - pos, (use_direct_io() ? alignment : 0), rate_limiter_priority,
-              stats_, RateLimiter::OpType::kRead);
+              remaining_bytes, (use_direct_io() ? alignment : 0),
+              rate_limiter_priority, stats_, RateLimiter::OpType::kRead);
+          // A null scratch lets the FileSystem provide the result buffer.
+          // Acquire all tokens before issuing one read since independently
+          // allocated chunks cannot share one result and fs_scratch owner.
+          while (scratch == nullptr && allowed < remaining_bytes) {
+            allowed += rate_limiter_->RequestToken(
+                remaining_bytes - allowed, (use_direct_io() ? alignment : 0),
+                rate_limiter_priority, stats_, RateLimiter::OpType::kRead);
+          }
           if (rate_limiter_->IsRateLimited(RateLimiter::OpType::kRead)) {
             sw.DelayStop();
           }
@@ -214,7 +336,7 @@ DEFINE_SYNC_AND_ASYNC(IOStatus, RandomAccessFileReader::Read)
         // Only user reads are expected to specify a timeout. And user reads
         // are not subjected to rate_limiter and should go through only
         // one iteration of this loop, so we don't need to check and adjust
-        // the opts.timeout before calling file_->Read.
+        // the opts.timeout before issuing the read.
         assert(!opts.timeout.count() || allowed == n);
 #if defined(USE_COROUTINES) && defined(WITH_COROUTINES)
         FSReadRequest fs_req;
@@ -222,22 +344,38 @@ DEFINE_SYNC_AND_ASYNC(IOStatus, RandomAccessFileReader::Read)
         fs_req.len = allowed;
         fs_req.scratch = scratch != nullptr ? scratch + pos : nullptr;
         fs_req.status.PermitUncheckedError();
-        if (fs_req.scratch != nullptr) {
-          TEST_SYNC_POINT_CALLBACK(
-              "RandomAccessFileReader::ReadCoroutine:SubmitReadAsync", &fs_req);
-          co_await SubmitMultiReadAsync(file_.get(), &fs_req, 1, opts, stats_,
-                                        dbg);
-          io_s = fs_req.status;
-          tmp_result = fs_req.result;
-        } else {
-          io_s = file_->Read(offset + pos, allowed, opts, &tmp_result, nullptr,
-                             dbg);
+        TEST_SYNC_POINT_CALLBACK(
+            "RandomAccessFileReader::ReadCoroutine:SubmitReadAsync", &fs_req);
+        co_await SubmitMultiReadAsync(file_.get(), &fs_req, 1, opts, stats_,
+                                      dbg);
+        io_s = fs_req.status;
+        tmp_result = fs_req.result;
+        if (scratch == nullptr) {
+          read_req->fs_scratch = std::move(fs_req.fs_scratch);
         }
 #else
         {
           IOSTATS_CPU_TIMER_GUARD(cpu_read_nanos, clock_);
-          io_s = file_->Read(offset + pos, allowed, opts, &tmp_result,
-                             scratch + pos, dbg);
+          if (scratch == nullptr) {
+            // MultiRead lets the file system allocate the buffer when scratch
+            // is null.
+            FSReadRequest fs_req;
+            fs_req.offset = offset + pos;
+            fs_req.len = allowed;
+            fs_req.scratch = nullptr;
+            fs_req.status.PermitUncheckedError();
+            IOStatus multi_read_status =
+                file_->MultiRead(&fs_req, /*num_reqs=*/1, opts, dbg);
+            if (!multi_read_status.ok()) {
+              fs_req.status = std::move(multi_read_status);
+            }
+            io_s = fs_req.status;
+            tmp_result = fs_req.result;
+            read_req->fs_scratch = std::move(fs_req.fs_scratch);
+          } else {
+            io_s = file_->Read(offset + pos, allowed, opts, &tmp_result,
+                               scratch + pos, dbg);
+          }
         }
 #endif
         if (ShouldNotifyListeners()) {
@@ -279,7 +417,8 @@ DEFINE_SYNC_AND_ASYNC(IOStatus, RandomAccessFileReader::Read)
   }
   TEST_SYNC_POINT_CALLBACK("RandomAccessFileReader::Read::AnyOffset", &pair);
 #endif
-  CO_RETURN io_s;
+  read_req->status = std::move(io_s);
+  CO_RETURN;
 }
 
 DEFINE_SYNC_AND_ASYNC(IOStatus, RandomAccessFileReader::MultiRead)
@@ -287,19 +426,25 @@ DEFINE_SYNC_AND_ASYNC(IOStatus, RandomAccessFileReader::MultiRead)
  AlignedBufferAllocationContext* direct_io_buffer_context, IODebugContext* dbg)
     const {
   assert(num_reqs > 0);
-  AlignedBuffer* direct_io_buffer = direct_io_buffer_context != nullptr
-                                        ? direct_io_buffer_context->buffer
-                                        : nullptr;
+  AlignedBuffer local_direct_io_buffer;
+  AlignedBuffer* direct_io_buffer =
+      use_direct_io() ? (direct_io_buffer_context != nullptr
+                             ? direct_io_buffer_context->buffer
+                             : &local_direct_io_buffer)
+                      : nullptr;
   const AlignedBuffer::Allocator* direct_io_allocator =
       direct_io_buffer_context != nullptr ? direct_io_buffer_context->allocator
                                           : nullptr;
-  assert(direct_io_buffer != nullptr);
+  assert(!use_direct_io() || direct_io_buffer != nullptr);
 
 #ifndef NDEBUG
-  for (size_t i = 0; i < num_reqs - 1; ++i) {
-    assert(read_reqs[i].offset <= read_reqs[i + 1].offset);
+  if (use_direct_io() && direct_io_buffer_context == nullptr) {
+    for (size_t i = 0; i < num_reqs; ++i) {
+      assert(read_reqs[i].len == 0 || read_reqs[i].scratch != nullptr);
+    }
   }
-#endif  // !NDEBUG
+#endif
+
   const Env::IOPriority rate_limiter_priority = opts.rate_limiter_priority;
 
   // To be paranoid modify scratch a little bit, so in case underlying
@@ -325,14 +470,50 @@ DEFINE_SYNC_AND_ASYNC(IOStatus, RandomAccessFileReader::MultiRead)
     FSReadRequest* fs_reqs = read_reqs;
     size_t num_fs_reqs = num_reqs;
     std::vector<FSReadRequest> aligned_reqs;
+    std::vector<size_t> read_req_order;
+    bool use_caller_direct_io_buffers = false;
+    bool read_reqs_are_sorted = true;
     if (use_direct_io()) {
+      const size_t alignment = file_->GetRequiredBufferAlignment();
+      use_caller_direct_io_buffers = direct_io_buffer_context == nullptr;
+      for (size_t i = 0; i < num_reqs; ++i) {
+        const FSReadRequest& req = read_reqs[i];
+        if (i > 0 && read_reqs[i - 1].offset > req.offset) {
+          read_reqs_are_sorted = false;
+        }
+        if (use_caller_direct_io_buffers &&
+            (!AlignedBuffer::isAligned(static_cast<size_t>(req.offset),
+                                       alignment) ||
+             !AlignedBuffer::isAligned(req.len, alignment) ||
+             (req.len > 0 &&
+              (req.scratch == nullptr ||
+               !AlignedBuffer::isAligned(req.scratch, alignment))))) {
+          use_caller_direct_io_buffers = false;
+        }
+      }
+    }
+    if (use_direct_io() && !use_caller_direct_io_buffers) {
+      if (!read_reqs_are_sorted) {
+        // Alignment merges each request only with aligned_reqs.back(), so
+        // process requests in increasing offset order.
+        read_req_order.resize(num_reqs);
+        for (size_t i = 0; i < num_reqs; ++i) {
+          read_req_order[i] = i;
+        }
+        std::sort(read_req_order.begin(), read_req_order.end(),
+                  [read_reqs](size_t lhs, size_t rhs) {
+                    return read_reqs[lhs].offset < read_reqs[rhs].offset;
+                  });
+      }
       // num_reqs is the max possible size,
       // this can reduce std::vector's internal resize operations.
       aligned_reqs.reserve(num_reqs);
       // Align and merge the read requests.
       size_t alignment = file_->GetRequiredBufferAlignment();
       for (size_t i = 0; i < num_reqs; i++) {
-        FSReadRequest r = Align(read_reqs[i], alignment);
+        const size_t read_req_i =
+            read_req_order.empty() ? i : read_req_order[i];
+        FSReadRequest r = Align(read_reqs[read_req_i], alignment);
         if (i == 0) {
           // head
           aligned_reqs.push_back(std::move(r));
@@ -382,28 +563,13 @@ DEFINE_SYNC_AND_ASYNC(IOStatus, RandomAccessFileReader::MultiRead)
       IOSTATS_CPU_TIMER_GUARD(cpu_read_nanos, clock_);
 #endif
       if (rate_limiter_priority != Env::IO_TOTAL && rate_limiter_ != nullptr) {
-        // TODO: ideally we should call `RateLimiter::RequestToken()` for
-        // allowed bytes to multi-read and then consume those bytes by
-        // satisfying as many requests in `MultiRead()` as possible, instead of
-        // what we do here, which can cause burst when the
-        // `total_multi_read_size` is big.
         size_t total_multi_read_size = 0;
         assert(fs_reqs != nullptr);
         for (size_t i = 0; i < num_fs_reqs; ++i) {
           FSReadRequest& req = fs_reqs[i];
           total_multi_read_size += req.len;
         }
-        size_t remaining_bytes = total_multi_read_size;
-        size_t request_bytes = 0;
-        while (remaining_bytes > 0) {
-          request_bytes = std::min(
-              static_cast<size_t>(rate_limiter_->GetSingleBurstBytes()),
-              remaining_bytes);
-          rate_limiter_->Request(request_bytes, rate_limiter_priority,
-                                 nullptr /* stats */,
-                                 RateLimiter::OpType::kRead);
-          remaining_bytes -= request_bytes;
-        }
+        ChargeRateLimiterForRead(opts, total_multi_read_size);
       }
       TEST_SYNC_POINT_CALLBACK(
           "RandomAccessFileReader::MultiRead:IODebugContext",
@@ -417,11 +583,13 @@ DEFINE_SYNC_AND_ASYNC(IOStatus, RandomAccessFileReader::MultiRead)
       RecordInHistogram(stats_, MULTIGET_IO_BATCH_SIZE, num_fs_reqs);
     }
 
-    if (use_direct_io() && io_s.ok()) {
+    if (use_direct_io() && !use_caller_direct_io_buffers && io_s.ok()) {
       // Populate results in the unaligned read requests.
       size_t aligned_i = 0;
       for (size_t i = 0; i < num_reqs; i++) {
-        auto& r = read_reqs[i];
+        const size_t read_req_i =
+            read_req_order.empty() ? i : read_req_order[i];
+        auto& r = read_reqs[read_req_i];
         if (static_cast<size_t>(r.offset) > End(aligned_reqs[aligned_i])) {
           aligned_i++;
         }
@@ -435,7 +603,15 @@ DEFINE_SYNC_AND_ASYNC(IOStatus, RandomAccessFileReader::MultiRead)
           } else {
             size_t len = std::min(
                 r.len, static_cast<size_t>(fs_r.result.size() - offset));
-            r.result = Slice(fs_r.scratch + offset, len);
+            const char* result_data = fs_r.scratch + offset;
+            if (direct_io_buffer_context == nullptr) {
+              if (len > 0) {
+                std::memcpy(r.scratch, result_data, len);
+              }
+              r.result = Slice(r.scratch, len);
+            } else {
+              r.result = Slice(result_data, len);
+            }
           }
         } else {
           r.result = Slice();

@@ -6,18 +6,23 @@
 #pragma once
 
 #include <cinttypes>
+#include <cstddef>
 #include <memory>
 
 #include "db/blob/blob_read_request.h"
 #include "file/random_access_file_reader.h"
 #include "rocksdb/advanced_compression.h"
 #include "rocksdb/compression_type.h"
+#include "rocksdb/memory_allocator.h"
 #include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
+#include "trace_replay/io_tracer.h"
+#include "util/aligned_buffer.h"
 #include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {
 
-class Status;
 struct ImmutableOptions;
 struct FileOptions;
 class HistogramImpl;
@@ -53,6 +58,8 @@ class BlobFileReader {
 
   BlobFileReader(const BlobFileReader&) = delete;
   BlobFileReader& operator=(const BlobFileReader&) = delete;
+  BlobFileReader(BlobFileReader&&) = delete;
+  BlobFileReader& operator=(BlobFileReader&&) = delete;
 
   ~BlobFileReader();
 
@@ -64,11 +71,43 @@ class BlobFileReader {
                  std::unique_ptr<BlobContents>* result,
                  uint64_t* bytes_read) const;
 
+  // Reads a byte sub-range [range_offset, range_offset + range_length) of an
+  // *uncompressed* blob's value directly from the file, reading only those
+  // bytes. Unlike GetBlob it does not read the record header/key, does not
+  // verify the whole-record checksum (a strict sub-range cannot cover it), and
+  // never decompresses -- so it is only valid when this reader's blob file is
+  // uncompressed (checked). `offset` and `value_size` are the blob value's file
+  // offset and full size (from the BlobIndex); the caller must ensure
+  // range_offset + range_length <= value_size. On success `*result` owns a copy
+  // of the requested bytes and `*bytes_read` (when non-null) is the number of
+  // bytes read from the file.
+  Status GetBlobRange(const ReadOptions& read_options, const Slice& user_key,
+                      uint64_t offset, uint64_t value_size,
+                      uint64_t range_offset, size_t range_length,
+                      MemoryAllocator* allocator,
+                      std::unique_ptr<BlobContents>* result,
+                      uint64_t* bytes_read) const;
+
   // offsets must be sorted in ascending order by caller.
   void MultiGetBlob(
       const ReadOptions& read_options, MemoryAllocator* allocator,
       autovector<std::pair<BlobReadRequest*, std::unique_ptr<BlobContents>>>&
           blob_reqs,
+      uint64_t* bytes_read) const;
+
+  // Byte-range (partial) multi-read counterpart of MultiGetBlob: for each
+  // request reads only its sub-range [offset + range_offset, +range_length) of
+  // an *uncompressed* blob value, coalescing all requests into a single
+  // MultiRead. Unlike MultiGetBlob it reads no record header/key, verifies no
+  // whole-record checksum (a strict sub-range cannot cover it), and never
+  // decompresses -- so it is only valid when this reader's blob file is
+  // uncompressed (checked). Each result owns a copy of its requested bytes.
+  // Requests must be sorted ascending by effective read offset (offset +
+  // range_offset) by the caller.
+  void MultiGetBlobRange(
+      const ReadOptions& read_options,
+      autovector<std::pair<BlobRangeReadRequest*,
+                           std::unique_ptr<BlobContents>>>& blob_reqs,
       uint64_t* bytes_read) const;
 
   CompressionType GetCompressionType() const { return compression_type_; }

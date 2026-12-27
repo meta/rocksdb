@@ -9,8 +9,11 @@
 
 #include "util/coding.h"
 
+#include <algorithm>
 #include <initializer_list>
+#include <vector>
 
+#include "gtest/gtest.h"
 #include "test_util/testharness.h"
 #include "util/prefix_varint.h"
 
@@ -219,7 +222,7 @@ namespace {
 template <typename T>
 struct PrefixVarintTestCase {
   T value;
-  uint32_t length;
+  uint32_t length = 0;
   std::string encoded;
 };
 

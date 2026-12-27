@@ -11,10 +11,34 @@
 // in Release build.
 // which is a pity, it is a good test
 
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "db/compaction/compaction.h"
+#include "db/db_impl/db_impl.h"
 #include "db/db_test_util.h"
+#include "gtest/gtest.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/db.h"
 #include "rocksdb/env.h"
+#include "rocksdb/metadata.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/table.h"
+#include "test_util/sync_point.h"
+#include "test_util/testharness.h"
+#include "util/coding.h"
+#include "util/coding_lean.h"
+#include "util/compression.h"
 #include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {

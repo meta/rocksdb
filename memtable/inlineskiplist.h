@@ -41,16 +41,21 @@
 //
 
 #pragma once
-#include <assert.h>
-#include <stdlib.h>
-
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
+#include <string>
 #include <type_traits>
+#include <vector>
 
 #include "memory/allocator.h"
 #include "port/likely.h"
 #include "port/port.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #include "test_util/sync_point.h"
 #include "util/atomic.h"
 #include "util/random.h"
@@ -79,6 +84,9 @@ class InlineSkipList {
   // No copying allowed
   InlineSkipList(const InlineSkipList&) = delete;
   InlineSkipList& operator=(const InlineSkipList&) = delete;
+  InlineSkipList(InlineSkipList&&) = delete;
+  InlineSkipList& operator=(InlineSkipList&&) = delete;
+  ~InlineSkipList() = default;
 
   // Allocates a key and a skip-list node, returning a pointer to the key
   // portion of the node.  This method is thread-safe if the allocator
@@ -557,7 +565,7 @@ inline void InlineSkipList<Comparator>::Iterator::SeekToLast() {
 
 template <class Comparator>
 int InlineSkipList<Comparator>::RandomHeight() {
-  auto rnd = Random::GetTLSInstance();
+  Random32* rnd = Random32::GetTLSInstance();
 
   // Increase height with probability 1 in kBranching
   int height = 1;
@@ -704,7 +712,9 @@ template <class Comparator>
 typename InlineSkipList<Comparator>::Node*
 InlineSkipList<Comparator>::FindRandomEntry() const {
   // TODO(bjlemaire): consider adding PREFETCH calls.
-  Node *x = head_, *scan_node = nullptr, *limit_node = nullptr;
+  Node* x = head_;
+  Node* scan_node = nullptr;
+  Node* limit_node = nullptr;
 
   // We start at the max level.
   // FOr each level, we look at all the nodes at the level, and
@@ -720,7 +730,7 @@ InlineSkipList<Comparator>::FindRandomEntry() const {
   // level 0 nodes: lvl_nodes={#56,#57,#58,#59}. Randomly pick $57.
   // Return Node #57.
   std::vector<Node*> lvl_nodes;
-  Random* rnd = Random::GetTLSInstance();
+  Random32* rnd = Random32::GetTLSInstance();
   int level = GetMaxHeight() - 1;
 
   while (level >= 0) {
@@ -834,7 +844,8 @@ InlineSkipList<Comparator>::InlineSkipList(const Comparator cmp,
                                            int32_t branching_factor)
     : kMaxHeight_(static_cast<uint16_t>(max_height)),
       kBranching_(static_cast<uint16_t>(branching_factor)),
-      kScaledInverseBranching_((Random::kMaxNext + 1) / kBranching_),
+      kScaledInverseBranching_(
+          static_cast<uint32_t>((uint64_t{1} << 32) / kBranching_)),
       allocator_(allocator),
       compare_(cmp),
       head_(AllocateNode(0, max_height)),

@@ -5,9 +5,8 @@
 
 #include "cache/cache_entry_roles.h"
 
+#include <cstddef>
 #include <mutex>
-
-#include "port/lang.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -25,6 +24,7 @@ std::array<std::string, kNumCacheEntryRoles> kCacheEntryRoleToCamelString{{
     "FileMetadata",
     "BlobValue",
     "BlobCache",
+    "ReadaheadBuffer",
     "Misc",
 }};
 
@@ -42,6 +42,7 @@ std::array<std::string, kNumCacheEntryRoles> kCacheEntryRoleToHyphenString{{
     "file-metadata",
     "blob-value",
     "blob-cache",
+    "readahead-buffer",
     "misc",
 }};
 

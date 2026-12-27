@@ -7,19 +7,20 @@
 
 #include <cinttypes>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <utility>
 
+#include "db/blob/blob_log_format.h"
 #include "file/random_access_file_reader.h"
 #include "file/readahead_raf.h"
-#include "port/port.h"
 #include "rocksdb/advanced_compression.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
 #include "table/format.h"
-#include "util/coding.h"
-#include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE::blob_db {
 
@@ -102,7 +103,7 @@ Status BlobDumpTool::Read(uint64_t offset, size_t size, Slice* result) {
     buffer_.reset(new char[buffer_size_]);
   }
   Status s =
-      reader_->Read(IOOptions(), offset, size, result, buffer_.get(), nullptr);
+      reader_->Read(offset, size, IOOptions(), result, buffer_.get(), nullptr);
   if (!s.ok()) {
     return s;
   }

@@ -6,9 +6,16 @@
 
 #include "table/block_based/uncompression_dict_reader.h"
 
+#include <string>
+
 #include "logging/logging.h"
-#include "monitoring/perf_context_imp.h"
+#include "options/cf_options.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/table.h"
 #include "table/block_based/block_based_table_reader.h"
+#include "table/format.h"
+#include "table/get_context.h"
+#include "trace_replay/block_cache_tracer.h"
 #include "util/compression.h"
 
 namespace ROCKSDB_NAMESPACE {

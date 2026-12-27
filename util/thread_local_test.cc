@@ -6,7 +6,10 @@
 #include "util/thread_local.h"
 
 #include <atomic>
+#include <cstddef>
+#include <iostream>
 #include <string>
+#include <system_error>
 #include <thread>
 
 #include "port/port.h"

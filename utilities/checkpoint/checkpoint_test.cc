@@ -14,27 +14,40 @@
 #include <unistd.h>
 #endif
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <thread>
 #include <utility>
 
+#include "db/blob/blob_constants.h"
 #include "db/db_impl/db_impl.h"
+#include "db/log_writer.h"
+#include "db/manifest_ops.h"
+#include "db/version_edit.h"
 #include "file/file_util.h"
+#include "file/writable_file_writer.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/filter_policy.h"
 #include "rocksdb/metadata.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/sst_file_manager.h"
 #include "rocksdb/statistics.h"
+#include "rocksdb/table.h"
 #include "rocksdb/utilities/backup_engine.h"
+#include "rocksdb/utilities/options_util.h"
+#include "rocksdb/utilities/stackable_db.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/defer.h"
+#include "utilities/checkpoint/checkpoint_impl.h"
 #include "utilities/fault_injection_env.h"
 #include "utilities/fault_injection_fs.h"
 
@@ -45,7 +58,7 @@ class CheckpointTest : public testing::Test {
   enum OptionConfig {
     kDefault = 0,
   };
-  int option_config_;
+  int option_config_ = kDefault;
 
  public:
   std::string dbname_;
@@ -150,6 +163,7 @@ class CheckpointTest : public testing::Test {
     Close();
     EXPECT_EQ(cfs.size(), options.size());
     std::vector<ColumnFamilyDescriptor> column_families;
+    column_families.reserve(cfs.size());
     for (size_t i = 0; i < cfs.size(); ++i) {
       column_families.emplace_back(cfs[i], options[i]);
     }
@@ -198,6 +212,7 @@ class CheckpointTest : public testing::Test {
   Status ReadOnlyReopenWithColumnFamilies(const std::vector<std::string>& cfs,
                                           const Options& options) {
     std::vector<ColumnFamilyDescriptor> column_families;
+    column_families.reserve(cfs.size());
     for (const auto& cf : cfs) {
       column_families.emplace_back(cf, options);
     }
@@ -488,6 +503,140 @@ TEST_F(CheckpointTest, ExportColumnFamilyNegativeTest) {
   delete checkpoint;
 }
 
+TEST_F(CheckpointTest, ExportColumnFamilyWithBlobFiles) {
+  auto options = CurrentOptions();
+  options.create_if_missing = true;
+  options.enable_blob_files = true;
+  options.min_blob_size = 1024;
+  CreateAndReopenWithCF({}, options);
+
+  Checkpoint* checkpoint;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+
+  // Blob files are enabled, but the small value stays in the SST file, so the
+  // export has no blob references and succeeds.
+  ASSERT_OK(Put("small", "v1"));
+  ASSERT_OK(checkpoint->ExportColumnFamily(db_->DefaultColumnFamily(),
+                                           export_path_, &metadata_));
+  ASSERT_NE(metadata_, nullptr);
+  ASSERT_EQ(metadata_->files.size(), 1);
+  ASSERT_EQ(metadata_->files[0].oldest_blob_file_number,
+            kInvalidBlobFileNumber);
+  ASSERT_OK(DestroyDir(env_, export_path_));
+  delete metadata_;
+  metadata_ = nullptr;
+
+  // A large value goes to a blob file. Export never copies blob files, so it
+  // is rejected and leaves no export files behind.
+  ASSERT_OK(Put("large", std::string(2048, 'x')));
+  Status s = checkpoint->ExportColumnFamily(db_->DefaultColumnFamily(),
+                                            export_path_, &metadata_);
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  ASSERT_NE(std::string(s.getState()).find("reference blob files"),
+            std::string::npos);
+  ASSERT_EQ(metadata_, nullptr);
+  ASSERT_TRUE(env_->FileExists(export_path_).IsNotFound());
+  ASSERT_TRUE(env_->FileExists(export_path_ + ".tmp").IsNotFound());
+
+  // File deletions were enabled again on the error path.
+  ASSERT_TRUE(dbfull()->IsFileDeletionsEnabled());
+  delete checkpoint;
+}
+
+TEST_F(CheckpointTest, FailedCustomCheckpointHoldsNoTableAndBlobFiles) {
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->DisableFileDeletions());
+
+  CheckpointImpl checkpoint(db_.get());
+  uint64_t sequence_number = 0;
+  Cleanable table_and_blob_file_pin;
+  bool table_and_blob_files_pinned = false;
+  bool pinned_when_copying = false;
+  const Status s = checkpoint.CreateCustomCheckpoint(
+      [](const std::string&, const std::string&, FileType, const Temperature) {
+        return Status::NotSupported();
+      },
+      [&](const std::string&, const std::string&, uint64_t, FileType,
+          const std::string&, const std::string&, const Temperature) {
+        pinned_when_copying = table_and_blob_files_pinned;
+        return Status::IOError("copy failed");
+      },
+      [](const std::string&, const std::string&, FileType) {
+        return Status::OK();
+      },
+      &sequence_number, std::numeric_limits<uint64_t>::max(),
+      /*get_live_table_checksum=*/false, /*atomic_flush=*/false,
+      /*include_cf_ids=*/{}, /*excluded_cf_ids=*/nullptr,
+      /*manifest_relative_filename=*/nullptr, /*manifest_size=*/nullptr,
+      &table_and_blob_file_pin, &table_and_blob_files_pinned);
+
+  ASSERT_TRUE(s.IsIOError()) << s.ToString();
+  EXPECT_TRUE(pinned_when_copying);
+  EXPECT_FALSE(table_and_blob_files_pinned);
+  EXPECT_FALSE(table_and_blob_file_pin.HasCleanups());
+  ASSERT_OK(db_->EnableFileDeletions());
+  ASSERT_OK(db_->Close());
+}
+
+namespace {
+// A wrapper that lists one blob file of its own, as stacked BlobDB does.
+class ExtraBlobFileDB : public StackableDB {
+ public:
+  using StackableDB::StackableDB;
+  Status GetLiveFilesStorageInfo(
+      const LiveFilesStorageInfoOptions& opts,
+      std::vector<LiveFileStorageInfo>* files) override {
+    Status s = StackableDB::GetLiveFilesStorageInfo(opts, files);
+    if (s.ok()) {
+      LiveFileStorageInfo blob;
+      blob.relative_filename = BlobFileName(999);
+      blob.directory = GetName();
+      blob.file_number = 999;
+      blob.file_type = kBlobFile;
+      files->push_back(blob);
+    }
+    return s;
+  }
+};
+}  // namespace
+
+TEST_F(CheckpointTest, CustomCheckpointHoldsNoFilesWhenWrapperListsOwnFiles) {
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->DisableFileDeletions());
+
+  ExtraBlobFileDB wrapper(std::shared_ptr<DB>(db_.get(), [](DB*) {}));
+  CheckpointImpl checkpoint(&wrapper);
+  uint64_t sequence_number = 0;
+  Cleanable table_and_blob_file_pin;
+  bool table_and_blob_files_pinned = true;
+  bool pinned_when_copying = true;
+  ASSERT_OK(checkpoint.CreateCustomCheckpoint(
+      [](const std::string&, const std::string&, FileType, const Temperature) {
+        return Status::NotSupported();
+      },
+      [&](const std::string&, const std::string&, uint64_t, FileType,
+          const std::string&, const std::string&, const Temperature) {
+        pinned_when_copying = table_and_blob_files_pinned;
+        return Status::OK();
+      },
+      [](const std::string&, const std::string&, FileType) {
+        return Status::OK();
+      },
+      &sequence_number, std::numeric_limits<uint64_t>::max(),
+      /*get_live_table_checksum=*/false, /*atomic_flush=*/false,
+      /*include_cf_ids=*/{}, /*excluded_cf_ids=*/nullptr,
+      /*manifest_relative_filename=*/nullptr, /*manifest_size=*/nullptr,
+      &table_and_blob_file_pin, &table_and_blob_files_pinned));
+
+  EXPECT_FALSE(pinned_when_copying);
+  EXPECT_FALSE(table_and_blob_files_pinned);
+  EXPECT_FALSE(table_and_blob_file_pin.HasCleanups());
+  ASSERT_OK(db_->EnableFileDeletions());
+  ASSERT_OK(db_->Close());
+}
+
 TEST_F(CheckpointTest, CheckpointCF) {
   Options options = CurrentOptions();
   CreateAndReopenWithCF({"one", "two", "three", "four", "five"}, options);
@@ -537,6 +686,7 @@ TEST_F(CheckpointTest, CheckpointCF) {
   std::vector<std::string> cfs;
   cfs = {kDefaultColumnFamilyName, "one", "two", "three", "four", "five"};
   std::vector<ColumnFamilyDescriptor> column_families;
+  column_families.reserve(cfs.size());
   for (size_t i = 0; i < cfs.size(); ++i) {
     column_families.emplace_back(cfs[i], options);
   }
@@ -556,6 +706,77 @@ TEST_F(CheckpointTest, CheckpointCF) {
 }
 
 namespace {
+// The subset-checkpoint tests all share a {default, "one", "two", "three"}
+// layout, with handles in that order.
+constexpr size_t kNumSubsetCheckpointCfs = 4;
+
+void AppendIncompleteAtomicGroupToManifest(Env* env,
+                                           const std::string& manifest_path) {
+  uint64_t file_size;
+  ASSERT_OK(env->GetFileSize(manifest_path, &file_size));
+  const std::shared_ptr<FileSystem>& fs = env->GetFileSystem();
+  std::unique_ptr<FSWritableFile> fs_file;
+  ASSERT_OK(fs->ReopenWritableFile(manifest_path, FileOptions(), &fs_file,
+                                   /*dbg=*/nullptr));
+  std::unique_ptr<WritableFileWriter> file_writer(
+      new WritableFileWriter(std::move(fs_file), manifest_path, FileOptions()));
+  log::Writer log_writer(std::move(file_writer), /*log_number=*/0,
+                         /*recycle_log_files=*/false,
+                         /*manual_flush=*/false, kNoCompression,
+                         /*track_and_verify_wals=*/false,
+                         file_size % log::kBlockSize);
+
+  VersionEdit first_edit;
+  first_edit.SetLogNumber(0);
+  first_edit.SetNextFile(100);
+  first_edit.SetLastSequence(100);
+  first_edit.MarkAtomicGroup(2);
+  std::string first_record;
+  ASSERT_TRUE(first_edit.EncodeTo(&first_record, 0));
+  ASSERT_OK(log_writer.AddRecord(WriteOptions(), first_record));
+
+  VersionEdit second_edit;
+  second_edit.SetLogNumber(0);
+  second_edit.SetNextFile(100);
+  second_edit.SetLastSequence(100);
+  second_edit.MarkAtomicGroup(1);
+  std::string second_record;
+  ASSERT_TRUE(second_edit.EncodeTo(&second_record, 0));
+  ASSERT_OK(log_writer.AddRecord(WriteOptions(), second_record));
+  // Omit the final remaining_entries=0 record, leaving the group incomplete.
+}
+
+// Writes one key per column family and flushes, so each family owns exactly one
+// SST file and the families excluded from a subset checkpoint are visible as
+// missing SSTs.
+void PopulateFourCfsForSubsetCheckpoint(
+    DB* db, const std::vector<ColumnFamilyHandle*>& handles) {
+  ASSERT_EQ(kNumSubsetCheckpointCfs, handles.size());
+  ASSERT_OK(db->Put(WriteOptions(), handles[0], "d_key", "d_val"));
+  ASSERT_OK(db->Put(WriteOptions(), handles[1], "one_key", "one_val"));
+  ASSERT_OK(db->Put(WriteOptions(), handles[2], "two_key", "two_val"));
+  ASSERT_OK(db->Put(WriteOptions(), handles[3], "three_key", "three_val"));
+  for (auto* handle : handles) {
+    ASSERT_OK(db->Flush(FlushOptions(), handle));
+  }
+}
+
+// Guards against a subset checkpoint dropping column families from the live DB
+// while post-processing the checkpoint's MANIFEST.
+void VerifyFourCfsIntact(DB* db,
+                         const std::vector<ColumnFamilyHandle*>& handles) {
+  ASSERT_EQ(kNumSubsetCheckpointCfs, handles.size());
+  std::string val;
+  ASSERT_OK(db->Get(ReadOptions(), handles[0], "d_key", &val));
+  ASSERT_EQ("d_val", val);
+  ASSERT_OK(db->Get(ReadOptions(), handles[1], "one_key", &val));
+  ASSERT_EQ("one_val", val);
+  ASSERT_OK(db->Get(ReadOptions(), handles[2], "two_key", &val));
+  ASSERT_EQ("two_val", val);
+  ASSERT_OK(db->Get(ReadOptions(), handles[3], "three_key", &val));
+  ASSERT_EQ("three_val", val);
+}
+
 int CountSstFiles(Env* env, const std::string& dir) {
   std::vector<std::string> children;
   EXPECT_OK(env->GetChildren(dir, &children));
@@ -569,52 +790,27 @@ int CountSstFiles(Env* env, const std::string& dir) {
   }
   return n;
 }
-}  // namespace
 
-TEST_F(CheckpointTest, CheckpointSubsetOfCF) {
-  Options options = CurrentOptions();
-  CreateAndReopenWithCF({"one", "two", "three"}, options);
+// Verifies a checkpoint taken from the {default, "one", "two", "three"} layout
+// built by the subset tests, when only {default, "two"} were requested: the
+// other families' SSTs were never captured, and the families themselves are
+// gone from the checkpoint's MANIFEST.
+void VerifyDefaultAndTwoSubsetCheckpoint(Env* env, const std::string& dir,
+                                         Options options) {
+  // 4 CFs x 1 SST each, of which only default's and two's are kept.
+  ASSERT_EQ(2, CountSstFiles(env, dir));
 
-  ASSERT_OK(Put(0, "d_key", "d_val"));
-  ASSERT_OK(Put(1, "one_key", "one_val"));
-  ASSERT_OK(Put(2, "two_key", "two_val"));
-  ASSERT_OK(Put(3, "three_key", "three_val"));
-  // Flush so each column family owns at least one SST file.
-  for (int cf = 0; cf <= 3; ++cf) {
-    ASSERT_OK(Flush(cf));
-  }
-
-  // Checkpoint only {default, two}.
-  Checkpoint* checkpoint;
-  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
-  std::unique_ptr<Checkpoint> uchk(checkpoint);
-  ASSERT_OK(uchk->CreateCheckpoint(snapshot_name_, {handles_[0], handles_[2]}));
-
-  // Only default's and two's SSTs are present: 4 CFs x 1 SST -> 2 kept.
-  ASSERT_EQ(2, CountSstFiles(env_, snapshot_name_));
-
-  auto verify_all_four_cfs_intact = [&]() {
-    std::string val;
-    ASSERT_OK(db_->Get(ReadOptions(), handles_[0], "d_key", &val));
-    ASSERT_EQ("d_val", val);
-    ASSERT_OK(db_->Get(ReadOptions(), handles_[1], "one_key", &val));
-    ASSERT_EQ("one_val", val);
-    ASSERT_OK(db_->Get(ReadOptions(), handles_[2], "two_key", &val));
-    ASSERT_EQ("two_val", val);
-    ASSERT_OK(db_->Get(ReadOptions(), handles_[3], "three_key", &val));
-    ASSERT_EQ("three_val", val);
-  };
-
-  // The source DB must be untouched: all four CFs and their data are still
-  // present. Guards against accidentally dropping CFs from the live DB when
-  // post-processing the checkpoint MANIFEST.
-  verify_all_four_cfs_intact();
-
-  // Close and reopen the source DB with the full CF list to prove the live
-  // MANIFEST was not mutated by the checkpoint post-processing.
-  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one", "two", "three"},
-                           options);
-  verify_all_four_cfs_intact();
+  ConfigOptions config_options;
+  config_options.env = env;
+  DBOptions loaded_db_options;
+  std::vector<ColumnFamilyDescriptor> loaded_cfs;
+  ASSERT_OK(
+      LoadLatestOptions(config_options, dir, &loaded_db_options, &loaded_cfs));
+  ASSERT_EQ(options.track_options_file_number_in_manifest,
+            loaded_db_options.track_options_file_number_in_manifest);
+  ASSERT_EQ(2U, loaded_cfs.size());
+  ASSERT_EQ(kDefaultColumnFamilyName, loaded_cfs[0].name);
+  ASSERT_EQ("two", loaded_cfs[1].name);
 
   options.create_if_missing = false;
 
@@ -625,7 +821,7 @@ TEST_F(CheckpointTest, CheckpointSubsetOfCF) {
     cfds.emplace_back("two", options);
     std::vector<ColumnFamilyHandle*> cph;
     std::unique_ptr<DB> snapshotDB;
-    ASSERT_OK(DB::Open(options, snapshot_name_, cfds, &cph, &snapshotDB));
+    ASSERT_OK(DB::Open(options, dir, cfds, &cph, &snapshotDB));
     std::string result;
     ASSERT_OK(snapshotDB->Get(ReadOptions(), cph[0], "d_key", &result));
     ASSERT_EQ("d_val", result);
@@ -647,12 +843,210 @@ TEST_F(CheckpointTest, CheckpointSubsetOfCF) {
     }
     std::vector<ColumnFamilyHandle*> cph;
     std::unique_ptr<DB> snapshotDB;
-    Status s = DB::Open(options, snapshot_name_, cfds, &cph, &snapshotDB);
+    Status s = DB::Open(options, dir, cfds, &cph, &snapshotDB);
     ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
     for (auto h : cph) {
       delete h;
     }
   }
+}
+}  // namespace
+
+TEST_F(CheckpointTest, CheckpointSubsetOfCF) {
+  Options options = CurrentOptions();
+  options.track_options_file_number_in_manifest = true;
+  CreateAndReopenWithCF({"one", "two", "three"}, options);
+  PopulateFourCfsForSubsetCheckpoint(db_.get(), handles_);
+
+  // Checkpoint only {default, two}.
+  Checkpoint* checkpoint;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+  std::unique_ptr<Checkpoint> uchk(checkpoint);
+  ASSERT_OK(uchk->CreateCheckpoint(snapshot_name_, {handles_[0], handles_[2]}));
+
+  VerifyFourCfsIntact(db_.get(), handles_);
+
+  // Close and reopen the source DB with the full CF list to prove the live
+  // MANIFEST was not mutated by the checkpoint post-processing.
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one", "two", "three"},
+                           options);
+  VerifyFourCfsIntact(db_.get(), handles_);
+
+  VerifyDefaultAndTwoSubsetCheckpoint(env_, snapshot_name_, options);
+}
+
+TEST_F(CheckpointTest, CheckpointSubsetOfCFLegacyOptionsSelection) {
+  Options options = CurrentOptions();
+  options.track_options_file_number_in_manifest = false;
+  CreateAndReopenWithCF({"one", "two", "three"}, options);
+  PopulateFourCfsForSubsetCheckpoint(db_.get(), handles_);
+
+  Checkpoint* checkpoint;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+  std::unique_ptr<Checkpoint> uchk(checkpoint);
+  ASSERT_OK(uchk->CreateCheckpoint(snapshot_name_, {handles_[0], handles_[2]}));
+
+  VerifyDefaultAndTwoSubsetCheckpoint(env_, snapshot_name_, options);
+}
+
+TEST_F(CheckpointTest, SubsetOptionsAndManifestUseSameMembershipSnapshot) {
+  Options options = CurrentOptions();
+  options.track_options_file_number_in_manifest = true;
+  CreateAndReopenWithCF({"one", "two", "three"}, options);
+  PopulateFourCfsForSubsetCheckpoint(db_.get(), handles_);
+
+  bool dropped_after_capture = false;
+  Status drop_status;
+  SyncPoint::GetInstance()->SetCallBack(
+      "CheckpointImpl::CreateCustomCheckpoint:AfterGetLive1", [&](void*) {
+        if (!dropped_after_capture) {
+          dropped_after_capture = true;
+          drop_status = db_->DropColumnFamily(handles_[2]);
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer sync_point_cleanup([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  Checkpoint* checkpoint;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+  std::unique_ptr<Checkpoint> uchk(checkpoint);
+  ASSERT_OK(uchk->CreateCheckpoint(snapshot_name_, {handles_[0], handles_[2]}));
+  ASSERT_TRUE(dropped_after_capture);
+  ASSERT_OK(drop_status);
+
+  // The included CF was dropped in the source after live-file capture. The
+  // checkpoint must still use the earlier membership for both MANIFEST and
+  // OPTIONS rather than re-reading the now-dropped live CF set.
+  VerifyDefaultAndTwoSubsetCheckpoint(env_, snapshot_name_, options);
+}
+
+TEST_F(CheckpointTest, SubsetOptionsFileRacesWithMutableFilterPolicy) {
+  // RibbonFilterPolicy::bloom_before_level is mutated in place by SetOptions,
+  // and the subset checkpoint's options snapshot shares the live policy
+  // object. Persisting that snapshot must not interleave with SetOptions.
+  Options options = CurrentOptions();
+  BlockBasedTableOptions table_options;
+  table_options.filter_policy.reset(
+      NewRibbonFilterPolicy(10, /*bloom_before_level=*/1));
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  CreateAndReopenWithCF({"one", "two", "three"}, options);
+  PopulateFourCfsForSubsetCheckpoint(db_.get(), handles_);
+
+  const std::thread::id checkpoint_thread_id = std::this_thread::get_id();
+  std::atomic<bool> injected{false};
+  std::atomic<bool> set_options_done{false};
+  Status set_options_status;
+  std::thread set_options_thread;
+  SyncPoint::GetInstance()->SetCallBack(
+      "PersistRocksDBOptions:written", [&](void*) {
+        if (std::this_thread::get_id() != checkpoint_thread_id ||
+            injected.exchange(true)) {
+          return;
+        }
+        set_options_thread = std::thread([&]() {
+          set_options_status = db_->SetOptions(
+              handles_[0],
+              {{"table_factory.filter_policy.bloom_before_level", "2"}});
+          set_options_done.store(true);
+        });
+        // Give an unserialized SetOptions the chance to land between writing
+        // the checkpoint OPTIONS file and verifying it.
+        for (int i = 0; i < 100 && !set_options_done.load(); ++i) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer sync_point_cleanup([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  Checkpoint* checkpoint;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+  std::unique_ptr<Checkpoint> uchk(checkpoint);
+  Status checkpoint_status =
+      uchk->CreateCheckpoint(snapshot_name_, {handles_[0], handles_[2]});
+  if (set_options_thread.joinable()) {
+    set_options_thread.join();
+  }
+  ASSERT_TRUE(injected.load());
+  ASSERT_OK(set_options_status);
+  ASSERT_OK(checkpoint_status);
+}
+
+TEST_F(CheckpointTest,
+       CheckpointSubsetIncompleteAtomicGroupAfterWritableRecovery) {
+  Options options = CurrentOptions();
+  options.optimize_manifest_for_recovery = true;
+  options.reuse_manifest_on_open = false;
+  options.track_and_verify_wals_in_manifest = true;
+  options.avoid_flush_during_recovery = true;
+  options.write_dbid_to_manifest = false;
+  CreateAndReopenWithCF({"one", "two", "three"}, options);
+  PopulateFourCfsForSubsetCheckpoint(db_.get(), handles_);
+  Close();
+
+  std::string manifest_path;
+  uint64_t manifest_file_number = 0;
+  ASSERT_OK(GetCurrentManifestPath(dbname_, env_->GetFileSystem().get(),
+                                   /*is_retry=*/false, &manifest_path,
+                                   &manifest_file_number));
+  AppendIncompleteAtomicGroupToManifest(env_, manifest_path);
+
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one", "two", "three"},
+                           options);
+  std::string manifest_path_after_reopen;
+  ASSERT_OK(GetCurrentManifestPath(
+      dbname_, env_->GetFileSystem().get(), /*is_retry=*/false,
+      &manifest_path_after_reopen, &manifest_file_number));
+  ASSERT_EQ(manifest_path, manifest_path_after_reopen);
+
+  Checkpoint* checkpoint;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+  std::unique_ptr<Checkpoint> uchk(checkpoint);
+  ASSERT_OK(uchk->CreateCheckpoint(snapshot_name_, {handles_[0], handles_[2]},
+                                   std::numeric_limits<uint64_t>::max()));
+
+  VerifyDefaultAndTwoSubsetCheckpoint(env_, snapshot_name_, options);
+}
+
+TEST_F(CheckpointTest,
+       CheckpointSubsetIncompleteAtomicGroupAfterReadOnlyRecovery) {
+  Options options = CurrentOptions();
+  options.optimize_manifest_for_recovery = true;
+  options.reuse_manifest_on_open = false;
+  options.track_and_verify_wals_in_manifest = true;
+  options.avoid_flush_during_recovery = true;
+  options.write_dbid_to_manifest = false;
+  CreateAndReopenWithCF({"one", "two", "three"}, options);
+  PopulateFourCfsForSubsetCheckpoint(db_.get(), handles_);
+  Close();
+
+  std::string manifest_path;
+  uint64_t manifest_file_number = 0;
+  ASSERT_OK(GetCurrentManifestPath(dbname_, env_->GetFileSystem().get(),
+                                   /*is_retry=*/false, &manifest_path,
+                                   &manifest_file_number));
+  AppendIncompleteAtomicGroupToManifest(env_, manifest_path);
+
+  ASSERT_OK(ReadOnlyReopenWithColumnFamilies(
+      {kDefaultColumnFamilyName, "one", "two", "three"}, options));
+  std::string manifest_path_after_reopen;
+  ASSERT_OK(GetCurrentManifestPath(
+      dbname_, env_->GetFileSystem().get(), /*is_retry=*/false,
+      &manifest_path_after_reopen, &manifest_file_number));
+  ASSERT_EQ(manifest_path, manifest_path_after_reopen);
+
+  Checkpoint* checkpoint;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+  std::unique_ptr<Checkpoint> uchk(checkpoint);
+  ASSERT_OK(uchk->CreateCheckpoint(snapshot_name_, {handles_[0], handles_[2]},
+                                   std::numeric_limits<uint64_t>::max()));
+
+  VerifyDefaultAndTwoSubsetCheckpoint(env_, snapshot_name_, options);
 }
 
 TEST_F(CheckpointTest, CheckpointSubsetEmptyListEqualsAll) {
@@ -790,6 +1184,7 @@ TEST_F(CheckpointTest, CheckpointCFNoFlush) {
   std::vector<std::string> cfs;
   cfs = {kDefaultColumnFamilyName, "one", "two", "three", "four", "five"};
   std::vector<ColumnFamilyDescriptor> column_families;
+  column_families.reserve(cfs.size());
   for (size_t i = 0; i < cfs.size(); ++i) {
     column_families.emplace_back(cfs[i], options);
   }
@@ -975,7 +1370,7 @@ TEST_F(CheckpointTest, CheckpointInvalidDirectoryName) {
 
 TEST_F(CheckpointTest, CheckpointWithParallelWrites) {
   // When run with TSAN, this exposes the data race fixed in
-  // https://github.com/facebook/rocksdb/pull/3603
+  // https://github.com/meta/rocksdb/pull/3603
   ASSERT_OK(Put("key1", "val1"));
   port::Thread thread([this]() { ASSERT_OK(Put("key2", "val2")); });
   Checkpoint* checkpoint;
@@ -1708,6 +2103,65 @@ TEST_F(CheckpointTest, BackupWithAtomicFlushSkipsWAL) {
   test::DeleteDir(env_, backup_dir);
 }
 
+TEST_F(CheckpointTest, MissingLiveWal) {
+  // A copy of a DB whose live WAL file has gone missing would silently lack
+  // the writes in it, unless a flush first moves them into table files.
+  Options options = CurrentOptions();
+  Reopen(options);
+  ASSERT_OK(Put("k1", "v1"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("k2", "v2"));
+  std::unique_ptr<WalFile> live_wal;
+  ASSERT_OK(db_->GetCurrentWalFile(&live_wal));
+  const uint64_t lost_wal_number = live_wal->LogNumber();
+  ASSERT_OK(env_->DeleteFile(LogFileName(dbname_, lost_wal_number)));
+
+  std::vector<LiveFileStorageInfo> files;
+  LiveFilesStorageInfoOptions no_flush;
+  no_flush.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+  ASSERT_EQ(db_->GetLiveFilesStorageInfo(no_flush, &files).code(),
+            Status::Code::kCorruption);
+
+  std::string checkpoint_dir =
+      test::PerThreadDBPath(env_, "checkpoint_lost_wal");
+  ASSERT_OK(DestroyDB(checkpoint_dir, options));
+  Checkpoint* checkpoint_ptr;
+  ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint_ptr));
+  std::unique_ptr<Checkpoint> checkpoint(checkpoint_ptr);
+  ASSERT_EQ(checkpoint
+                ->CreateCheckpoint(checkpoint_dir,
+                                   std::numeric_limits<uint64_t>::max())
+                .code(),
+            Status::Code::kCorruption);
+
+  std::string backup_dir = test::PerThreadDBPath(env_, "backup_lost_wal");
+  test::DeleteDir(env_, backup_dir);
+  BackupEngineOptions backup_options(backup_dir);
+  backup_options.destroy_old_data = true;
+  BackupEngine* backup_engine_ptr;
+  ASSERT_OK(BackupEngine::Open(env_, backup_options, &backup_engine_ptr));
+  std::unique_ptr<BackupEngine> backup_engine(backup_engine_ptr);
+  ASSERT_EQ(backup_engine->CreateNewBackup(db_.get()).code(),
+            Status::Code::kCorruption);
+
+  // After a flush, the lost WAL is no longer needed
+  LiveFilesStorageInfoOptions with_flush;
+  with_flush.wal_size_for_flush = 0;
+  ASSERT_OK(db_->GetLiveFilesStorageInfo(with_flush, &files));
+  bool found_wal = false;
+  for (const LiveFileStorageInfo& file : files) {
+    if (file.file_type == kWalFile) {
+      ASSERT_GT(file.file_number, lost_wal_number);
+      found_wal = true;
+    }
+  }
+  ASSERT_TRUE(found_wal);
+
+  backup_engine.reset();
+  test::DeleteDir(env_, backup_dir);
+  ASSERT_OK(DestroyDB(checkpoint_dir, options));
+}
+
 TEST_F(CheckpointTest, BackupWithoutFlushRejectsBlobDirectWrite) {
   Options options = CurrentOptions();
   options.enable_blob_files = true;
@@ -1878,6 +2332,150 @@ TEST_F(CheckpointTest, CheckpointEngineParallelCopyRecordsCheckpointBytes) {
   EXPECT_EQ(options.statistics->getTickerCount(BACKUP_WRITE_BYTES), 0U);
 
   Close();  // before tearing down the env the DB was opened with
+}
+
+TEST_F(CheckpointTest, CheckpointEngineSubsetOfCF) {
+  Options options = CurrentOptions();
+  CreateAndReopenWithCF({"one", "two", "three"}, options);
+  PopulateFourCfsForSubsetCheckpoint(db_.get(), handles_);
+
+  CheckpointEngineOptions engine_options;
+  engine_options.max_background_operations = 4;
+  std::unique_ptr<CheckpointEngine> engine;
+  ASSERT_OK(CheckpointEngine::Open(engine_options, &engine));
+  if (engine == nullptr) {
+    FAIL() << "CheckpointEngine::Open returned a null engine";
+  }
+
+  // Checkpoint only {default, two} through the parallel hard-link path.
+  CreateCheckpointOptions create_options;
+  create_options.column_families = {handles_[0], handles_[2]};
+  ASSERT_OK(engine->CreateCheckpoint(db_.get(), snapshot_name_,
+                                     /*sequence_number_ptr=*/nullptr,
+                                     create_options));
+
+  // The source DB must be untouched by the checkpoint MANIFEST rewrite.
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one", "two", "three"},
+                           options);
+  VerifyFourCfsIntact(db_.get(), handles_);
+
+  VerifyDefaultAndTwoSubsetCheckpoint(env_, snapshot_name_, options);
+}
+
+TEST_F(CheckpointTest, CheckpointEngineSubsetOfCFParallelCopy) {
+  // Links fail NotSupported, so the subset's files go through the parallel
+  // copy path while the MANIFEST drop records are appended afterwards.
+  auto no_link_fs = std::make_shared<NoLinkFileSystem>(FileSystem::Default());
+  std::unique_ptr<Env> no_link_env(NewCompositeEnv(no_link_fs));
+
+  Options options = CurrentOptions();
+  options.env = no_link_env.get();
+  CreateAndReopenWithCF({"one", "two", "three"}, options);
+  PopulateFourCfsForSubsetCheckpoint(db_.get(), handles_);
+
+  CheckpointEngineOptions engine_options;
+  engine_options.max_background_operations = 4;
+  std::unique_ptr<CheckpointEngine> engine;
+  ASSERT_OK(CheckpointEngine::Open(engine_options, &engine));
+  if (engine == nullptr) {
+    FAIL() << "CheckpointEngine::Open returned a null engine";
+  }
+
+  CreateCheckpointOptions create_options;
+  create_options.column_families = {handles_[2]};
+  ASSERT_OK(engine->CreateCheckpoint(db_.get(), snapshot_name_,
+                                     /*sequence_number_ptr=*/nullptr,
+                                     create_options));
+
+  Close();  // before tearing down the env the DB was opened with
+
+  options.env = env_;
+  VerifyDefaultAndTwoSubsetCheckpoint(env_, snapshot_name_, options);
+}
+
+TEST_F(CheckpointTest, CheckpointEngineSubsetEmptyListEqualsAll) {
+  Options options = CurrentOptions();
+  CreateAndReopenWithCF({"one", "two", "three"}, options);
+  PopulateFourCfsForSubsetCheckpoint(db_.get(), handles_);
+
+  CheckpointEngineOptions engine_options;
+  engine_options.max_background_operations = 4;
+  std::unique_ptr<CheckpointEngine> engine;
+  ASSERT_OK(CheckpointEngine::Open(engine_options, &engine));
+  if (engine == nullptr) {
+    FAIL() << "CheckpointEngine::Open returned a null engine";
+  }
+
+  // Default-constructed options leave column_families empty, which must remain
+  // equivalent to a whole-DB checkpoint.
+  ASSERT_OK(engine->CreateCheckpoint(db_.get(), snapshot_name_));
+
+  ASSERT_EQ(4, CountSstFiles(env_, snapshot_name_));
+
+  options.create_if_missing = false;
+  std::vector<ColumnFamilyDescriptor> cfds;
+  for (const std::string& cf : std::vector<std::string>{
+           kDefaultColumnFamilyName, "one", "two", "three"}) {
+    cfds.emplace_back(cf, options);
+  }
+  std::vector<ColumnFamilyHandle*> cph;
+  std::unique_ptr<DB> snapshotDB;
+  ASSERT_OK(DB::Open(options, snapshot_name_, cfds, &cph, &snapshotDB));
+  std::string result;
+  ASSERT_OK(snapshotDB->Get(ReadOptions(), cph[1], "one_key", &result));
+  ASSERT_EQ("one_val", result);
+  ASSERT_OK(snapshotDB->Get(ReadOptions(), cph[3], "three_key", &result));
+  ASSERT_EQ("three_val", result);
+  for (auto h : cph) {
+    delete h;
+  }
+}
+
+TEST_F(CheckpointTest, CheckpointEngineSubsetInvalidHandlesRejected) {
+  Options options = CurrentOptions();
+  CreateAndReopenWithCF({"one"}, options);
+  ASSERT_OK(Put(1, "a", "1"));
+
+  // Second, unrelated DB whose CF id collides with "one" from this DB (both
+  // are the first non-default CF -> id 1).
+  const std::string other_dbname = test::PerThreadDBPath("other_db_for_engine");
+  ASSERT_OK(DestroyDB(other_dbname, options));
+  Options open_opts = options;
+  open_opts.create_if_missing = true;
+  std::unique_ptr<DB> other_db;
+  ASSERT_OK(DB::Open(open_opts, other_dbname, &other_db));
+  ColumnFamilyHandle* other_cf = nullptr;
+  ASSERT_OK(
+      other_db->CreateColumnFamily(ColumnFamilyOptions(), "one", &other_cf));
+
+  CheckpointEngineOptions engine_options;
+  std::unique_ptr<CheckpointEngine> engine;
+  ASSERT_OK(CheckpointEngine::Open(engine_options, &engine));
+  if (engine == nullptr) {
+    FAIL() << "CheckpointEngine::Open returned a null engine";
+  }
+
+  // Validation must run before any staging directory is created, so a rejected
+  // request leaves nothing behind and can be retried at the same path.
+  auto expect_rejected = [&](const std::vector<ColumnFamilyHandle*>& cfs) {
+    CreateCheckpointOptions create_options;
+    create_options.column_families = cfs;
+    IOStatus io_s = engine->CreateCheckpoint(db_.get(), snapshot_name_,
+                                             /*sequence_number_ptr=*/nullptr,
+                                             create_options);
+    ASSERT_TRUE(io_s.IsInvalidArgument()) << io_s.ToString();
+    ASSERT_TRUE(env_->FileExists(snapshot_name_).IsNotFound());
+  };
+  expect_rejected({handles_[1], nullptr});
+  expect_rejected({other_cf});
+
+  ColumnFamilyHandle* dropped_handle = handles_[1];
+  ASSERT_OK(db_->DropColumnFamily(dropped_handle));
+  expect_rejected({dropped_handle});
+
+  ASSERT_OK(other_db->DestroyColumnFamilyHandle(other_cf));
+  other_db.reset();
+  ASSERT_OK(DestroyDB(other_dbname, options));
 }
 
 }  // namespace ROCKSDB_NAMESPACE

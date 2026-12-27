@@ -4,7 +4,13 @@
 //  (found in the LICENSE.Apache file in the root directory).
 //
 #pragma once
+
+#include <cassert>
+#include <cstdint>
+
 #include "monitoring/statistics_impl.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/statistics.h"
 #include "rocksdb/system_clock.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -41,6 +47,12 @@ class StopWatch {
         delay_start_time_(0),
         start_time_((stats_enabled_ || elapsed != nullptr) ? clock->NowMicros()
                                                            : 0) {}
+
+  // No copying allowed
+  StopWatch(const StopWatch&) = delete;
+  StopWatch& operator=(const StopWatch&) = delete;
+  StopWatch(StopWatch&&) = delete;
+  StopWatch& operator=(StopWatch&&) = delete;
 
   ~StopWatch() {
     if (elapsed_) {

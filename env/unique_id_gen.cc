@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <random>
@@ -98,9 +99,19 @@ struct EntropyTrackRandomDevice {
     if (opts.exclude_random_device) {
       return;
     }
-    std::random_device r;
-    for (auto& val : rand_vals) {
-      val = r();
+    // std::random_device can throw, for example when it cannot open
+    // /dev/urandom at the file descriptor limit. Don't let that escape into
+    // RocksDB code that is not exception-safe; the other tracks still make the
+    // ID unique.
+    try {
+      std::random_device r;
+      for (auto& val : rand_vals) {
+        val = r();
+      }
+    } catch (...) {
+      // Not expected in testing, so fail there to bring it to attention.
+      // Otherwise, keep the values obtained so far, and zero for the rest.
+      assert(false);
     }
   }
 };
@@ -127,7 +138,7 @@ struct Entropy {
 
 void GenerateRawUniqueIdImpl(uint64_t* a, uint64_t* b,
                              const GenerateRawUniqueIdOpts& opts) {
-  Entropy e;
+  Entropy e{};
   std::memset(&e, 0, sizeof(e));
   e.Populate(opts);
   Hash2x64(reinterpret_cast<const char*>(&e), sizeof(e), a, b);
@@ -178,7 +189,8 @@ void SemiStructuredUniqueIdGen::GenerateNext(uint64_t* upper, uint64_t* lower) {
 void UnpredictableUniqueIdGen::Reset() {
   for (size_t i = 0; i < pool_.size(); i += 2) {
     assert(i + 1 < pool_.size());
-    uint64_t a, b;
+    uint64_t a;
+    uint64_t b;
     GenerateRawUniqueId(&a, &b);
     pool_[i] = a;
     pool_[i + 1] = b;

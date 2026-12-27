@@ -4,9 +4,8 @@
 //  (found in the LICENSE.Apache file in the root directory).
 #pragma once
 
-#include <assert.h>
-
 #include <atomic>
+#include <cassert>
 #include <functional>
 #include <string>
 #include <vector>
@@ -36,7 +35,7 @@ struct KillPoint {
   // If kill point has a prefix on this list, will skip killing.
   std::vector<std::string> rocksdb_kill_exclude_prefixes;
   // Kill the process with probability 1/odds for testing.
-  void TestKillRandom(std::string kill_point, int odds,
+  void TestKillRandom(const std::string& kill_point, int odds,
                       const std::string& srcfile, int srcline);
 
   static KillPoint* GetInstance();

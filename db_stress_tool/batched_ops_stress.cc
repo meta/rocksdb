@@ -8,6 +8,8 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #ifdef GFLAGS
+#include <sstream>
+
 #include "db_stress_tool/db_stress_common.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -16,7 +18,7 @@ class BatchedOpsStressTest : public StressTest {
   BatchedOpsStressTest(int db_index, const std::string& db_path,
                        const std::string& ev_path, const std::string& sec_path)
       : StressTest(db_index, db_path, ev_path, sec_path) {}
-  virtual ~BatchedOpsStressTest() = default;
+  ~BatchedOpsStressTest() override = default;
 
   bool IsStateTracked() const override { return false; }
 
@@ -163,7 +165,20 @@ class BatchedOpsStressTest : public StressTest {
     for (int i = 0; i < 10; i++) {
       keys[i] += key.ToString();
       key_slices[i] = keys[i];
-      s = DbStressGet(db_, readoptionscopy, cfh, key_slices[i], &from_db);
+      if (i == 0) {
+        OutputMetadata output_metadata;
+        output_metadata.WantNewerVersionPresent();
+        s = db_->GetWithMetadata(readoptionscopy, cfh, key_slices[i], &from_db,
+                                 &output_metadata);
+        if (s.IsNotSupported()) {
+          // Transaction DBs that require custom visibility callbacks cannot
+          // provide newer-version metadata. Preserve the ordinary batched
+          // stress coverage for those configurations.
+          s = DbStressGet(db_, readoptionscopy, cfh, key_slices[i], &from_db);
+        }
+      } else {
+        s = DbStressGet(db_, readoptionscopy, cfh, key_slices[i], &from_db);
+      }
       if (!s.ok() && !s.IsNotFound()) {
         fprintf(stderr, "get error: %s\n", s.ToString().c_str());
         values[i] = "";
@@ -222,7 +237,11 @@ class BatchedOpsStressTest : public StressTest {
       std::vector<PinnableSlice> values(num_prefixes);
       std::vector<Status> statuses(num_prefixes);
       ReadOptions readoptionscopy = readoptions;
-      readoptionscopy.snapshot = db_->GetSnapshot();
+      // On about half of the calls, read without an explicit snapshot. The
+      // values must still match, because a MultiGet without a snapshot reads
+      // all keys at one point in time.
+      const bool use_snapshot = thread->rand.OneIn(2);
+      readoptionscopy.snapshot = use_snapshot ? db_->GetSnapshot() : nullptr;
       readoptionscopy.rate_limiter_priority =
           FLAGS_rate_limit_user_ops ? Env::IO_USER : Env::IO_TOTAL;
       std::vector<std::string> key_str;
@@ -235,10 +254,44 @@ class BatchedOpsStressTest : public StressTest {
         key_str.emplace_back(keys[key] + Key(rand_keys[rand_key]));
         key_slices.emplace_back(key_str.back());
       }
-      DbStressMultiGet(db_, readoptionscopy, cfh, num_prefixes,
-                       key_slices.data(), values.data(), statuses.data());
+      if (use_snapshot) {
+        MultiGetOutputMetadata output_metadata;
+        output_metadata.WantNewerVersionPresent();
+        db_->MultiGetWithMetadata(readoptionscopy, cfh, num_prefixes,
+                                  key_slices.data(), values.data(),
+                                  statuses.data(), &output_metadata);
+        const bool metadata_not_supported = std::all_of(
+            statuses.begin(), statuses.end(),
+            [](const Status& status) { return status.IsNotSupported(); });
+        if (metadata_not_supported) {
+          // Preserve compatibility with transaction DBs whose custom
+          // visibility callbacks make newer-version tracking unsupported.
+          DbStressMultiGet(db_, readoptionscopy, cfh, num_prefixes,
+                           key_slices.data(), values.data(), statuses.data());
+        }
+      } else {
+        thread->stats.AddImplicitSnapshotMultiGets(1);
+        // Newer-version tracking needs a snapshot, so read through
+        // DbStressMultiGet, which also covers the async MultiGet when
+        // use_async_db_api is set.
+        DbStressMultiGet(db_, readoptionscopy, cfh, num_prefixes,
+                         key_slices.data(), values.data(), statuses.data());
+        const bool write_prepared_txn = FLAGS_use_txn &&
+                                        !FLAGS_use_optimistic_txn &&
+                                        FLAGS_txn_write_policy != 0;
+        if (write_prepared_txn && std::all_of(statuses.begin(), statuses.end(),
+                                              [](const Status& status) {
+                                                return status.IsTryAgain();
+                                              })) {
+          // A WritePrepared or WriteUnprepared MultiGet without a snapshot
+          // can return TryAgain for every key in a rare race with commit-cache
+          // eviction. Skip this batch.
+          thread->stats.AddImplicitSnapshotMultiGetsSkipped(1);
+          continue;
+        }
+      }
       for (size_t i = 0; i < num_prefixes; i++) {
-        Status s = statuses[i];
+        const Status& s = statuses[i];
         if (!s.ok() && !s.IsNotFound()) {
           fprintf(stderr, "multiget error: %s\n", s.ToString().c_str());
           thread->stats.AddErrors(1);
@@ -265,7 +318,9 @@ class BatchedOpsStressTest : public StressTest {
           thread->stats.AddGets(1, 1);
         }
       }
-      db_->ReleaseSnapshot(readoptionscopy.snapshot);
+      if (use_snapshot) {
+        db_->ReleaseSnapshot(readoptionscopy.snapshot);
+      }
 
       // Now that we retrieved all values, check that they all match
       for (size_t i = 1; i < num_prefixes; i++) {
@@ -278,6 +333,9 @@ class BatchedOpsStressTest : public StressTest {
           // we continue after error rather than exiting so that we can
           // find more errors if any
         }
+      }
+      if (!use_snapshot) {
+        thread->stats.AddImplicitSnapshotMultiGetsChecked(1);
       }
     }
 
@@ -616,6 +674,15 @@ class BatchedOpsStressTest : public StressTest {
     ColumnFamilyHandle* const cfh = column_families_[rand_column_families[0]];
     assert(cfh);
 
+    ScanWitnessLog witness(thread, "prefix_scan_batched");
+    if (witness.Enabled()) {
+      std::ostringstream start_oss;
+      start_oss << "action=start cf=" << rand_column_families[0] << " key={"
+                << FormatDiagnosticSlice(Slice(key))
+                << "} prefix_count=" << num_prefixes;
+      witness.Add(start_oss.str());
+    }
+
     for (size_t i = 0; i < num_prefixes; ++i) {
       prefixes[i] = std::to_string(i) + key;
       prefix_slices[i] = Slice(prefixes[i].data(), prefix_to_use);
@@ -643,6 +710,19 @@ class BatchedOpsStressTest : public StressTest {
 
       iters[i].reset(db_->NewIterator(ro_copies[i], cfh));
       iters[i]->Seek(prefix_slices[i]);
+      if (witness.Enabled()) {
+        std::ostringstream seek_oss;
+        seek_oss << "action=seek_setup iterator=" << i << " prefix={"
+                 << FormatDiagnosticSlice(prefix_slices[i]) << "} upper_bound={"
+                 << (upper_bounds[i].empty()
+                         ? "none"
+                         : FormatDiagnosticSlice(Slice(upper_bounds[i])))
+                 << "} read_options={"
+                 << FormatReadOptionsForDiagnostics(ro_copies[i]) << "}";
+        witness.Add(seek_oss.str());
+      }
+      witness.AddIteratorState("Seek", i, *iters[i],
+                               !ro_copies[i].allow_unprepared_value);
     }
 
     uint64_t count = 0;
@@ -655,6 +735,15 @@ class BatchedOpsStressTest : public StressTest {
       // get list of all values for this iteration
       for (size_t i = 0; i < num_prefixes; ++i) {
         // no iterator should finish before the first one
+        if (!(iters[i]->Valid() &&
+              iters[i]->key().starts_with(prefix_slices[i]))) {
+          witness.Add("failure=prefix_iterator_finished_early iterator=" +
+                      std::to_string(i) + " prefix={" +
+                      FormatDiagnosticSlice(prefix_slices[i]) + "}");
+          witness.AddIteratorState("IteratorFinishedEarly", i, *iters[i],
+                                   !ro_copies[i].allow_unprepared_value);
+          witness.Flush("prefix_scan_batched_iterator_finished_early");
+        }
         assert(iters[i]->Valid() &&
                iters[i]->key().starts_with(prefix_slices[i]));
 
@@ -662,14 +751,18 @@ class BatchedOpsStressTest : public StressTest {
           // Save key in case PrepareValue fails and invalidates the iterator
           const std::string prepare_value_key =
               iters[i]->key().ToString(/* hex */ true);
+          witness.AddIteratorState("PrepareValueBefore", i, *iters[i], false);
 
           if (!iters[i]->PrepareValue()) {
+            witness.AddIteratorState("PrepareValueFailed", i, *iters[i], false);
+            witness.Flush("prefix_scan_batched_prepare_value");
             fprintf(stderr,
                     "prefix scan error: PrepareValue failed for key %s: %s\n",
                     prepare_value_key.c_str(),
                     iters[i]->status().ToString().c_str());
             continue;
           }
+          witness.AddIteratorState("PrepareValue", i, *iters[i], true);
         }
 
         values[i] = iters[i]->value().ToString();
@@ -682,6 +775,12 @@ class BatchedOpsStressTest : public StressTest {
         const char actual = values[i].back();
 
         if (expected != actual) {
+          witness.Add("failure=prefix_value_suffix_mismatch iterator=" +
+                      std::to_string(i) +
+                      " expected=" + std::string(1, expected) +
+                      " actual=" + std::string(1, actual));
+          witness.AddIteratorState("ValueSuffixMismatch", i, *iters[i], true);
+          witness.Flush("prefix_scan_batched_value_suffix");
           fprintf(stderr, "prefix scan error expected = %c actual = %c\n",
                   expected, actual);
         }
@@ -690,6 +789,11 @@ class BatchedOpsStressTest : public StressTest {
 
         // make sure all values are equivalent
         if (values[i] != values[0]) {
+          witness.Add("failure=prefix_values_inconsistent iterator=" +
+                      std::to_string(i) + " prefix={" +
+                      FormatDiagnosticSlice(prefix_slices[i]) + "}");
+          witness.AddIteratorState("ValueMismatch", i, *iters[i], true);
+          witness.Flush("prefix_scan_batched_value_mismatch");
           fprintf(stderr,
                   "prefix scan error : %" ROCKSDB_PRIszt
                   ", inconsistent values for prefix %s: %s, %s\n",
@@ -702,6 +806,11 @@ class BatchedOpsStressTest : public StressTest {
 
         // make sure value() and columns() are consistent
         if (!VerifyWideColumns(iters[i]->value(), iters[i]->columns())) {
+          witness.Add("failure=prefix_wide_columns_inconsistent iterator=" +
+                      std::to_string(i) + " prefix={" +
+                      FormatDiagnosticSlice(prefix_slices[i]) + "}");
+          witness.AddIteratorState("WideColumnsMismatch", i, *iters[i], true);
+          witness.Flush("prefix_scan_batched_wide_columns");
           fprintf(stderr,
                   "prefix scan error : %" ROCKSDB_PRIszt
                   ", value and columns inconsistent for prefix %s: value: %s, "
@@ -712,14 +821,33 @@ class BatchedOpsStressTest : public StressTest {
         }
 
         iters[i]->Next();
+        witness.AddIteratorState("Next", i, *iters[i],
+                                 !ro_copies[i].allow_unprepared_value);
       }
     }
 
     // cleanup iterators and snapshot
     for (size_t i = 0; i < num_prefixes; ++i) {
       // if the first iterator finished, they should have all finished
+      if (!(!iters[i]->Valid() ||
+            !iters[i]->key().starts_with(prefix_slices[i]))) {
+        witness.Add("failure=prefix_iterator_not_exhausted iterator=" +
+                    std::to_string(i) + " prefix={" +
+                    FormatDiagnosticSlice(prefix_slices[i]) + "}");
+        witness.AddIteratorState("IteratorNotExhausted", i, *iters[i],
+                                 !ro_copies[i].allow_unprepared_value);
+        witness.Flush("prefix_scan_batched_iterator_not_exhausted");
+      }
       assert(!iters[i]->Valid() ||
              !iters[i]->key().starts_with(prefix_slices[i]));
+      if (!iters[i]->status().ok()) {
+        witness.Add(
+            "failure=prefix_iterator_status iterator=" + std::to_string(i) +
+            " status=" + iters[i]->status().ToString());
+        witness.AddIteratorState("IteratorStatus", i, *iters[i],
+                                 !ro_copies[i].allow_unprepared_value);
+        witness.Flush("prefix_scan_batched_status");
+      }
       DB_STRESS_ASSERT_OK(iters[i]->status());
     }
 

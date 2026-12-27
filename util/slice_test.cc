@@ -11,15 +11,24 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <cstring>
+#include <initializer_list>
+#include <memory>
 #include <new>
-#include <semaphore>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/data_structure.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/options.h"
+#include "rocksdb/sst_partitioner.h"
+#include "rocksdb/status.h"
 #include "rocksdb/types.h"
-#include "test_util/testharness.h"
+#include "test_util/sync_point.h"
 #include "test_util/testutil.h"
 #include "util/bit_fields.h"
 #include "util/cast_util.h"
@@ -106,7 +115,7 @@ TEST_F(PinnableSliceTest, Move) {
 
     // Since v1's Cleanable has been moved to v2,
     // no cleanup should happen in Reset.
-    v1.Reset();
+    v1.Reset();  // NOLINT(bugprone-use-after-move)
     ASSERT_EQ(1, res);
 
     AssertSameData(const_str1, v2);
@@ -138,7 +147,7 @@ TEST_F(PinnableSliceTest, Move) {
     ASSERT_EQ(2, res);
     // Since v1's Cleanable has been moved to v2,
     // no cleanup should happen in Reset.
-    v1.Reset();
+    v1.Reset();  // NOLINT(bugprone-use-after-move)
     ASSERT_EQ(2, res);
 
     AssertSameData(const_str1, v2);
@@ -158,7 +167,7 @@ TEST_F(PinnableSliceTest, Move) {
 
     // Since v1's Cleanable has been moved to v2,
     // no cleanup should happen in Reset.
-    v1.Reset();
+    v1.Reset();  // NOLINT(bugprone-use-after-move)
     ASSERT_EQ(1, res);
 
     AssertSameData(const_str1, v2);
@@ -203,7 +212,7 @@ TEST_F(PinnableSliceTest, Move) {
 class SmallEnumSetTest : public testing::Test {
  public:
   SmallEnumSetTest() = default;
-  ~SmallEnumSetTest() = default;
+  ~SmallEnumSetTest() override = default;
 };
 
 TEST_F(SmallEnumSetTest, SmallEnumSetTest1) {
@@ -377,6 +386,440 @@ TEST(StatusTest, Update) {
   ASSERT_TRUE(s.IsNotFound());
 }
 
+namespace {
+
+IOStatus MakeDetailedIOStatus() {
+  IOStatus s = status_to_io_status(Status(Status::kIOError, Status::kNoSpace,
+                                          Status::kFatalError, "io failure"));
+  s.SetRetryable(true);
+  s.SetDataLoss(true);
+  s.SetScope(IOStatus::kIOErrorScopeFile);
+  return s;
+}
+
+void AssertDetailedIOStatus(const IOStatus& s) {
+  ASSERT_EQ(s.code(), Status::kIOError);
+  ASSERT_EQ(s.subcode(), Status::kNoSpace);
+  ASSERT_EQ(s.severity(), Status::kFatalError);
+  ASSERT_TRUE(s.GetRetryable());
+  ASSERT_TRUE(s.GetDataLoss());
+  ASSERT_EQ(s.GetScope(), IOStatus::kIOErrorScopeFile);
+  ASSERT_NE(s.getState(), nullptr);
+  ASSERT_EQ(std::strcmp(s.getState(), "io failure"), 0);
+}
+
+void AssertResetIOStatus(const IOStatus& s) {
+  ASSERT_TRUE(s.ok());
+  ASSERT_EQ(s.code(), Status::kOk);
+  ASSERT_EQ(s.subcode(), Status::kNone);
+  ASSERT_EQ(s.severity(), Status::kNoError);
+  ASSERT_FALSE(s.GetRetryable());
+  ASSERT_FALSE(s.GetDataLoss());
+  ASSERT_EQ(s.GetScope(), IOStatus::kIOErrorScopeFileSystem);
+  ASSERT_EQ(s.getState(), nullptr);
+}
+
+#ifdef ROCKSDB_ASSERT_STATUS_CHECKED
+class CheckedStateIOStatus : public IOStatus {
+ public:
+  CheckedStateIOStatus() = default;
+  explicit CheckedStateIOStatus(IOStatus&& s) noexcept
+      : IOStatus(std::move(s)) {}
+  CheckedStateIOStatus(const CheckedStateIOStatus&) = default;
+  CheckedStateIOStatus& operator=(const CheckedStateIOStatus&) = default;
+  CheckedStateIOStatus(CheckedStateIOStatus&&) noexcept = default;
+  CheckedStateIOStatus& operator=(CheckedStateIOStatus&&) noexcept = default;
+
+  bool IsChecked() const { return checked_; }
+};
+
+CheckedStateIOStatus MakeUncheckedFatalIOStatus() {
+  return CheckedStateIOStatus(MakeDetailedIOStatus());
+}
+#endif  // ROCKSDB_ASSERT_STATUS_CHECKED
+
+void AssertStatusMetadataAndState(Status&& wrapped, Status::Code expected_code,
+                                  Status::SubCode expected_subcode,
+                                  Status::Severity expected_sev,
+                                  bool expected_retryable,
+                                  bool expected_data_loss,
+                                  IOStatus::IOErrorScope expected_scope,
+                                  const char* expected_state) {
+  ASSERT_EQ(expected_code, wrapped.code());
+  ASSERT_EQ(expected_subcode, wrapped.subcode());
+  ASSERT_EQ(expected_sev, wrapped.severity());
+  if (expected_state == nullptr) {
+    ASSERT_EQ(nullptr, wrapped.getState());
+  } else {
+    const char* const raw_state = wrapped.getState();
+    ASSERT_NE(nullptr, raw_state);
+    ASSERT_STREQ(expected_state, raw_state);
+  }
+  const IOStatus io_s = status_to_io_status(std::move(wrapped));
+  ASSERT_EQ(expected_code, io_s.code());
+  ASSERT_EQ(expected_retryable, io_s.GetRetryable());
+  ASSERT_EQ(expected_data_loss, io_s.GetDataLoss());
+  ASSERT_EQ(expected_scope, io_s.GetScope());
+}
+
+}  // namespace
+
+TEST(StatusTest, IOStatusCopyAndMovePreservesMetadata) {
+  IOStatus orig = MakeDetailedIOStatus();
+  ASSERT_NO_FATAL_FAILURE(AssertDetailedIOStatus(orig));
+
+  // Copy constructor preserves all Status/IOStatus metadata and deep-copies
+  // state_. Mutate the copy to verify independence.
+  IOStatus copied(orig);
+  ASSERT_NO_FATAL_FAILURE(AssertDetailedIOStatus(copied));
+  ASSERT_NE(copied.getState(), orig.getState());
+  copied.SetScope(IOStatus::kIOErrorScopeRange);
+  ASSERT_EQ(copied.GetScope(), IOStatus::kIOErrorScopeRange);
+  ASSERT_EQ(orig.GetScope(), IOStatus::kIOErrorScopeFile);
+
+  // Copy assignment preserves all metadata and deep-copies state_.
+  IOStatus copy_assigned = IOStatus::Corruption("stale");
+  copy_assigned = orig;
+  ASSERT_NO_FATAL_FAILURE(AssertDetailedIOStatus(copy_assigned));
+  ASSERT_NE(copy_assigned.getState(), orig.getState());
+
+  // Self-copy assignment is a no-op and preserves all metadata.
+  IOStatus* const self_copy_ptr = &copy_assigned;
+  copy_assigned = *self_copy_ptr;
+  ASSERT_NO_FATAL_FAILURE(AssertDetailedIOStatus(copy_assigned));
+
+  // Move constructor transfers metadata/state_ and resets the moved-from
+  // IOStatus.
+  IOStatus move_ctor_src(orig);
+  const char* const ctor_src_state = move_ctor_src.getState();
+  IOStatus moved_ctor(std::move(move_ctor_src));
+  ASSERT_NO_FATAL_FAILURE(AssertDetailedIOStatus(moved_ctor));
+  ASSERT_EQ(moved_ctor.getState(), ctor_src_state);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertResetIOStatus(move_ctor_src));  // NOLINT(bugprone-use-after-move)
+
+  // Move assignment transfers metadata/state_ and resets the moved-from
+  // IOStatus.
+  IOStatus move_assign_src(orig);
+  const char* const assign_src_state = move_assign_src.getState();
+  IOStatus move_assigned = IOStatus::Corruption("stale");
+  move_assigned.SetScope(IOStatus::kIOErrorScopeRange);
+  move_assigned = std::move(move_assign_src);
+  ASSERT_NO_FATAL_FAILURE(AssertDetailedIOStatus(move_assigned));
+  ASSERT_EQ(move_assigned.getState(), assign_src_state);
+  ASSERT_NO_FATAL_FAILURE(
+      AssertResetIOStatus(move_assign_src));  // NOLINT(bugprone-use-after-move)
+
+  // Self-move assignment is a no-op and preserves all metadata.
+  IOStatus* const self_move_ptr = &move_assigned;
+  move_assigned = std::move(*self_move_ptr);
+  ASSERT_NO_FATAL_FAILURE(AssertDetailedIOStatus(move_assigned));
+}
+
+#ifdef ROCKSDB_ASSERT_STATUS_CHECKED
+TEST(StatusTest, IOStatusCopyAndMoveCheckedState) {
+  // Copy constructor: marks source checked, leaves destination unchecked.
+  {
+    CheckedStateIOStatus src = MakeUncheckedFatalIOStatus();
+    const bool src_before = src.IsChecked();
+    CheckedStateIOStatus dst(src);
+    const bool src_after = src.IsChecked();
+    const bool dst_after = dst.IsChecked();
+    const Status::Code src_code = src.code();
+    const Status::Severity dst_sev = dst.severity();
+    ASSERT_FALSE(src_before);
+    ASSERT_TRUE(src_after);
+    ASSERT_FALSE(dst_after);
+    ASSERT_EQ(src_code, Status::kIOError);
+    ASSERT_EQ(dst_sev, Status::kFatalError);
+  }
+
+  // Copy assignment: marks source checked, resets destination to unchecked.
+  {
+    CheckedStateIOStatus src = MakeUncheckedFatalIOStatus();
+    CheckedStateIOStatus dst = MakeUncheckedFatalIOStatus();
+    const Status::Code dst_initial_code = dst.code();
+    const bool src_before = src.IsChecked();
+    const bool dst_before = dst.IsChecked();
+    dst = src;
+    const bool src_after = src.IsChecked();
+    const bool dst_after = dst.IsChecked();
+    const Status::Code src_code = src.code();
+    const Status::Severity dst_sev = dst.severity();
+    ASSERT_EQ(dst_initial_code, Status::kIOError);
+    ASSERT_FALSE(src_before);
+    ASSERT_TRUE(dst_before);
+    ASSERT_TRUE(src_after);
+    ASSERT_FALSE(dst_after);
+    ASSERT_EQ(src_code, Status::kIOError);
+    ASSERT_EQ(dst_sev, Status::kFatalError);
+  }
+
+  // Self-copy assignment preserves checked_ state (unchecked and checked).
+  {
+    CheckedStateIOStatus unchecked = MakeUncheckedFatalIOStatus();
+    CheckedStateIOStatus* const unchecked_ptr = &unchecked;
+    const bool before = unchecked.IsChecked();
+    unchecked = *unchecked_ptr;
+    const bool after = unchecked.IsChecked();
+    const Status::Severity sev = unchecked.severity();
+    ASSERT_FALSE(before);
+    ASSERT_FALSE(after);
+    ASSERT_EQ(sev, Status::kFatalError);
+  }
+  {
+    CheckedStateIOStatus checked = MakeUncheckedFatalIOStatus();
+    CheckedStateIOStatus* const checked_ptr = &checked;
+    const Status::Code initial_code = checked.code();
+    const bool before = checked.IsChecked();
+    checked = *checked_ptr;
+    const bool after = checked.IsChecked();
+    const Status::Severity sev = checked.severity();
+    ASSERT_EQ(initial_code, Status::kIOError);
+    ASSERT_TRUE(before);
+    ASSERT_TRUE(after);
+    ASSERT_EQ(sev, Status::kFatalError);
+  }
+
+  // Move constructor: marks source checked, leaves destination unchecked.
+  {
+    CheckedStateIOStatus src = MakeUncheckedFatalIOStatus();
+    const bool src_before = src.IsChecked();
+    CheckedStateIOStatus dst(std::move(src));
+    const bool src_after = src.IsChecked();  // NOLINT(bugprone-use-after-move)
+    const bool dst_after = dst.IsChecked();
+    const Status::Code src_code =
+        src.code();  // NOLINT(bugprone-use-after-move)
+    const Status::Severity dst_sev = dst.severity();
+    ASSERT_FALSE(src_before);
+    ASSERT_TRUE(src_after);
+    ASSERT_FALSE(dst_after);
+    ASSERT_EQ(src_code, Status::kOk);
+    ASSERT_EQ(dst_sev, Status::kFatalError);
+  }
+
+  // Move assignment: marks source checked, resets destination to unchecked.
+  {
+    CheckedStateIOStatus src = MakeUncheckedFatalIOStatus();
+    CheckedStateIOStatus dst = MakeUncheckedFatalIOStatus();
+    const Status::Code dst_initial_code = dst.code();
+    const bool src_before = src.IsChecked();
+    const bool dst_before = dst.IsChecked();
+    dst = std::move(src);
+    const bool src_after = src.IsChecked();  // NOLINT(bugprone-use-after-move)
+    const bool dst_after = dst.IsChecked();
+    const Status::Code src_code =
+        src.code();  // NOLINT(bugprone-use-after-move)
+    const Status::Severity dst_sev = dst.severity();
+    ASSERT_EQ(dst_initial_code, Status::kIOError);
+    ASSERT_FALSE(src_before);
+    ASSERT_TRUE(dst_before);
+    ASSERT_TRUE(src_after);
+    ASSERT_FALSE(dst_after);
+    ASSERT_EQ(src_code, Status::kOk);
+    ASSERT_EQ(dst_sev, Status::kFatalError);
+  }
+
+  // Self-move assignment preserves checked_ state (unchecked and checked).
+  {
+    CheckedStateIOStatus unchecked = MakeUncheckedFatalIOStatus();
+    CheckedStateIOStatus* const unchecked_ptr = &unchecked;
+    const bool before = unchecked.IsChecked();
+    unchecked = std::move(*unchecked_ptr);
+    const bool after = unchecked.IsChecked();
+    const Status::Severity sev = unchecked.severity();
+    ASSERT_FALSE(before);
+    ASSERT_FALSE(after);
+    ASSERT_EQ(sev, Status::kFatalError);
+  }
+  {
+    CheckedStateIOStatus checked = MakeUncheckedFatalIOStatus();
+    CheckedStateIOStatus* const checked_ptr = &checked;
+    const Status::Code initial_code = checked.code();
+    const bool before = checked.IsChecked();
+    checked = std::move(*checked_ptr);
+    const bool after = checked.IsChecked();
+    const Status::Severity sev = checked.severity();
+    ASSERT_EQ(initial_code, Status::kIOError);
+    ASSERT_TRUE(before);
+    ASSERT_TRUE(after);
+    ASSERT_EQ(sev, Status::kFatalError);
+  }
+}
+#endif  // ROCKSDB_ASSERT_STATUS_CHECKED
+
+TEST(StatusTest, CopyAppendAndPrependMessage) {
+  // Preserves code, subcode, severity, retryable, data_loss, and scope.
+  IOStatus io_base = IOStatus::NoSpace("disk full");
+  io_base.SetRetryable(true);
+  io_base.SetDataLoss(true);
+  io_base.SetScope(IOStatus::kIOErrorScopeFile);
+  const Status base(io_base, Status::kHardError);
+
+  AssertStatusMetadataAndState(
+      Status::CopyAppendMessage(base, " in ", "file.sst"),
+      Status::Code::kIOError, Status::SubCode::kNoSpace, Status::kHardError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/true,
+      IOStatus::kIOErrorScopeFile, "disk full in file.sst");
+
+  AssertStatusMetadataAndState(
+      Status::CopyPrependMessage(base, ": ", "Unable to persist options."),
+      Status::Code::kIOError, Status::SubCode::kNoSpace, Status::kHardError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/true,
+      IOStatus::kIOErrorScopeFile, "Unable to persist options.: disk full");
+
+  // Non-retryable control case.
+  IOStatus io_non_retryable = IOStatus::IOError("io failed");
+  io_non_retryable.SetRetryable(false);
+  io_non_retryable.SetDataLoss(false);
+  io_non_retryable.SetScope(IOStatus::kIOErrorScopeRange);
+  AssertStatusMetadataAndState(
+      Status::CopyPrependMessage(io_non_retryable, ": ", "ctx"),
+      Status::Code::kIOError, Status::SubCode::kNone, Status::kNoError,
+      /*expected_retryable=*/false, /*expected_data_loss=*/false,
+      IOStatus::kIOErrorScopeRange, "ctx: io failed");
+
+  // Empty msg with non-empty existing state omits delimiter.
+  AssertStatusMetadataAndState(
+      Status::CopyAppendMessage(base, " in ", ""), Status::Code::kIOError,
+      Status::SubCode::kNoSpace, Status::kHardError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/true,
+      IOStatus::kIOErrorScopeFile, "disk full");
+  AssertStatusMetadataAndState(
+      Status::CopyPrependMessage(base, ": ", ""), Status::Code::kIOError,
+      Status::SubCode::kNoSpace, Status::kHardError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/true,
+      IOStatus::kIOErrorScopeFile, "disk full");
+
+  // nullptr state_ is handled without undefined behavior and omits delimiter.
+  IOStatus no_state = IOStatus::NoSpace();
+  no_state.SetRetryable(true);
+  no_state.SetScope(IOStatus::kIOErrorScopeRange);
+  ASSERT_EQ(nullptr, no_state.getState());
+
+  AssertStatusMetadataAndState(
+      Status::CopyAppendMessage(no_state, " in ", "file.sst"),
+      Status::Code::kIOError, Status::SubCode::kNoSpace, Status::kNoError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/false,
+      IOStatus::kIOErrorScopeRange, "file.sst");
+  AssertStatusMetadataAndState(
+      Status::CopyPrependMessage(no_state, ": ", "prefix"),
+      Status::Code::kIOError, Status::SubCode::kNoSpace, Status::kNoError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/false,
+      IOStatus::kIOErrorScopeRange, "prefix");
+  AssertStatusMetadataAndState(
+      Status::CopyAppendMessage(no_state, ": ", ""), Status::Code::kIOError,
+      Status::SubCode::kNoSpace, Status::kNoError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/false,
+      IOStatus::kIOErrorScopeRange, nullptr);
+  AssertStatusMetadataAndState(
+      Status::CopyPrependMessage(no_state, ": ", ""), Status::Code::kIOError,
+      Status::SubCode::kNoSpace, Status::kNoError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/false,
+      IOStatus::kIOErrorScopeRange, nullptr);
+
+  // Empty non-null state_ omits delimiter.
+  IOStatus empty_state = IOStatus::IOError("");
+  empty_state.SetRetryable(true);
+  ASSERT_NE(nullptr, empty_state.getState());
+  AssertStatusMetadataAndState(
+      Status::CopyAppendMessage(empty_state, "; ", "suffix"),
+      Status::Code::kIOError, Status::SubCode::kNone, Status::kNoError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/false,
+      IOStatus::kIOErrorScopeFileSystem, "suffix");
+  AssertStatusMetadataAndState(
+      Status::CopyPrependMessage(empty_state, ": ", "prefix"),
+      Status::Code::kIOError, Status::SubCode::kNone, Status::kNoError,
+      /*expected_retryable=*/true, /*expected_data_loss=*/false,
+      IOStatus::kIOErrorScopeFileSystem, "prefix");
+
+  // Status::OK() and OK statuses with subcodes are returned unchanged.
+  const Status ok_append =
+      Status::CopyAppendMessage(Status::OK(), ": ", "ignored");
+  ASSERT_TRUE(ok_append.ok());
+  ASSERT_EQ(Status::SubCode::kNone, ok_append.subcode());
+  ASSERT_EQ(nullptr, ok_append.getState());
+  ASSERT_EQ("OK", ok_append.ToString());
+
+  const Status ok_prepend =
+      Status::CopyPrependMessage(Status::OK(), ": ", "ignored");
+  ASSERT_TRUE(ok_prepend.ok());
+  ASSERT_EQ(Status::SubCode::kNone, ok_prepend.subcode());
+  ASSERT_EQ(nullptr, ok_prepend.getState());
+  ASSERT_EQ("OK", ok_prepend.ToString());
+
+  const Status ok_overwritten_append =
+      Status::CopyAppendMessage(Status::OkOverwritten(), ": ", "ignored");
+  ASSERT_TRUE(ok_overwritten_append.IsOkOverwritten());
+  ASSERT_EQ(Status::SubCode::kOverwritten, ok_overwritten_append.subcode());
+  ASSERT_EQ(nullptr, ok_overwritten_append.getState());
+  ASSERT_EQ("OK", ok_overwritten_append.ToString());
+
+  const Status ok_overwritten_prepend =
+      Status::CopyPrependMessage(Status::OkOverwritten(), ": ", "ignored");
+  ASSERT_TRUE(ok_overwritten_prepend.IsOkOverwritten());
+  ASSERT_EQ(Status::SubCode::kOverwritten, ok_overwritten_prepend.subcode());
+  ASSERT_EQ(nullptr, ok_overwritten_prepend.getState());
+  ASSERT_EQ("OK", ok_overwritten_prepend.ToString());
+}
+
+// ***************************************************************** //
+// Unit test for lossless_cast
+namespace {
+enum class TestEnum8 : uint8_t { kZero = 0, kMax = 255 };
+enum TestEnumUnscoped : int { kNegative = -1, kPositive = 1 };
+}  // namespace
+
+TEST(LosslessCastTest, Values) {
+  // Signed <-> unsigned of the same size
+  ASSERT_EQ(lossless_cast<uint8_t>(int8_t{-1}), uint8_t{255});
+  ASSERT_EQ(lossless_cast<int8_t>(uint8_t{255}), int8_t{-1});
+  // Widening
+  ASSERT_EQ(lossless_cast<int64_t>(int16_t{-42}), int64_t{-42});
+  ASSERT_EQ(lossless_cast<uint64_t>(uint16_t{42}), uint64_t{42});
+  // Enum <-> underlying type
+  ASSERT_EQ(lossless_cast<uint8_t>(TestEnum8::kMax), uint8_t{255});
+  ASSERT_EQ(lossless_cast<TestEnum8>(uint8_t{0}), TestEnum8::kZero);
+  ASSERT_EQ(lossless_cast<int>(kNegative), -1);
+  ASSERT_EQ(lossless_cast<TestEnumUnscoped>(1), kPositive);
+}
+
+TEST(LosslessCastTest, Pointers) {
+  // Signed <-> unsigned of the same size
+  int32_t i = -1;
+  uint32_t* up = lossless_cast<uint32_t*>(&i);
+  ASSERT_EQ(*up, uint32_t{0xffffffff});
+  ASSERT_EQ(lossless_cast<int32_t*>(up), &i);
+
+  // Enum type -> underlying type
+  TestEnum8 e = TestEnum8::kMax;
+  uint8_t* bp = lossless_cast<uint8_t*>(&e);
+  ASSERT_EQ(*bp, uint8_t{255});
+
+  // Underlying type -> enum type
+  uint8_t b = 0;
+  TestEnum8* ep = lossless_cast<TestEnum8*>(&b);
+  ASSERT_EQ(*ep, TestEnum8::kZero);
+
+  // Enum type -> enum type of the same size
+  ASSERT_EQ(lossless_cast<TestEnum8*>(&e), &e);
+
+  // These must not compile:
+  /*
+  // Not lossless
+  lossless_cast<uint64_t*>(&i);
+  // Not a pointer destination
+  lossless_cast<uint32_t>(&i);
+  // Not an integral or enum type
+  struct Foo {
+    uint32_t x;
+  } foo;
+  lossless_cast<Foo*>(&i);
+  lossless_cast<uint32_t*>(&foo);
+  */
+  // END must not compile
+}
+
 // ***************************************************************** //
 // Unit test for UnownedPtr
 TEST(UnownedPtrTest, Tests) {
@@ -457,6 +900,7 @@ TEST(SemaphoreTest, CountingSemaphore) {
   CountingSemaphore sem{0};
   int kCount = 5;
   std::vector<std::thread> threads;
+  threads.reserve(2 * kCount);
   for (int i = 0; i < kCount; ++i) {
     threads.emplace_back([&sem] { sem.Release(); });
   }
@@ -479,6 +923,7 @@ TEST(SemaphoreTest, BinarySemaphore) {
   BinarySemaphore sem{0};
   int kCount = 5;
   std::vector<std::thread> threads;
+  threads.reserve(kCount + 1);
   for (int i = 0; i < kCount; ++i) {
     threads.emplace_back([&sem] {
       sem.Acquire();
@@ -537,7 +982,8 @@ TEST(BitFieldsTest, BitFields) {
     ASSERT_EQ(state, relaxed.LoadRelaxed());
 
     auto transform1 = Field2::ClearTransform() + Field3::ClearTransform();
-    MyState before, after;
+    MyState before;
+    MyState after;
     relaxed.ApplyRelaxed(transform1, &before, &after);
     ASSERT_EQ(before, state);
     ASSERT_NE(after, state);
@@ -626,7 +1072,8 @@ TEST(BitFieldsTest, BitFields) {
     ASSERT_EQ(state, acqrel.Load());
 
     auto transform1 = Field2::ClearTransform() + Field3::ClearTransform();
-    MyState before, after;
+    MyState before;
+    MyState after;
     acqrel.Apply(transform1, &before, &after);
     ASSERT_EQ(before, state);
     ASSERT_NE(after, state);
@@ -704,6 +1151,134 @@ TEST(BitFieldsTest, BitFields) {
     acqrel.Store(MyState{}.With<Field4>(0U));
     ASSERT_TESTABLE_FAILURE(
         acqrel.Apply(Field4::MinusTransformPromiseNoUnderflow(1U)));
+  }
+}
+
+namespace {
+// Whether the fixed-prefix partitioner cuts a new file between `prev` and
+// `cur`.
+bool FixedPrefixShouldPartition(SstPartitionerFixedPrefix& partitioner,
+                                const Slice& prev, const Slice& cur) {
+  return partitioner.ShouldPartition(PartitionerRequest(
+             prev, cur, /*current_output_file_size=*/0)) == kRequired;
+}
+
+// Given the prefix returned by ShouldPartitionByPrefix for some start key,
+// decide whether the transition to `next` requests a partition, per the
+// documented prefix contract (only meaningful when the prefix has a value).
+bool PrefixImpliesPartition(const Slice& prefix, const Slice& next) {
+  if (next.size() < prefix.size()) {
+    return true;
+  }
+  return Slice(next.data(), prefix.size()).compare(prefix) != 0;
+}
+}  // namespace
+
+TEST(SstPartitionerFixedPrefixTest, ShouldPartition) {
+  struct Case {
+    size_t len;
+    std::string prev;
+    std::string cur;
+    bool partition;
+  };
+  const Case kCases[] = {
+      // len 0 never partitions
+      {0, "", "", false},
+      {0, "abc", "xyz", false},
+      // equal prefixes -> no partition (differences beyond the prefix ignored)
+      {4, "abcd", "abcd", false},
+      {4, "abcd1", "abcd2", false},
+      {3, "abcX", "abcY", false},
+      // differences within the prefix -> partition
+      {4, "abcd", "abce", true},
+      {4, "abc1zzz", "abc2zzz", true},
+      // short keys (shorter than len are used as-is)
+      {4, "ab", "ab", false},  // identical short keys
+      {4, "ab", "abc", true},  // short vs longer sharing leading bytes
+      {4, "abc", "ab", true},  // longer vs short
+      {4, "ab", "ac", true},   // short, differing
+      {4, "", "a", true},      // empty vs non-empty
+      {4, "", "", false},      // empty vs empty
+  };
+  for (const auto& c : kCases) {
+    SCOPED_TRACE("len=" + std::to_string(c.len) + " prev=" + c.prev +
+                 " cur=" + c.cur);
+    SstPartitionerFixedPrefix partitioner(c.len);
+    EXPECT_EQ(FixedPrefixShouldPartition(partitioner, c.prev, c.cur),
+              c.partition);
+    // The decision is symmetric in prev/cur for this partitioner.
+    EXPECT_EQ(FixedPrefixShouldPartition(partitioner, c.cur, c.prev),
+              c.partition);
+  }
+}
+
+TEST(SstPartitionerFixedPrefixTest, ShouldPartitionByPrefix) {
+  // len 0: present but empty prefix, meaning "no further partitions".
+  {
+    SstPartitionerFixedPrefix partitioner(0);
+    std::string key = "anything";
+    OptSlice r = partitioner.ShouldPartitionByPrefix(key);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(r->size(), 0u);
+  }
+  // key longer than len: the len-byte prefix, as a view into the key.
+  {
+    SstPartitionerFixedPrefix partitioner(3);
+    std::string key = "abcdef";
+    OptSlice r = partitioner.ShouldPartitionByPrefix(key);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(*r, Slice("abc"));
+    EXPECT_EQ(r->data(), key.data());  // does not copy
+  }
+  // key exactly len: the whole key.
+  {
+    SstPartitionerFixedPrefix partitioner(3);
+    std::string key = "abc";
+    OptSlice r = partitioner.ShouldPartitionByPrefix(key);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(*r, Slice("abc"));
+  }
+  // key shorter than len: no value (cannot be represented as a prefix).
+  {
+    SstPartitionerFixedPrefix partitioner(4);
+    EXPECT_FALSE(partitioner.ShouldPartitionByPrefix("ab").has_value());
+    EXPECT_FALSE(partitioner.ShouldPartitionByPrefix("").has_value());
+  }
+}
+
+// Whenever ShouldPartitionByPrefix returns a prefix, using that prefix to
+// decide partitioning must match calling ShouldPartition on every transition.
+TEST(SstPartitionerFixedPrefixTest, PrefixConsistentWithShouldPartition) {
+  const std::string kKeys[] = {"",     "a",      "ab",  "abc", "abcd", "abce",
+                               "abcz", "abcdef", "abd", "b",   "xyz",  "abcde"};
+  for (size_t len : {size_t{0}, size_t{1}, size_t{3}, size_t{4}, size_t{8}}) {
+    SstPartitionerFixedPrefix partitioner(len);
+    for (const std::string& start : kKeys) {
+      OptSlice prefix = partitioner.ShouldPartitionByPrefix(start);
+      if (!prefix.has_value()) {
+        // Contract allows deferring to ShouldPartition; nothing to cross-check.
+        continue;
+      }
+      for (const std::string& next : kKeys) {
+        std::string trace = "len=" + std::to_string(len);
+        trace.append(" start=").append(start).append(" next=").append(next);
+        SCOPED_TRACE(trace);
+        EXPECT_EQ(PrefixImpliesPartition(*prefix, next),
+                  FixedPrefixShouldPartition(partitioner, start, next));
+      }
+    }
+  }
+}
+
+TEST(SstPartitionerFixedPrefixTest, CanDoTrivialMove) {
+  {
+    SstPartitionerFixedPrefix partitioner(3);
+    EXPECT_TRUE(partitioner.CanDoTrivialMove("abc1", "abc2"));  // same prefix
+    EXPECT_FALSE(partitioner.CanDoTrivialMove("abc", "abd"));   // differ
+  }
+  {
+    SstPartitionerFixedPrefix partitioner(0);
+    EXPECT_TRUE(partitioner.CanDoTrivialMove("abc", "xyz"));  // len 0
   }
 }
 

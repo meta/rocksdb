@@ -35,8 +35,8 @@ class DBTestUniversalCompactionBase
     num_levels_ = std::get<0>(GetParam());
     exclusive_manual_compaction_ = std::get<1>(GetParam());
   }
-  int num_levels_;
-  bool exclusive_manual_compaction_;
+  int num_levels_ = 0;
+  bool exclusive_manual_compaction_ = false;
 };
 
 class DBTestUniversalCompaction : public DBTestUniversalCompactionBase {
@@ -233,6 +233,10 @@ TEST_P(DBTestUniversalCompaction, UniversalCompactionTrigger) {
       });
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
 
+  // The expected numbers of sorted runs below depend on exactly when each
+  // memtable becomes full, which depends on the random heights of its skip
+  // list nodes. This seed for those heights produces the expected flushes.
+  Random32::GetTLSInstance()->Seed(1);
   Random rnd(301);
   int key_idx = 0;
 
@@ -913,8 +917,8 @@ INSTANTIATE_TEST_CASE_P(Parallel, DBTestUniversalCompactionParallel,
 TEST_P(DBTestUniversalCompaction, UniversalCompactionOptions) {
   Options options = CurrentOptions();
   options.compaction_style = kCompactionStyleUniversal;
-  options.write_buffer_size = 105 << 10;     // 105KB
-  options.arena_block_size = 4 << 10;        // 4KB
+  // Keep each batch in one memtable until the explicit flush.
+  options.write_buffer_size = 1 << 20;
   options.target_file_size_base = 32 << 10;  // 32KB
   options.level0_file_num_compaction_trigger = 4;
   options.num_levels = num_levels_;
@@ -926,12 +930,12 @@ TEST_P(DBTestUniversalCompaction, UniversalCompactionOptions) {
   int key_idx = 0;
 
   for (int num = 0; num < options.level0_file_num_compaction_trigger; num++) {
-    // Write 100KB (100 values, each 1K)
+    // Write ~100 KiB (100 values of 990 bytes each).
     for (int i = 0; i < 100; i++) {
       ASSERT_OK(Put(1, Key(key_idx), rnd.RandomString(990)));
       key_idx++;
     }
-    ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable(handles_[1]));
+    ASSERT_OK(Flush(1));
 
     if (num < options.level0_file_num_compaction_trigger - 1) {
       ASSERT_EQ(NumSortedRuns(1), num + 1);
@@ -1340,7 +1344,8 @@ TEST_P(DBTestUniversalCompaction, UniversalCompactionCFPathUse) {
 
   std::vector<Options> option_vector;
   option_vector.emplace_back(options);
-  ColumnFamilyOptions cf_opt1(options), cf_opt2(options);
+  ColumnFamilyOptions cf_opt1(options);
+  ColumnFamilyOptions cf_opt2(options);
   // Configure CF1 specific paths.
   cf_opt1.cf_paths.emplace_back(dbname_ + "cf1", 300 * 1024);
   cf_opt1.cf_paths.emplace_back(dbname_ + "cf1_2", 300 * 1024);
@@ -1680,7 +1685,8 @@ TEST_P(DBTestUniversalCompaction, ConcurrentBottomPriLowPriCompactions) {
         universal_reduce_file_locking;
     options.max_background_compactions = 2;
     options.num_levels = num_levels_;
-    options.write_buffer_size = 100 << 10;     // 100KB
+    options.memtable_factory.reset(
+        test::NewSpecialSkipListFactory(KNumKeysByGenerateNewFile - 1));
     options.target_file_size_base = 32 << 10;  // 32KB
     options.level0_file_num_compaction_trigger = kNumFilesTrigger;
     // Trigger compaction if size amplification exceeds 110%
@@ -2283,6 +2289,69 @@ TEST_F(DBTestUniversalCompaction2, PeriodicCompaction) {
   ASSERT_EQ(1, periodic_compactions);
   ASSERT_EQ(0, start_level);
   ASSERT_EQ(4, output_level);
+}
+
+TEST_F(DBTestUniversalCompaction2, PeriodicCompactionNonBlockBasedTable) {
+  Options opts = CurrentOptions();
+  opts.env = env_;
+  opts.compaction_style = kCompactionStyleUniversal;
+  opts.table_factory.reset(NewPlainTableFactory());
+  opts.prefix_extractor.reset(NewNoopTransform());
+  opts.allow_mmap_reads = IsMemoryMappedAccessSupported();
+  // High enough that the two flushes below don't trigger a size-based
+  // compaction.
+  opts.level0_file_num_compaction_trigger = 10;
+  opts.num_levels = 5;
+  env_->SetMockSleep();
+
+  // The 30-day default only applies to block-based tables.
+  ASSERT_OK(TryReopen(opts));
+  ASSERT_EQ(0, dbfull()->GetOptions().periodic_compaction_seconds);
+
+  // ttl is accepted too. With universal compaction, it sets
+  // periodic_compaction_seconds.
+  opts.ttl = 48 * 60 * 60;  // 2 days
+  opts.compaction_style = kCompactionStyleLevel;
+  ASSERT_OK(TryReopen(opts));
+  opts.compaction_style = kCompactionStyleUniversal;
+  ASSERT_OK(TryReopen(opts));
+  ASSERT_EQ(opts.ttl, dbfull()->GetOptions().periodic_compaction_seconds);
+  opts.ttl = 0;
+
+  // DB::Open(), CreateColumnFamily() and SetOptions() accept an explicit value.
+  opts.periodic_compaction_seconds = 48 * 60 * 60;  // 2 days
+  ASSERT_OK(TryReopen(opts));
+  CreateColumnFamilies({"one"}, opts);
+  ASSERT_OK(dbfull()->SetOptions({{"periodic_compaction_seconds", "86400"}}));
+
+  int periodic_compactions = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "UniversalCompactionPicker::PickPeriodicCompaction:Return",
+      [&](void* arg) {
+        auto* c = static_cast<Compaction*>(arg);
+        if (c != nullptr &&
+            c->compaction_reason() == CompactionReason::kPeriodicCompaction) {
+          periodic_compactions++;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  ASSERT_OK(Put("foo", "bar"));
+  ASSERT_OK(Flush());
+  // Check that the file has a MANIFEST time. The mock sleep below moves the
+  // clock but not the file's modification time, so without this check the test
+  // would also pass using the modification time fallback.
+  std::vector<LiveFileMetaData> files;
+  db_->GetLiveFilesMetaData(&files);
+  ASSERT_EQ(1U, files.size());
+  ASSERT_GT(files[0].file_creation_time, 0U);
+  // Past the 1 day set through SetOptions(), but not the 2 days set at open.
+  env_->MockSleepForSeconds(24 * 60 * 60 + 100);
+  ASSERT_OK(Put("foo", "bar2"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_EQ(1, periodic_compactions);
+  ASSERT_EQ("bar2", Get("foo"));
 }
 
 TEST_F(DBTestUniversalCompaction2, PeriodicCompactionOffpeak) {

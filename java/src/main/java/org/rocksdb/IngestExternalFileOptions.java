@@ -158,46 +158,37 @@ public class IngestExternalFileOptions extends RocksObject {
   }
 
   /**
-   * Returns true write if the global_seqno is written to a given offset
-   * in the external SST file for backward compatibility.
+   * Returns true if ingestion rejects files that are already too old for
+   * the column family.
    * <p>
-   * See {@link #setWriteGlobalSeqno(boolean)}.
+   * See {@link #setRejectTooOldFile(boolean)}.
    *
-   * @return true if the global_seqno is written to a given offset,
-   *     false otherwise.
+   * @return true if too-old files are rejected.
    */
-  public boolean writeGlobalSeqno() {
-    return writeGlobalSeqno(nativeHandle_);
+  public boolean rejectTooOldFile() {
+    return rejectTooOldFile(nativeHandle_);
   }
 
   /**
-   * Set to true if you would like to write the global_seqno to a given offset
-   * in the external SST file for backward compatibility.
+   * If true, ingestion fails (and no files are ingested) if any file is
+   * already too old for the column family to keep without recompaction or
+   * deletion. A file is too old if the age of its contents, from the creation
+   * time recorded in the file, exceeds the effective
+   * periodic_compaction_seconds (leveled or universal compaction), or if the
+   * age of its newest data, as estimated by FIFO TTL compaction (from the
+   * newest key time recorded in the file, or else its oldest ancestor time, or
+   * else its creation time), exceeds ttl (FIFO compaction). Nothing is
+   * rejected if the applicable periodic_compaction_seconds or ttl is 0
+   * (disabled), and a file without the recorded time is not rejected.
    * <p>
-   * Older versions of RocksDB write the global_seqno to a given offset within
-   * the ingested SST files, and new versions of RocksDB do not.
-   * <p>
-   * If you ingest an external SST using new version of RocksDB and would like
-   * to be able to downgrade to an older version of RocksDB, you should set
-   * {@link #writeGlobalSeqno()} to true.
-   * <p>
-   * If your service is just starting to use the new RocksDB, we recommend that
-   * you set this option to false, which brings two benefits:
-   *    1. No extra random write for global_seqno during ingestion.
-   *    2. Without writing external SST file, it's possible to do checksum.
-   * <p>
-   * We have a plan to set this option to false by default in the future.
-   * <p>
-   * Default: true
+   * Default: false
    *
-   * @param writeGlobalSeqno true to write the gloal_seqno to a given offset,
-   *     false otherwise
+   * @param rejectTooOldFile true to reject files that are too old
    *
    * @return the reference to the current IngestExternalFileOptions.
    */
-  public IngestExternalFileOptions setWriteGlobalSeqno(
-      final boolean writeGlobalSeqno) {
-    setWriteGlobalSeqno(nativeHandle_, writeGlobalSeqno);
+  public IngestExternalFileOptions setRejectTooOldFile(final boolean rejectTooOldFile) {
+    setRejectTooOldFile(nativeHandle_, rejectTooOldFile);
     return this;
   }
 
@@ -224,6 +215,6 @@ public class IngestExternalFileOptions extends RocksObject {
       final long handle, final boolean allowBlockingFlush);
   private static native boolean ingestBehind(final long handle);
   private static native void setIngestBehind(final long handle, final boolean ingestBehind);
-  private static native boolean writeGlobalSeqno(final long handle);
-  private static native void setWriteGlobalSeqno(final long handle, final boolean writeGlobalSeqNo);
+  private static native boolean rejectTooOldFile(final long handle);
+  private static native void setRejectTooOldFile(final long handle, final boolean rejectTooOldFile);
 }

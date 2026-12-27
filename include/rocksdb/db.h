@@ -8,11 +8,11 @@
 
 #pragma once
 
-#include <stdint.h>
-#include <stdio.h>
-
+#include <cstdint>
+#include <cstdio>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -52,6 +52,7 @@ struct TableProperties;
 struct WriteOptions;
 struct WaitForCompactOptions;
 class Env;
+class CoroDB;
 class EventListener;
 class FileSystem;
 class LazyWideColumns;
@@ -75,9 +76,87 @@ struct ColumnFamilyDescriptor {
       : name(_name), options(_options) {}
 };
 
+struct OutputMetadata {
+  // For each field, std::nullopt means the metadata was not requested.
+
+  // If engaged, receives the key timestamp.
+  std::optional<std::string> timestamp;
+
+  OutputMetadata& WantTimestamp(bool want = true) {
+    if (want) {
+      timestamp.emplace();
+    } else {
+      timestamp.reset();
+    }
+    return *this;
+  }
+
+  // If engaged, set to true when an explicit-snapshot read observes a later
+  // write for the same key than the snapshot can return. May be true when the
+  // read returns NotFound because the key was created after the snapshot.
+  //
+  // A "later write" is any committed (visible) point operation of type Put,
+  // Delete, Merge, SingleDelete, BlobIndex, DeletionWithTimestamp,
+  // WideColumnEntity, or ValuePreferredSeqno, as well as a covering range
+  // tombstone (DeleteRange) with sequence number greater than the snapshot.
+  // For ordinary DB reads, a committed write that completes before this read
+  // begins is guaranteed to be reported. A write that races with this read may
+  // or may not be reported. A true result always identifies a committed write
+  // in the sequence-number interval after the snapshot and through the read's
+  // sampled upper bound.
+  //
+  // Caveats:
+  //   * Transaction reads that require a custom visibility callback are not
+  //     supported.
+  //   * `ReadOptions::ignore_range_deletions` does not affect metadata
+  //     tracking: newer covering range tombstones are still reported.
+  //   * Has no effect when `read_options.snapshot` is null; the field is
+  //     always left as false in that case.
+  std::optional<bool> newer_version_present;
+
+  OutputMetadata& WantNewerVersionPresent(bool want = true) {
+    if (want) {
+      newer_version_present.emplace(false);
+    } else {
+      newer_version_present.reset();
+    }
+    return *this;
+  }
+};
+
+struct MultiGetOutputMetadata {
+  // For each field, std::nullopt means the metadata was not requested.
+
+  // If engaged, resized to num_keys and filled with key timestamps.
+  std::optional<std::vector<std::string>> timestamps;
+
+  MultiGetOutputMetadata& WantTimestamps(bool want = true) {
+    if (want) {
+      timestamps.emplace();
+    } else {
+      timestamps.reset();
+    }
+    return *this;
+  }
+
+  // If engaged, resized to num_keys and filled with newer-version metadata.
+  // See OutputMetadata::newer_version_present.
+  // Each entry is 0 for false and 1 for true.
+  std::optional<std::vector<uint8_t>> newer_version_present;
+
+  MultiGetOutputMetadata& WantNewerVersionPresent(bool want = true) {
+    if (want) {
+      newer_version_present.emplace();
+    } else {
+      newer_version_present.reset();
+    }
+    return *this;
+  }
+};
+
 class ColumnFamilyHandle {
  public:
-  virtual ~ColumnFamilyHandle() {}
+  virtual ~ColumnFamilyHandle() = default;
   // Returns the name of the column family associated with the current handle.
   virtual const std::string& GetName() const = 0;
   // Returns the ID of the column family associated with the current handle.
@@ -111,6 +190,37 @@ class FileIngestionHandle {
   // afterwards. Equivalent to simply destroying the handle, but explicit and
   // returns a Status.
   virtual Status Abort() = 0;
+
+  // Metadata of the ingested files this handle will make visible on commit.
+  // The files exist from prepare until commit or abort and keep their path,
+  // number, size and checksum when committed, so a caller can read them
+  // before they go live. Empty once the handle is spent.
+  //
+  // Set fields:
+  //   directory
+  //   relative_filename
+  //   name
+  //   db_path
+  //   file_number
+  //   size
+  //   temperature
+  //   file_checksum
+  //   file_checksum_func_name
+  //   smallestkey
+  //   largestkey
+  //   num_entries
+  //   num_deletions
+  //   smallest_seqno, largest_seqno: only with allow_db_generated_files;
+  //     otherwise commit assigns them
+  //
+  // Left at defaults (commit decides them):
+  //   epoch_number
+  //   file_creation_time
+  //   oldest_ancestor_time
+  //
+  // Does not include the range-tombstone file that an atomic_replace_range
+  // ingestion may add at commit.
+  virtual std::vector<SstFileMetaData> GetPreparedFiles() const = 0;
 
   FileIngestionHandle(const FileIngestionHandle&) = delete;
   FileIngestionHandle& operator=(const FileIngestionHandle&) = delete;
@@ -152,6 +262,15 @@ struct GetMergeOperandsOptions {
 //  value: the table properties object of the given table.
 using TablePropertiesCollection =
     std::unordered_map<std::string, std::shared_ptr<const TableProperties>>;
+
+// Serializes opaque metadata returned through PreparedFileInfo.
+Status SerializePreparedFileInfo(const PreparedFileInfo& prepared_file_info,
+                                 std::string* output);
+
+// Restores opaque metadata serialized by SerializePreparedFileInfo().
+Status DeserializePreparedFileInfo(
+    const Slice& input,
+    std::shared_ptr<const PreparedFileInfo>* prepared_file_info);
 
 // A DB is a persistent, versioned ordered map from keys to values.
 // A DB is safe for concurrent access from multiple threads without
@@ -237,6 +356,22 @@ class DB {
   //
   // Multiple secondary instances can co-exist at the same time.
   //
+  // The primary can delete obsolete files that a secondary still references.
+  // To keep those files safely accessible, applications must either coordinate
+  // primary deletion with all secondaries, or provide an Env/FileSystem that
+  // delays physical deletion until every instance releases the file. As a
+  // table-files-only workaround when `open_files_async=false`, setting
+  // `max_open_files=-1` makes the secondary eagerly open its current SSTs;
+  // this does not protect other file types.
+  //
+  // With `open_files_async=true`, OpenAsSecondary returns before its current
+  // SSTs have all been opened, so `max_open_files=-1` does not provide that
+  // workaround. A missing file can surface as a background error and/or a read
+  // error. TryCatchUpWithPrimary can resolve a transient, non-latched error if
+  // a newer primary version no longer references the file. A latched
+  // asynchronous-open background error requires closing and reopening the
+  // secondary after fixing the underlying problem.
+  //
 
   // Open DB as secondary instance
   //
@@ -306,6 +441,10 @@ class DB {
   // tries to keep up with the leader by periodically tailing the leader's
   // MANIFEST, and (in the future) memtable updates, rather than relying on
   // the user to manually call TryCatchupWithPrimary().
+  // If the leader's MANIFEST belongs to another DB (another DB ID), for example
+  // after the leader DB is destroyed and created again at the same path, the
+  // follower stops catching up and keeps serving its current data. Reopen the
+  // follower to read the new DB.
 
   // Open as a follower with the default column family
   static Status OpenAsFollower(const Options& options, const std::string& name,
@@ -327,18 +466,26 @@ class DB {
 
   // Opens a database and runs compaction without modifying the original DB.
   //
-  // This read-only operation outputs compaction results to `output_directory`
-  // instead of installing them back to the source database. Designed primarily
-  // for use with `CompactionService` to process remote compaction jobs.
+  // This read-only operation outputs compaction results to a directory under
+  // the source database instead of installing them. When
+  // `DBOptions::use_session_tmp_dir_for_remote_compaction` is true,
+  // `output_directory` must be a single directory name and the path is
+  // `<name>/session_tmp/<output_directory>`. Otherwise, the path is
+  // `<name>/<output_directory>`. For compatibility, an already DB-rooted
+  // `output_directory` is also accepted when the option is false.
+  // Designed primarily for use with `CompactionService` to process remote
+  // compaction jobs.
   //
   // Parameters:
   // - `options`: Additional controls
+  //   * `max_secondary_open_retries` bounds retries for transient failures
+  //     caused by concurrent CURRENT or MANIFEST replacement.
   //   * When `allow_resumption = false`: The `output_directory` MUST be empty
   //     before calling this function. Any existing files (including resume
   //     state or output files from previous runs) in the directory may
   //     cause correctness errors as the compaction will start from scratch.
   // - `name`: Source database path
-  // - `output_directory`: Where compaction output files are written
+  // - `output_directory`: Client-selected output directory name
   // - `input`: Serialized compaction input information
   // - `output`: Serialized compaction result
   // - `override_options`: Configuration overrides for the operation
@@ -365,7 +512,7 @@ class DB {
 
   // Manually, synchronously attempt to resume DB writes after a write failure
   // to the underlying filesystem. See
-  // https://github.com/facebook/rocksdb/wiki/Background-Error-Handling
+  // https://github.com/meta/rocksdb/wiki/Background-Error-Handling
   //
   // Returns OK if writes are successfully resumed, or there was no
   // outstanding error to recover from. Returns underlying write error if
@@ -409,6 +556,8 @@ class DB {
   // No copying allowed
   DB(const DB&) = delete;
   void operator=(const DB&) = delete;
+  DB(DB&&) = delete;
+  void operator=(DB&&) = delete;
 
   virtual ~DB();
 
@@ -594,6 +743,30 @@ class DB {
   // Apply the specified updates atomically to the database.
   // If `updates` contains no update, WAL will still be synced if
   // options.sync=true.
+  //
+  // When the WAL is enabled, an IOError from the WAL write has a fundamentally
+  // indeterminate outcome: storage may have accepted the complete WAL record
+  // before the acknowledgement failed, so RocksDB cannot distinguish an
+  // absent, incomplete, or complete record from the error alone. Normal DB
+  // reads can continue, but the failed write is not made visible to them while
+  // this DB instance remains open.
+  //
+  // However, the persisted DB (what is visible on reopen) is still in an
+  // indeterminate state with respect to these updates until RocksDB reports
+  // successful live resumption (see DB::Resume()) from a supported file-scoped
+  // WAL error without closing or reopening the DB. If the DB is reopened, or
+  // for any other WAL error that does not carry this durable-abandonment
+  // guarantee, the application should rely on its own consistency-resolution
+  // mechanism within the bounds of RocksDB's documented guarantees (see
+  // WALRecoveryMode), such as idempotency, deduplication, or reconciliation.
+  // After such a successful live resumption, RocksDB has durably abandoned the
+  // failed write; retrying it is recommended to preserve one linear logical
+  // history.
+  //
+  // For the lifetime of the open DB after supported file-scoped live
+  // resumption, GetUpdatesSince() reports the reserved sequence range as a gap
+  // and does not return a physically complete but abandoned record.
+  //
   // Returns OK on success, non-OK on failure.
   // Note: consider setting options.sync = true.
   virtual Status Write(const WriteOptions& options, WriteBatch* updates) = 0;
@@ -656,6 +829,28 @@ class DB {
     return s;
   }
 
+  inline Status GetWithMetadata(const ReadOptions& options,
+                                ColumnFamilyHandle* column_family,
+                                const Slice& key, std::string* value,
+                                OutputMetadata* output_metadata) {
+    if (output_metadata != nullptr &&
+        output_metadata->newer_version_present.has_value()) {
+      *output_metadata->newer_version_present = false;
+    }
+    if (value == nullptr) {
+      return Status::InvalidArgument(
+          "Cannot call GetWithMetadata with a null value");
+    }
+    PinnableSlice pinnable_val(value);
+    assert(!pinnable_val.IsPinned());
+    auto s = GetWithMetadata(options, column_family, key, &pinnable_val,
+                             output_metadata);
+    if (s.ok() && pinnable_val.IsPinned()) {
+      value->assign(pinnable_val.data(), pinnable_val.size());
+    }  // else value is already assigned
+    return s;
+  }
+
   // No timestamp, and value is returned in a PinnableSlice
   // NOTE: virtual final => disallow override (was previously allowed)
   virtual Status Get(const ReadOptions& options,
@@ -695,6 +890,12 @@ class DB {
     return Get(options, DefaultColumnFamily(), key, value, timestamp);
   }
 
+  Status GetWithMetadata(const ReadOptions& options, const Slice& key,
+                         std::string* value, OutputMetadata* output_metadata) {
+    return GetWithMetadata(options, DefaultColumnFamily(), key, value,
+                           output_metadata);
+  }
+
   // If the column family specified by "column_family" contains an entry for
   // "key", return it as a wide-column entity in "*columns". If the entry is a
   // wide-column entity, return it as-is; if it is a plain key-value, return it
@@ -709,6 +910,13 @@ class DB {
                            const Slice& /* key */,
                            PinnableWideColumns* /* columns */) {
     return Status::NotSupported("GetEntity not supported");
+  }
+
+  Status GetEntityWithMetadata(const ReadOptions& options, const Slice& key,
+                               PinnableWideColumns* columns,
+                               OutputMetadata* output_metadata) {
+    return GetEntityWithMetadata(options, DefaultColumnFamily(), key, columns,
+                                 output_metadata);
   }
 
   // Returns logically grouped wide-column entities per column family (a.k.a.
@@ -833,6 +1041,42 @@ class DB {
     return statuses;
   }
 
+  std::vector<Status> MultiGetWithMetadata(
+      const ReadOptions& options,
+      const std::vector<ColumnFamilyHandle*>& column_families,
+      const std::vector<Slice>& keys, std::vector<std::string>* values,
+      MultiGetOutputMetadata* output_metadata) {
+    size_t num_keys = keys.size();
+    values->resize(num_keys);
+    if (column_families.size() != num_keys) {
+      if (output_metadata != nullptr) {
+        if (output_metadata->timestamps.has_value()) {
+          output_metadata->timestamps->resize(num_keys);
+        }
+        if (output_metadata->newer_version_present.has_value()) {
+          output_metadata->newer_version_present->assign(num_keys, false);
+        }
+      }
+      return std::vector<Status>(
+          num_keys,
+          Status::InvalidArgument("Number of column families does not match "
+                                  "number of keys"));
+    }
+
+    std::vector<Status> statuses(num_keys);
+    std::vector<PinnableSlice> pin_values(num_keys);
+
+    MultiGetWithMetadata(options, num_keys, column_families.data(), keys.data(),
+                         pin_values.data(), statuses.data(), output_metadata,
+                         /*sorted_input=*/false);
+    for (size_t i = 0; i < num_keys; ++i) {
+      if (statuses[i].ok()) {
+        (*values)[i].assign(pin_values[i].data(), pin_values[i].size());
+      }
+    }
+    return statuses;
+  }
+
   // No timestamps are returned
   // NOTE: virtual final => disallow override (was previously allowed)
   virtual std::vector<Status> MultiGet(
@@ -853,6 +1097,17 @@ class DB {
         options,
         std::vector<ColumnFamilyHandle*>(keys.size(), DefaultColumnFamily()),
         keys, values);
+  }
+
+  std::vector<Status> MultiGetWithMetadata(
+      const ReadOptions& options, const std::vector<Slice>& keys,
+      std::vector<std::string>* values,
+      MultiGetOutputMetadata* output_metadata) {
+    values->resize(keys.size());
+    return MultiGetWithMetadata(
+        options,
+        std::vector<ColumnFamilyHandle*>(keys.size(), DefaultColumnFamily()),
+        keys, values, output_metadata);
   }
 
   // MultiGet for default column family
@@ -909,6 +1164,15 @@ class DB {
                         PinnableSlice* values, std::string* timestamps,
                         Status* statuses,
                         const bool sorted_input = false) final;
+
+  // MultiGet for single column family with optional output metadata vectors.
+  // Non-null vectors in output_metadata are resized to num_keys entries.
+  void MultiGetWithMetadata(const ReadOptions& options,
+                            ColumnFamilyHandle* column_family,
+                            const size_t num_keys, const Slice* keys,
+                            PinnableSlice* values, Status* statuses,
+                            MultiGetOutputMetadata* output_metadata,
+                            const bool sorted_input = false);
 
   // MultiGet for single column family, no timestamps returned
   // NOTE: virtual final => disallow override (was previously allowed)
@@ -1017,6 +1281,16 @@ class DB {
     }
   }
 
+  // MultiGetEntity for a single column family with optional output metadata.
+  // See the multiple column family MultiGetEntityWithMetadata() below.
+  void MultiGetEntityWithMetadata(const ReadOptions& options,
+                                  ColumnFamilyHandle* column_family,
+                                  size_t num_keys, const Slice* keys,
+                                  PinnableWideColumns* results,
+                                  Status* statuses,
+                                  MultiGetOutputMetadata* output_metadata,
+                                  bool sorted_input = false);
+
   // Batched MultiGet-like API that returns attribute groups.
   // An "attribute group" refers to a logical grouping of wide-column entities
   // within RocksDB. These attribute groups are implemented using column
@@ -1095,11 +1369,34 @@ class DB {
   }
   // Returns iterators from a consistent database state across multiple
   // column families. Iterators are heap allocated and need to be deleted
-  // before the db is destroyed
+  // before the db is destroyed. For a secondary DB, the iterators use one
+  // published read view without waiting for a concurrent catch-up and do not
+  // support Iterator::Refresh(). This does not strengthen secondary recovery's
+  // consistency guarantees; WAL replay can stop before all column families
+  // reach the same sequence.
   virtual Status NewIterators(
       const ReadOptions& options,
       const std::vector<ColumnFamilyHandle*>& column_families,
       std::vector<Iterator*>* iterators) = 0;
+
+  // Returns iterators from a consistent database state across multiple
+  // column families, using the corresponding ReadOptions for each column
+  // family. The two input vectors must have the same size. All snapshots must
+  // be null or point to the same Snapshot, and all tailing settings must be
+  // the same. Other ReadOptions fields may differ between column families.
+  // Iterators are heap allocated and need to be deleted before the db is
+  // destroyed. For a secondary DB, the iterators use one published read view
+  // without waiting for a concurrent catch-up and do not support
+  // Iterator::Refresh(). This does not strengthen secondary recovery's
+  // consistency guarantees; WAL replay can stop before all column families
+  // reach the same sequence.
+  virtual Status NewIterators(
+      const std::vector<ReadOptions>& /*read_options*/,
+      const std::vector<ColumnFamilyHandle*>& /*column_families*/,
+      std::vector<Iterator*>* /*iterators*/) {
+    return Status::NotSupported(
+        "Per-column-family ReadOptions are not supported by this DB");
+  }
 
   // Return a cross-column-family iterator from a consistent database state.
   //
@@ -1164,21 +1461,33 @@ class DB {
 
   // EXPERIMENTAL
   //
-  // RocksDB async read variants of Get and MultiGet. Implementations may
-  // complete asynchronously. The default implementation runs synchronously and
-  // invokes the callback inline before returning.
+  // RocksDB async read variants of Get and MultiGet. The default implementation
+  // uses the native coroutine capability when exposed and a FileSystem read
+  // executor is available, and otherwise invokes the callback synchronously
+  // before returning.
   //
-  // Full async execution requires RocksDB to be built with coroutine support,
-  // a configured FileSystem read executor, and an underlying FileSystem that
-  // implements FSRandomAccessFile::SubmitReadAsync(). Without those
-  // requirements, implementations delegate to the synchronous Get/MultiGet path
-  // and invoke the callback inline before returning. When full async execution
-  // is available, RocksDB can run an internal read coroutine on the read
-  // executor, suspend while async file IO is outstanding, and resume when the
-  // filesystem signals completion. The callback is invoked after the requested
-  // statuses and output buffers have been populated. Applications can set
-  // `DBOptions::read_io_executor_threads` before opening the DB to configure
-  // executor parallelism for their workload.
+  // Full async file IO requires RocksDB to be built with coroutine support, a
+  // DB implementation that exposes the native coroutine capability, a
+  // configured FileSystem read executor, and an underlying FileSystem that
+  // implements FSRandomAccessFile::SubmitReadAsync(). When the native
+  // coroutine capability and a read executor are available, RocksDB can run an
+  // internal read coroutine on the read executor, suspend while async file IO
+  // is outstanding, and resume when the filesystem signals completion. A call
+  // made on a read executor thread starts the read coroutine on that thread
+  // before returning. Without a native coroutine capability or read executor,
+  // the default implementation delegates to the synchronous Get/MultiGet path
+  // and invokes the callback inline before returning. The callback is invoked
+  // after the requested statuses and output buffers have been populated. The
+  // default FileSystem creates its read executor only for a positive
+  // `DBOptions::read_io_executor_threads` (default 0), so set it before
+  // opening the DB to use async file IO and to size the executor for the
+  // workload.
+  //
+  // Only selected data-block file reads can be issued asynchronously. Other
+  // work in the read path, including waiting for DB or cache locks, opening
+  // files, reading table metadata or blobs, waiting for caches, and invoking
+  // event listeners or other user callbacks, may block the thread running the
+  // request.
   //
   // Callers must keep the DB, callback, inputs, and output buffers alive until
   // the callback returns. The callback may run inline before the async method
@@ -1186,34 +1495,34 @@ class DB {
   // not invoke another async read.
   //
   // STATS:
-  // Callbacks can opt into perf and io metrics by overriding `EnableStats`.
-  // When provided, the returned contexts contain metrics for this request
-  // only. Most metrics should generally be available. Some scoped CPU metrics
-  // may be missing (e.g. `block_read_cpu_time`). Each returned context only has
-  // stats for a single operation, unlike the sync version which can re-use the
-  // same context for multiple operations. DO NOT use get_perf_context() or
-  // get_iostats_context() for statistics as you would for sync versions.
+  // When enabled through the calling thread's stats configuration,
+  // get_perf_context() and get_iostats_context() contain metrics for this
+  // request only while OnComplete() runs. Copy any needed metrics before the
+  // callback returns. Some scoped CPU metrics may be missing (e.g.
+  // `block_read_cpu_time`).
   //
-  // Also enabling perf for async reads is generally more expensive because each
-  // request needs a separate stats context, rather than relying on the
-  // traditional TLS stats. Stats configuration (e.g. perf level) can be set
-  // before calling async read, and the config is saved by the coroutine.
+  // Enabling stats for async reads is generally more expensive because each
+  // request needs a separate stats context. Stats configuration (e.g. perf
+  // level) is read when the async call begins.
+  //
+  // Callers must set the desired configuration for each async read instead of
+  // relying on TLS state left by an earlier async read. Disable both perf and
+  // IO stats before a call when no stats are needed. Async reads reset the
+  // calling thread's configuration to disabled.
+  //
+  // An async read records PerfContext::get_cpu_nanos when the perf level is at
+  // least kEnableTimeAndCPUTimeExceptForMutex, or after
+  // SetAsyncReadCPUTimeEnabled(true) (see rocksdb/perf_level.h).
   class AsyncCallback {
    public:
     virtual ~AsyncCallback() = default;
-    virtual bool EnableStats() const { return false; }
-    virtual void OnComplete(const PerfContext* callback_perf_context,
-                            const IOStatsContext* callback_iostats_context) = 0;
+    virtual void OnComplete() = 0;
   };
 
   virtual void GetAsync(const ReadOptions& options,
                         ColumnFamilyHandle* column_family, const Slice& key,
                         PinnableSlice* value, std::string* timestamp,
-                        Status& status, AsyncCallback& callback) {
-    status = Get(options, column_family, key, value, timestamp);
-    callback.OnComplete(/*callback_perf_context=*/nullptr,
-                        /*callback_iostats_context=*/nullptr);
-  }
+                        Status& status, AsyncCallback& callback);
 
   virtual void GetAsync(const ReadOptions& options,
                         ColumnFamilyHandle* column_family, const Slice& key,
@@ -1230,17 +1539,14 @@ class DB {
 
       PinnableSlice* value() { return &pinnable_value_; }
 
-      bool EnableStats() const override { return callback_.EnableStats(); }
-
-      void OnComplete(const PerfContext* callback_perf_context,
-                      const IOStatsContext* callback_iostats_context) override {
+      void OnComplete() override {
         std::unique_ptr<CallbackWrapper> self(this);
         if (status_.ok() && pinnable_value_.IsPinned()) {
           value_->assign(pinnable_value_.data(), pinnable_value_.size());
         }
         AsyncCallback& callback = callback_;
         self.reset();
-        callback.OnComplete(callback_perf_context, callback_iostats_context);
+        callback.OnComplete();
       }
 
      private:
@@ -1287,12 +1593,7 @@ class DB {
                              ColumnFamilyHandle** column_families,
                              const Slice* keys, PinnableSlice* values,
                              std::string* timestamps, Status* statuses,
-                             const bool sorted_input, AsyncCallback& callback) {
-    MultiGet(options, num_keys, column_families, keys, values, timestamps,
-             statuses, sorted_input);
-    callback.OnComplete(/*callback_perf_context=*/nullptr,
-                        /*callback_iostats_context=*/nullptr);
-  }
+                             const bool sorted_input, AsyncCallback& callback);
 
   virtual void MultiGetAsync(const ReadOptions& options, const size_t num_keys,
                              ColumnFamilyHandle** column_families,
@@ -1431,6 +1732,24 @@ class DB {
     //      running compactions.
     static const std::string kNumRunningCompactions;
 
+    //  "rocksdb.num-running-remote-compactions" - returns the number of
+    //      compaction service jobs currently waiting in
+    //      `CompactionService::Wait()`. Remote work is scheduled per
+    //      subcompaction, so a single compaction may contribute more than one
+    //      to this count. Always 0 when no `compaction_service` is configured.
+    static const std::string kNumRunningRemoteCompactions;
+
+    //  "rocksdb.num-remote-compaction-pool-threads" - returns the thread count
+    //      of the process-wide remote compaction pool, including idle workers
+    //      and coordinators waiting for local fallback. This value is shared
+    //      by all DBs and must not be summed across DBs. Returns 0 before first
+    //      use and after releasing all idle workers.
+    static const std::string kNumRemoteCompactionPoolThreads;
+
+    //  "rocksdb.num-running-bottom-compactions" - returns the number of
+    //      currently running bottom-priority compactions.
+    static const std::string kNumRunningBottomCompactions;
+
     //  "rocksdb.num-running-compaction-sorted-runs" - returns the number of
     //  sorted runs being processed by currently running compactions.
     static const std::string kNumRunningCompactionSortedRuns;
@@ -1438,6 +1757,12 @@ class DB {
     //  "rocksdb.compaction-abort-count" - returns the current value of the
     //      compaction abort counter.
     static const std::string kCompactionAbortCount;
+
+    //  "rocksdb.num-unscheduled-compactions" - returns the number of
+    //      compactions waiting in the DB's internal compaction queue but not
+    //      yet assigned to a background job. This is a DB-wide value, not
+    //      per-column family.
+    static const std::string kNumUnscheduledCompactions;
 
     //  "rocksdb.background-errors" - returns accumulated number of background
     //      errors.
@@ -1490,8 +1815,10 @@ class DB {
     //      database.
     static const std::string kNumSnapshots;
 
-    //  "rocksdb.oldest-snapshot-time" - returns number representing unix
-    //      timestamp of oldest unreleased snapshot.
+    //  "rocksdb.oldest-snapshot-time" - returns number representing the
+    //      approximate Unix timestamp of the oldest unreleased snapshot. The
+    //      result can be approximate when snapshot creation is concurrent or
+    //      the wall clock moves backward.
     static const std::string kOldestSnapshotTime;
 
     //  "rocksdb.oldest-snapshot-sequence" - returns number representing
@@ -1519,9 +1846,14 @@ class DB {
     //      log files that should be kept.
     static const std::string kMinLogNumberToKeep;
 
-    //  "rocksdb.min-obsolete-sst-number-to-keep" - return the minimum file
-    //      number for an obsolete SST to be kept. The max value of `uint64_t`
-    //      will be returned if all obsolete files can be deleted.
+    //  "rocksdb.min-obsolete-sst-number-to-keep" - return a lower bound on
+    //      the file numbers of SST files that in-progress operations might
+    //      still be writing. RocksDB does not delete unrecognized SST files in
+    //      the DB directories at or above this number. It might also keep such
+    //      files below this number for a while, e.g. while event listener
+    //      callbacks run. This number does not delay deleting SST files that
+    //      became obsolete after being part of the DB. The max value of
+    //      `uint64_t` will be returned if no such operation is in progress.
     static const std::string kMinObsoleteSstNumberToKeep;
 
     //  "rocksdb.total-sst-files-size" - returns total size (bytes) of all SST
@@ -1573,6 +1905,25 @@ class DB {
 
     //  "rocksdb.is-write-stopped" - Return 1 if write has been stopped.
     static const std::string kIsWriteStopped;
+
+    //  "rocksdb.secondary-has-missing-files" - for a secondary or follower
+    //      instance, returns 1 while catch-up cannot build a Version of the
+    //      newest MANIFEST state of a column family that the instance opened,
+    //      because a table or blob file of that state is missing or failed
+    //      verification. TryCatchUpWithPrimary() returns OK in that case, and
+    //      the column family keeps serving an older Version. Otherwise, and
+    //      for other instances, returns 0.
+    //      A value of 0 does not prove that the instance is caught up. These
+    //      files do not count: files of column families that the instance did
+    //      not open, files listed at open with `open_files_async`, and, with
+    //      `verify_sst_unique_id_in_manifest` = false, a table file of the
+    //      right size that fails to open.
+    //      A blob file that the newest state no longer keeps does not count.
+    //      After a repair with `best_efforts_blob_db_repair`, such a missing
+    //      blob file can still count until the primary starts a new MANIFEST,
+    //      if no table file links it and it still holds live values (for
+    //      example after DeleteFilesInRange()).
+    static const std::string kSecondaryHasMissingFiles;
 
     //  "rocksdb.estimate-oldest-key-time" - returns an estimation of
     //      oldest key timestamp in the DB. Currently only available for
@@ -1680,7 +2031,11 @@ class DB {
   //  "rocksdb.base-level"
   //  "rocksdb.estimate-pending-compaction-bytes"
   //  "rocksdb.num-running-compactions"
+  //  "rocksdb.num-running-remote-compactions"
+  //  "rocksdb.num-remote-compaction-pool-threads"
+  //  "rocksdb.num-running-bottom-compactions"
   //  "rocksdb.num-running-flushes"
+  //  "rocksdb.num-unscheduled-compactions"
   //  "rocksdb.actual-delayed-write-rate"
   //  "rocksdb.is-write-stopped"
   //  "rocksdb.estimate-oldest-key-time"
@@ -1808,7 +2163,13 @@ class DB {
   //
   // RELIABILITY & PERFORMANCE NOTE: SetOptions is not fully stress-tested for
   // reliability, and this is a slow call because a new OPTIONS file is
-  // serialized and persisted for each call. Use only infrequently.
+  // serialized and persisted for each call. Use only infrequently. As with
+  // SetDBOptions, a valid call that changes no option value returns OK without
+  // doing anything. This does not apply to a call that sets an object option
+  // such as table_factory or one of its fields. It also does not apply after
+  // an options or column family update fails part way or fails to write the
+  // OPTIONS file. Then SetOptions applies in full, and SetDBOptions writes the
+  // OPTIONS file even if no option value changes.
   //
   // EXAMPLES:
   //  s = db->SetOptions(cfh, {{"ttl", "36000"}});
@@ -1865,6 +2226,8 @@ class DB {
   // compacts them to the specified level. A small difference compared to
   // CompactRange() is that CompactFiles() performs the compaction job
   // using the CURRENT thread, so is not considered a "background" job.
+  // It reports the compaction to EventListener::OnCompactFilesCompleted(),
+  // not OnCompactionCompleted().
   //
   // @see GetDataBaseMetaData
   // @see GetColumnFamilyMetaData
@@ -2183,11 +2546,20 @@ class DB {
   // [start_seq, end_seq] covers seq_number.
   //
   // Only writes that reached the WAL are returned. Writes made with
-  // WriteOptions::disableWAL, and sequence numbers consumed by
-  // IngestExternalFile(), are absent and leave permanent holes in the
-  // sequence numbers seen here. Set WAL_ttl_seconds and/or WAL_size_limit_MB
-  // large enough to cover how far behind a consumer may fall, or the WAL will
-  // be cleared before the consumer reads it.
+  // WriteOptions::disableWAL, sequence numbers consumed by
+  // IngestExternalFile(), or sequence ranges reserved after a file-scoped WAL
+  // write error can be absent and leave permanent holes in the sequence
+  // numbers seen here. Set WAL_ttl_seconds and/or WAL_size_limit_MB large
+  // enough to cover how far behind a consumer may fall, or the WAL will be
+  // cleared before the consumer reads it.
+  //
+  // After successful live resumption from a supported file-scoped WAL write
+  // error, and while that DB instance remains open, iteration stops with
+  // Status::NotFound before the reserved sequence range. This remains true if
+  // the error-returned record is physically complete: the recovered DB
+  // abandoned that record, so returning it would make a WAL consumer diverge
+  // from the DB. A caller can start a new iterator after the reserved range,
+  // but must treat the intervening sequence numbers as a gap.
   //
   // Returns Status::NotSupported() for TransactionDB with the WritePrepared
   // or WriteUnprepared write policies.
@@ -2223,6 +2595,8 @@ class DB {
   // live copies (Checkpoint, backups, etc.) or other storage-related purposes.
   // If creating a live copy, use DisableFileDeletions() before and
   // EnableFileDeletions() after to prevent deletions.
+  // Returns Corruption if a WAL file that the DB still needs is missing from
+  // the WAL directory, because a copy would silently lack the writes in it.
   // For LSM-tree metadata, use Get*MetaData() functions instead.
   virtual Status GetLiveFilesStorageInfo(
       const LiveFilesStorageInfoOptions& opts,
@@ -2438,6 +2812,10 @@ class DB {
   // On error return, column family handle returned will be nullptr.
   // ColumnFamily will be present on successful return and will not be present
   // on error return. ColumnFamily may be present on any crash during this call.
+  // Import never brings blob files, so it returns NotSupported if any file in
+  // `metadata` references blob files (oldest_blob_file_number != 0). Importing
+  // files without blob references into a column family with
+  // `enable_blob_files` is allowed.
   virtual Status CreateColumnFamilyWithImport(
       const ColumnFamilyOptions& options, const std::string& column_family_name,
       const ImportColumnFamilyOptions& import_options,
@@ -2517,6 +2895,34 @@ class DB {
       std::vector<std::unique_ptr<TablePropertiesCollection>>*
           props_by_level) = 0;
 
+  // Gets the table properties of the given SST files, reading only those
+  // files. File numbers are unique across column families, so the files can be
+  // in any column families. On success, (*props)[i] holds the properties of the
+  // file numbered file_numbers[i], or nullptr if that file is not in the
+  // current LSM tree of a column family that this DB instance opened and has
+  // not dropped: for example, a compaction removed it after the caller learned
+  // its number, or it is the output of a flush or compaction that has not been
+  // installed yet. Returns the first error, after which *props is unspecified,
+  // so one unreadable file fails the whole call (for example, on a secondary
+  // instance, a file that the primary deleted).
+  //
+  // read_options.read_tier must be kReadAllTier and read_options.io_activity
+  // kUnknown; other values return an error. With a bounded table cache
+  // (max_open_files != -1), the properties of a file that is not in the table
+  // cache are read from the file directly, without applying
+  // read_options.rate_limiter_priority.
+  //
+  // Unlike GetPropertiesOfAllTables(), this lets a caller bound the work and
+  // memory of each call by passing file numbers in batches. Each call also
+  // has a fixed cost that grows with the number of column families, mostly
+  // while holding the DB mutex.
+  virtual Status GetPropertiesOfTables(
+      const ReadOptions& /*read_options*/,
+      const std::vector<uint64_t>& /*file_numbers*/,
+      std::vector<std::shared_ptr<const TableProperties>>* /*props*/) {
+    return Status::NotSupported("GetPropertiesOfTables() is not implemented.");
+  }
+
   virtual Status SuggestCompactRange(ColumnFamilyHandle* /*column_family*/,
                                      const Slice* /*begin*/,
                                      const Slice* /*end*/) {
@@ -2567,7 +2973,13 @@ class DB {
     return Status::NotSupported("EndBlockCacheTrace() is not implemented.");
   }
 
-  // Create a default trace replayer.
+  // Create a default trace replayer. `handles` are the column families that
+  // read records (Get, MultiGet, iterator seek) may refer to. The default
+  // column family is always included, so `handles` may be empty for a trace
+  // of the default column family only. A read record on any other column
+  // family fails with Status::Corruption(). Write records do not use
+  // `handles`; they are applied to the column families named in the write
+  // batch.
   virtual Status NewDefaultReplayer(
       const std::vector<ColumnFamilyHandle*>& /*handles*/,
       std::unique_ptr<TraceReader>&& /*reader*/,
@@ -2597,9 +3009,92 @@ class DB {
   // secondary instance does not delete the corresponding column family
   // handles, the data of the column family is still accessible to the
   // secondary.
+  // If the primary has flushed data that this instance cannot read, because the
+  // flushed file is missing or unreadable for example, the memtables holding
+  // that data are kept rather than dropped, so that reads do not lose it. That
+  // memory, which is charged to `write_buffer_manager` when one is configured,
+  // is reclaimed only once those files become readable or this instance is
+  // reopened; `rocksdb.num-immutable-mem-table` reports how many memtables are
+  // being held.
+  // When a table or blob file of the newest MANIFEST state is missing or fails
+  // verification, this call returns OK, and the column family keeps serving an
+  // older Version. `rocksdb.secondary-has-missing-files` reports this state.
+  // If a read of the MANIFEST fails, this call returns the error. The next
+  // call opens the MANIFEST again and continues after the last record that
+  // this instance applied. If that fails, the call returns the error, and the
+  // call after it tries again.
+  // If CURRENT names a MANIFEST of another DB (another DB ID), for example
+  // after the primary DB is destroyed and created again at the same path, this
+  // call returns Corruption. Reopen the instance to read the new DB.
+  // Any other error persists: every later call returns it and reads no more of
+  // the MANIFEST, until this instance is reopened. Examples are a corrupted
+  // MANIFEST record and an I/O error while applying a record, such as from
+  // opening a table file.
   virtual Status TryCatchUpWithPrimary() {
     return Status::NotSupported("Supported only by secondary instance");
   }
+
+  // Returns the non-owning native coroutine interface, or nullptr when this DB
+  // does not support it. The returned pointer must not outlive this DB.
+  virtual CoroDB* GetCoroDB() { return nullptr; }
+
+  // EXPERIMENTAL, subject to change.
+  // Returns the same value as Get() and populates requested output metadata.
+  // Newer-version tracking is supported for explicit-snapshot reads on the
+  // primary DB implementation. Newer-version tracking is not supported with
+  // kPersistedTier or by transaction reads that require a custom visibility
+  // callback. Read-only and compacted DBs return false because their in-process
+  // views are static. Secondary DBs and subclasses that do not implement
+  // tracking return NotSupported for explicit-snapshot tracking requests.
+  virtual Status GetWithMetadata(const ReadOptions& options,
+                                 ColumnFamilyHandle* column_family,
+                                 const Slice& key, PinnableSlice* value,
+                                 OutputMetadata* output_metadata);
+
+  // EXPERIMENTAL, subject to change.
+  // GetEntity equivalent of GetWithMetadata(), with the same newer-version
+  // semantics and support. Entity reads do not return timestamps: requesting a
+  // timestamp returns NotSupported.
+  virtual Status GetEntityWithMetadata(const ReadOptions& options,
+                                       ColumnFamilyHandle* column_family,
+                                       const Slice& key,
+                                       PinnableWideColumns* columns,
+                                       OutputMetadata* output_metadata);
+
+  // EXPERIMENTAL, subject to change.
+  // MultiGet equivalent of GetWithMetadata(). For each requested metadata
+  // field, the corresponding output vector is resized to num_keys entries.
+  virtual void MultiGetWithMetadata(const ReadOptions& options,
+                                    const size_t num_keys,
+                                    ColumnFamilyHandle* const* column_families,
+                                    const Slice* keys, PinnableSlice* values,
+                                    Status* statuses,
+                                    MultiGetOutputMetadata* output_metadata,
+                                    const bool sorted_input = false);
+
+  // EXPERIMENTAL, subject to change.
+  // MultiGetEntity equivalent of MultiGetWithMetadata(), with the same
+  // newer-version semantics and support. Entity reads do not return
+  // timestamps: requesting them returns NotSupported for every key. For each
+  // requested metadata field, the corresponding output vector is resized to
+  // num_keys entries.
+  virtual void MultiGetEntityWithMetadata(
+      const ReadOptions& options, size_t num_keys,
+      ColumnFamilyHandle* const* column_families, const Slice* keys,
+      PinnableWideColumns* results, Status* statuses,
+      MultiGetOutputMetadata* output_metadata, bool sorted_input = false);
+
+  // EXPERIMENTAL, subject to change.
+  // Attribute-group MultiGetEntity equivalent of MultiGetWithMetadata(), with
+  // the same newer-version semantics and support. For each requested metadata
+  // field, the corresponding output vector is resized to the total number of
+  // attribute groups across results[0..num_keys-1] in (key, attribute_group)
+  // order. Entity reads do not return timestamps: requesting them sets
+  // NotSupported on every attribute group.
+  virtual void MultiGetEntityWithMetadata(
+      const ReadOptions& options, size_t num_keys, const Slice* keys,
+      PinnableAttributeGroups* results,
+      MultiGetOutputMetadata* output_metadata);
 };
 
 struct WriteStallStatsMapKeys {

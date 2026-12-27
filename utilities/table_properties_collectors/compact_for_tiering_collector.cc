@@ -103,8 +103,21 @@ TablePropertiesCollector*
 CompactForTieringCollectorFactory::CreateTablePropertiesCollector(
     TablePropertiesCollectorFactory::Context context) {
   double compaction_trigger_ratio = GetCompactionTriggerRatio();
+  // Skip files created on the level just above the last level (unless that
+  // level is L0). Per-key placement writes there only entries that compaction
+  // judged not yet eligible for the last level; marking them could make each
+  // rewrite of those entries get marked again (e.g. TimedPut entries judged by
+  // their preferred seqno while a snapshot prevents swapping it in).
+  //
+  // This check keys on the level, so it also covers other files on that level.
+  // That loses nothing today because it relies on ordinary compactions into
+  // that level passing kMaxSequenceNumber as the threshold (they have no
+  // per-key placement), so the threshold check below already returns nullptr
+  // for them. If such compactions pass a real threshold again, revisit this.
   if (compaction_trigger_ratio <= 0 ||
       context.level_at_creation == context.num_levels - 1 ||
+      (context.level_at_creation > 0 &&
+       context.level_at_creation == context.num_levels - 2) ||
       context.last_level_inclusive_max_seqno_threshold == kMaxSequenceNumber) {
     return nullptr;
   }

@@ -6,14 +6,19 @@
 
 #pragma once
 
+#include <cassert>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <queue>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "monitoring/instrumented_mutex.h"
+#include "port/port.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/system_clock.h"
 #include "test_util/sync_point.h"
 #include "util/mutexlock.h"
@@ -44,6 +49,12 @@ class Timer {
         cond_var_(&mutex_),
         running_(false),
         executing_task_(false) {}
+
+  // No copying allowed
+  Timer(const Timer&) = delete;
+  Timer& operator=(const Timer&) = delete;
+  Timer(Timer&&) = delete;
+  Timer& operator=(Timer&&) = delete;
 
   ~Timer() { Shutdown(); }
 

@@ -9,6 +9,8 @@
 #endif  // MEMKIND
 
 #include "memory/memkind_kmem_allocator.h"
+#include "rocksdb/memory_allocator.h"
+#include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
 Status MemkindKmemAllocator::PrepareOptions(const ConfigOptions& options) {

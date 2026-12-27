@@ -5,11 +5,17 @@
 
 #pragma once
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 #include "rocksdb/system_clock.h"
 #include "rocksdb/table_properties.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -38,7 +44,7 @@ class CompactOnDeletionCollectorFactory
                                     double deletion_ratio,
                                     uint64_t min_file_size = 0);
 
-  ~CompactOnDeletionCollectorFactory() override {}
+  ~CompactOnDeletionCollectorFactory() override = default;
 
   TablePropertiesCollector* CreateTablePropertiesCollector(
       TablePropertiesCollectorFactory::Context context) override;
@@ -113,6 +119,10 @@ NewCompactOnDeletionCollectorFactory(size_t sliding_window_size,
 //    table property, and not mark any file as need compaction.
 // For a column family that does not enable tiering feature, even if an
 // effective configuration is provided, this collector is still disabled.
+// No collector is created for files created on the level just above the last
+// level (num_levels - 2) unless that level is L0, because per-key placement
+// writes there only entries that compaction judged not yet eligible for the
+// last level.
 class CompactForTieringCollectorFactory
     : public TablePropertiesCollectorFactory {
  public:
@@ -121,7 +131,7 @@ class CompactForTieringCollectorFactory
   // for what entry is eligible.
   CompactForTieringCollectorFactory(double compaction_trigger_ratio);
 
-  ~CompactForTieringCollectorFactory() override {}
+  ~CompactForTieringCollectorFactory() override = default;
 
   TablePropertiesCollector* CreateTablePropertiesCollector(
       TablePropertiesCollectorFactory::Context context) override;

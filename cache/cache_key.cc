@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <utility>
 
 #include "rocksdb/advanced_cache.h"
+#include "rocksdb/status.h"
 #include "table/unique_id_impl.h"
 #include "util/hash.h"
 #include "util/math.h"

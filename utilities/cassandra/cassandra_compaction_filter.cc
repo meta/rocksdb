@@ -5,8 +5,12 @@
 
 #include "utilities/cassandra/cassandra_compaction_filter.h"
 
+#include <cstddef>
+#include <memory>
 #include <string>
+#include <unordered_map>
 
+#include "rocksdb/merge_operator.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"

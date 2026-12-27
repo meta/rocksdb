@@ -31,11 +31,15 @@
 //
 
 #pragma once
-#include <assert.h>
-#include <stdlib.h>
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <new>
 
 #include "memory/allocator.h"
 #include "port/port.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "util/atomic.h"
 #include "util/random.h"
 
@@ -55,6 +59,9 @@ class SkipList {
   // No copying allowed
   SkipList(const SkipList&) = delete;
   void operator=(const SkipList&) = delete;
+  SkipList(SkipList&&) = delete;
+  void operator=(SkipList&&) = delete;
+  ~SkipList() = default;
 
   // Insert key into the list.
   // REQUIRES: nothing that compares equal to key is currently in the list.
@@ -279,7 +286,7 @@ inline void SkipList<Key, Comparator>::Iterator::SeekToLast() {
 
 template <typename Key, class Comparator>
 int SkipList<Key, Comparator>::RandomHeight() {
-  auto rnd = Random::GetTLSInstance();
+  Random32* rnd = Random32::GetTLSInstance();
 
   // Increase height with probability 1 in kBranching
   int height = 1;
@@ -432,14 +439,15 @@ SkipList<Key, Comparator>::SkipList(const Comparator cmp, Allocator* allocator,
                                     int32_t branching_factor)
     : kMaxHeight_(static_cast<uint16_t>(max_height)),
       kBranching_(static_cast<uint16_t>(branching_factor)),
-      kScaledInverseBranching_((Random::kMaxNext + 1) / kBranching_),
+      kScaledInverseBranching_(
+          static_cast<uint32_t>((uint64_t{1} << 32) / kBranching_)),
       compare_(cmp),
       allocator_(allocator),
       head_(NewNode({} /* any key will do */, max_height)),
       max_height_(1),
       prev_height_(1) {
   assert(max_height > 0 && kMaxHeight_ == static_cast<uint32_t>(max_height));
-  assert(branching_factor > 0 &&
+  assert(branching_factor > 1 &&
          kBranching_ == static_cast<uint32_t>(branching_factor));
   assert(kScaledInverseBranching_ > 0);
   // Allocate the prev_ Node* array, directly from the passed-in allocator.

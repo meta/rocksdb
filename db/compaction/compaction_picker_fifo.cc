@@ -10,17 +10,31 @@
 #include "db/compaction/compaction_picker_fifo.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cinttypes>
+#include <cstddef>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "db/column_family.h"
+#include "db/version_edit.h"
 #include "logging/log_buffer.h"
 #include "logging/logging.h"
 #include "options/options_helper.h"
+#include "port/port.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/env.h"
 #include "rocksdb/listener.h"
-#include "rocksdb/statistics.h"
 #include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/table_properties.h"
+#include "table/table_reader.h"
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -105,10 +119,18 @@ Compaction* FIFOCompactionPicker::PickTTLCompaction(
       TableReader* reader = f->fd.pinned_reader.Get();
       if (reader != nullptr && reader->GetTableProperties() != nullptr) {
         uint64_t newest_key_time = f->TryGetNewestKeyTime();
-        uint64_t creation_time = reader->GetTableProperties()->creation_time;
+        uint64_t oldest_ancestor_time =
+            reader->GetTableProperties()->oldest_ancestor_time;
         uint64_t est_newest_key_time = newest_key_time == kUnknownNewestKeyTime
-                                           ? creation_time
+                                           ? oldest_ancestor_time
                                            : newest_key_time;
+        if (est_newest_key_time == kUnknownNewestKeyTime) {
+          // E.g. a file written by SstFileWriter. Every key in the file was
+          // written no later than the file's contents were built.
+          est_newest_key_time = f->TryGetFileCreationTime();
+        }
+        // CheckExternalFileNotTooOld() (reject_too_old_file) mirrors this
+        // estimate
         if (est_newest_key_time == kUnknownNewestKeyTime ||
             est_newest_key_time >= (current_time - mutable_cf_options.ttl)) {
           break;
@@ -165,13 +187,13 @@ Compaction* FIFOCompactionPicker::PickTTLCompaction(
   for (const auto& f : inputs[0].files) {
     assert(f);
     uint64_t newest_key_time = f->TryGetNewestKeyTime();
-    uint64_t creation_time = 0;
+    uint64_t oldest_ancestor_time = 0;
     TableReader* reader = f->fd.pinned_reader.Get();
     if (reader != nullptr && reader->GetTableProperties() != nullptr) {
-      creation_time = reader->GetTableProperties()->creation_time;
+      oldest_ancestor_time = reader->GetTableProperties()->oldest_ancestor_time;
     }
     uint64_t est_newest_key_time = newest_key_time == kUnknownNewestKeyTime
-                                       ? creation_time
+                                       ? oldest_ancestor_time
                                        : newest_key_time;
     ROCKS_LOG_BUFFER(log_buffer,
                      "[%s] FIFO compaction: picking file %" PRIu64
@@ -225,7 +247,8 @@ Compaction* FIFOCompactionPicker::PickSizeCompaction(
       vstorage->LevelFiles(last_level);
 
   // Compute effective size and limit for comparison.
-  uint64_t effective_size, effective_max;
+  uint64_t effective_size;
+  uint64_t effective_max;
   GetEffectiveSizeAndLimit(fifo_opts, total_size,
                            vstorage->GetBlobStats().total_file_size,
                            &effective_size, &effective_max);
@@ -339,6 +362,20 @@ Compaction* FIFOCompactionPicker::PickSizeCompaction(
   return c;
 }
 
+bool FIFOCompactionPicker::NeedsTemperatureChange(
+    const MutableCFOptions& mutable_cf_options, Temperature file_temperature,
+    Temperature threshold_temperature) {
+  if (file_temperature == threshold_temperature) {
+    return false;
+  }
+  // A threshold temperature of kUnknown is no output temperature override, so
+  // the output might get the file's temperature anyway. Temperature change
+  // compactions output to the only level, which is the last level.
+  return file_temperature != Compaction::ComputeOutputTemperature(
+                                 mutable_cf_options, threshold_temperature,
+                                 /*last_level_output=*/true);
+}
+
 Compaction* FIFOCompactionPicker::PickTemperatureChangeCompaction(
     const std::string& cf_name, const MutableCFOptions& mutable_cf_options,
     const MutableDBOptions& mutable_db_options, VersionStorageInfo* vstorage,
@@ -418,7 +455,8 @@ Compaction* FIFOCompactionPicker::PickTemperatureChangeCompaction(
           cur_target_temp = ages[i].temperature;
         }
       }
-      if (cur_file->temperature == cur_target_temp) {
+      if (!NeedsTemperatureChange(mutable_cf_options, cur_file->temperature,
+                                  cur_target_temp)) {
         continue;
       }
 

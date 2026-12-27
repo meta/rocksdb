@@ -7,18 +7,53 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "db/dbformat.h"
+#include "db/table_properties_collector.h"
+#include "db/version_edit.h"
 #include "db/wide/wide_column_serialization.h"
 #include "file/random_access_file_reader.h"
+#include "file/writable_file_writer.h"
+#include "gtest/gtest.h"
+#include "options/cf_options.h"
 #include "port/stack_trace.h"
+#include "rocksdb/advanced_compression.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/compression_type.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
 #include "rocksdb/filter_policy.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/sst_dump_tool.h"
+#include "rocksdb/sst_file_writer.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
+#include "rocksdb/types.h"
 #include "rocksdb/utilities/object_registry.h"
+#include "rocksdb/wide_columns.h"
 #include "table/block_based/block_based_table_factory.h"
 #include "table/sst_file_dumper.h"
 #include "table/table_builder.h"
+#include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "util/defer.h"
@@ -83,7 +118,7 @@ class SSTDumpToolTest : public testing::Test {
   }
 
   ~SSTDumpToolTest() override {
-    if (getenv("KEEP_DB")) {
+    if (getenv("KEEP_DB")) {  // NOLINT(concurrency-mt-unsafe)
       fprintf(stdout, "Data is still at %s\n", test_dir_.c_str());
     } else {
       EXPECT_OK(env_->DeleteDir(test_dir_));
@@ -204,7 +239,7 @@ class SSTDumpToolTest : public testing::Test {
       table_opts.filter_policy.reset(
           ROCKSDB_NAMESPACE::NewBloomFilterPolicy(10));
     }
-    opts.table_factory.reset(new BlockBasedTableFactory(table_opts));
+    opts.table_factory = std::make_shared<BlockBasedTableFactory>(table_opts);
     std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
     createSST(opts, file_path, wide_column_one_in);
 
@@ -284,7 +319,7 @@ TEST_F(SSTDumpToolTest, VerifyCompression) {
   opts.env = env();
   BlockBasedTableOptions table_opts;
   table_opts.filter_policy.reset(NewBloomFilterPolicy(10, false));
-  opts.table_factory.reset(new BlockBasedTableFactory(table_opts));
+  opts.table_factory = std::make_shared<BlockBasedTableFactory>(table_opts);
   std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
   createSST(opts, file_path, 10);
 
@@ -299,6 +334,127 @@ TEST_F(SSTDumpToolTest, VerifyCompression) {
   ASSERT_TOOL_PASS(tool.Run(4, usage, opts));
 
   cleanup(opts, file_path);
+}
+
+TEST_F(SSTDumpToolTest, BlockBasedTableOptions) {
+  Options opts;
+  opts.env = env();
+  BlockBasedTableOptions table_opts;
+  table_opts.filter_policy.reset(NewBloomFilterPolicy(10, false));
+  opts.table_factory = std::make_shared<BlockBasedTableFactory>(table_opts);
+  std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
+  createSST(opts, file_path, 10);
+
+  char* usage[5];
+  auto cleanup_usage = CleanupUsage{usage};
+  PopulateCommandArgs(file_path, "--command=recompress", usage);
+  // Catch-all string sets arbitrary BlockBasedTableOptions fields, including
+  // ones without their own dedicated command-line flag.
+  snprintf(usage[3], kOptLength,
+           "--block_based_table_options=index_type=kTwoLevelIndexSearch;data_"
+           "block_index_type=kDataBlockBinaryAndHash");
+  SSTDumpTool tool;
+  ASSERT_TOOL_PASS(tool.Run(4, usage, opts));
+
+  // Applied in command-line order: the later argument wins over the earlier
+  // one, whether it is a specific flag or the catch-all.
+  snprintf(usage[3], kOptLength, "--block_based_table_options=block_size=1024");
+  snprintf(usage[4], kOptLength, "--block_size=4096");
+  ASSERT_TOOL_PASS(tool.Run(5, usage, opts));
+  snprintf(usage[3], kOptLength, "--block_size=4096");
+  snprintf(usage[4], kOptLength, "--block_based_table_options=block_size=1024");
+  ASSERT_TOOL_PASS(tool.Run(5, usage, opts));
+
+  cleanup(opts, file_path);
+}
+
+TEST_F(SSTDumpToolTest, RecompressShowProperties) {
+  Options opts;
+  opts.env = env();
+  BlockBasedTableOptions table_opts;
+  table_opts.filter_policy.reset(NewBloomFilterPolicy(10, false));
+  opts.table_factory = std::make_shared<BlockBasedTableFactory>(table_opts);
+  std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
+  createSST(opts, file_path, 10);
+
+  char* usage[4];
+  auto cleanup_usage = CleanupUsage{usage};
+  PopulateCommandArgs(file_path, "--command=recompress", usage);
+  snprintf(usage[3], kOptLength, "--show_properties");
+
+  SSTDumpTool tool;
+  ASSERT_TOOL_PASS(tool.Run(4, usage, opts));
+
+  cleanup(opts, file_path);
+}
+
+TEST_F(SSTDumpToolTest, RecompressJson) {
+  Options opts;
+  opts.env = env();
+  BlockBasedTableOptions table_opts;
+  table_opts.filter_policy.reset(NewBloomFilterPolicy(10, false));
+  opts.table_factory = std::make_shared<BlockBasedTableFactory>(table_opts);
+  std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
+  createSST(opts, file_path, 10);
+
+  char* usage[5];
+  auto cleanup_usage = CleanupUsage{usage};
+  PopulateCommandArgs(file_path, "--command=recompress", usage);
+  snprintf(usage[3], kOptLength, "--json");
+  snprintf(usage[4], kOptLength, "--show_properties");
+
+  SSTDumpTool tool;
+  ASSERT_TOOL_PASS(tool.Run(5, usage, opts));
+
+  cleanup(opts, file_path);
+}
+
+TEST_F(SSTDumpToolTest, RecompressWholeInput) {
+  // Also with timestamps that are not persisted, which the input's raw key
+  // size leaves out but its keys get back when read
+  for (bool timestamps_not_persisted : {false, true}) {
+    SCOPED_TRACE("timestamps_not_persisted=" +
+                 std::to_string(timestamps_not_persisted));
+    Options opts;
+    opts.env = env();
+    if (timestamps_not_persisted) {
+      opts.comparator = test::BytewiseComparatorWithU64TsWrapper();
+      opts.persist_user_defined_timestamps = false;
+    }
+    std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
+    // Without timestamps, some wide-column entities for values of varying
+    // sizes
+    createSST(opts, file_path, /*wide_column_one_in=*/3);
+
+    SstFileDumper dumper(opts, file_path, Temperature::kUnknown,
+                         1024 /*readahead_size*/, true /*verify_checksum*/,
+                         false /*output_hex*/, false /*decode_blob_index*/,
+                         EnvOptions(), /*silent=*/true);
+    ASSERT_OK(dumper.getStatus());
+    const TableProperties* input_props = dumper.GetInitTableProperties();
+    ASSERT_NE(input_props, nullptr);
+    // Twice, the second run replacing the first run's input
+    for (int run = 0; run < 2; ++run) {
+      SstFileDumper::InputPrefix prefix;
+      ASSERT_OK(dumper.MaterializeInputKVs(/*max_kv_bytes=*/0, &prefix));
+      ASSERT_FALSE(prefix.truncated);
+      ASSERT_OK(dumper.ShowAllCompressionSizes(
+          {CompressionType::kNoCompression},
+          /*compress_level_from=*/CompressionOptions().level,
+          /*compress_level_to=*/CompressionOptions().level,
+          /*compression_strategies=*/{},
+          /*per_measurement=*/{}));
+      // Every input entry is recompressed, with all its key and value bytes
+      const TableProperties* output_props =
+          dumper.GetRecompressOutputProperties();
+      ASSERT_NE(output_props, nullptr);
+      ASSERT_EQ(output_props->num_entries, input_props->num_entries);
+      ASSERT_EQ(output_props->raw_key_size, input_props->raw_key_size);
+      ASSERT_EQ(output_props->raw_value_size, input_props->raw_value_size);
+    }
+
+    cleanup(opts, file_path);
+  }
 }
 
 TEST_F(SSTDumpToolTest, ListMetaBlocks) {
@@ -358,7 +514,7 @@ TEST_F(SSTDumpToolTest, CompressionManager) {
   BlockBasedTableOptions table_opts;
   table_opts.filter_policy.reset(
       ROCKSDB_NAMESPACE::NewBloomFilterPolicy(10, false));
-  opts.table_factory.reset(new BlockBasedTableFactory(table_opts));
+  opts.table_factory = std::make_shared<BlockBasedTableFactory>(table_opts);
   std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
   createSST(opts, file_path, 10);
 
@@ -583,6 +739,361 @@ TEST_F(SSTDumpToolTest, SstFileDumperMmapReads) {
       ASSERT_EQ(data_size, tp->data_size);
     }
   }
+
+  cleanup(opts, file_path);
+}
+
+namespace {
+// SstFileDumper re-opens plain and cuckoo tables with mmap enabled. Fail only
+// that second open; the first, non-mmap open still succeeds.
+class FailMmapOpenFileSystem : public FileSystemWrapper {
+ public:
+  explicit FailMmapOpenFileSystem(const std::shared_ptr<FileSystem>& base)
+      : FileSystemWrapper(base) {}
+
+  static const char* kClassName() { return "FailMmapOpenFileSystem"; }
+  const char* Name() const override { return kClassName(); }
+
+  IOStatus NewRandomAccessFile(const std::string& fname,
+                               const FileOptions& options,
+                               std::unique_ptr<FSRandomAccessFile>* result,
+                               IODebugContext* dbg) override {
+    if (options.use_mmap_reads) {
+      return IOStatus::IOError("injected mmap open failure");
+    }
+    return FileSystemWrapper::NewRandomAccessFile(fname, options, result, dbg);
+  }
+};
+}  // namespace
+
+namespace {
+// Reads fail only once the test arms the flag, so the table opens normally and
+// the failure lands during the data-block scan.
+class ToggleFailReadsFile : public FSRandomAccessFileOwnerWrapper {
+ public:
+  ToggleFailReadsFile(std::unique_ptr<FSRandomAccessFile>&& target,
+                      std::shared_ptr<std::atomic<bool>> fail)
+      : FSRandomAccessFileOwnerWrapper(std::move(target)),
+        fail_(std::move(fail)) {}
+
+  IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
+                Slice* result, char* scratch,
+                IODebugContext* dbg) const override {
+    if (fail_->load()) {
+      return IOStatus::IOError("injected data block read failure");
+    }
+    return FSRandomAccessFileOwnerWrapper::Read(offset, n, options, result,
+                                                scratch, dbg);
+  }
+
+ private:
+  std::shared_ptr<std::atomic<bool>> fail_;
+};
+
+class ToggleFailReadsFileSystem : public FileSystemWrapper {
+ public:
+  ToggleFailReadsFileSystem(const std::shared_ptr<FileSystem>& base,
+                            std::shared_ptr<std::atomic<bool>> fail)
+      : FileSystemWrapper(base), fail_(std::move(fail)) {}
+
+  static const char* kClassName() { return "ToggleFailReadsFileSystem"; }
+  const char* Name() const override { return kClassName(); }
+
+  IOStatus NewRandomAccessFile(const std::string& fname,
+                               const FileOptions& options,
+                               std::unique_ptr<FSRandomAccessFile>* result,
+                               IODebugContext* dbg) override {
+    std::unique_ptr<FSRandomAccessFile> target;
+    IOStatus s =
+        FileSystemWrapper::NewRandomAccessFile(fname, options, &target, dbg);
+    if (!s.ok()) {
+      return s;
+    }
+    result->reset(new ToggleFailReadsFile(std::move(target), fail_));
+    return IOStatus::OK();
+  }
+
+ private:
+  std::shared_ptr<std::atomic<bool>> fail_;
+};
+}  // namespace
+
+TEST_F(SSTDumpToolTest, RecompressReturnsSourceReadError) {
+  Options opts;
+  opts.env = env();
+  std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
+  createSST(opts, file_path);
+
+  auto fail_reads = std::make_shared<std::atomic<bool>>(false);
+  auto failing_fs = std::make_shared<ToggleFailReadsFileSystem>(
+      env()->GetFileSystem(), fail_reads);
+  std::unique_ptr<Env> failing_env = NewCompositeEnv(failing_fs);
+  Options failing_opts = opts;
+  failing_opts.env = failing_env.get();
+
+  SstFileDumper dumper(failing_opts, file_path, Temperature::kUnknown,
+                       1024 /*readahead_size*/, true /*verify_checksum*/,
+                       false /*output_hex*/, false /*decode_blob_index*/,
+                       EnvOptions(), /*silent=*/true);
+  ASSERT_OK(dumper.getStatus());
+  fail_reads->store(true);
+
+  ASSERT_NOK(dumper.ShowAllCompressionSizes(
+      {CompressionType::kNoCompression},
+      /*compress_level_from=*/CompressionOptions().level,
+      /*compress_level_to=*/CompressionOptions().level,
+      /*compression_strategies=*/{},
+      /*per_measurement=*/{}));
+
+  cleanup(opts, file_path);
+}
+
+TEST_F(SSTDumpToolTest, RecompressInputPrefix) {
+  Options opts;
+  opts.env = env();
+  // Data blocks are compressed by default when Snappy is available, which
+  // covers inferring the uncompressed size of a prefix. That inference is
+  // exact only with an uncompressed index.
+  BlockBasedTableOptions table_opts;
+  table_opts.enable_index_compression = false;
+  opts.table_factory = std::make_shared<BlockBasedTableFactory>(table_opts);
+  const std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
+  constexpr uint64_t kNumEntries = 2000;
+  // 9-byte user key, 8-byte internal key footer, 100-byte value
+  constexpr uint64_t kEntryKVBytes = 9 + 8 + 100;
+  {
+    SstFileWriter writer(EnvOptions(), opts);
+    ASSERT_OK(writer.Open(file_path));
+    for (uint64_t i = 0; i < kNumEntries; ++i) {
+      char key[16];
+      snprintf(key, sizeof(key), "key%06d", static_cast<int>(i));
+      ASSERT_OK(
+          writer.Put(key, std::string(100, static_cast<char>('a' + i % 26))));
+    }
+    ASSERT_OK(writer.Finish());
+  }
+
+  struct Result {
+    SstFileDumper::InputPrefix prefix;
+    SstFileDumper::RecompressionMeasurement input;
+    SstFileDumper::RecompressionMeasurement output;
+    // Entries and their key and value bytes in the recompressed output
+    uint64_t output_entries = 0;
+    uint64_t output_kv_bytes = 0;
+  };
+  // Measures the input (prefix) for `max_kv_bytes` and recompresses it
+  // uncompressed, with a fresh block cache so that the input is read cold
+  auto measure = [&](uint64_t max_kv_bytes, Result* result) {
+    Options dumper_opts = opts;
+    dumper_opts.statistics = CreateDBStatistics();
+    dumper_opts.table_factory = std::make_shared<BlockBasedTableFactory>();
+    SstFileDumper dumper(dumper_opts, file_path, Temperature::kUnknown,
+                         1024 /*readahead_size*/, true /*verify_checksum*/,
+                         false /*output_hex*/, false /*decode_blob_index*/,
+                         EnvOptions(), /*silent=*/true);
+    ASSERT_OK(dumper.getStatus());
+    ASSERT_OK(dumper.MaterializeInputKVs(max_kv_bytes, &result->prefix));
+    ASSERT_OK(
+        dumper.GetInputBenchmarkMeasurement(result->prefix, &result->input));
+    ASSERT_OK(dumper.ShowAllCompressionSizes(
+        {CompressionType::kNoCompression},
+        /*compress_level_from=*/CompressionOptions().level,
+        /*compress_level_to=*/CompressionOptions().level,
+        /*compression_strategies=*/{},
+        /*per_measurement=*/{}));
+    ASSERT_EQ(dumper.GetRecompressMeasurements().size(), 1U);
+    result->output = dumper.GetRecompressMeasurements()[0];
+    const TableProperties* output_props =
+        dumper.GetRecompressOutputProperties();
+    ASSERT_NE(output_props, nullptr);
+    result->output_entries = output_props->num_entries;
+    result->output_kv_bytes =
+        output_props->raw_key_size + output_props->raw_value_size;
+  };
+  // Checks a prefix of `num_data_blocks` blocks against the input file and
+  // its uncompressed recompression
+  auto check_prefix = [&](const Result& r, uint64_t num_data_blocks) {
+    ASSERT_TRUE(r.prefix.truncated);
+    ASSERT_EQ(r.prefix.num_data_blocks, num_data_blocks);
+    ASSERT_GT(r.prefix.num_entries, 0U);
+    ASSERT_LT(r.prefix.num_entries, kNumEntries);
+    ASSERT_EQ(r.prefix.kv_bytes, r.prefix.num_entries * kEntryKVBytes);
+    // Exactly the prefix's entries are recompressed
+    ASSERT_EQ(r.output_entries, r.prefix.num_entries);
+    ASSERT_EQ(r.output_kv_bytes, r.prefix.kv_bytes);
+    ASSERT_TRUE(r.input.is_input_prefix);
+    ASSERT_EQ(r.input.num_data_blocks, num_data_blocks);
+    ASSERT_EQ(r.input.compressed_data_payload, r.prefix.data_on_disk_payload);
+    ASSERT_EQ(r.input.uncompressed_index_payload, 0U);
+    ASSERT_GE(r.input.read_usec, 0);
+    // Recompressing the same entries can split them into blocks a bit
+    // differently, but the uncompressed size is about the same.
+    ASSERT_NEAR(static_cast<double>(r.output.uncompressed_data_payload),
+                static_cast<double>(r.input.uncompressed_data_payload),
+                r.input.uncompressed_data_payload / 100.0);
+  };
+
+  Result whole;
+  ASSERT_NO_FATAL_FAILURE(measure(/*max_kv_bytes=*/0, &whole));
+  ASSERT_FALSE(whole.prefix.truncated);
+  ASSERT_FALSE(whole.input.is_input_prefix);
+  ASSERT_GT(whole.input.num_data_blocks, 3U);
+  ASSERT_EQ(whole.output_entries, kNumEntries);
+  ASSERT_EQ(whole.output_kv_bytes, kNumEntries * kEntryKVBytes);
+
+  // A limit of all the input's keys and values keeps all of it
+  constexpr uint64_t kInputKVBytes = kNumEntries * kEntryKVBytes;
+  Result all;
+  ASSERT_NO_FATAL_FAILURE(measure(kInputKVBytes, &all));
+  ASSERT_FALSE(all.prefix.truncated);
+  ASSERT_FALSE(all.input.is_input_prefix);
+  ASSERT_EQ(all.input.num_data_blocks, whole.input.num_data_blocks);
+  ASSERT_EQ(all.input.compressed_data_payload,
+            whole.input.compressed_data_payload);
+  ASSERT_EQ(all.output.uncompressed_data_payload,
+            whole.output.uncompressed_data_payload);
+  ASSERT_EQ(all.output_entries, kNumEntries);
+  ASSERT_EQ(all.output_kv_bytes, kInputKVBytes);
+
+  // One byte less drops just the last data block
+  Result most;
+  ASSERT_NO_FATAL_FAILURE(measure(kInputKVBytes - 1, &most));
+  ASSERT_NO_FATAL_FAILURE(check_prefix(most, whole.input.num_data_blocks - 1));
+
+  // A smaller limit keeps the whole data blocks that fit within it
+  Result half;
+  ASSERT_NO_FATAL_FAILURE(measure(kInputKVBytes / 2, &half));
+  ASSERT_NO_FATAL_FAILURE(check_prefix(half, half.prefix.num_data_blocks));
+  ASSERT_LE(half.prefix.kv_bytes, kInputKVBytes / 2);
+
+  // Also when they fit exactly
+  Result exact;
+  ASSERT_NO_FATAL_FAILURE(measure(half.prefix.kv_bytes, &exact));
+  ASSERT_NO_FATAL_FAILURE(check_prefix(exact, half.prefix.num_data_blocks));
+  ASSERT_EQ(exact.prefix.num_entries, half.prefix.num_entries);
+
+  // And one byte less drops the last of them
+  Result fewer;
+  ASSERT_NO_FATAL_FAILURE(measure(half.prefix.kv_bytes - 1, &fewer));
+  ASSERT_NO_FATAL_FAILURE(check_prefix(fewer, half.prefix.num_data_blocks - 1));
+  ASSERT_LT(fewer.prefix.num_entries, half.prefix.num_entries);
+  ASSERT_LT(fewer.input.compressed_data_payload,
+            half.input.compressed_data_payload);
+
+  // The first data block must fit
+  {
+    SstFileDumper dumper(opts, file_path, Temperature::kUnknown,
+                         1024 /*readahead_size*/, true /*verify_checksum*/,
+                         false /*output_hex*/, false /*decode_blob_index*/,
+                         EnvOptions(), /*silent=*/true);
+    ASSERT_OK(dumper.getStatus());
+    SstFileDumper::InputPrefix prefix;
+    ASSERT_EQ(dumper.MaterializeInputKVs(/*max_kv_bytes=*/1, &prefix).code(),
+              Status::Code::kInvalidArgument);
+  }
+
+  char* usage[5];
+  auto cleanup_usage = CleanupUsage{usage};
+  PopulateCommandArgs(file_path, "--command=recompress", usage);
+  snprintf(usage[3], kOptLength, "--recompress_max_kv_bytes=10000");
+  SSTDumpTool tool;
+  ASSERT_TOOL_PASS(tool.Run(4, usage, opts));
+  snprintf(usage[4], kOptLength, "--json");
+  ASSERT_TOOL_PASS(tool.Run(5, usage, opts));
+
+  cleanup(opts, file_path);
+}
+
+TEST_F(SSTDumpToolTest, RecompressInputPrefixRequiresBlockBasedTable) {
+  PlainTableOptions plain_table_options;
+  plain_table_options.user_key_len = kPlainTableVariableLength;
+  plain_table_options.bloom_bits_per_key = 0;
+  plain_table_options.hash_table_ratio = 0;
+
+  Options opts;
+  opts.env = env();
+  opts.table_factory.reset(NewPlainTableFactory(plain_table_options));
+  std::string file_path = MakeFilePath("rocksdb_sst_test_plain.sst");
+  createSST(opts, file_path);
+
+  SstFileDumper dumper(opts, file_path, Temperature::kUnknown,
+                       1024 /*readahead_size*/, true /*verify_checksum*/,
+                       false /*output_hex*/, false /*decode_blob_index*/,
+                       EnvOptions(), /*silent=*/true);
+  ASSERT_OK(dumper.getStatus());
+  SstFileDumper::InputPrefix prefix;
+  ASSERT_EQ(dumper.MaterializeInputKVs(/*max_kv_bytes=*/1, &prefix).code(),
+            Status::Code::kNotSupported);
+  ASSERT_OK(dumper.MaterializeInputKVs(/*max_kv_bytes=*/0, &prefix));
+  ASSERT_FALSE(prefix.truncated);
+
+  cleanup(opts, file_path);
+}
+
+TEST_F(SSTDumpToolTest, PlainTableMmapReopenFailure) {
+  PlainTableOptions plain_table_options;
+  plain_table_options.user_key_len = kPlainTableVariableLength;
+  plain_table_options.bloom_bits_per_key = 0;
+  plain_table_options.hash_table_ratio = 0;
+
+  Options opts;
+  opts.env = env();
+  opts.table_factory.reset(NewPlainTableFactory(plain_table_options));
+  std::string file_path = MakeFilePath("rocksdb_sst_test_plain.sst");
+  createSST(opts, file_path);
+
+  // Same options, but every mmap open fails.
+  auto failing_fs =
+      std::make_shared<FailMmapOpenFileSystem>(env()->GetFileSystem());
+  std::unique_ptr<Env> failing_env = NewCompositeEnv(failing_fs);
+  Options failing_opts = opts;
+  failing_opts.env = failing_env.get();
+
+  SstFileDumper dumper(failing_opts, file_path, Temperature::kUnknown,
+                       1024 /*readahead_size*/, true /*verify_checksum*/,
+                       false /*output_hex*/, false /*decode_blob_index*/,
+                       EnvOptions(), /*silent=*/true);
+  ASSERT_NOK(dumper.getStatus());
+
+  cleanup(opts, file_path);
+}
+
+TEST_F(SSTDumpToolTest, ReadSequentialCountsOnlyTheKeysItRead) {
+  Options opts;
+  opts.env = env();
+  std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
+  createSST(opts, file_path);
+
+  SstFileDumper dumper(opts, file_path, Temperature::kUnknown,
+                       1024 /*readahead_size*/, true /*verify_checksum*/,
+                       false /*output_hex*/, false /*decode_blob_index*/,
+                       EnvOptions(), /*silent=*/true);
+  ASSERT_OK(dumper.getStatus());
+
+  constexpr uint64_t kLimit = 5;
+  ASSERT_OK(dumper.ReadSequential(/*print_kv=*/false, kLimit,
+                                  /*has_from=*/false, /*from_key=*/"",
+                                  /*has_to=*/false, /*to_key=*/""));
+  EXPECT_EQ(dumper.GetReadNumber(), kLimit);
+
+  cleanup(opts, file_path);
+}
+
+TEST_F(SSTDumpToolTest, DumpTableOutputFileCreationFails) {
+  Options opts;
+  opts.env = env();
+  std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
+  createSST(opts, file_path, 10);
+
+  SstFileDumper dumper(opts, file_path, Temperature::kUnknown,
+                       1024 /*readahead_size*/, true /*verify_checksum*/,
+                       false /*output_hex*/, false /*decode_blob_index*/,
+                       EnvOptions(), /*silent=*/true);
+  ASSERT_OK(dumper.getStatus());
+
+  // Parent directory does not exist, so NewWritableFile fails and leaves the
+  // output handle null.
+  ASSERT_NOK(dumper.DumpTable(MakeFilePath("no_such_dir/dump.txt")));
 
   cleanup(opts, file_path);
 }

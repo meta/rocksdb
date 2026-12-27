@@ -8,19 +8,35 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
+#include <algorithm>
 #include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "db/version_edit.h"
 #include "env/file_system_tracer.h"
 #include "monitoring/thread_status_util.h"
 #include "port/port.h"
+#include "rocksdb/env.h"
 #include "rocksdb/file_checksum.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/io_status.h"
 #include "rocksdb/listener.h"
+#include "rocksdb/options.h"
 #include "rocksdb/rate_limiter.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/types.h"
 #include "test_util/sync_point.h"
+#include "trace_replay/io_tracer.h"
 #include "util/aligned_buffer.h"
 #ifndef NDEBUG
 #include "utilities/fault_injection_fs.h"
@@ -30,6 +46,12 @@ namespace ROCKSDB_NAMESPACE {
 class Statistics;
 class SystemClock;
 
+struct Crc32cChecksum {
+  explicit Crc32cChecksum(uint32_t _value) : value(_value) {}
+
+  uint32_t value;
+};
+
 // WritableFileWriter is a wrapper on top of Env::WritableFile. It provides
 // facilities to:
 // - Handle Buffered and Direct writes.
@@ -37,7 +59,7 @@ class SystemClock;
 // - Flush and Sync the data to the underlying filesystem.
 // - Notify any interested listeners on the completion of a write.
 // - Update IO stats.
-class WritableFileWriter {
+class WritableFileWriter final : public FSWritableFile {
  private:
   void NotifyOnFileWriteFinish(
       uint64_t offset, size_t length,
@@ -136,6 +158,10 @@ class WritableFileWriter {
   void UpdateFileChecksum(const Slice& data);
   void Crc32cHandoffChecksumCalculation(const char* data, size_t size,
                                         char* buf);
+  IOStatus ValidateCopiedDataChecksum(const Slice& copied_data,
+                                      Crc32cChecksum checksum);
+  IOStatus AppendSlice(const IOOptions& opts, const Slice& data,
+                       const Crc32cChecksum* crc32c_checksum);
 
   std::string file_name_;
   FSWritableFilePtr writable_file_;
@@ -167,11 +193,17 @@ class WritableFileWriter {
   uint32_t buffered_data_crc32c_checksum_;
   bool buffered_data_with_checksum_;
   Temperature temperature_;
+  IOType io_type_;
 
  public:
   // `initial_file_size` seeds size accounting when wrapping a reopened file
   // that will continue appending from its current end. Leave at 0 for newly
   // created files and reuse-from-offset-0 paths.
+  //
+  // Each IO this writer issues to `file`, including the close in the
+  // destructor, carries `options.io_options.type` as its IOOptions::type. A
+  // caller can override it per call by passing a type other than
+  // IOType::kUnknown.
   WritableFileWriter(
       std::unique_ptr<FSWritableFile>&& file, const std::string& _file_name,
       const FileOptions& options, SystemClock* clock = nullptr,
@@ -182,7 +214,8 @@ class WritableFileWriter {
       FileChecksumGenFactory* file_checksum_gen_factory = nullptr,
       bool perform_data_verification = false,
       bool buffered_data_with_checksum = false, uint64_t initial_file_size = 0)
-      : file_name_(_file_name),
+      : FSWritableFile(options),
+        file_name_(_file_name),
         writable_file_(std::move(file), io_tracer, _file_name),
         clock_(clock),
         buf_(),
@@ -205,7 +238,8 @@ class WritableFileWriter {
         checksum_finalized_(false),
         perform_data_verification_(perform_data_verification),
         buffered_data_crc32c_checksum_(0),
-        buffered_data_with_checksum_(buffered_data_with_checksum) {
+        buffered_data_with_checksum_(buffered_data_with_checksum),
+        io_type_(options.io_options.type) {
     temperature_ = options.temperature;
     assert(!use_direct_io() || max_buffer_size_ > 0);
     TEST_SYNC_POINT_CALLBACK("WritableFileWriter::WritableFileWriter:0",
@@ -238,7 +272,11 @@ class WritableFileWriter {
 
   WritableFileWriter& operator=(const WritableFileWriter&) = delete;
 
-  ~WritableFileWriter() {
+  WritableFileWriter(WritableFileWriter&&) = delete;
+
+  WritableFileWriter& operator=(WritableFileWriter&&) = delete;
+
+  ~WritableFileWriter() override {
     IOOptions io_options;
 #ifndef NDEBUG
     // This is needed to pass the IOActivity related checks in stress test.
@@ -256,27 +294,98 @@ class WritableFileWriter {
 
   // When this Append API is called, if the crc32c_checksum is not provided, we
   // will calculate the checksum internally.
-  IOStatus Append(const IOOptions& opts, const Slice& data,
-                  uint32_t crc32c_checksum = 0);
+  using FSWritableFile::Append;
+  IOStatus Append(const Slice& data, const IOOptions& opts,
+                  IODebugContext* dbg = nullptr) override;
+  IOStatus Append(const Slice& data, const IOOptions& opts,
+                  Crc32cChecksum crc32c_checksum);
+
+  IOStatus PositionedAppend(const Slice& /*data*/, uint64_t /*offset*/,
+                            const IOOptions& /*opts*/,
+                            IODebugContext* /*dbg*/) override {
+    return IOStatus::NotSupported(
+        "WritableFileWriter does not support PositionedAppend");
+  }
+
+  IOStatus PositionedAppend(const Slice& data, uint64_t offset,
+                            const IOOptions& opts,
+                            const DataVerificationInfo& /*verification_info*/,
+                            IODebugContext* dbg) override {
+    return PositionedAppend(data, offset, opts, dbg);
+  }
+
+  IOStatus Truncate(uint64_t /*size*/, const IOOptions& /*opts*/,
+                    IODebugContext* /*dbg*/) override {
+    return IOStatus::NotSupported(
+        "WritableFileWriter does not support Truncate");
+  }
 
   IOStatus Pad(const IOOptions& opts, const size_t pad_bytes,
                const size_t max_pad_size);
 
-  IOStatus Flush(const IOOptions& opts);
+  IOStatus Flush(const IOOptions& opts, IODebugContext* dbg = nullptr) override;
 
-  IOStatus Close(const IOOptions& opts);
+  IOStatus Close(const IOOptions& opts, IODebugContext* dbg = nullptr) override;
 
-  IOStatus Sync(const IOOptions& opts, bool use_fsync);
+  IOStatus Sync(const IOOptions& opts, IODebugContext* dbg = nullptr) override;
+
+  IOStatus Fsync(const IOOptions& opts, IODebugContext* dbg = nullptr) override;
+
+  bool IsSyncThreadSafe() const override { return false; }
+
+  // As above. `previously_seen_error` reports whether no sync was attempted
+  // because this writer had already observed an error.
+  IOStatus Sync(const IOOptions& opts, bool use_fsync,
+                bool* previously_seen_error);
 
   // Sync only the data that was already Flush()ed. Safe to call concurrently
   // with Append() and Flush(). If !writable_file_->IsSyncThreadSafe(),
   // returns NotSupported status.
   IOStatus SyncWithoutFlush(const IOOptions& opts, bool use_fsync);
 
+  // As above. `previously_seen_error` reports whether no sync was attempted
+  // because this writer had already observed an error.
+  IOStatus SyncWithoutFlush(const IOOptions& opts, bool use_fsync,
+                            bool* previously_seen_error);
+
   // Size including unflushed data written to this writer. If the next op is
   // a successful Close, the file size will be this.
   uint64_t GetFileSize() const {
     return filesize_.load(std::memory_order_acquire);
+  }
+
+  uint64_t GetFileSize(const IOOptions& /*opts*/,
+                       IODebugContext* /*dbg*/) override {
+    return GetFileSize();
+  }
+
+  void SetWriteLifeTimeHint(Env::WriteLifeTimeHint hint) override {
+    writable_file_->SetWriteLifeTimeHint(hint);
+  }
+
+  Env::WriteLifeTimeHint GetWriteLifeTimeHint() override {
+    return writable_file_->GetWriteLifeTimeHint();
+  }
+
+  void SetIOPriority(Env::IOPriority priority) override {
+    writable_file_->SetIOPriority(priority);
+  }
+
+  Env::IOPriority GetIOPriority() override {
+    return writable_file_->GetIOPriority();
+  }
+
+  void SetPreallocationBlockSize(size_t size) override {
+    writable_file_->SetPreallocationBlockSize(size);
+  }
+
+  void GetPreallocationStatus(size_t* block_size,
+                              size_t* last_allocated_block) override {
+    writable_file_->GetPreallocationStatus(block_size, last_allocated_block);
+  }
+
+  size_t GetUniqueId(char* id, size_t max_size) const override {
+    return writable_file_->GetUniqueId(id, max_size);
   }
 
   // Returns the size of data flushed to the underlying `FSWritableFile`.
@@ -287,13 +396,32 @@ class WritableFileWriter {
     return flushed_size_.load(std::memory_order_acquire);
   }
 
-  IOStatus InvalidateCache(size_t offset, size_t length) {
+  IOStatus InvalidateCache(size_t offset, size_t length) override {
     return writable_file_->InvalidateCache(offset, length);
+  }
+
+  IOStatus RangeSync(uint64_t offset, uint64_t nbytes, const IOOptions& opts,
+                     IODebugContext* dbg = nullptr) override;
+
+  void PrepareWrite(size_t offset, size_t len, const IOOptions& opts,
+                    IODebugContext* dbg) override {
+    writable_file_->PrepareWrite(offset, len, FinalizeIOOptions(opts), dbg);
+  }
+
+  IOStatus Allocate(uint64_t offset, uint64_t len, const IOOptions& opts,
+                    IODebugContext* dbg) override {
+    return writable_file_->Allocate(offset, len, FinalizeIOOptions(opts), dbg);
   }
 
   FSWritableFile* writable_file() const { return writable_file_.get(); }
 
-  bool use_direct_io() { return writable_file_->use_direct_io(); }
+  bool use_direct_io() const override {
+    return writable_file_->use_direct_io();
+  }
+
+  size_t GetRequiredBufferAlignment() const override {
+    return writable_file_->GetRequiredBufferAlignment();
+  }
 
   bool BufferIsEmpty() const { return buf_.CurrentSize() == 0; }
 
@@ -365,8 +493,7 @@ class WritableFileWriter {
   // `opts` should've been called with `FinalizeIOOptions()` before passing in
   IOStatus WriteBufferedWithChecksum(const IOOptions& opts, const char* data,
                                      size_t size);
-  // `opts` should've been called with `FinalizeIOOptions()` before passing in
-  IOStatus RangeSync(const IOOptions& opts, uint64_t offset, uint64_t nbytes);
+  IOStatus SyncWithFlush(const IOOptions& opts, bool use_fsync);
   // `opts` should've been called with `FinalizeIOOptions()` before passing in
   IOStatus SyncInternal(const IOOptions& opts, bool use_fsync);
   IOOptions FinalizeIOOptions(const IOOptions& opts) const;

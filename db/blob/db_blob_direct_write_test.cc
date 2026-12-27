@@ -10,17 +10,30 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cassert>
+#include <cctype>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <future>
+#include <initializer_list>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "cache/compressed_secondary_cache.h"
+#include "db/blob/blob_constants.h"
+#include "db/blob/blob_file_addition.h"
+#include "db/blob/blob_file_garbage.h"
+#include "db/blob/blob_file_meta.h"
 #include "db/blob/blob_file_partition_manager.h"
 #include "db/blob/blob_index.h"
 #include "db/blob/blob_log_format.h"
@@ -28,19 +41,46 @@
 #include "db/column_family.h"
 #include "db/db_test_util.h"
 #include "db/db_with_timestamp_test_util.h"
+#include "db/memtable_list.h"
+#include "db/version_set.h"
 #include "db/wide/wide_column_test_util.h"
 #include "env/composite_env_wrapper.h"
 #include "file/filename.h"
 #include "file/random_access_file_reader.h"
 #include "port/stack_trace.h"
+#include "rocksdb/blob_file_partition_strategy.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/compression_type.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_checksum.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/metadata.h"
+#include "rocksdb/options.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/snapshot.h"
+#include "rocksdb/sst_file_manager.h"
+#include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
 #include "rocksdb/trace_reader_writer.h"
 #include "rocksdb/trace_record.h"
+#include "rocksdb/types.h"
 #include "rocksdb/utilities/replayer.h"
+#include "rocksdb/wide_columns.h"
+#include "rocksdb/write_batch.h"
+#include "rocksdb/write_buffer_manager.h"
 #include "test_util/sync_point.h"
+#include "test_util/testharness.h"
+#include "test_util/testutil.h"
+#include "util/cast_util.h"
 #include "util/compression.h"
+#include "util/defer.h"
 #include "utilities/fault_injection_env.h"
+#include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -108,6 +148,36 @@ class RecordingBlobDirectWritePartitionStrategy
 
 namespace {
 
+// Compares user keys without regard to ASCII case, so "Key" and "key" are the
+// same user key with different bytes. Tests use it to check that blob reads
+// verify the key bytes that were written, not the bytes of the lookup key.
+class CaseInsensitiveComparator : public Comparator {
+ public:
+  const char* Name() const override {
+    return "DBBlobDirectWriteTest.CaseInsensitiveComparator";
+  }
+
+  int Compare(const Slice& a, const Slice& b) const override {
+    const size_t min_size = std::min(a.size(), b.size());
+    for (size_t i = 0; i < min_size; ++i) {
+      const int ca = std::tolower(static_cast<unsigned char>(a[i]));
+      const int cb = std::tolower(static_cast<unsigned char>(b[i]));
+      if (ca != cb) {
+        return ca < cb ? -1 : 1;
+      }
+    }
+    if (a.size() == b.size()) {
+      return 0;
+    }
+    return a.size() < b.size() ? -1 : 1;
+  }
+
+  // Leaving the keys unchanged is always a valid separator and successor.
+  void FindShortestSeparator(std::string* /*start*/,
+                             const Slice& /*limit*/) const override {}
+  void FindShortSuccessor(std::string* /*key*/) const override {}
+};
+
 // Matches BlobDB file names so the test filesystem can special-case only active
 // blob files without changing unrelated file opens.
 bool IsBlobFilePath(const std::string& fname) {
@@ -120,6 +190,59 @@ bool IsBlobFilePath(const std::string& fname) {
   return ParseFileName(basename, &file_number, &file_type) &&
          file_type == kBlobFile;
 }
+
+class BlobFileChecksumCapturingFileSystem : public FileSystemWrapper {
+ public:
+  explicit BlobFileChecksumCapturingFileSystem(
+      const std::shared_ptr<FileSystem>& fs)
+      : FileSystemWrapper(fs) {}
+
+  static const char* kClassName() {
+    return "BlobFileChecksumCapturingFileSystem";
+  }
+  const char* Name() const override { return kClassName(); }
+
+  IOStatus NewRandomAccessFile(const std::string& fname,
+                               const FileOptions& opts,
+                               std::unique_ptr<FSRandomAccessFile>* result,
+                               IODebugContext* dbg) override {
+    if (IsBlobFilePath(fname)) {
+      std::lock_guard<std::mutex> lock(mu_);
+      file_checksum_ = opts.file_checksum;
+      file_checksum_func_name_ = opts.file_checksum_func_name;
+      ++capture_count_;
+    }
+    return target()->NewRandomAccessFile(fname, opts, result, dbg);
+  }
+
+  void Reset() {
+    std::lock_guard<std::mutex> lock(mu_);
+    file_checksum_.clear();
+    file_checksum_func_name_.clear();
+    capture_count_ = 0;
+  }
+
+  std::string GetFileChecksum() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return file_checksum_;
+  }
+
+  std::string GetFileChecksumFuncName() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return file_checksum_func_name_;
+  }
+
+  int GetCaptureCount() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return capture_count_;
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::string file_checksum_;
+  std::string file_checksum_func_name_;
+  int capture_count_ = 0;
+};
 
 // Keeps track of when an active blob file stops being writer-visible so the
 // test filesystem can model current-size visibility only while the file remains
@@ -318,6 +441,27 @@ class DBBlobDirectWriteTest : public DBTestBase {
 
   Options GetDirectWriteOptions() {
     return wide_column_test_util::GetDirectWriteOptions(GetDefaultOptions());
+  }
+
+  // Calls GetMergeOperands() for `key` in the default column family, with
+  // room for `max_operands` operands, and returns the operands as strings.
+  Status GetMergeOperandsForTest(const ReadOptions& read_options,
+                                 const std::string& key, int max_operands,
+                                 std::vector<std::string>* operands) {
+    std::vector<PinnableSlice> slices(static_cast<size_t>(max_operands));
+    GetMergeOperandsOptions merge_operands_options;
+    merge_operands_options.expected_max_number_of_operands = max_operands;
+    int number_of_operands = 0;
+    const Status s = db_->GetMergeOperands(
+        read_options, db_->DefaultColumnFamily(), key, slices.data(),
+        &merge_operands_options, &number_of_operands);
+    operands->clear();
+    if (s.ok()) {
+      for (int i = 0; i < number_of_operands; ++i) {
+        operands->push_back(slices[i].ToString());
+      }
+    }
+    return s;
   }
 
   size_t CountBlobFiles() {
@@ -1405,7 +1549,9 @@ TEST_F(DBBlobDirectWriteTest,
   std::vector<BlobFileGarbage> garbages1;
   // Simulate a flush retry: prepare once, skip commit, then prepare the same
   // generation again and verify it reuses the already sealed blob file.
-  ASSERT_OK(mgr->PrepareFlushAdditions(WriteOptions(), /*num_generations=*/1,
+  const std::vector<uint64_t> memtable_ids = {
+      cfh->cfd()->imm()->GetEarliestMemTableID()};
+  ASSERT_OK(mgr->PrepareFlushAdditions(WriteOptions(), memtable_ids,
                                        &additions1, &garbages1));
   ASSERT_EQ(additions1.size(), 1U);
   ASSERT_TRUE(garbages1.empty());
@@ -1414,7 +1560,7 @@ TEST_F(DBBlobDirectWriteTest,
 
   std::vector<BlobFileAddition> additions2;
   std::vector<BlobFileGarbage> garbages2;
-  ASSERT_OK(mgr->PrepareFlushAdditions(WriteOptions(), /*num_generations=*/1,
+  ASSERT_OK(mgr->PrepareFlushAdditions(WriteOptions(), memtable_ids,
                                        &additions2, &garbages2));
   ASSERT_EQ(additions2.size(), 1U);
   ASSERT_TRUE(garbages2.empty());
@@ -1542,6 +1688,219 @@ TEST_F(DBBlobDirectWriteTest, DirectWriteSnapshotIsolation) {
           .IsNotFound());
 
   db_->ReleaseSnapshot(snapshot);
+}
+
+// Verifies point reads, GetMergeOperands() and iterators when the base value of
+// a merge is stored in a blob file by direct write. Until a flush, the memtable
+// holds only a blob reference for the base value, so a read must fetch the base
+// value from the blob file. Get(), MultiGet(), GetEntity() and iterators then
+// apply the merge operands, and GetMergeOperands() returns the base value as
+// the oldest operand. Each case puts the blob reference in the active
+// memtable, in an immutable memtable or in an SST, and keeps the operands in
+// the active memtable. The test then flushes and checks the same results
+// again.
+TEST_F(DBBlobDirectWriteTest, DirectWriteMergeOnBlobBaseValue) {
+  enum class BaseLocation { kActiveMemtable, kImmutableMemtable, kSst };
+  struct TestCase {
+    BaseLocation base_location;
+    const char* name;
+  };
+  const std::array<TestCase, 3> test_cases{{
+      {BaseLocation::kActiveMemtable, "ActiveMemtable"},
+      {BaseLocation::kImmutableMemtable, "ImmutableMemtable"},
+      {BaseLocation::kSst, "Sst"},
+  }};
+
+  for (const TestCase& test_case : test_cases) {
+    SCOPED_TRACE(test_case.name);
+
+    Options options = GetDirectWriteOptions();
+    options.merge_operator = MergeOperators::CreateStringAppendOperator();
+    // TEST_SwitchMemtable() schedules no flush for the immutable memtable. With
+    // the default limit of 2 memtables, a later manual flush would wait for
+    // that flush to avoid a write stall, and would wait forever. A limit of 4
+    // leaves room for the immutable memtable, the active memtable and the
+    // memtable that the manual flush switches to.
+    options.max_write_buffer_number = 4;
+    DestroyAndReopen(options);
+
+    // The base value is at least min_blob_size (32 bytes), so direct write
+    // stores it in a blob file. Merge operands always stay inline. The keys
+    // "a" and "z" around "key" make the iterators step over "key" in both
+    // directions.
+    const std::string base_value(96, 'b');
+    ASSERT_OK(Put("a", "va"));
+    ASSERT_OK(Put("key", base_value));
+    ASSERT_OK(Put("z", "vz"));
+    if (test_case.base_location == BaseLocation::kImmutableMemtable) {
+      ASSERT_OK(dbfull()->TEST_SwitchMemtable());
+    } else if (test_case.base_location == BaseLocation::kSst) {
+      ASSERT_OK(Flush());
+    }
+    ASSERT_OK(Merge("key", "op1"));
+    ASSERT_OK(Merge("key", "op2"));
+
+    const std::string expected = base_value + ",op1,op2";
+    auto verify_reads = [&]() {
+      ASSERT_EQ(Get("key"), expected);
+
+      std::vector<std::string> values;
+      const std::vector<Status> statuses =
+          db_->MultiGet(ReadOptions(), {"key"}, &values);
+      ASSERT_OK(statuses[0]);
+      ASSERT_EQ(values[0], expected);
+
+      PinnableWideColumns columns;
+      ASSERT_OK(db_->GetEntity(ReadOptions(), db_->DefaultColumnFamily(), "key",
+                               &columns));
+      ASSERT_EQ(columns.columns(),
+                WideColumns({{kDefaultWideColumnName, expected}}));
+
+      // A flush can merge the operands into one value, so join the returned
+      // operands the same way the merge operator does.
+      std::vector<std::string> operands;
+      ASSERT_OK(GetMergeOperandsForTest(ReadOptions(), "key",
+                                        /*max_operands=*/3, &operands));
+      std::string joined_operands;
+      for (size_t i = 0; i < operands.size(); ++i) {
+        if (i > 0) {
+          joined_operands += ',';
+        }
+        joined_operands += operands[i];
+      }
+      ASSERT_EQ(joined_operands, expected);
+
+      // Contents() scans forward and backward and checks that both agree.
+      const std::string expected_scan = "(a->va)(key->" + expected + ")(z->vz)";
+      ASSERT_EQ(Contents(), expected_scan);
+      // Makes reverse iteration seek to the newest version of "key" instead
+      // of stepping over its older versions, then restores the default (8).
+      ASSERT_OK(
+          dbfull()->SetOptions({{"max_sequential_skip_in_iterations", "1"}}));
+      ASSERT_EQ(Contents(), expected_scan);
+      ASSERT_OK(dbfull()->SetOptions(
+          {{"max_sequential_skip_in_iterations",
+            std::to_string(options.max_sequential_skip_in_iterations)}}));
+
+      std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions()));
+      iter->SeekForPrev("key");
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(iter->key(), "key");
+      ASSERT_EQ(iter->value(), expected);
+      iter->Prev();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(iter->key(), "a");
+      ASSERT_OK(iter->status());
+    };
+
+    {
+      SCOPED_TRACE("before flush");
+      verify_reads();
+    }
+    ASSERT_OK(Flush());
+    {
+      SCOPED_TRACE("after flush");
+      verify_reads();
+    }
+  }
+}
+
+// Verifies GetMergeOperands() when the newest entry of a key is a blob
+// reference in the memtable with no merge operand on top. It returns the value
+// from the blob file as the only operand.
+TEST_F(DBBlobDirectWriteTest, DirectWriteGetMergeOperandsOnBlobValue) {
+  Options options = GetDirectWriteOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  DestroyAndReopen(options);
+
+  // At least min_blob_size (32 bytes), so direct write stores it in a blob
+  // file.
+  const std::string value(96, 'b');
+  ASSERT_OK(Put("key", value));
+
+  std::vector<std::string> operands;
+  ASSERT_OK(GetMergeOperandsForTest(ReadOptions(), "key", /*max_operands=*/1,
+                                    &operands));
+  ASSERT_EQ(operands, std::vector<std::string>({value}));
+}
+
+// Verifies a merge read on top of a blob base value in the memtable with
+// inplace_update_support. The read releases the memtable lock of the key
+// before it reads the blob, so it must use its own copy of the blob reference.
+TEST_F(DBBlobDirectWriteTest, DirectWriteMergeOnBlobBaseValueInplaceUpdate) {
+  Options options = GetDirectWriteOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  options.inplace_update_support = true;
+  DestroyAndReopen(options);
+
+  const std::string base_value(96, 'b');
+  ASSERT_OK(Put("key", base_value));
+  ASSERT_OK(Merge("key", "op1"));
+
+  ASSERT_EQ(Get("key"), base_value + ",op1");
+  std::vector<std::string> operands;
+  ASSERT_OK(GetMergeOperandsForTest(ReadOptions(), "key", /*max_operands=*/2,
+                                    &operands));
+  ASSERT_EQ(operands, std::vector<std::string>({base_value, "op1"}));
+}
+
+// Verifies that a merge read checks the blob record against the key that was
+// written. With a case-insensitive comparator, the base value is written as
+// "Key" and read through "key", which is the same user key with different
+// bytes.
+TEST_F(DBBlobDirectWriteTest, DirectWriteMergeOnBlobBaseValueUsesStoredKey) {
+  static CaseInsensitiveComparator comparator;
+  Options options = GetDirectWriteOptions();
+  options.comparator = &comparator;
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  DestroyAndReopen(options);
+
+  const std::string base_value(96, 'b');
+  ASSERT_OK(Put("Key", base_value));
+  ASSERT_OK(Merge("key", "op1"));
+
+  ReadOptions read_options;
+  read_options.verify_checksums = true;
+  std::string value;
+  ASSERT_OK(db_->Get(read_options, db_->DefaultColumnFamily(), "key", &value));
+  ASSERT_EQ(value, base_value + ",op1");
+
+  std::vector<std::string> operands;
+  ASSERT_OK(GetMergeOperandsForTest(read_options, "key", /*max_operands=*/2,
+                                    &operands));
+  ASSERT_EQ(operands, std::vector<std::string>({base_value, "op1"}));
+}
+
+// Verifies that a merge read on top of a blob base value in the memtable
+// returns Incomplete with kBlockCacheTier. The blob file is still open for
+// direct write, and reading such a file needs I/O, which kBlockCacheTier does
+// not allow. KeyMayExist() uses kBlockCacheTier too, so it must report that it
+// did not find the value.
+TEST_F(DBBlobDirectWriteTest, DirectWriteMergeOnBlobBaseValueBlockCacheTier) {
+  Options options = GetDirectWriteOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("key", std::string(96, 'b')));
+  ASSERT_OK(Merge("key", "op1"));
+
+  ReadOptions read_options;
+  read_options.read_tier = kBlockCacheTier;
+  std::string value;
+  ASSERT_EQ(
+      db_->Get(read_options, db_->DefaultColumnFamily(), "key", &value).code(),
+      Status::kIncomplete);
+
+  std::vector<std::string> operands;
+  ASSERT_EQ(GetMergeOperandsForTest(read_options, "key", /*max_operands=*/2,
+                                    &operands)
+                .code(),
+            Status::kIncomplete);
+
+  bool value_found = true;
+  ASSERT_TRUE(db_->KeyMayExist(ReadOptions(), db_->DefaultColumnFamily(), "key",
+                               &value, &value_found));
+  ASSERT_FALSE(value_found);
 }
 
 TEST_F(DBBlobDirectWriteTest,
@@ -1755,6 +2114,54 @@ TEST_F(
   ASSERT_TRUE(iter->Valid());
   ASSERT_EQ(iter->value().ToString(), values[target_idx]);
 }
+
+TEST_F(DBBlobDirectWriteTest, DirectWriteDelayedReadUsesFinalizedFileChecksum) {
+  auto capturing_fs = std::make_shared<BlobFileChecksumCapturingFileSystem>(
+      env_->GetFileSystem());
+  std::unique_ptr<Env> env(new CompositeEnvWrapper(env_, capturing_fs));
+
+  Options options = GetDirectWriteOptions();
+  options.env = env.get();
+  options.file_checksum_gen_factory = GetFileChecksumGenCrc32cFactory();
+  Defer close_db([this]() { Close(); });
+  Reopen(options);
+
+  const std::string key = "delayed-read-key";
+  const std::string value(96, 'v');
+  ASSERT_OK(Put(key, value));
+
+  ReadOptions read_options;
+  read_options.allow_unprepared_value = true;
+  std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+  iter->Seek(key);
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(iter->key(), key);
+  ASSERT_TRUE(iter->value().empty());
+
+  ASSERT_OK(Flush());
+
+  std::vector<ColumnFamilyMetaData> column_family_metadata;
+  db_->GetAllColumnFamilyMetaData(&column_family_metadata);
+  ASSERT_EQ(column_family_metadata.size(), 1);
+  ASSERT_EQ(column_family_metadata[0].blob_files.size(), 1);
+  const BlobMetaData& blob_metadata = column_family_metadata[0].blob_files[0];
+  ASSERT_FALSE(blob_metadata.checksum_value.empty());
+  ASSERT_EQ(blob_metadata.checksum_method, "FileChecksumCrc32c");
+
+  capturing_fs->Reset();
+  ASSERT_TRUE(iter->PrepareValue());
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(iter->value().ToString(), value);
+  ASSERT_GT(capturing_fs->GetCaptureCount(), 0);
+  ASSERT_EQ(capturing_fs->GetFileChecksum(), blob_metadata.checksum_value);
+  ASSERT_EQ(capturing_fs->GetFileChecksumFuncName(),
+            blob_metadata.checksum_method);
+
+  const int capture_count = capturing_fs->GetCaptureCount();
+  ASSERT_EQ(Get(key), value);
+  ASSERT_EQ(capturing_fs->GetCaptureCount(), capture_count);
+}
+
 TEST_F(DBBlobDirectWriteTest, OrderedTraceUsesLogicalBatchForBlobDirectWrite) {
   AssertOrderedTraceStoresLogicalPut(GetDirectWriteOptions(),
                                      /*expect_blob_files=*/true);
@@ -1770,6 +2177,528 @@ TEST_F(DBBlobDirectWriteTest,
 
   options.enable_blob_direct_write = false;
   AssertOrderedTraceStoresLogicalPut(options, /*expect_blob_files=*/false);
+}
+
+TEST_F(DBBlobDirectWriteTest, OverlappingFlushesPublishTheirOwnBlobFiles) {
+  for (bool atomic_flush : {false, true}) {
+    SCOPED_TRACE("atomic_flush=" + std::to_string(atomic_flush));
+    Options options = GetDirectWriteOptions();
+    options.atomic_flush = atomic_flush;
+    options.max_background_jobs = 8;
+    options.max_write_buffer_number = 4;
+    options.disable_auto_compactions = true;
+    DestroyAndReopen(options);
+    const std::string value(1024, 'v');
+
+    // The flush of the memtable holding "key1" waits while it writes its
+    // table file, until a second flush, of the memtable holding "key2", has
+    // finished its own table file.
+    std::atomic<int> table_writes{0};
+    std::atomic<bool> released{false};
+    std::promise<void> first_flush_writing;
+    std::promise<void> release_first_flush;
+    std::shared_future<void> release_first_flush_future =
+        release_first_flush.get_future().share();
+    SyncPoint::GetInstance()->SetCallBack(
+        "FlushJob::WriteLevel0Table:num_memtables", [&](void*) {
+          if (table_writes.fetch_add(1) == 0) {
+            first_flush_writing.set_value();
+            release_first_flush_future.wait();
+          }
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        atomic_flush ? "DBImpl::AtomicFlushMemTablesToOutputFiles:WaitCV"
+                     : "DBImpl::FlushMemTableToOutputFile:Finish",
+        [&](void*) {
+          if (!released.exchange(true)) {
+            release_first_flush.set_value();
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    FlushOptions no_wait;
+    no_wait.wait = false;
+    no_wait.allow_write_stall = true;
+    ASSERT_OK(Put("key1", value));
+    ASSERT_OK(db_->Flush(no_wait));
+    first_flush_writing.get_future().wait();
+    ASSERT_OK(Put("key2", value));
+    ASSERT_OK(db_->Flush(no_wait));
+
+    ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_OK(dbfull()->TEST_GetBGError());
+    ASSERT_EQ(2, NumTableFilesAtLevel(0));
+
+    Reopen(options);
+    ASSERT_EQ(value, Get("key1"));
+    ASSERT_EQ(value, Get("key2"));
+  }
+}
+
+TEST_F(DBBlobDirectWriteTest, RetryAfterOlderOverlappingFlushFails) {
+  Options options = GetDirectWriteOptions();
+  options.max_background_jobs = 8;
+  options.max_write_buffer_number = 4;
+  options.disable_auto_compactions = true;
+  options.max_bgerror_resume_count = 0;
+  DestroyAndReopen(options);
+  const std::string value(1024, 'v');
+
+  // The flush of the memtable holding "key2" finishes while the older flush,
+  // of the memtable holding "key1", is still writing its table file. The
+  // newer flush's results wait to be installed after the older one's, but the
+  // older flush fails, which rolls the newer memtable back too.
+  std::atomic<int> table_writes{0};
+  std::atomic<bool> released{false};
+  std::atomic<bool> failed{false};
+  std::promise<void> first_flush_writing;
+  std::promise<void> release_first_flush;
+  std::shared_future<void> release_first_flush_future =
+      release_first_flush.get_future().share();
+  SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::WriteLevel0Table:num_memtables", [&](void*) {
+        if (table_writes.fetch_add(1) == 0) {
+          first_flush_writing.set_value();
+          release_first_flush_future.wait();
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushMemTableToOutputFile:Finish", [&](void*) {
+        if (!released.exchange(true)) {
+          release_first_flush.set_value();
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "FlushJob::WriteLevel0Table:s", [&](void* arg) {
+        if (released.load() && !failed.exchange(true)) {
+          IOStatus injected = IOStatus::IOError("injected");
+          injected.SetRetryable(true);
+          *static_cast<Status*>(arg) = injected;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  FlushOptions no_wait;
+  no_wait.wait = false;
+  no_wait.allow_write_stall = true;
+  ASSERT_OK(Put("key1", value));
+  ASSERT_OK(db_->Flush(no_wait));
+  first_flush_writing.get_future().wait();
+  ASSERT_OK(Put("key2", value));
+  ASSERT_OK(db_->Flush(no_wait));
+
+  ASSERT_NOK(dbfull()->TEST_WaitForFlushMemTable());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(failed.load());
+
+  // Retrying the flush must still find the blob files of both memtables.
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_OK(dbfull()->TEST_WaitForFlushMemTable());
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+
+  Reopen(options);
+  ASSERT_EQ(value, Get("key1"));
+  ASSERT_EQ(value, Get("key2"));
+}
+
+class BlobFileCreationStatusListener : public EventListener {
+ public:
+  void OnBlobFileCreated(const BlobFileCreationInfo& info) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    statuses_.push_back(info.status.ToString());
+  }
+
+  void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/, Status bg_error,
+                            bool* /*auto_recovery*/) override {
+    bg_error.PermitUncheckedError();
+  }
+
+  std::vector<std::string> GetStatuses() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return statuses_;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::vector<std::string> statuses_;
+};
+
+TEST_F(DBBlobDirectWriteTest, SpaceLimitWhileSealingKeepsBlobFile) {
+  Options options = GetDirectWriteOptions();
+  std::shared_ptr<SstFileManager> sst_file_manager(NewSstFileManager(env_));
+  options.sst_file_manager = sst_file_manager;
+  auto listener = std::make_shared<BlobFileCreationStatusListener>();
+  options.listeners.emplace_back(listener);
+  DestroyAndReopen(options);
+  const std::string value(1024, 'v');
+  ASSERT_OK(Put("key", value));
+
+  // The flush seals the blob file holding "key" and reaches the space limit.
+  // It still commits the file, and then writes stop. As for an SST file,
+  // Flush() returns the background error set after the commit.
+  sst_file_manager->SetMaxAllowedSpaceUsage(1);
+  ASSERT_EQ(Status::kSpaceLimit, Flush().subcode());
+  ASSERT_EQ(Status::kSpaceLimit, dbfull()->TEST_GetBGError().subcode());
+  ASSERT_NOK(Put("key2", "x"));
+
+  ColumnFamilyMetaData cf_meta;
+  db_->GetColumnFamilyMetaData(&cf_meta);
+  ASSERT_EQ(1U, cf_meta.blob_files.size());
+  ASSERT_EQ(value, Get("key"));
+  ASSERT_EQ(std::vector<std::string>{"OK"}, listener->GetStatuses());
+}
+
+TEST_F(DBBlobDirectWriteTest,
+       SpaceLimitWhileSealingDoesNotBlockMemtableSwitch) {
+  Options options = GetDirectWriteOptions();
+  options.max_write_buffer_number = 4;
+  std::shared_ptr<SstFileManager> sst_file_manager(NewSstFileManager(env_));
+  options.sst_file_manager = sst_file_manager;
+  DestroyAndReopen(options);
+  const std::string value(1024, 'v');
+  ASSERT_OK(Put("key1", value));
+
+  // While the flush reports the space limit for the blob file holding "key1",
+  // a concurrent memtable switch holds the DB mutex and rotates the blob
+  // generation.
+  port::Thread switch_thread;
+  std::atomic<bool> switch_started{false};
+  std::promise<void> switch_holds_db_mutex;
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBBlobDirectWriteTest::SpaceLimitWhileSealing:SecondPut",
+        "DBImpl::BackgroundCallFlush:start"}});
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SwitchMemtable:BeforeRotateBlobGeneration", [&](void*) {
+        if (switch_started.exchange(false)) {
+          switch_holds_db_mutex.set_value();
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlobFileCompletionCallback::CallBack::MaxAllowedSpaceReached",
+      [&](void*) {
+        if (switch_thread.joinable()) {
+          return;
+        }
+        switch_started = true;
+        switch_thread = port::Thread([&]() {
+          FlushOptions no_wait;
+          no_wait.wait = false;
+          no_wait.allow_write_stall = true;
+          db_->Flush(no_wait).PermitUncheckedError();
+        });
+        switch_holds_db_mutex.get_future().wait();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  sst_file_manager->SetMaxAllowedSpaceUsage(1);
+  FlushOptions no_wait;
+  no_wait.wait = false;
+  ASSERT_OK(db_->Flush(no_wait));
+  ASSERT_OK(Put("key2", value));
+  TEST_SYNC_POINT("DBBlobDirectWriteTest::SpaceLimitWhileSealing:SecondPut");
+
+  dbfull()->TEST_WaitForBackgroundWork().PermitUncheckedError();
+  ASSERT_TRUE(switch_thread.joinable());
+  switch_thread.join();
+  dbfull()->TEST_WaitForBackgroundWork().PermitUncheckedError();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(value, Get("key1"));
+  ASSERT_EQ(value, Get("key2"));
+}
+
+class IgnoreFlushNoWALErrorListener : public EventListener {
+ public:
+  void OnBackgroundError(BackgroundErrorReason reason,
+                         Status* bg_error) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    reasons_.push_back(reason);
+    if (reason == BackgroundErrorReason::kFlushNoWAL) {
+      *bg_error = Status::OK();
+    }
+  }
+
+  void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/, Status bg_error,
+                            bool* /*auto_recovery*/) override {
+    bg_error.PermitUncheckedError();
+  }
+
+  std::vector<BackgroundErrorReason> GetReasons() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return reasons_;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::vector<BackgroundErrorReason> reasons_;
+};
+
+TEST_F(DBBlobDirectWriteTest, SpaceLimitWhileSealingStopsWrites) {
+  Options options = GetDirectWriteOptions();
+  std::shared_ptr<SstFileManager> sst_file_manager(NewSstFileManager(env_));
+  options.sst_file_manager = sst_file_manager;
+  auto listener = std::make_shared<IgnoreFlushNoWALErrorListener>();
+  options.listeners.emplace_back(listener);
+  DestroyAndReopen(options);
+  const std::string value(1024, 'v');
+  ASSERT_OK(Put("key1", value));
+
+  // The space limit is reported for the blob file the flush seals, with the
+  // reason kFlush, so a listener that ignores kFlushNoWAL errors still stops
+  // writes.
+  sst_file_manager->SetMaxAllowedSpaceUsage(1);
+  FlushOptions no_wait;
+  no_wait.wait = false;
+  ASSERT_OK(db_->Flush(no_wait));
+  dbfull()->TEST_WaitForBackgroundWork().PermitUncheckedError();
+  const std::vector<BackgroundErrorReason> reasons = listener->GetReasons();
+  ASSERT_GT(
+      std::count(reasons.begin(), reasons.end(), BackgroundErrorReason::kFlush),
+      0);
+  ASSERT_NOK(Put("key2", value));
+}
+
+TEST_F(DBBlobDirectWriteTest, SpaceLimitWhileWriteSealsBlobFile) {
+  Options options = GetDirectWriteOptions();
+  options.blob_file_size = 2048;
+  std::shared_ptr<SstFileManager> sst_file_manager(NewSstFileManager(env_));
+  options.sst_file_manager = sst_file_manager;
+  auto listener = std::make_shared<BlobFileCreationStatusListener>();
+  options.listeners.emplace_back(listener);
+  DestroyAndReopen(options);
+  const std::string value(1024, 'v');
+  ASSERT_OK(Put("key1", value));
+
+  // "key2" does not fit in the blob file holding "key1", so the write seals
+  // that file and reaches the space limit. The write still succeeds, and then
+  // writes stop.
+  sst_file_manager->SetMaxAllowedSpaceUsage(1);
+  ASSERT_OK(Put("key2", value));
+  ASSERT_EQ(Status::kSpaceLimit, dbfull()->TEST_GetBGError().subcode());
+  ASSERT_NOK(Put("key3", "x"));
+
+  dbfull()->TEST_DeleteObsoleteFiles();
+  ASSERT_EQ(2U, CountBlobFiles());
+  ASSERT_EQ(value, Get("key1"));
+  ASSERT_EQ(value, Get("key2"));
+  ASSERT_EQ(std::vector<std::string>{"OK"}, listener->GetStatuses());
+}
+
+class FailNthBlobFileOpenFileSystem : public FileSystemWrapper {
+ public:
+  FailNthBlobFileOpenFileSystem(const std::shared_ptr<FileSystem>& fs,
+                                int failing_open)
+      : FileSystemWrapper(fs), failing_open_(failing_open) {}
+
+  static const char* kClassName() { return "FailNthBlobFileOpenFileSystem"; }
+  const char* Name() const override { return kClassName(); }
+
+  IOStatus NewWritableFile(const std::string& fname,
+                           const FileOptions& file_opts,
+                           std::unique_ptr<FSWritableFile>* result,
+                           IODebugContext* dbg) override {
+    if (IsBlobFilePath(fname) && ++blob_file_opens_ == failing_open_) {
+      return IOStatus::IOError("Injected blob file open error");
+    }
+    return target()->NewWritableFile(fname, file_opts, result, dbg);
+  }
+
+ private:
+  const int failing_open_;
+  std::atomic<int> blob_file_opens_{0};
+};
+
+TEST_F(DBBlobDirectWriteTest, FailedBatchAfterSealCountsGarbageInSealedFile) {
+  auto fs = std::make_shared<FailNthBlobFileOpenFileSystem>(
+      env_->GetFileSystem(), /*failing_open=*/3);
+  std::unique_ptr<Env> env(new CompositeEnvWrapper(env_, fs));
+  Options options = GetDirectWriteOptions();
+  options.env = env.get();
+  options.blob_file_size = 2048;
+  Defer close_db([this]() { Close(); });
+  DestroyAndReopen(options);
+  const std::string value(1024, 'v');
+
+  // An SST refers to the first blob file, so a later blob file that no SST
+  // refers to is dropped only once all its blobs are garbage.
+  ASSERT_OK(Put("x", value));
+  ASSERT_OK(Flush());
+
+  // "b" does not fit in the blob file holding "a" from the same batch, so the
+  // batch seals that file and then fails to open the next one. "a" is garbage
+  // in the sealed file, so the flush drops that file.
+  WriteBatch batch;
+  ASSERT_OK(batch.Put("a", value));
+  ASSERT_OK(batch.Put("b", value));
+  ASSERT_TRUE(db_->Write(WriteOptions(), &batch).IsIOError());
+
+  ASSERT_OK(Put("c", value));
+  ASSERT_OK(Flush());
+  ColumnFamilyMetaData cf_meta;
+  db_->GetColumnFamilyMetaData(&cf_meta);
+  ASSERT_EQ(2U, cf_meta.blob_files.size());
+  ASSERT_EQ("NOT_FOUND", Get("a"));
+  ASSERT_EQ(value, Get("x"));
+  ASSERT_EQ(value, Get("c"));
+}
+
+class FailBlobFileSizeFileSystem : public FileSystemWrapper {
+ public:
+  explicit FailBlobFileSizeFileSystem(const std::shared_ptr<FileSystem>& fs)
+      : FileSystemWrapper(fs) {}
+
+  static const char* kClassName() { return "FailBlobFileSizeFileSystem"; }
+  const char* Name() const override { return kClassName(); }
+
+  IOStatus GetFileSize(const std::string& fname, const IOOptions& options,
+                       uint64_t* file_size, IODebugContext* dbg) override {
+    if (IsBlobFilePath(fname)) {
+      return IOStatus::IOError("Injected blob file size error");
+    }
+    return target()->GetFileSize(fname, options, file_size, dbg);
+  }
+};
+
+TEST_F(DBBlobDirectWriteTest, SealedBlobFilesTrackedWhenSizeLookupFails) {
+  Options options = GetDirectWriteOptions();
+  options.blob_file_size = 2048;
+  // Only the SstFileManager fails to look up blob file sizes.
+  std::shared_ptr<SstFileManager> sst_file_manager(NewSstFileManager(
+      env_,
+      std::make_shared<FailBlobFileSizeFileSystem>(env_->GetFileSystem())));
+  options.sst_file_manager = sst_file_manager;
+  DestroyAndReopen(options);
+  const std::string value(1024, 'v');
+
+  // "key2" does not fit in the blob file holding "key1", so the write seals
+  // that file, and the flush seals the one holding "key2".
+  ASSERT_OK(Put("key1", value));
+  ASSERT_OK(Put("key2", value));
+  ASSERT_OK(Flush());
+  ASSERT_EQ(2U, CountBlobFiles());
+
+  std::unordered_map<std::string, uint64_t> blob_file_sizes;
+  std::vector<std::string> files;
+  ASSERT_OK(env_->GetChildren(dbname_, &files));
+  for (const auto& file : files) {
+    const std::string path = dbname_ + "/" + file;
+    if (IsBlobFilePath(path)) {
+      ASSERT_OK(env_->GetFileSize(path, &blob_file_sizes[path]));
+    }
+  }
+  std::unordered_map<std::string, uint64_t> tracked_blob_file_sizes;
+  for (const auto& [path, size] : sst_file_manager->GetTrackedFiles()) {
+    if (IsBlobFilePath(path)) {
+      tracked_blob_file_sizes[path] = size;
+    }
+  }
+  ASSERT_EQ(blob_file_sizes, tracked_blob_file_sizes);
+
+  Reopen(options);
+  ASSERT_EQ(value, Get("key1"));
+  ASSERT_EQ(value, Get("key2"));
+}
+
+class DisableAutoRecoveryListener : public EventListener {
+ public:
+  void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/, Status bg_error,
+                            bool* auto_recovery) override {
+    bg_error.PermitUncheckedError();
+    *auto_recovery = false;
+  }
+};
+
+TEST_F(DBBlobDirectWriteTest, FailedBlobSealLeavesMemtableFlushable) {
+  std::unique_ptr<FaultInjectionTestEnv> fault_env(
+      new FaultInjectionTestEnv(env_));
+  Options options = GetDirectWriteOptions();
+  options.env = fault_env.get();
+  options.listeners.emplace_back(
+      std::make_shared<DisableAutoRecoveryListener>());
+  for (bool atomic_flush : {false, true}) {
+    SCOPED_TRACE("atomic_flush=" + std::to_string(atomic_flush));
+    options.atomic_flush = atomic_flush;
+    DestroyAndReopen(options);
+    Defer close_db([this]() { Close(); });
+    const std::string value(1024, 'v');
+    ASSERT_OK(Put("key", value));
+
+    // The flush fails to sync the footer of the blob file holding "key".
+    SyncPoint::GetInstance()->SetCallBack("BlobLogWriter::Sync", [&](void*) {
+      fault_env->SetFilesystemActive(false, Status::NoSpace("injected"));
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_NOK(Flush());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    fault_env->SetFilesystemActive(true);
+
+    uint64_t flush_pending = 0;
+    ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kMemTableFlushPending,
+                                    &flush_pending));
+    ASSERT_EQ(1U, flush_pending);
+  }
+}
+
+TEST_F(DBBlobDirectWriteTest, FailedBlobFooterSyncFailsRetriedFlush) {
+  std::unique_ptr<FaultInjectionTestEnv> fault_env(
+      new FaultInjectionTestEnv(env_));
+  Options options = GetDirectWriteOptions();
+  options.env = fault_env.get();
+  options.listeners.emplace_back(
+      std::make_shared<DisableAutoRecoveryListener>());
+  DestroyAndReopen(options);
+  Defer close_db([this]() { Close(); });
+  const std::string value(1024, 'v');
+  ASSERT_OK(Put("key", value));
+
+  // The flush fails to sync the footer of the blob file holding "key".
+  SyncPoint::GetInstance()->SetCallBack("BlobLogWriter::Sync", [&](void*) {
+    fault_env->SetFilesystemActive(false, Status::NoSpace("injected"));
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_NOK(Flush());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_env->SetFilesystemActive(true);
+
+  // That blob file can no longer be sealed, so retrying the flush must fail
+  // rather than install a table file that references it.
+  ASSERT_NOK(dbfull()->Resume());
+  ASSERT_EQ(0, NumTableFilesAtLevel(0));
+  ASSERT_EQ(value, Get("key"));
+}
+
+TEST_F(DBBlobDirectWriteTest, CloseAfterFailedBlobSeal) {
+  std::unique_ptr<FaultInjectionTestEnv> fault_env(
+      new FaultInjectionTestEnv(env_));
+  Options options = GetDirectWriteOptions();
+  options.env = fault_env.get();
+  options.blob_file_size = 2048;
+  options.listeners.emplace_back(
+      std::make_shared<DisableAutoRecoveryListener>());
+  for (bool seal_on_write : {false, true}) {
+    SCOPED_TRACE("seal_on_write=" + std::to_string(seal_on_write));
+    DestroyAndReopen(options);
+    Defer close_db([this]() { Close(); });
+    const std::string value(1024, 'v');
+    ASSERT_OK(Put("key1", value));
+
+    // Sealing the blob file holding "key1" fails, either in the write that
+    // does not fit in it or in the flush. The DB closes without retrying.
+    SyncPoint::GetInstance()->SetCallBack("BlobLogWriter::Sync", [&](void*) {
+      fault_env->SetFilesystemActive(false, Status::NoSpace("injected"));
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    ASSERT_NOK(seal_on_write ? Put("key2", value) : Flush());
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    fault_env->SetFilesystemActive(true);
+  }
 }
 
 class DBBlobDirectWriteWithTimestampTest : public DBBasicTestWithTimestampBase {

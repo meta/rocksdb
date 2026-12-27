@@ -12,26 +12,60 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
+#include <chrono>
 #include <cstdint>
+#include <functional>
+#include <future>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <thread>
+#include <unordered_set>
+#include <utility>
 
 #include "db/db_test_util.h"
 #include "db/dbformat.h"
+#include "db/table_properties_collector.h"
+#include "db/version_edit.h"
+#include "file/file_util.h"
+#include "file/random_access_file_reader.h"
 #include "file/writable_file_writer.h"
-#include "options/options_helper.h"
+#include "options/cf_options.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/cache.h"
+#include "rocksdb/cleanable.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/convenience.h"
 #include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/options.h"
+#include "rocksdb/perf_context.h"
+#include "rocksdb/perf_level.h"
+#include "rocksdb/read_source.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/table.h"
+#include "rocksdb/table_reader_caller.h"
+#include "table/block_based/block.h"
 #include "table/block_based/block_based_table_builder.h"
-#include "table/block_based/block_based_table_factory.h"
 #include "table/block_based/block_based_table_reader.h"
+#include "table/block_based/block_cache.h"
+#include "table/block_based/cachable_entry.h"
+#include "table/internal_iterator.h"
+#include "table/table_builder.h"
+#include "table/table_reader.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
+#include "trace_replay/block_cache_tracer.h"
 #include "util/aligned_buffer.h"
+#include "util/compression.h"
+#include "util/parallel_async_io_materializer.h"
+#include "util/random.h"
 
 // Enable io_uring support for this test
 extern "C" bool RocksDbIOUringEnable() { return true; }
@@ -45,13 +79,172 @@ static constexpr bool kIOUringPresent = false;
 
 namespace ROCKSDB_NAMESPACE {
 
+class ScopedSyncPointCallbacks {
+ public:
+  explicit ScopedSyncPointCallbacks(SyncPoint* sync_point)
+      : sync_point_(sync_point) {}
+  ~ScopedSyncPointCallbacks() {
+    sync_point_->DisableProcessing();
+    sync_point_->ClearAllCallBacks();
+  }
+
+ private:
+  SyncPoint* sync_point_;
+};
+
+class ScopedReadPoolThreads {
+ public:
+  ScopedReadPoolThreads(Env* env, int thread_count)
+      : env_(env),
+        original_thread_count_(env->GetBackgroundThreads(Env::Priority::READ)) {
+    env_->SetBackgroundThreads(thread_count, Env::Priority::READ);
+  }
+  ~ScopedReadPoolThreads() {
+    env_->SetBackgroundThreads(original_thread_count_, Env::Priority::READ);
+  }
+
+ private:
+  Env* env_;
+  int original_thread_count_;
+};
+
+class RejectingEnv : public EnvWrapper {
+ public:
+  RejectingEnv() : EnvWrapper(Env::Default()) {}
+
+  void Schedule(void (*function)(void*), void* arg, Priority pri, void* tag,
+                void (*unsched_function)(void*)) override {
+    if (pri == Env::Priority::READ) {
+      throw std::runtime_error("submission rejected");
+    }
+    EnvWrapper::Schedule(function, arg, pri, tag, unsched_function);
+  }
+
+  int GetBackgroundThreads(Priority pri) override {
+    return pri == Env::Priority::READ ? 1
+                                      : EnvWrapper::GetBackgroundThreads(pri);
+  }
+
+  unsigned int GetThreadPoolQueueLen(Priority pri) const override {
+    return pri == Env::Priority::READ ? 0
+                                      : EnvWrapper::GetThreadPoolQueueLen(pri);
+  }
+};
+
+class StalledEnv : public EnvWrapper {
+ public:
+  explicit StalledEnv(int thread_count)
+      : EnvWrapper(Env::Default()), thread_count_(thread_count) {}
+  ~StalledEnv() override {
+    std::vector<ScheduledJob> jobs;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      jobs.swap(jobs_);
+    }
+    for (const ScheduledJob& job : jobs) {
+      if (job.unsched_function != nullptr) {
+        job.unsched_function(job.arg);
+      }
+    }
+  }
+
+  void SetBackgroundThreads(int num, Priority pri) override {
+    if (pri == Env::Priority::READ) {
+      thread_count_ = num;
+      return;
+    }
+    EnvWrapper::SetBackgroundThreads(num, pri);
+  }
+
+  int GetBackgroundThreads(Priority pri) override {
+    return pri == Env::Priority::READ ? thread_count_
+                                      : EnvWrapper::GetBackgroundThreads(pri);
+  }
+
+  unsigned int GetThreadPoolQueueLen(Priority pri) const override {
+    if (pri != Env::Priority::READ) {
+      return EnvWrapper::GetThreadPoolQueueLen(pri);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return static_cast<unsigned int>(jobs_.size());
+  }
+
+  void Schedule(void (*function)(void*), void* arg, Priority pri, void* tag,
+                void (*unsched_function)(void*)) override {
+    if (pri != Env::Priority::READ) {
+      EnvWrapper::Schedule(function, arg, pri, tag, unsched_function);
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    jobs_.push_back({function, arg, tag, unsched_function});
+  }
+
+  int UnSchedule(void* tag, Priority pri) override {
+    if (pri != Env::Priority::READ) {
+      return EnvWrapper::UnSchedule(tag, pri);
+    }
+    std::vector<ScheduledJob> removed_jobs;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      ++read_unschedule_calls_;
+      auto job = jobs_.begin();
+      while (job != jobs_.end()) {
+        if (job->tag == tag) {
+          removed_jobs.push_back(*job);
+          job = jobs_.erase(job);
+        } else {
+          ++job;
+        }
+      }
+    }
+    for (const ScheduledJob& job : removed_jobs) {
+      if (job.unsched_function != nullptr) {
+        job.unsched_function(job.arg);
+      }
+    }
+    return static_cast<int>(removed_jobs.size());
+  }
+
+  size_t read_unschedule_calls() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return read_unschedule_calls_;
+  }
+
+  void RunQueuedJobs() {
+    std::vector<ScheduledJob> jobs;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      jobs.swap(jobs_);
+    }
+    for (const ScheduledJob& job : jobs) {
+      job.function(job.arg);
+    }
+  }
+
+ private:
+  struct ScheduledJob {
+    void (*function)(void*);
+    void* arg;
+    void* tag;
+    void (*unsched_function)(void*);
+  };
+
+  int thread_count_;
+  mutable std::mutex mutex_;
+  std::vector<ScheduledJob> jobs_;
+  size_t read_unschedule_calls_ = 0;
+};
+
 // Represents a single read operation recorded by the tracking file system
 struct ReadOp {
   enum Type { kMultiRead, kReadAsync };
-  Type type;
+  Type type = kMultiRead;
   // For MultiRead: contains all (offset, len) pairs in the request
   // For ReadAsync: contains a single (offset, len) pair
   std::vector<std::pair<uint64_t, size_t>> requests;
+  bool has_debug_context = false;
+  const std::atomic<uint8_t>* source_state = nullptr;
+  std::string request_id;
 };
 
 // Forward declaration
@@ -63,6 +256,10 @@ class ReadTrackingRandomAccessFile : public FSRandomAccessFileOwnerWrapper {
   ReadTrackingRandomAccessFile(std::unique_ptr<FSRandomAccessFile>&& file,
                                ReadTrackingFS* fs)
       : FSRandomAccessFileOwnerWrapper(std::move(file)), fs_(fs) {}
+
+  IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
+                Slice* result, char* scratch,
+                IODebugContext* dbg) const override;
 
   IOStatus MultiRead(FSReadRequest* reqs, size_t num_reqs,
                      const IOOptions& options, IODebugContext* dbg) override;
@@ -98,20 +295,23 @@ class ReadTrackingFS : public FileSystemWrapper {
   }
 
   // Record a MultiRead operation
-  void RecordMultiRead(const std::vector<std::pair<uint64_t, size_t>>& reqs) {
+  void RecordMultiRead(const std::vector<std::pair<uint64_t, size_t>>& reqs,
+                       IODebugContext* dbg) {
     std::lock_guard<std::mutex> lock(mutex_);
     ReadOp op;
     op.type = ReadOp::kMultiRead;
     op.requests = reqs;
+    RecordSource(dbg, &op);
     read_ops_.push_back(std::move(op));
   }
 
   // Record a ReadAsync operation
-  void RecordReadAsync(uint64_t offset, size_t len) {
+  void RecordReadAsync(uint64_t offset, size_t len, IODebugContext* dbg) {
     std::lock_guard<std::mutex> lock(mutex_);
     ReadOp op;
     op.type = ReadOp::kReadAsync;
-    op.requests.push_back({offset, len});
+    op.requests.emplace_back(offset, len);
+    RecordSource(dbg, &op);
     read_ops_.push_back(std::move(op));
   }
 
@@ -151,10 +351,128 @@ class ReadTrackingFS : public FileSystemWrapper {
     return count;
   }
 
+  // Simulates on-disk bit rot at `offset` by flipping a byte there once the
+  // underlying read has already reported success. Off by default so the table
+  // open inside CreateAndOpenSST still sees clean bytes.
+  void CorruptReadsAtOffset(uint64_t offset) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    corrupt_offset_ = offset;
+    corrupt_reads_ = true;
+  }
+
+  // Makes successful reads covering `offset` report a short result ending at
+  // that absolute file offset.
+  void TruncateReadsAtOffset(uint64_t offset) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    truncate_offset_ = offset;
+    truncate_reads_ = true;
+  }
+
+  void MaybeCorruptRead(uint64_t offset, Slice* result) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (result != nullptr) {
+      CorruptSpanLocked(offset, *result);
+    }
+  }
+
+  void MaybeCorruptReads(FSReadRequest* reqs, size_t num_reqs) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (size_t i = 0; i < num_reqs; i++) {
+      if (reqs[i].status.ok()) {
+        CorruptSpanLocked(reqs[i].offset, reqs[i].result);
+      }
+    }
+  }
+
+  void MaybeTruncateRead(uint64_t offset, Slice* result) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (result != nullptr) {
+      TruncateSpanLocked(offset, result);
+    }
+  }
+
+  void MaybeTruncateReads(FSReadRequest* reqs, size_t num_reqs) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (size_t i = 0; i < num_reqs; i++) {
+      if (reqs[i].status.ok()) {
+        TruncateSpanLocked(reqs[i].offset, &reqs[i].result);
+      }
+    }
+  }
+
+  // Lets a test confirm the injection actually fired rather than silently
+  // becoming a no-op if the read path stops matching.
+  size_t GetCorruptHits() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return corrupt_hits_;
+  }
+
+  size_t GetTruncateHits() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return truncate_hits_;
+  }
+
  private:
+  static void RecordSource(IODebugContext* dbg, ReadOp* op) {
+    op->has_debug_context = dbg != nullptr;
+    op->source_state = dbg != nullptr ? dbg->read_source_state.get() : nullptr;
+    if (dbg != nullptr && dbg->request_id != nullptr) {
+      op->request_id = *dbg->request_id;
+    }
+    if (op->source_state != nullptr) {
+      dbg->read_source_state->fetch_or(
+          static_cast<uint8_t>(ReadSource::kRemoteStorage),
+          std::memory_order_relaxed);
+    }
+  }
+
+  // Neighbouring blocks get coalesced into one request, so locate the target
+  // byte inside whichever span happens to cover it.
+  void CorruptSpanLocked(uint64_t offset, const Slice& data) {
+    if (!corrupt_reads_ || corrupt_offset_ < offset ||
+        corrupt_offset_ >= offset + data.size()) {
+      return;
+    }
+    const_cast<char*>(data.data())[corrupt_offset_ - offset] ^= 0xff;
+    ++corrupt_hits_;
+  }
+
+  void TruncateSpanLocked(uint64_t offset, Slice* data) {
+    if (!truncate_reads_ || truncate_offset_ < offset ||
+        truncate_offset_ >= offset + data->size()) {
+      return;
+    }
+    *data = Slice(data->data(), static_cast<size_t>(truncate_offset_ - offset));
+    ++truncate_hits_;
+  }
+
   mutable std::mutex mutex_;
   std::vector<ReadOp> read_ops_;
+  bool corrupt_reads_ = false;
+  uint64_t corrupt_offset_ = 0;
+  size_t corrupt_hits_ = 0;
+  bool truncate_reads_ = false;
+  uint64_t truncate_offset_ = 0;
+  size_t truncate_hits_ = 0;
 };
+
+// Deliberately does not record the operation the way MultiRead and ReadAsync
+// do. This override exists only so fault injection covers a re-read through the
+// plain Read API; `ReadOp` has no kRead type and every GetReadOps() consumer
+// filters on kMultiRead or kReadAsync, so nothing would observe the entry.
+// Recording would also put the tracking mutex on every read in a fixture shared
+// by the whole file. Add a kRead type here if a test ever needs to see them.
+IOStatus ReadTrackingRandomAccessFile::Read(uint64_t offset, size_t n,
+                                            const IOOptions& options,
+                                            Slice* result, char* scratch,
+                                            IODebugContext* dbg) const {
+  IOStatus s = target()->Read(offset, n, options, result, scratch, dbg);
+  if (s.ok()) {
+    fs_->MaybeCorruptRead(offset, result);
+    fs_->MaybeTruncateRead(offset, result);
+  }
+  return s;
+}
 
 IOStatus ReadTrackingRandomAccessFile::MultiRead(FSReadRequest* reqs,
                                                  size_t num_reqs,
@@ -164,12 +482,17 @@ IOStatus ReadTrackingRandomAccessFile::MultiRead(FSReadRequest* reqs,
   std::vector<std::pair<uint64_t, size_t>> recorded_reqs;
   recorded_reqs.reserve(num_reqs);
   for (size_t i = 0; i < num_reqs; i++) {
-    recorded_reqs.push_back({reqs[i].offset, reqs[i].len});
+    recorded_reqs.emplace_back(reqs[i].offset, reqs[i].len);
   }
-  fs_->RecordMultiRead(recorded_reqs);
+  fs_->RecordMultiRead(recorded_reqs, dbg);
 
   // Delegate to underlying file
-  return target()->MultiRead(reqs, num_reqs, options, dbg);
+  IOStatus s = target()->MultiRead(reqs, num_reqs, options, dbg);
+  if (s.ok()) {
+    fs_->MaybeCorruptReads(reqs, num_reqs);
+    fs_->MaybeTruncateReads(reqs, num_reqs);
+  }
+  return s;
 }
 
 IOStatus ReadTrackingRandomAccessFile::ReadAsync(
@@ -177,7 +500,7 @@ IOStatus ReadTrackingRandomAccessFile::ReadAsync(
     std::function<void(FSReadRequest&, void*)> cb, void* cb_arg,
     void** io_handle, IOHandleDeleter* del_fn, IODebugContext* dbg) {
   // Record the read operation before executing it
-  fs_->RecordReadAsync(req.offset, req.len);
+  fs_->RecordReadAsync(req.offset, req.len, dbg);
 
   // Delegate to underlying file
   return target()->ReadAsync(req, opts, cb, cb_arg, io_handle, del_fn, dbg);
@@ -196,6 +519,7 @@ struct ControlledAsyncHandle {
   char* scratch = nullptr;
   std::function<void(FSReadRequest&, void*)> cb;
   void* cb_arg = nullptr;
+  IODebugContext* dbg = nullptr;
 };
 
 // Wraps a real random-access file but defers ReadAsync() completion to
@@ -238,7 +562,11 @@ class ControlledAsyncFS : public ReadTrackingFS {
 
   IOStatus Poll(std::vector<void*>& io_handles,
                 size_t /*min_completions*/) override {
+    poll_thread_ = std::this_thread::get_id();
     assert(!io_handles.empty());
+    if (poll_delay_us_ > 0) {
+      Env::Default()->SleepForMicroseconds(poll_delay_us_);
+    }
     auto* requested_handle =
         static_cast<ControlledAsyncHandle*>(io_handles.front());
 
@@ -299,8 +627,19 @@ class ControlledAsyncFS : public ReadTrackingFS {
     complete_stray_first_ = complete_stray_first;
   }
 
+  void SetPollDelayMicros(int delay_us) { poll_delay_us_ = delay_us; }
+
+  void CompletePendingHandles() {
+    while (!pending_handles_.empty()) {
+      ControlledAsyncHandle* handle = pending_handles_.back();
+      pending_handles_.pop_back();
+      CompleteHandle(handle);
+    }
+  }
+
   size_t abort_count() const { return abort_count_; }
   size_t stray_completion_count() const { return stray_completion_count_; }
+  std::thread::id poll_thread() const { return poll_thread_; }
 
  private:
   void CompleteHandle(ControlledAsyncHandle* handle) {
@@ -308,24 +647,35 @@ class ControlledAsyncFS : public ReadTrackingFS {
     req.offset = handle->offset;
     req.len = handle->len;
     req.scratch = handle->scratch;
+    if (handle->dbg != nullptr && handle->dbg->read_source_state != nullptr) {
+      handle->dbg->read_source_state->fetch_or(
+          static_cast<uint8_t>(ReadSource::kRemoteStorage),
+          std::memory_order_relaxed);
+    }
     // Use the wrapped file for the actual bytes; only scheduling is mocked.
     req.status =
         handle->target->Read(handle->offset, handle->len, handle->opts,
-                             &req.result, handle->scratch, nullptr /*dbg*/);
+                             &req.result, handle->scratch, handle->dbg);
+    if (req.status.ok()) {
+      MaybeCorruptRead(handle->offset, &req.result);
+      MaybeTruncateRead(handle->offset, &req.result);
+    }
     handle->cb(req, handle->cb_arg);
   }
 
   std::vector<ControlledAsyncHandle*> pending_handles_;
   bool complete_stray_first_ = true;
+  int poll_delay_us_ = 0;
   size_t abort_count_ = 0;
   size_t stray_completion_count_ = 0;
+  std::thread::id poll_thread_;
 };
 
 IOStatus ControlledAsyncRandomAccessFile::ReadAsync(
     FSReadRequest& req, const IOOptions& opts,
     std::function<void(FSReadRequest&, void*)> cb, void* cb_arg,
-    void** io_handle, IOHandleDeleter* del_fn, IODebugContext* /*dbg*/) {
-  fs_->RecordReadAsync(req.offset, req.len);
+    void** io_handle, IOHandleDeleter* del_fn, IODebugContext* dbg) {
+  fs_->RecordReadAsync(req.offset, req.len, dbg);
 
   // Do not submit to the real filesystem here. The handle is queued until the
   // test explicitly completes it through ControlledAsyncFS::Poll() or
@@ -338,6 +688,7 @@ IOStatus ControlledAsyncRandomAccessFile::ReadAsync(
   handle->scratch = req.scratch;
   handle->cb = std::move(cb);
   handle->cb_arg = cb_arg;
+  handle->dbg = dbg;
 
   *io_handle = handle;
   *del_fn = [](void* arg) { delete static_cast<ControlledAsyncHandle*>(arg); };
@@ -413,7 +764,11 @@ class IODispatcherTest : public DBTestBase {
     ASSERT_OK(base_fs_->CreateDir(test_dir_, IOOptions(), nullptr));
   }
 
-  void TearDown() override { EXPECT_OK(DestroyDir(env_, test_dir_)); }
+  void TearDown() override {
+    SetPerfLevel(kDisable);
+    get_perf_context()->Reset();
+    EXPECT_OK(DestroyDir(env_, test_dir_));
+  }
 
   void NewFileWriter(const std::string& filename,
                      std::unique_ptr<WritableFileWriter>* writer) {
@@ -471,6 +826,9 @@ class IODispatcherTest : public DBTestBase {
       if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
         return Status::InvalidArgument("alignment must be a power of two");
       }
+      if (before_allocate_) {
+        before_allocate_();
+      }
       auto* allocation = new Allocation();
       allocation->owner = this;
       allocation->size = size;
@@ -509,6 +867,10 @@ class IODispatcherTest : public DBTestBase {
 
     size_t max_requested_alignment() const {
       return max_requested_alignment_.load(std::memory_order_relaxed);
+    }
+
+    void SetBeforeAllocate(std::function<void()> before_allocate) {
+      before_allocate_ = std::move(before_allocate);
     }
 
     bool OwnsLiveAddressRange(const char* data, size_t size) const {
@@ -553,6 +915,7 @@ class IODispatcherTest : public DBTestBase {
     std::atomic<size_t> allocations_{0};
     std::atomic<size_t> bytes_outstanding_{0};
     std::atomic<size_t> max_requested_alignment_{1};
+    std::function<void()> before_allocate_;
     mutable std::mutex live_allocations_mutex_;
     std::vector<AllocationRange> live_allocations_;
   };
@@ -726,10 +1089,219 @@ class IODispatcherTest : public DBTestBase {
     return Status::OK();
   }
 
+  static std::shared_ptr<IOJob> MakeRollingPrefetchJob(
+      BlockBasedTable* table, const std::vector<BlockHandle>& block_handles,
+      uint64_t window_size, uint64_t max_batch_size = 0) {
+    auto job = std::make_shared<IOJob>();
+    job->block_handles = block_handles;
+    job->table = table;
+    job->job_options.read_options.async_io = true;
+    job->job_options.read_options.fill_cache = false;
+    job->job_options.block_handles_are_sorted = true;
+    job->job_options.rolling_prefetch_window_size = window_size;
+    job->job_options.rolling_prefetch_max_batch_size = max_batch_size;
+    return job;
+  }
+
   static uint64_t cur_file_num_;
+
+  static uint64_t GetCoalescedReadBytes(
+      const std::vector<BlockHandle>& block_handles) {
+    assert(!block_handles.empty());
+    return block_handles.back().offset() +
+           BlockBasedTable::BlockSizeWithTrailer(block_handles.back()) -
+           block_handles.front().offset();
+  }
 };
 
 uint64_t IODispatcherTest::cur_file_num_ = 1;
+
+TEST_F(IODispatcherTest, ReadSourceDeferredPrefetchCapturesSubmissionInputs) {
+  BlockBasedTableOptions table_options;
+  table_options.no_block_cache = true;
+  table_options.block_cache = nullptr;
+  table_options.block_size = 16 * 1024;
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> handles;
+  ASSERT_OK(CreateAndOpenSST(3, &table, &handles, &table_options));
+  ASSERT_GE(handles.size(), size_t{2});
+  IODispatcherOptions dispatcher_options;
+  dispatcher_options.max_prefetch_memory_bytes =
+      BlockBasedTable::BlockSizeWithTrailer(handles[0]);
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher(dispatcher_options));
+
+  std::shared_ptr<IOJob> occupying_job = std::make_shared<IOJob>();
+  occupying_job->table = table.get();
+  occupying_job->block_handles = {handles[0]};
+  occupying_job->job_options.read_options.fill_cache = false;
+  std::shared_ptr<ReadSet> occupying_reads;
+  ASSERT_OK(dispatcher->SubmitJob(occupying_job, &occupying_reads));
+  ASSERT_EQ(uint64_t{1}, occupying_reads->GetNumSyncReads());
+
+  IODebugContext root;
+  root.read_source_state = std::make_shared<std::atomic<uint8_t>>(0);
+  std::weak_ptr<std::atomic<uint8_t>> submitted_state = root.read_source_state;
+  std::string request_id = "submitted-request";
+  std::shared_ptr<IOJob> deferred_job = std::make_shared<IOJob>();
+  deferred_job->table = table.get();
+  deferred_job->block_handles = {handles[0]};
+  deferred_job->job_options.read_options.fill_cache = false;
+  deferred_job->job_options.read_options.io_debug_context = &root;
+  deferred_job->job_options.read_options.request_id = &request_id;
+  std::shared_ptr<ReadSet> deferred_reads;
+  tracking_fs_->ClearReadOps();
+  ASSERT_OK(dispatcher->SubmitJob(deferred_job, &deferred_reads));
+  ASSERT_TRUE(tracking_fs_->GetReadOps().empty());
+
+  // Caller inputs stay alive but are reused after submission. Deferred work
+  // must keep the submitted byte and request ID, not read the replacement.
+  root.read_source_state = std::make_shared<std::atomic<uint8_t>>(0);
+  request_id = "replacement-request";
+  std::shared_ptr<std::atomic<uint8_t>> original_state = submitted_state.lock();
+  ASSERT_NE(nullptr, original_state);
+  std::thread releasing_thread([&] { occupying_reads->ReleaseBlock(0); });
+  releasing_thread.join();
+  const std::vector<ReadOp> reads = tracking_fs_->GetReadOps();
+  ASSERT_EQ(size_t{1}, reads.size());
+  EXPECT_EQ(original_state.get(), reads[0].source_state);
+  EXPECT_EQ("submitted-request", reads[0].request_id);
+  EXPECT_EQ(
+      ReadSource::kRemoteStorage,
+      static_cast<ReadSource>(original_state->load(std::memory_order_relaxed)));
+  EXPECT_EQ(uint8_t{0},
+            root.read_source_state->load(std::memory_order_relaxed));
+  deferred_reads.reset();
+  deferred_job.reset();
+  original_state.reset();
+  EXPECT_TRUE(submitted_state.expired());
+}
+
+TEST_F(IODispatcherTest, ReadSourceSyncPrefetchAndInactiveContext) {
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = nullptr;
+  table_options.block_size = 16 * 1024;
+  table_options.no_block_cache = true;
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> handles;
+  ASSERT_OK(CreateAndOpenSST(3, &table, &handles, &table_options));
+  ASSERT_GE(handles.size(), size_t{3});
+  handles.resize(3);
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+
+  for (int context_kind : {0, 1, 2}) {
+    SCOPED_TRACE(context_kind);
+    IODebugContext root;
+    if (context_kind == 2) {
+      root.read_source_state = std::make_shared<std::atomic<uint8_t>>(
+          static_cast<uint8_t>(ReadSource::kUnknown));
+    }
+    std::shared_ptr<IOJob> job = std::make_shared<IOJob>();
+    job->table = table.get();
+    job->block_handles = handles;
+    job->job_options.read_options.async_io = false;
+    job->job_options.read_options.fill_cache = false;
+    job->job_options.read_options.io_debug_context =
+        context_kind == 0 ? nullptr : &root;
+    job->job_options.io_coalesce_threshold = 1024 * 1024;
+    tracking_fs_->ClearReadOps();
+    std::shared_ptr<ReadSet> read_set;
+    ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+    ASSERT_NE(nullptr, read_set);
+    EXPECT_GT(read_set->GetNumSyncReads(), 0);
+    for (size_t i = 0; i < handles.size(); ++i) {
+      CachableEntry<Block> block;
+      ASSERT_OK(read_set->ReadIndex(i, &block));
+      ASSERT_NE(nullptr, block.GetValue());
+    }
+    const std::vector<ReadOp> reads = tracking_fs_->GetReadOps();
+    ASSERT_FALSE(reads.empty());
+    for (const ReadOp& read : reads) {
+      EXPECT_EQ(ReadOp::kMultiRead, read.type);
+      EXPECT_EQ(context_kind == 2, read.has_debug_context);
+      EXPECT_EQ(root.read_source_state.get(), read.source_state);
+    }
+    if (root.read_source_state != nullptr) {
+      EXPECT_EQ(ReadSource::kRemoteStorage,
+                static_cast<ReadSource>(
+                    root.read_source_state->load(std::memory_order_relaxed)));
+    }
+  }
+}
+
+TEST_F(IODispatcherTest, ReadSourceAsyncPrefetchRetainsStateThroughPoll) {
+  if (!kIOUringPresent) {
+    ROCKSDB_GTEST_SKIP("Test requires async I/O build support");
+    return;
+  }
+  std::shared_ptr<ControlledAsyncFS> fs =
+      std::make_shared<ControlledAsyncFS>(base_fs_);
+  fs->SetCompleteStrayFirst(false);
+  tracking_fs_ = fs;
+  std::unique_ptr<Env> controlled_env = NewCompositeEnv(fs);
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = nullptr;
+  table_options.block_size = 16 * 1024;
+  table_options.no_block_cache = true;
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> handles;
+  ASSERT_OK(CreateAndOpenSST(
+      3, &table, &handles, &table_options, true /* use_direct_reads */,
+      kNoCompression, false /* allow_mmap_reads */, controlled_env.get()));
+  ASSERT_GE(handles.size(), size_t{3});
+  handles.resize(3);
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+
+  for (int context_kind : {0, 1, 2}) {
+    SCOPED_TRACE(context_kind);
+    std::shared_ptr<IOJob> job = std::make_shared<IOJob>();
+    job->table = table.get();
+    job->block_handles = handles;
+    job->job_options.read_options.async_io = true;
+    job->job_options.read_options.fill_cache = false;
+    job->job_options.io_coalesce_threshold = 1024 * 1024;
+    std::shared_ptr<ReadSet> read_set;
+    std::weak_ptr<std::atomic<uint8_t>> state;
+    {
+      IODebugContext root;
+      if (context_kind == 2) {
+        root.read_source_state = std::make_shared<std::atomic<uint8_t>>(
+            static_cast<uint8_t>(ReadSource::kUnknown));
+        state = root.read_source_state;
+      }
+      job->job_options.read_options.io_debug_context =
+          context_kind == 0 ? nullptr : &root;
+      tracking_fs_->ClearReadOps();
+      ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+      ASSERT_NE(nullptr, read_set);
+      EXPECT_GT(tracking_fs_->GetReadAsyncCount(), 0);
+      for (const ReadOp& read : tracking_fs_->GetReadOps()) {
+        EXPECT_EQ(ReadOp::kReadAsync, read.type);
+        EXPECT_EQ(context_kind == 2, read.has_debug_context);
+        EXPECT_EQ(root.read_source_state.get(), read.source_state);
+      }
+      // The submitted I/O has its own context. This job issues no further I/O.
+      job->job_options.read_options.io_debug_context = nullptr;
+    }
+    std::shared_ptr<std::atomic<uint8_t>> retained = state.lock();
+    if (context_kind == 2) {
+      ASSERT_NE(nullptr, retained);
+    }
+    for (size_t i = 0; i < handles.size(); ++i) {
+      CachableEntry<Block> block;
+      ASSERT_OK(read_set->ReadIndex(i, &block));
+      ASSERT_NE(nullptr, block.GetValue());
+    }
+    if (context_kind == 2) {
+      EXPECT_EQ(
+          ReadSource::kRemoteStorage,
+          static_cast<ReadSource>(retained->load(std::memory_order_relaxed)));
+    }
+    retained.reset();
+    read_set.reset();
+    job.reset();
+    EXPECT_TRUE(state.expired());
+  }
+}
 
 TEST_F(IODispatcherTest, BasicSSTRead) {
   std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
@@ -772,6 +1344,441 @@ TEST_F(IODispatcherTest, BasicSSTRead) {
                          read_set->GetNumAsyncReads() +
                          read_set->GetNumCacheHits();
   ASSERT_EQ(total_reads, block_handles.size());
+}
+
+// A prefetched data block that suffers bit rot has to fail the read rather
+// than reach the caller as valid keys, and must stay out of the shared block
+// cache, where readers that never prefetched would pick it up on a hit.
+TEST_F(IODispatcherTest, CorruptPrefetchedBlockFailsChecksumVerification) {
+  std::shared_ptr<Statistics> statistics = CreateDBStatistics();
+
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+  table_options.block_size = 16 * 1024;
+  table_options.no_block_cache = false;
+
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> block_handles;
+  ASSERT_OK(CreateAndOpenSST(8, &table, &block_handles, &table_options,
+                             false /* use_direct_reads */, kNoCompression,
+                             false /* allow_mmap_reads */,
+                             nullptr /* env_override */, statistics));
+  ASSERT_FALSE(block_handles.empty());
+  block_handles.resize(1);
+
+  const uint64_t data_blocks_cached_before =
+      statistics->getTickerCount(BLOCK_CACHE_DATA_ADD);
+  tracking_fs_->CorruptReadsAtOffset(block_handles[0].offset());
+
+  auto job = std::make_shared<IOJob>();
+  job->block_handles = block_handles;
+  job->table = table.get();
+  job->job_options.read_options.async_io = false;
+  // The sync and async dispatcher paths share the block-construction helper
+  // this exercises, so pinning the sync path keeps the test independent of
+  // io_uring availability.
+  ASSERT_TRUE(job->job_options.read_options.verify_checksums);
+
+  IODispatcherOptions dispatcher_options;
+  dispatcher_options.max_prefetch_memory_bytes = 1024 * 1024;
+  dispatcher_options.statistics = statistics.get();
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher(dispatcher_options));
+  std::shared_ptr<ReadSet> read_set;
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+  ASSERT_NE(read_set, nullptr);
+  EXPECT_EQ(statistics->getTickerCount(BLOCK_CHECKSUM_MISMATCH_COUNT), 1);
+  EXPECT_EQ(statistics->getTickerCount(PREFETCH_MEMORY_BYTES_GRANTED),
+            statistics->getTickerCount(PREFETCH_MEMORY_BYTES_RELEASED));
+
+  CachableEntry<Block> block;
+  const Status s = read_set->ReadIndex(0, &block);
+  ASSERT_GT(tracking_fs_->GetCorruptHits(), 0u);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+
+  // A rejected prefetch falls back to the ordinary block-fetch path, which
+  // re-reads and rejects the block again, so more than one mismatch is
+  // expected here.
+  EXPECT_GE(statistics->getTickerCount(BLOCK_CHECKSUM_MISMATCH_COUNT), 2);
+  EXPECT_EQ(data_blocks_cached_before,
+            statistics->getTickerCount(BLOCK_CACHE_DATA_ADD));
+}
+
+TEST_F(IODispatcherTest, TruncatedPrefetchedBlockFailsBeforeConstruction) {
+  std::shared_ptr<Statistics> statistics = CreateDBStatistics();
+
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+  table_options.block_size = 16 * 1024;
+  table_options.no_block_cache = false;
+
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> block_handles;
+  ASSERT_OK(CreateAndOpenSST(8, &table, &block_handles, &table_options,
+                             false /* use_direct_reads */, kNoCompression,
+                             false /* allow_mmap_reads */,
+                             nullptr /* env_override */, statistics));
+  ASSERT_FALSE(block_handles.empty());
+  block_handles.resize(1);
+
+  const uint64_t data_blocks_cached_before =
+      statistics->getTickerCount(BLOCK_CACHE_DATA_ADD);
+  tracking_fs_->TruncateReadsAtOffset(block_handles[0].offset() +
+                                      block_handles[0].size());
+
+  auto job = std::make_shared<IOJob>();
+  job->block_handles = block_handles;
+  job->table = table.get();
+  job->job_options.read_options.async_io = false;
+
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+  std::shared_ptr<ReadSet> read_set;
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+  ASSERT_NE(read_set, nullptr);
+
+  CachableEntry<Block> block;
+  const Status s = read_set->ReadIndex(0, &block);
+  ASSERT_GE(tracking_fs_->GetTruncateHits(), 2u);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  EXPECT_EQ(data_blocks_cached_before,
+            statistics->getTickerCount(BLOCK_CACHE_DATA_ADD));
+}
+
+TEST_F(IODispatcherTest,
+       CorruptAsyncPrefetchKeepsValidSiblingAndRetriesFailedBlock) {
+  auto controlled_fs = std::make_shared<ControlledAsyncFS>(base_fs_);
+  controlled_fs->SetCompleteStrayFirst(false);
+  tracking_fs_ = controlled_fs;
+  std::unique_ptr<Env> controlled_env = NewCompositeEnv(controlled_fs);
+  std::shared_ptr<Statistics> statistics = CreateDBStatistics();
+
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = NewLRUCache(8 * 1024 * 1024);
+  table_options.block_size = 16 * 1024;
+  table_options.no_block_cache = false;
+
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> block_handles;
+  ASSERT_OK(CreateAndOpenSST(8, &table, &block_handles, &table_options,
+                             false /* use_direct_reads */, kNoCompression,
+                             false /* allow_mmap_reads */, controlled_env.get(),
+                             statistics));
+  ASSERT_GE(block_handles.size(), 2);
+  block_handles.resize(2);
+  controlled_fs->CorruptReadsAtOffset(block_handles[1].offset());
+
+  auto job = std::make_shared<IOJob>();
+  job->block_handles = block_handles;
+  job->table = table.get();
+  job->job_options.read_options.async_io = true;
+  job->job_options.io_coalesce_threshold = 1024 * 1024;
+
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+  std::shared_ptr<ReadSet> read_set;
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+  ASSERT_NE(read_set, nullptr);
+  ASSERT_EQ(controlled_fs->GetReadAsyncCount(), 1);
+
+  CachableEntry<Block> first_block;
+  ASSERT_OK(read_set->ReadIndex(0, &first_block));
+  ASSERT_NE(first_block.GetValue(), nullptr);
+
+  CachableEntry<Block> second_block;
+  ASSERT_OK(read_set->ReadIndex(1, &second_block));
+  ASSERT_NE(second_block.GetValue(), nullptr);
+  EXPECT_EQ(controlled_fs->GetCorruptHits(), 1u);
+  EXPECT_EQ(statistics->getTickerCount(BLOCK_CHECKSUM_MISMATCH_COUNT), 1);
+  EXPECT_EQ(read_set->GetNumAsyncReads(), 2);
+  EXPECT_EQ(read_set->GetNumSyncReads(), 1);
+}
+
+TEST(ParallelAsyncIOMaterializerTest, CallerHandlesRejectedJobs) {
+  RejectingEnv env;
+  std::atomic<size_t> materialized_items{0};
+  ParallelAsyncIOMaterializer::Materialize(
+      &env, 4, [&](size_t begin, size_t end) {
+        materialized_items.fetch_add(end - begin, std::memory_order_relaxed);
+      });
+  EXPECT_EQ(materialized_items.load(std::memory_order_relaxed), 4);
+}
+
+TEST(ParallelAsyncIOMaterializerTest, CallerHandlesPoolResizeToZero) {
+  Env* env = Env::Default();
+  ScopedReadPoolThreads scoped_read_pool(env, 1);
+  env->SetBackgroundThreads(0, Env::Priority::READ);
+
+  std::atomic<size_t> materialized_items{0};
+  ParallelAsyncIOMaterializer::Materialize(
+      env, 4, [&](size_t begin, size_t end) {
+        materialized_items.fetch_add(end - begin, std::memory_order_relaxed);
+      });
+  EXPECT_EQ(materialized_items.load(std::memory_order_relaxed), 4);
+}
+
+TEST(ParallelAsyncIOMaterializerTest, CallerHandlesInvocationFromPoolWorker) {
+  Env* env = Env::Default();
+  ScopedReadPoolThreads scoped_read_pool(env, 1);
+
+  std::promise<void> finished;
+  std::future<void> finished_future = finished.get_future();
+  std::atomic<size_t> materialized_items{0};
+  struct WorkerState {
+    Env* env;
+    std::atomic<size_t>* materialized_items;
+    std::promise<void>* finished;
+  } worker_state{env, &materialized_items, &finished};
+  env->Schedule(
+      [](void* arg) {
+        auto* state = static_cast<WorkerState*>(arg);
+        ParallelAsyncIOMaterializer::Materialize(
+            state->env, 4, [&](size_t begin, size_t end) {
+              state->materialized_items->fetch_add(end - begin,
+                                                   std::memory_order_relaxed);
+            });
+        state->finished->set_value();
+      },
+      &worker_state, Env::Priority::READ);
+
+  const std::future_status wait_status =
+      finished_future.wait_for(std::chrono::seconds(10));
+  if (wait_status != std::future_status::ready) {
+    env->SetBackgroundThreads(2, Env::Priority::READ);
+    finished_future.wait();
+  }
+  EXPECT_EQ(wait_status, std::future_status::ready);
+  EXPECT_EQ(materialized_items.load(std::memory_order_relaxed), 4);
+}
+
+TEST(ParallelAsyncIOMaterializerTest,
+     RethrowsMaterializationExceptionAfterJoin) {
+  Env* env = Env::Default();
+  ScopedReadPoolThreads scoped_read_pool(env, 2);
+
+  std::atomic<size_t> finished_ranges{0};
+  EXPECT_THROW(ParallelAsyncIOMaterializer::Materialize(
+                   env, 3,
+                   [&](size_t begin, size_t /*end*/) {
+                     if (begin == 0) {
+                       throw std::runtime_error("materialization failed");
+                     }
+                     finished_ranges.fetch_add(1, std::memory_order_relaxed);
+                   }),
+               std::runtime_error);
+  EXPECT_EQ(finished_ranges.load(std::memory_order_relaxed), 2);
+}
+
+TEST(ParallelAsyncIOMaterializerTest, DoesNotAccumulateJobsBehindStalledPool) {
+  StalledEnv env(4);
+
+  std::atomic<size_t> materialized_items{0};
+  for (size_t batch = 0; batch < 32; ++batch) {
+    ParallelAsyncIOMaterializer::Materialize(
+        &env, 4, [&](size_t begin, size_t end) {
+          materialized_items.fetch_add(end - begin, std::memory_order_relaxed);
+        });
+  }
+  EXPECT_EQ(materialized_items.load(std::memory_order_relaxed), 128);
+  EXPECT_EQ(env.GetThreadPoolQueueLen(Env::Priority::READ), 0);
+  EXPECT_EQ(env.read_unschedule_calls(), 32);
+}
+
+TEST(ParallelAsyncIOMaterializerTest, BusyPoolRunsInlineWithoutUnschedule) {
+  StalledEnv env(4);
+  env.Schedule([](void*) {}, nullptr, Env::Priority::READ, nullptr, nullptr);
+
+  std::atomic<size_t> materialized_items{0};
+  ParallelAsyncIOMaterializer::Materialize(
+      &env, 4, [&](size_t begin, size_t end) {
+        materialized_items.fetch_add(end - begin, std::memory_order_relaxed);
+      });
+  EXPECT_EQ(materialized_items.load(std::memory_order_relaxed), 4);
+  EXPECT_EQ(env.GetThreadPoolQueueLen(Env::Priority::READ), 1);
+  EXPECT_EQ(env.read_unschedule_calls(), 0);
+}
+
+TEST_F(IODispatcherTest, ZeroThreadPoolPreservesInlineMaterialization) {
+  std::shared_ptr<ControlledAsyncFS> controlled_fs =
+      std::make_shared<ControlledAsyncFS>(base_fs_);
+  controlled_fs->SetCompleteStrayFirst(false);
+  tracking_fs_ = controlled_fs;
+  std::unique_ptr<Env> controlled_env = NewCompositeEnv(controlled_fs);
+  ScopedReadPoolThreads scoped_read_pool(controlled_env.get(), 0);
+
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> block_handles;
+  ASSERT_OK(CreateAndOpenSST(4, &table, &block_handles, nullptr, false,
+                             kNoCompression, false, controlled_env.get()));
+
+  std::shared_ptr<IOJob> job = std::make_shared<IOJob>();
+  job->block_handles = block_handles;
+  job->table = table.get();
+  job->job_options.read_options.async_io = true;
+  job->job_options.io_coalesce_threshold = 1024 * 1024;
+  job->job_options.use_parallel_async_io_block_decompression = true;
+
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+  std::shared_ptr<ReadSet> read_set;
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+  ASSERT_EQ(controlled_fs->GetReadAsyncCount(), 1);
+
+  std::atomic<bool> parallel_materialization_seen{false};
+  SyncPoint* sync_point = SyncPoint::GetInstance();
+  ScopedSyncPointCallbacks sync_point_callbacks(sync_point);
+  sync_point->SetCallBack("ParallelAsyncIOMaterializer::MaterializeBlock",
+                          [&](void*) { parallel_materialization_seen = true; });
+  sync_point->EnableProcessing();
+
+  const std::thread::id reader_thread = std::this_thread::get_id();
+  CachableEntry<Block> block;
+  ASSERT_OK(read_set->ReadIndex(0, &block));
+  EXPECT_NE(block.GetValue(), nullptr);
+  EXPECT_EQ(controlled_fs->poll_thread(), reader_thread);
+  EXPECT_FALSE(parallel_materialization_seen);
+}
+
+TEST_F(IODispatcherTest, ParallelMaterializationUsesWorkersAndJoins) {
+  std::shared_ptr<ControlledAsyncFS> controlled_fs =
+      std::make_shared<ControlledAsyncFS>(base_fs_);
+  controlled_fs->SetCompleteStrayFirst(false);
+  tracking_fs_ = controlled_fs;
+  std::unique_ptr<Env> controlled_env = NewCompositeEnv(controlled_fs);
+  ScopedReadPoolThreads scoped_read_pool(controlled_env.get(), 4);
+
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> block_handles;
+  ASSERT_OK(CreateAndOpenSST(4, &table, &block_handles, nullptr, false,
+                             kSnappyCompression, false, controlled_env.get()));
+  ASSERT_EQ(block_handles.size(), 4);
+
+  std::promise<void> all_workers_entered;
+  auto all_workers_entered_future = all_workers_entered.get_future();
+  std::promise<void> allow_materialization;
+  auto allow_materialization_future =
+      allow_materialization.get_future().share();
+  std::atomic<size_t> workers_entered{0};
+  SyncPoint* sync_point = SyncPoint::GetInstance();
+  ScopedSyncPointCallbacks sync_point_callbacks(sync_point);
+  sync_point->SetCallBack("ParallelAsyncIOMaterializer::MaterializeBlock",
+                          [&](void*) {
+                            if (workers_entered.fetch_add(1) + 1 == 4) {
+                              all_workers_entered.set_value();
+                            }
+                            allow_materialization_future.wait();
+                          });
+  sync_point->EnableProcessing();
+
+  std::shared_ptr<IOJob> job = std::make_shared<IOJob>();
+  job->block_handles = block_handles;
+  job->table = table.get();
+  job->job_options.read_options.async_io = true;
+  job->job_options.io_coalesce_threshold = 1024 * 1024;
+  job->job_options.use_parallel_async_io_block_decompression = true;
+
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+  std::shared_ptr<ReadSet> read_set;
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+  ASSERT_EQ(controlled_fs->GetReadAsyncCount(), 1);
+
+  std::promise<std::thread::id> reader_thread;
+  auto reader_thread_future = reader_thread.get_future();
+  std::future<std::pair<Status, bool>> read_result =
+      std::async(std::launch::async, [&]() {
+        reader_thread.set_value(std::this_thread::get_id());
+        CachableEntry<Block> block;
+        Status status = read_set->ReadIndex(0, &block);
+        return std::make_pair(std::move(status), block.GetValue() != nullptr);
+      });
+
+  const std::future_status entered_status =
+      all_workers_entered_future.wait_for(std::chrono::seconds(10));
+  if (entered_status != std::future_status::ready) {
+    allow_materialization.set_value();
+  }
+  ASSERT_EQ(entered_status, std::future_status::ready);
+  EXPECT_EQ(read_result.wait_for(std::chrono::seconds(0)),
+            std::future_status::timeout);
+
+  allow_materialization.set_value();
+  std::pair<Status, bool> result = read_result.get();
+  ASSERT_OK(result.first);
+  EXPECT_TRUE(result.second);
+  EXPECT_EQ(controlled_fs->poll_thread(), reader_thread_future.get());
+
+  for (size_t i = 1; i < block_handles.size(); ++i) {
+    CachableEntry<Block> block;
+    ASSERT_OK(read_set->ReadIndex(i, &block));
+    EXPECT_NE(block.GetValue(), nullptr);
+  }
+}
+
+TEST_F(IODispatcherTest, ReadScopedProviderSupportsParallelMaterialization) {
+  if (!Snappy_Supported()) {
+    ROCKSDB_GTEST_SKIP("Test requires Snappy support");
+    return;
+  }
+
+  std::shared_ptr<ControlledAsyncFS> controlled_fs =
+      std::make_shared<ControlledAsyncFS>(base_fs_);
+  controlled_fs->SetCompleteStrayFirst(false);
+  tracking_fs_ = controlled_fs;
+  std::unique_ptr<Env> controlled_env = NewCompositeEnv(controlled_fs);
+  ScopedReadPoolThreads scoped_read_pool(controlled_env.get(), 4);
+
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = nullptr;
+  table_options.no_block_cache = true;
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> block_handles;
+  ASSERT_OK(CreateAndOpenSST(4, &table, &block_handles, &table_options, false,
+                             kSnappyCompression, false, controlled_env.get()));
+
+  TestReadScopedBlockBufferProvider provider;
+  std::shared_ptr<IOJob> job = std::make_shared<IOJob>();
+  job->block_handles = block_handles;
+  job->table = table.get();
+  job->job_options.read_options.async_io = true;
+  job->job_options.read_options.read_scoped_block_buffer_provider = &provider;
+  job->job_options.io_coalesce_threshold = 1024 * 1024;
+  job->job_options.use_parallel_async_io_block_decompression = true;
+
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+  std::shared_ptr<ReadSet> read_set;
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+
+  std::promise<void> all_allocations_entered;
+  std::future<void> all_allocations_entered_future =
+      all_allocations_entered.get_future();
+  std::promise<void> allow_allocations;
+  std::shared_future<void> allow_allocations_future =
+      allow_allocations.get_future().share();
+  std::atomic<size_t> allocations_entered{0};
+  provider.SetBeforeAllocate([&]() {
+    if (allocations_entered.fetch_add(1) + 1 == 4) {
+      all_allocations_entered.set_value();
+    }
+    allow_allocations_future.wait();
+  });
+
+  std::future<std::pair<Status, bool>> read_result =
+      std::async(std::launch::async, [&]() {
+        CachableEntry<Block> block;
+        Status status = read_set->ReadIndex(0, &block);
+        return std::make_pair(std::move(status), block.GetValue() != nullptr);
+      });
+
+  const std::future_status entered_status =
+      all_allocations_entered_future.wait_for(std::chrono::seconds(10));
+  if (entered_status != std::future_status::ready) {
+    allow_allocations.set_value();
+  }
+  ASSERT_EQ(entered_status, std::future_status::ready);
+  EXPECT_EQ(read_result.wait_for(std::chrono::seconds(0)),
+            std::future_status::timeout);
+
+  allow_allocations.set_value();
+  std::pair<Status, bool> result = read_result.get();
+  ASSERT_OK(result.first);
+  EXPECT_TRUE(result.second);
+  EXPECT_EQ(allocations_entered.load(), 4);
 }
 
 // Verifies that setting a read-scoped provider makes IODispatcher data-block
@@ -1519,12 +2526,14 @@ TEST_F(IODispatcherTest, StatisticsTracking) {
   std::shared_ptr<ReadSet> read_set2;
   s = dispatcher->SubmitJob(job, &read_set2);
   ASSERT_OK(s);
+  EXPECT_EQ(read_set2->GetNumCacheHits(), block_handles.size());
 
   for (size_t i = 0; i < block_handles.size(); ++i) {
     CachableEntry<Block> block;
     Status read_status = read_set2->ReadIndex(i, &block);
     ASSERT_OK(read_status);
     ASSERT_NE(block.GetValue(), nullptr);
+    read_set2->ReleaseBlock(i);
   }
 
   // After reading all blocks, verify statistics
@@ -1535,6 +2544,107 @@ TEST_F(IODispatcherTest, StatisticsTracking) {
   // Total reads should equal number of blocks
   uint64_t total_reads = num_sync + num_async + num_cache;
   ASSERT_EQ(total_reads, block_handles.size());
+}
+
+TEST_F(IODispatcherTest, SyncPrefetchRecordsDataBlockPerfCounters) {
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = nullptr;
+  table_options.block_size = 16 * 1024;
+  table_options.no_block_cache = true;
+
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> block_handles;
+  ASSERT_OK(CreateAndOpenSST(10, &table, &block_handles, &table_options));
+  ASSERT_GE(block_handles.size(), 7);
+
+  const std::vector<BlockHandle> test_handles = {
+      block_handles[0], block_handles[2], block_handles[4], block_handles[6]};
+  const uint64_t expected_block_read_bytes =
+      GetCoalescedReadBytes(test_handles);
+  uint64_t selected_block_bytes = 0;
+  for (const auto& block_handle : test_handles) {
+    selected_block_bytes += BlockBasedTable::BlockSizeWithTrailer(block_handle);
+  }
+  ASSERT_GT(expected_block_read_bytes, selected_block_bytes);
+
+  auto job = std::make_shared<IOJob>();
+  job->block_handles = test_handles;
+  job->table = table.get();
+  job->job_options.read_options.async_io = false;
+  job->job_options.io_coalesce_threshold = 1024 * 1024;
+
+  tracking_fs_->ClearReadOps();
+  SetPerfLevel(kEnableCount);
+  get_perf_context()->Reset();
+
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+  std::shared_ptr<ReadSet> read_set;
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+  ASSERT_NE(read_set, nullptr);
+
+  EXPECT_EQ(get_perf_context()->block_read_count, test_handles.size());
+  EXPECT_EQ(get_perf_context()->block_read_byte, expected_block_read_bytes);
+  EXPECT_EQ(get_perf_context()->data_block_read_byte,
+            expected_block_read_bytes);
+
+  const auto read_ops = tracking_fs_->GetReadOps();
+  ASSERT_EQ(read_ops.size(), 1);
+  ASSERT_EQ(read_ops[0].type, ReadOp::kMultiRead);
+  ASSERT_EQ(read_ops[0].requests.size(), 1);
+  EXPECT_EQ(read_ops[0].requests[0].second, expected_block_read_bytes);
+}
+
+TEST_F(IODispatcherTest, AsyncPrefetchRecordsDataBlockPerfCounters) {
+  if (!kIOUringPresent) {
+    ROCKSDB_GTEST_SKIP("Test requires io_uring support");
+    return;
+  }
+
+  auto controlled_fs = std::make_shared<ControlledAsyncFS>(base_fs_);
+  controlled_fs->SetCompleteStrayFirst(false);
+  tracking_fs_ = controlled_fs;
+  std::unique_ptr<Env> controlled_env = NewCompositeEnv(controlled_fs);
+
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = nullptr;
+  table_options.block_size = 16 * 1024;
+  table_options.no_block_cache = true;
+
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> block_handles;
+  ASSERT_OK(CreateAndOpenSST(
+      8, &table, &block_handles, &table_options, true /* use_direct_reads */,
+      kNoCompression, false /* allow_mmap_reads */, controlled_env.get()));
+  ASSERT_GE(block_handles.size(), 3);
+
+  block_handles.resize(3);
+  const uint64_t expected_block_read_bytes =
+      GetCoalescedReadBytes(block_handles);
+
+  auto job = std::make_shared<IOJob>();
+  job->block_handles = block_handles;
+  job->table = table.get();
+  job->job_options.read_options.async_io = true;
+  job->job_options.io_coalesce_threshold = 1024 * 1024;
+
+  tracking_fs_->ClearReadOps();
+  SetPerfLevel(kEnableCount);
+  get_perf_context()->Reset();
+
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+  std::shared_ptr<ReadSet> read_set;
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+  ASSERT_NE(read_set, nullptr);
+  ASSERT_EQ(tracking_fs_->GetReadAsyncCount(), 1);
+
+  CachableEntry<Block> block;
+  ASSERT_OK(read_set->ReadIndex(0, &block));
+  ASSERT_NE(block.GetValue(), nullptr);
+
+  EXPECT_EQ(get_perf_context()->block_read_count, block_handles.size());
+  EXPECT_EQ(get_perf_context()->block_read_byte, expected_block_read_bytes);
+  EXPECT_EQ(get_perf_context()->data_block_read_byte,
+            expected_block_read_bytes);
 }
 
 TEST_F(IODispatcherTest, AsyncReadLatencyHistograms) {
@@ -2193,6 +3303,57 @@ TEST_F(IODispatcherTest, BlockReleaseTriggersWaitingJob) {
   }
 }
 
+TEST_F(IODispatcherTest, DrainedSchedulerDoesNotStrandWaitingJob) {
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = nullptr;
+  table_options.block_size = 16 * 1024;
+  table_options.no_block_cache = true;
+
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> block_handles;
+  ASSERT_OK(CreateAndOpenSST(20, &table, &block_handles, &table_options));
+  ASSERT_GE(block_handles.size(), 2);
+
+  size_t second_block = 1;
+  const size_t budget =
+      BlockBasedTable::BlockSizeWithTrailer(block_handles.front());
+  while (second_block < block_handles.size() &&
+         BlockBasedTable::BlockSizeWithTrailer(block_handles[second_block]) >
+             budget) {
+    ++second_block;
+  }
+  ASSERT_LT(second_block, block_handles.size());
+
+  IODispatcherOptions options;
+  options.max_prefetch_memory_bytes = budget;
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher(options));
+
+  auto first_job = std::make_shared<IOJob>();
+  first_job->block_handles = {block_handles.front(),
+                              block_handles[second_block]};
+  first_job->table = table.get();
+  first_job->job_options.read_options.async_io = false;
+  first_job->job_options.block_handles_are_sorted = true;
+
+  std::shared_ptr<ReadSet> first_read_set;
+  ASSERT_OK(dispatcher->SubmitJob(first_job, &first_read_set));
+  ASSERT_EQ(first_read_set->GetNumBlocksPrefetched(), 1);
+
+  auto waiting_job = std::make_shared<IOJob>();
+  waiting_job->block_handles = {block_handles.front()};
+  waiting_job->table = table.get();
+  waiting_job->job_options.read_options.async_io = false;
+  waiting_job->job_options.block_handles_are_sorted = true;
+
+  std::shared_ptr<ReadSet> waiting_read_set;
+  ASSERT_OK(dispatcher->SubmitJob(waiting_job, &waiting_read_set));
+  ASSERT_EQ(waiting_read_set->GetNumBlocksPrefetched(), 0);
+
+  first_read_set->ReleaseBlock(1);
+  first_read_set->ReleaseBlock(0);
+  EXPECT_EQ(waiting_read_set->GetNumBlocksPrefetched(), 1);
+}
+
 // Test that multiple ReadSets share the memory budget
 TEST_F(IODispatcherTest, MultipleReadSetsShareMemoryBudget) {
   IODispatcherOptions opts;
@@ -2345,6 +3506,310 @@ TEST_F(IODispatcherTest, MemoryReleasedOnReadSetDestruction) {
     ASSERT_OK(read_status);
     ASSERT_NE(block.GetValue(), nullptr);
   }
+}
+
+TEST_F(IODispatcherTest, ReadSetOutlivesDispatcher) {
+  auto statistics = CreateDBStatistics();
+  IODispatcherOptions options;
+  options.max_prefetch_memory_bytes = 10 * 1024 * 1024;
+  options.statistics = statistics.get();
+
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> block_handles;
+  ASSERT_OK(CreateAndOpenSST(20, &table, &block_handles));
+
+  std::shared_ptr<ReadSet> read_set;
+  {
+    std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher(options));
+    auto job = std::make_shared<IOJob>();
+    job->block_handles = block_handles;
+    job->table = table.get();
+    job->job_options.read_options.async_io = false;
+    ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+  }
+
+  const uint64_t released_before =
+      statistics->getTickerCount(PREFETCH_MEMORY_BYTES_RELEASED);
+  for (size_t block_index = 0; block_index < block_handles.size();
+       ++block_index) {
+    read_set->ReleaseBlock(block_index);
+  }
+  EXPECT_EQ(released_before,
+            statistics->getTickerCount(PREFETCH_MEMORY_BYTES_RELEASED));
+
+  for (size_t block_index = 0; block_index < block_handles.size();
+       ++block_index) {
+    CachableEntry<Block> block;
+    ASSERT_OK(read_set->ReadIndex(block_index, &block));
+    ASSERT_NE(block.GetValue(), nullptr);
+  }
+}
+
+TEST_F(IODispatcherTest, RollingPrefetchChecksPrerequisites) {
+  if (!kIOUringPresent) {
+    ROCKSDB_GTEST_SKIP("Async IO not supported on this platform");
+    return;
+  }
+
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> block_handles;
+  ASSERT_OK(CreateAndOpenSST(12, &table, &block_handles));
+  ASSERT_GE(block_handles.size(), 2);
+
+  size_t rolling_dispatches = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "RollingPrefetchScheduler::DispatchNext:WindowCount",
+      [&](void* /*arg*/) { ++rolling_dispatches; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const uint64_t window_size =
+      BlockBasedTable::BlockSizeWithTrailer(block_handles[0]) +
+      BlockBasedTable::BlockSizeWithTrailer(block_handles[1]);
+  std::shared_ptr<ReadSet> read_set;
+
+  auto job = MakeRollingPrefetchJob(table.get(), block_handles, window_size);
+  job->job_options.read_options.async_io = false;
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+  read_set.reset();
+
+  job = MakeRollingPrefetchJob(table.get(), block_handles, window_size);
+  job->job_options.block_handles_are_sorted = false;
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+  read_set.reset();
+
+  IODispatcherOptions options;
+  options.max_prefetch_memory_bytes = 1 << 30;
+  dispatcher.reset(NewIODispatcher(options));
+  job = MakeRollingPrefetchJob(table.get(), block_handles, window_size);
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+  read_set.reset();
+
+  EXPECT_EQ(rolling_dispatches, 0);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+TEST_F(IODispatcherTest, RollingPrefetchBatchesWithinByteBudget) {
+  if (!kIOUringPresent) {
+    ROCKSDB_GTEST_SKIP("Async IO not supported on this platform");
+    return;
+  }
+
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> all_block_handles;
+  ASSERT_OK(CreateAndOpenSST(32, &table, &all_block_handles));
+  ASSERT_GE(all_block_handles.size(), 16);
+
+  std::vector<BlockHandle> block_handles;
+  for (size_t i = 0; i < 16; i += 2) {
+    block_handles.push_back(all_block_handles[i]);
+  }
+  const uint64_t byte_budget =
+      BlockBasedTable::BlockSizeWithTrailer(block_handles[0]) +
+      BlockBasedTable::BlockSizeWithTrailer(block_handles[1]) +
+      BlockBasedTable::BlockSizeWithTrailer(block_handles[2]);
+
+  std::vector<size_t> dispatched_window_counts;
+  SyncPoint::GetInstance()->SetCallBack(
+      "RollingPrefetchScheduler::DispatchNext:WindowCount", [&](void* arg) {
+        dispatched_window_counts.push_back(*static_cast<size_t*>(arg));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  auto job = MakeRollingPrefetchJob(table.get(), block_handles, byte_budget);
+  job->job_options.io_coalesce_threshold = 0;
+  std::shared_ptr<ReadSet> read_set;
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+  ASSERT_EQ(dispatched_window_counts, std::vector<size_t>({3}));
+
+  CachableEntry<Block> block;
+  ASSERT_OK(read_set->ReadIndex(0, &block));
+  ASSERT_EQ(dispatched_window_counts.size(), 2);
+  EXPECT_GT(dispatched_window_counts.back(), 1);
+  ASSERT_OK(read_set->ReadIndex(1, &block));
+  EXPECT_EQ(dispatched_window_counts.size(), 2);
+
+  for (size_t i = 2; i < block_handles.size(); ++i) {
+    ASSERT_OK(read_set->ReadIndex(i, &block));
+    ASSERT_NE(block.GetValue(), nullptr);
+  }
+  EXPECT_EQ(read_set->GetNumSyncReads(), 0);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+TEST_F(IODispatcherTest, RollingPrefetchDispatchesOversizedWindow) {
+  if (!kIOUringPresent) {
+    ROCKSDB_GTEST_SKIP("Async IO not supported on this platform");
+    return;
+  }
+
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> block_handles;
+  ASSERT_OK(CreateAndOpenSST(12, &table, &block_handles));
+  ASSERT_GE(block_handles.size(), 2);
+
+  std::vector<size_t> dispatched_window_counts;
+  SyncPoint::GetInstance()->SetCallBack(
+      "RollingPrefetchScheduler::DispatchNext:WindowCount", [&](void* arg) {
+        dispatched_window_counts.push_back(*static_cast<size_t*>(arg));
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const uint64_t byte_budget =
+      BlockBasedTable::BlockSizeWithTrailer(block_handles[0]) - 1;
+  auto job = MakeRollingPrefetchJob(table.get(), block_handles, byte_budget);
+  std::shared_ptr<ReadSet> read_set;
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+  ASSERT_EQ(dispatched_window_counts, std::vector<size_t>({1}));
+
+  CachableEntry<Block> block;
+  ASSERT_OK(read_set->ReadIndex(0, &block));
+  EXPECT_EQ(dispatched_window_counts, std::vector<size_t>({1, 1}));
+  EXPECT_EQ(read_set->GetNumSyncReads(), 0);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+TEST_F(IODispatcherTest, RollingPrefetchGrowsAfterStall) {
+  if (!kIOUringPresent) {
+    ROCKSDB_GTEST_SKIP("Async IO not supported on this platform");
+    return;
+  }
+
+  auto controlled_fs = std::make_shared<ControlledAsyncFS>(base_fs_);
+  controlled_fs->SetCompleteStrayFirst(false);
+  controlled_fs->SetPollDelayMicros(1000);
+  tracking_fs_ = controlled_fs;
+  std::unique_ptr<Env> controlled_env = NewCompositeEnv(controlled_fs);
+
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> block_handles;
+  ASSERT_OK(CreateAndOpenSST(
+      32, &table, &block_handles, nullptr /* table_options_override */,
+      false /* use_direct_reads */, kNoCompression,
+      false /* allow_mmap_reads */, controlled_env.get()));
+  ASSERT_GE(block_handles.size(), 8);
+
+  uint64_t window_size = 0;
+  for (const auto& block_handle : block_handles) {
+    window_size = std::max<uint64_t>(
+        window_size, BlockBasedTable::BlockSizeWithTrailer(block_handle));
+  }
+  auto job = MakeRollingPrefetchJob(table.get(), block_handles, window_size,
+                                    window_size * 4);
+  job->job_options.io_coalesce_threshold = 0;
+
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+  std::shared_ptr<ReadSet> read_set;
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+  EXPECT_EQ(controlled_fs->GetReadAsyncCount(), 1);
+
+  CachableEntry<Block> block;
+  ASSERT_OK(read_set->ReadIndex(0, &block));
+  EXPECT_EQ(controlled_fs->GetReadAsyncCount(), 3);
+  controlled_fs->CompletePendingHandles();
+  ASSERT_OK(read_set->ReadIndex(1, &block));
+  EXPECT_EQ(controlled_fs->GetReadAsyncCount(), 5);
+
+  for (const auto& op : controlled_fs->GetReadOps()) {
+    for (const auto& request : op.requests) {
+      EXPECT_LE(request.second, window_size);
+    }
+  }
+}
+
+TEST_F(IODispatcherTest, RollingPrefetchStopsAfterBackwardRead) {
+  if (!kIOUringPresent) {
+    ROCKSDB_GTEST_SKIP("Async IO not supported on this platform");
+    return;
+  }
+
+  auto controlled_fs = std::make_shared<ControlledAsyncFS>(base_fs_);
+  controlled_fs->SetCompleteStrayFirst(false);
+  tracking_fs_ = controlled_fs;
+  std::unique_ptr<Env> controlled_env = NewCompositeEnv(controlled_fs);
+
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> block_handles;
+  ASSERT_OK(CreateAndOpenSST(
+      12, &table, &block_handles, nullptr /* table_options_override */,
+      false /* use_direct_reads */, kNoCompression,
+      false /* allow_mmap_reads */, controlled_env.get()));
+  ASSERT_GE(block_handles.size(), 6);
+
+  const uint64_t window_size =
+      BlockBasedTable::BlockSizeWithTrailer(block_handles[0]) +
+      BlockBasedTable::BlockSizeWithTrailer(block_handles[1]);
+  auto job = MakeRollingPrefetchJob(table.get(), block_handles, window_size);
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+  std::shared_ptr<ReadSet> read_set;
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+
+  CachableEntry<Block> block;
+  ASSERT_OK(read_set->ReadIndex(0, &block));
+  ASSERT_OK(read_set->ReadIndex(2, &block));
+  EXPECT_EQ(read_set->GetNumSyncReads(), 0);
+  ASSERT_OK(read_set->ReadIndex(1, &block));
+  ASSERT_OK(read_set->ReadIndex(block_handles.size() - 1, &block));
+  EXPECT_EQ(read_set->GetNumSyncReads(), 1);
+}
+
+TEST_F(IODispatcherTest, RollingPrefetchRetriesPartialDispatch) {
+  if (!kIOUringPresent) {
+    ROCKSDB_GTEST_SKIP("Async IO not supported on this platform");
+    return;
+  }
+
+  auto controlled_fs = std::make_shared<ControlledAsyncFS>(base_fs_);
+  controlled_fs->SetCompleteStrayFirst(false);
+  tracking_fs_ = controlled_fs;
+  std::unique_ptr<Env> controlled_env = NewCompositeEnv(controlled_fs);
+
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> block_handles;
+  ASSERT_OK(CreateAndOpenSST(
+      12, &table, &block_handles, nullptr /* table_options_override */,
+      false /* use_direct_reads */, kNoCompression,
+      false /* allow_mmap_reads */, controlled_env.get()));
+  ASSERT_GE(block_handles.size(), 6);
+
+  size_t submissions = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "RandomAccessFileReader::ReadAsync:InjectStatus", [&](void* arg) {
+        if (++submissions == 3) {
+          *static_cast<IOStatus*>(arg) =
+              IOStatus::Busy("injected partial dispatch failure");
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  const uint64_t window_size =
+      block_handles[2].offset() +
+      BlockBasedTable::BlockSizeWithTrailer(block_handles[2]) -
+      block_handles[0].offset();
+  auto job = MakeRollingPrefetchJob(table.get(), block_handles, window_size);
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
+  std::shared_ptr<ReadSet> read_set;
+  ASSERT_OK(dispatcher->SubmitJob(job, &read_set));
+  read_set->ReleaseBlock(4);
+
+  CachableEntry<Block> block;
+  ASSERT_OK(read_set->ReadIndex(0, &block));
+  ASSERT_EQ(submissions, 3);
+  ASSERT_OK(read_set->ReadIndex(3, &block));
+  EXPECT_EQ(submissions, 5);
+  ASSERT_OK(read_set->ReadIndex(5, &block));
+  EXPECT_EQ(submissions, 6);
+  EXPECT_EQ(read_set->GetNumSyncReads(), 0);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
 // Test that partial prefetch dispatches as many blocks as memory allows
@@ -2673,9 +4138,8 @@ TEST_F(IODispatcherTest, MemoryAccountingWithPartialGroupConsumption) {
   ASSERT_OK(s);
   ASSERT_NE(read_set, nullptr);
 
-  // Read blocks one at a time and release them
-  // This tests that RemoveFromPending correctly updates pending state
-  // and that TryDispatchPendingPrefetches filters correctly
+  // Verify that discarding blocks updates queued scheduling state before the
+  // memory scheduler selects its next dispatch group.
   for (size_t i = 0; i < block_handles.size(); ++i) {
     CachableEntry<Block> block;
     Status read_status = read_set->ReadIndex(i, &block);
@@ -2986,9 +4450,8 @@ TEST_F(IODispatcherTest, MemoryReleasedAfterReadIndexThenReleaseBlock) {
     ASSERT_GT(stats->getTickerCount(PREFETCH_MEMORY_BYTES_GRANTED), 0);
 
     // Read all blocks -- ReadIndex moves values out of pinned_blocks_.
-    // This also triggers TryDispatchPendingPrefetches as memory is released,
-    // which acquires more memory for pending groups. So granted grows during
-    // this loop.
+    // This also lets the memory scheduler acquire and dispatch pending groups,
+    // so granted grows during this loop.
     for (size_t i = 0; i < block_handles.size(); ++i) {
       CachableEntry<Block> block;
       ASSERT_OK(read_set->ReadIndex(i, &block));
@@ -3001,9 +4464,8 @@ TEST_F(IODispatcherTest, MemoryReleasedAfterReadIndexThenReleaseBlock) {
       read_set->ReleaseBlock(i);
     }
 
-    // Read both counters after all operations complete, since
-    // TryDispatchPendingPrefetches during ReadIndex may have granted additional
-    // memory for pending groups
+    // Read both counters after all operations complete because ReadIndex may
+    // have released memory that was then granted to pending groups.
     uint64_t granted = stats->getTickerCount(PREFETCH_MEMORY_BYTES_GRANTED);
     uint64_t released = stats->getTickerCount(PREFETCH_MEMORY_BYTES_RELEASED);
     // With the bug, released < granted because ReleaseBlock skips
@@ -3332,6 +4794,8 @@ TEST_F(IODispatcherTest, AsyncNotSupportedFallsBackToSync) {
   // Use only the first 4 adjacent blocks
   std::vector<BlockHandle> test_handles(block_handles.begin(),
                                         block_handles.begin() + 4);
+  const uint64_t expected_block_read_bytes =
+      GetCoalescedReadBytes(test_handles);
 
   std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher());
 
@@ -3340,6 +4804,9 @@ TEST_F(IODispatcherTest, AsyncNotSupportedFallsBackToSync) {
   job->table = table.get();
   job->job_options.read_options.async_io = true;         // Request async IO
   job->job_options.io_coalesce_threshold = 1024 * 1024;  // Force coalescing
+
+  SetPerfLevel(kEnableCount);
+  get_perf_context()->Reset();
 
   std::shared_ptr<ReadSet> read_set;
   s = dispatcher->SubmitJob(job, &read_set);
@@ -3366,6 +4833,10 @@ TEST_F(IODispatcherTest, AsyncNotSupportedFallsBackToSync) {
   ASSERT_EQ(read_set->GetNumAsyncReads(), 0);
   ASSERT_EQ(multiread_count, 1);
   ASSERT_EQ(total_requests_in_multireads, 1);
+  EXPECT_EQ(get_perf_context()->block_read_count, test_handles.size());
+  EXPECT_EQ(get_perf_context()->block_read_byte, expected_block_read_bytes);
+  EXPECT_EQ(get_perf_context()->data_block_read_byte,
+            expected_block_read_bytes);
 
   // All blocks should then be readable from the prefetched sync fallback.
   for (size_t i = 0; i < test_handles.size(); ++i) {

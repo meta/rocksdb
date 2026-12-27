@@ -23,12 +23,33 @@ class DBImpl;
 struct DBRecoverContext {
   FlushReason flush_reason;
   bool flush_after_recovery;
+  // A non-zero value is an inclusive upper bound on WAL file handles that
+  // recovery must not reuse. Recovery must not declare success until every
+  // column family has atomically advanced beyond it in the MANIFEST.
+  uint64_t failed_wal_number;
+  // Highest sequence assigned to the write group whose WAL outcome is
+  // indeterminate. Reserving it prevents a later acknowledged write from
+  // reusing a sequence that might exist in the abandoned WAL.
+  uint64_t failed_wal_sequence;
+  // First sequence in the same indeterminate write group. Generic errors keep
+  // this evidence without reserving it, in case a retry later establishes that
+  // the WAL handle is file-scoped and activates the stronger recovery path.
+  uint64_t failed_wal_sequence_start;
 
   DBRecoverContext()
       : flush_reason(FlushReason::kErrorRecovery),
-        flush_after_recovery(false) {}
-  DBRecoverContext(FlushReason reason)
-      : flush_reason(reason), flush_after_recovery(false) {}
+        flush_after_recovery(false),
+        failed_wal_number(0),
+        failed_wal_sequence(0),
+        failed_wal_sequence_start(0) {}
+  explicit DBRecoverContext(FlushReason reason)
+      : flush_reason(reason),
+        flush_after_recovery(false),
+        failed_wal_number(0),
+        failed_wal_sequence(0),
+        failed_wal_sequence_start(0) {}
+
+  bool IsWALWriteErrorRecovery() const { return failed_wal_number != 0; }
 };
 
 class ErrorHandler {
@@ -59,6 +80,11 @@ class ErrorHandler {
 
   void SetBGError(const Status& bg_err, BackgroundErrorReason reason,
                   bool wal_related = false);
+  void SetBGError(const Status& bg_err, BackgroundErrorReason reason,
+                  bool wal_related, DBRecoverContext context);
+
+  void SetBGErrorNoAutoRecovery(const Status& bg_err,
+                                BackgroundErrorReason reason);
 
   Status GetBGError() const { return bg_error_; }
 
@@ -86,6 +112,62 @@ class ErrorHandler {
 
   bool IsRecoveryInProgress() { return recovery_in_prog_; }
 
+  // Whether a WAL writer that saw an I/O error may have its error reset, so
+  // that its buffer write, sync or close is tried again. True only while a
+  // recovery that can still succeed is in progress (background error below
+  // kFatalError). A fatal error is never cleared, so a retry can't help a
+  // recovery succeed.
+  // REQUIRES: db mutex held
+  bool CanRetryFailedWALWrites() const {
+    db_mutex_->AssertHeld();
+    return recovery_in_prog_ &&
+           bg_error_.severity() < Status::Severity::kFatalError;
+  }
+
+  // With manual_wal_flush, a failed WAL buffer write drops the buffer, which
+  // may hold acknowledged writes, and a failed WAL sync leaves the WAL file in
+  // an unknown state. DBImpl marks such a failure when it records it as a
+  // background error, with the DB mutex held, next to SetBGError().
+  // SwitchMemtable() records every failed buffer write, so it marks every
+  // one. WALIOStatusCheck() records a failure only when
+  // DBImpl::WALErrorBecomesBGError() is true. A failure that it does not
+  // record (paranoid_checks off, or a Busy or Incomplete status) only resets
+  // the WAL writer, and the WAL stays in use, so it is not marked.
+  // WALIOStatusCheck() also marks only a failure that may have lost records
+  // of the current WAL (see DBImpl::CurrentWALState). A failed sync or close
+  // of a closed WAL, and a failed WAL directory fsync, are not marked: a
+  // closed WAL had its buffer written when it was closed, the directory fsync
+  // runs after the WAL files were written and synced, and FlushWAL() writes
+  // only the current WAL.
+  // FlushWAL() also marks a failed buffer write right away, before it records
+  // the error, so that a concurrent FlushWAL() sees the mark in that window.
+  // The mark stays until ClearBGError() clears the background error.
+  void MarkManualWALWriteFailed() {
+    manual_wal_write_failed_.store(true, std::memory_order_release);
+  }
+
+  bool ManualWALWriteFailed() const {
+    return manual_wal_write_failed_.load(std::memory_order_acquire);
+  }
+
+  // Returns the background error when FlushWAL() with manual_wal_flush must
+  // not write the WAL buffer, and OK otherwise. FlushWAL() must not write it
+  // while the DB is stopped (kHardError or worse) after a buffer write or
+  // sync of the current WAL failed (ManualWALWriteFailed()). A recovery
+  // memtable switch may have reset the failed WAL writer and moved to a new
+  // WAL, so an OK from the new WAL would hide lost writes. With a healthy
+  // current WAL, FlushWAL() writes the buffer, and syncs it when asked, even
+  // while the DB is stopped, so the synced records survive a crash.
+  // REQUIRES: db mutex held
+  Status GetErrorBlockingManualWALFlush() const {
+    db_mutex_->AssertHeld();
+    if (is_db_stopped_.load(std::memory_order_acquire) &&
+        ManualWALWriteFailed()) {
+      return bg_error_;
+    }
+    return Status::OK();
+  }
+
   // REQUIRES: db mutex held
   bool ReadyForShutdown() {
     db_mutex_->AssertHeld();
@@ -98,7 +180,7 @@ class ErrorHandler {
   void EndAutoRecovery();
 
   void AddFilesToQuarantine(
-      autovector<const autovector<uint64_t>*> files_to_quarantine);
+      const autovector<const autovector<uint64_t>*>& files_to_quarantine);
 
   const autovector<uint64_t>& GetFilesToQuarantine() const {
     db_mutex_->AssertHeld();
@@ -115,9 +197,17 @@ class ErrorHandler {
   DBImpl* db_;
   const ImmutableDBOptions& db_options_;
   Status bg_error_;
-  // A separate Status variable used to record any errors during the
-  // recovery process from hard errors
+  // Records the first error observed during the current recovery attempt.
+  // Read by ClearBGError(), WaitForFlushMemTables(),
+  // AtomicFlushMemTablesToOutputFiles(), and RecoverFromRetryableBGIOError().
+  // Invariant once HandleKnownErrors() finishes listener notification:
+  // recovery_error_.severity() <= bg_error_.severity().
   IOStatus recovery_error_;
+  // Monotonically incremented under db_mutex_ on every write or reset of
+  // recovery_error_, so HandleKnownErrors() does not overwrite a newer
+  // recovery attempt's recovery_error_ after NotifyOnBackgroundError()
+  // releases and re-acquires db_mutex_.
+  uint64_t recovery_error_generation_ = 0;
   // The condition variable used with db_mutex during auto resume for time
   // wait.
   InstrumentedCondVar cv_;
@@ -140,6 +230,8 @@ class ErrorHandler {
   // Used to store the context for recover, such as flush reason.
   DBRecoverContext recover_context_;
   std::atomic<bool> is_db_stopped_;
+  // See MarkManualWALWriteFailed().
+  std::atomic<bool> manual_wal_write_failed_{false};
 
   // The pointer of DB statistics.
   std::shared_ptr<Statistics> bg_error_stats_;
@@ -151,15 +243,30 @@ class ErrorHandler {
   // unsorted.
   autovector<uint64_t> files_to_quarantine_;
 
-  void HandleKnownErrors(const Status& bg_err, BackgroundErrorReason reason);
+  void SetBGErrorImpl(const Status& bg_err, BackgroundErrorReason reason,
+                      bool wal_related, DBRecoverContext context,
+                      bool allow_auto_recovery);
+  void HandleKnownErrors(const Status& bg_err, BackgroundErrorReason reason,
+                         const DBRecoverContext& context,
+                         bool allow_auto_recovery);
+  // REQUIRES: db_mutex_ held. When replacing the general recovery context,
+  // retain WAL facts accumulated from concurrent errors independently.
+  void UpdateRecoveryContext(const DBRecoverContext& context,
+                             bool replace_existing_context);
   Status OverrideNoSpaceError(const Status& bg_error, bool* auto_recovery);
   void RecoverFromNoSpace();
+
+  // REQUIRES: db_mutex_ held. May release and re-acquire it. Called before a
+  // soft error is cleared without DBImpl::ResumeImpl(). Writes a new MANIFEST
+  // and purges obsolete files when the quarantine is not empty or
+  // VersionSet::io_status() is not OK. See the comment at the definition.
+  Status WriteNewManifestBeforeDirectClear();
   void StartRecoverFromRetryableBGIOError(const IOStatus& io_error);
   void RecoverFromRetryableBGIOError();
-  // First, if it is in recovery and the recovery_error is ok. Set the
-  // recovery_error_ to bg_err. Second, if the severity is higher than the
-  // current bg_error_, overwrite it.
-  void CheckAndSetRecoveryAndBGError(const Status& bg_err);
+  // If recovery is in progress, record the first new error for the current
+  // attempt. A more severe error replaces the current background error.
+  void CheckAndSetRecoveryAndBGError(const Status& bg_err,
+                                     const DBRecoverContext& context);
 };
 
 }  // namespace ROCKSDB_NAMESPACE

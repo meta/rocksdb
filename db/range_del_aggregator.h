@@ -6,20 +6,27 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <list>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "db/compaction/compaction_iteration_stats.h"
 #include "db/dbformat.h"
 #include "db/pinned_iterators_manager.h"
-#include "db/range_del_aggregator.h"
 #include "db/range_tombstone_fragmenter.h"
 #include "db/version_edit.h"
 #include "rocksdb/comparator.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #include "rocksdb/types.h"
 #include "table/internal_iterator.h"
 #include "table/table_builder.h"
@@ -288,7 +295,7 @@ class RangeDelAggregator {
  public:
   explicit RangeDelAggregator(const InternalKeyComparator* icmp)
       : icmp_(icmp) {}
-  virtual ~RangeDelAggregator() {}
+  virtual ~RangeDelAggregator() = default;
 
   virtual void AddTombstones(
       std::unique_ptr<FragmentedRangeTombstoneIterator> input_iter,
@@ -347,7 +354,8 @@ class RangeDelAggregator {
 
     // If user-defined timestamp is enabled, `start` and `end` are user keys
     // with timestamp.
-    bool IsRangeOverlapped(const Slice& start, const Slice& end);
+    bool IsRangeOverlapped(const Slice& start, const Slice& end,
+                           bool end_exclusive);
 
    private:
     bool InStripe(SequenceNumber seq) const {
@@ -378,7 +386,7 @@ class ReadRangeDelAggregator final : public RangeDelAggregator {
                          SequenceNumber upper_bound)
       : RangeDelAggregator(icmp),
         rep_(icmp, upper_bound, 0 /* lower_bound */) {}
-  ~ReadRangeDelAggregator() override {}
+  ~ReadRangeDelAggregator() override = default;
 
   using RangeDelAggregator::ShouldDelete;
   void AddTombstones(
@@ -387,14 +395,15 @@ class ReadRangeDelAggregator final : public RangeDelAggregator {
       const InternalKey* largest = nullptr) override;
 
   bool ShouldDelete(const ParsedInternalKey& parsed,
-                    RangeDelPositioningMode mode) final override {
+                    RangeDelPositioningMode mode) final {
     if (rep_.IsEmpty()) {
       return false;
     }
     return ShouldDeleteImpl(parsed, mode);
   }
 
-  bool IsRangeOverlapped(const Slice& start, const Slice& end);
+  bool IsRangeOverlapped(const Slice& start, const Slice& end,
+                         bool end_exclusive);
 
   void InvalidateRangeDelMapPositions() override { rep_.Invalidate(); }
 
@@ -429,7 +438,7 @@ class CompactionRangeDelAggregator : public RangeDelAggregator {
       }
     }
   }
-  ~CompactionRangeDelAggregator() override {}
+  ~CompactionRangeDelAggregator() override = default;
 
   void AddTombstones(
       std::unique_ptr<FragmentedRangeTombstoneIterator> input_iter,

@@ -5,9 +5,12 @@
 
 #pragma once
 
+#include <cassert>
+#include <cstddef>
 #include <initializer_list>
 #include <memory>
 #include <type_traits>
+#include <utility>
 
 #include "rocksdb/rocksdb_namespace.h"
 
@@ -70,7 +73,7 @@ inline To lossless_cast(From x) {
     using ToDeref = typename std::remove_pointer_t<To>;
     static_assert(std::is_integral_v<FromDeref> || std::is_enum_v<FromDeref>,
                   "Only works on integral types");
-    static_assert(std::is_integral_v<ToDeref> || std::is_enum_v<To>,
+    static_assert(std::is_integral_v<ToDeref> || std::is_enum_v<ToDeref>,
                   "Only works on integral types");
     static_assert(sizeof(ToDeref) == sizeof(FromDeref), "Must be lossless");
     return reinterpret_cast<To>(x);
@@ -99,17 +102,18 @@ template <typename T>
 class UnownedPtr {
  public:
   UnownedPtr() = default;
-  UnownedPtr(std::nullptr_t) {}
-  UnownedPtr(T* ptr) : ptr_(ptr) {}
+  UnownedPtr(std::nullptr_t) {}      // NOLINT(google-explicit-constructor)
+  UnownedPtr(T* ptr) : ptr_(ptr) {}  // NOLINT(google-explicit-constructor)
   UnownedPtr(const UnownedPtr&) = default;
   UnownedPtr(UnownedPtr&&) = default;
   UnownedPtr& operator=(const UnownedPtr&) = default;
   UnownedPtr& operator=(UnownedPtr&&) = default;
+  ~UnownedPtr() = default;
 
   T* get() const { return ptr_; }
   T* operator->() const { return ptr_; }
   T& operator*() const { return *ptr_; }
-  operator bool() const { return ptr_ != nullptr; }
+  explicit operator bool() const { return ptr_ != nullptr; }
 
  private:
   T* ptr_ = nullptr;

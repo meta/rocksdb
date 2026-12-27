@@ -8,15 +8,68 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <initializer_list>
+#include <iterator>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "db/column_family.h"
+#include "db/compaction/compaction.h"
+#include "db/db_impl/db_impl.h"
 #include "db/db_test_util.h"
-#include "options/cf_options.h"
+#include "db/dbformat.h"
+#include "db/internal_stats.h"
+#include "db/periodic_task_scheduler.h"
+#include "db/seqno_to_time_mapping.h"
+#include "db/version_edit.h"
+#include "db/version_set.h"
+#include "db/write_controller.h"
+#include "env/composite_env_wrapper.h"
+#include "file/filename.h"
+#include "gtest/gtest.h"
+#include "port/port.h"
 #include "port/stack_trace.h"
-#include "rocksdb/iostats_context.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/compaction_job_stats.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/convenience.h"
+#include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/filter_policy.h"
+#include "rocksdb/iterator.h"
 #include "rocksdb/listener.h"
+#include "rocksdb/metadata.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/snapshot.h"
+#include "rocksdb/sst_partitioner.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table_properties.h"
+#include "rocksdb/types.h"
+#include "rocksdb/universal_compaction.h"
 #include "rocksdb/utilities/debug.h"
 #include "rocksdb/utilities/table_properties_collectors.h"
 #include "test_util/mock_time_env.h"
+#include "test_util/sync_point.h"
+#include "test_util/testharness.h"
+#include "util/coding.h"
 #include "util/defer.h"
+#include "util/mutexlock.h"
+#include "util/random.h"
 #include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -389,7 +442,8 @@ TEST_F(TieredCompactionTest, SequenceBasedTieredStorageUniversal) {
   // the range dels in both cold and hot SSTs
   auto snap = db_->GetSnapshot();
   latest_cold_seq = seq_history[2];
-  std::string start = Key(25), end = Key(35);
+  std::string start = Key(25);
+  std::string end = Key(35);
   ASSERT_OK(
       db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), start, end));
   ASSERT_OK(Flush());
@@ -620,7 +674,8 @@ TEST_F(TieredCompactionTest, DISABLED_RangeBasedTieredStorageUniversal) {
     hot_start = Key(50);
     hot_end = Key(100);
   }
-  std::string start = Key(1), end = Key(70);
+  std::string start = Key(1);
+  std::string end = Key(70);
   ASSERT_OK(
       db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), start, end));
   ASSERT_OK(Flush());
@@ -841,19 +896,20 @@ TEST_F(TieredCompactionTest, LevelOutofBoundaryRangeDelete) {
   ASSERT_OK(Flush());
 
   ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
-  ASSERT_EQ("0,2,10",
-            FilesPerLevel());  // one file is at the proximal level
-                               // which only contains a range delete
+  ASSERT_EQ("0,3,10",
+            FilesPerLevel());  // the partitioner cuts before and after the
+                               // range delete, so it has a file of its own
+                               // at the proximal level
   std::vector<LiveFileMetaData> live_file_meta;
   db_->GetLiveFilesMetaData(&live_file_meta);
   bool found_sst_with_del = false;
   uint64_t sst_with_del_num = 0;
   for (const auto& meta : live_file_meta) {
     if (meta.num_deletions > 0) {
-      // found SST with del, which has 2 entries, one for data one for range del
+      // found SST with del, which only contains the range del
       ASSERT_EQ(meta.level,
                 kNumLevels - 2);  // output to proximal level
-      ASSERT_EQ(meta.num_entries, 2);
+      ASSERT_EQ(meta.num_entries, 1);
       ASSERT_EQ(meta.num_deletions, 1);
       found_sst_with_del = true;
       sst_with_del_num = meta.file_number;
@@ -972,7 +1028,9 @@ TEST_F(TieredCompactionTest, UniversalRangeDelete) {
   ASSERT_OK(Flush());
 
   ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
-  ASSERT_EQ("0,0,0,0,0,2,8", FilesPerLevel());
+  // the partitioner cuts before and after the range del, so it has a file of
+  // its own at the proximal level
+  ASSERT_EQ("0,0,0,0,0,3,8", FilesPerLevel());
   // find the SST with range del
   std::vector<LiveFileMetaData> live_file_meta;
   db_->GetLiveFilesMetaData(&live_file_meta);
@@ -980,10 +1038,10 @@ TEST_F(TieredCompactionTest, UniversalRangeDelete) {
   uint64_t sst_with_del_num = 0;
   for (const auto& meta : live_file_meta) {
     if (meta.num_deletions > 0) {
-      // found SST with del, which has 2 entries, one for data one for range del
+      // found SST with del, which only contains the range del
       ASSERT_EQ(meta.level,
                 kNumLevels - 2);  // output_to_proximal_level level
-      ASSERT_EQ(meta.num_entries, 2);
+      ASSERT_EQ(meta.num_entries, 1);
       ASSERT_EQ(meta.num_deletions, 1);
       found_sst_with_del = true;
       sst_with_del_num = meta.file_number;
@@ -1268,7 +1326,8 @@ TEST_F(TieredCompactionTest, SequenceBasedTieredStorageLevel) {
   // the range dels in bottommost
   auto snap = db_->GetSnapshot();
 
-  std::string start = Key(25), end = Key(35);
+  std::string start = Key(25);
+  std::string end = Key(35);
   ASSERT_OK(
       db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), start, end));
   // add one small key and large key in the input level, to make sure it's able
@@ -1310,6 +1369,9 @@ TEST_F(TieredCompactionTest, SequenceBasedTieredStorageLevel) {
       options.statistics->getTickerCount(COMPACTION_RANGE_DEL_DROP_OBSOLETE),
       0);
 
+  // Keep bottommost cleanup from erasing the sequence metadata used by the
+  // following manual-compaction placement assertions.
+  ASSERT_OK(dbfull()->SetOptions({{"disable_auto_compactions", "true"}}));
   db_->ReleaseSnapshot(snap);
 
   ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
@@ -1336,12 +1398,169 @@ TEST_F(TieredCompactionTest, SequenceBasedTieredStorageLevel) {
   ASSERT_GT(GetSstSizeHelper(Temperature::kCold), 0);
 }
 
+TEST_F(TieredCompactionTest, ProximalOutputPassesProximalLevelToTableBuilder) {
+  const int kNumLevels = 3;
+  const int kProximalLevel = kNumLevels - 2;
+  const int kLastLevel = kNumLevels - 1;
+
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleLevel;
+  options.level_compaction_dynamic_level_bytes = true;
+  options.num_levels = kNumLevels;
+  options.disable_auto_compactions = true;
+  options.optimize_filters_for_hits = true;
+  BlockBasedTableOptions bbto;
+  bbto.filter_policy.reset(NewBloomFilterPolicy(10));
+  options.table_factory.reset(NewBlockBasedTableFactory(bbto));
+  SetColdTemperature(options);
+  DestroyAndReopen(options);
+
+  // Write cold keys first, then record the seqno cutoff so newer keys route
+  // to the proximal level while older keys go to the bottommost level.
+  ASSERT_OK(Put("k1", "cold1"));
+  ASSERT_OK(Put("k4", "cold4"));
+  ASSERT_OK(Flush());
+  const SequenceNumber hot_min_seqno = dbfull()->GetLatestSequenceNumber();
+
+  ASSERT_OK(Put("k2", "hot2"));
+  ASSERT_OK(Put("k3", "hot3"));
+  ASSERT_OK(Flush());
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::PrepareTimes():preclude_last_level_min_seqno",
+      [&](void* arg) { *static_cast<SequenceNumber*>(arg) = hot_min_seqno; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ("0,1,1", FilesPerLevel());
+
+  std::vector<LiveFileMetaData> live_files;
+  db_->GetLiveFilesMetaData(&live_files);
+  ASSERT_EQ(2U, live_files.size());
+
+  TablePropertiesCollection props_map;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&props_map));
+
+  int saw_proximal = 0;
+  int saw_last = 0;
+  for (const auto& file : live_files) {
+    const std::string full_path = file.directory + file.name;
+    auto it = props_map.find(full_path);
+    ASSERT_NE(it, props_map.end()) << full_path;
+    const auto& props = *it->second;
+    const LsmInfoAtCreation info =
+        LsmInfoAtCreation::DecodeFrom(props.lsm_info_at_creation);
+    if (file.level == kProximalLevel) {
+      ++saw_proximal;
+      // Only the hot keys k2 and k3 route to the proximal level.
+      EXPECT_EQ("k2", file.smallestkey);
+      EXPECT_EQ("k3", file.largestkey);
+      EXPECT_EQ(LsmInfoAtCreation::Applicable(kProximalLevel,
+                                              /*is_bottommost=*/false),
+                info);
+      // optimize_filters_for_hits skips filters only on bottommost outputs;
+      // proximal L1 must still receive is_bottommost=false and build a filter.
+      EXPECT_GT(props.filter_size, 0U);
+    } else if (file.level == kLastLevel) {
+      ++saw_last;
+      EXPECT_EQ("k1", file.smallestkey);
+      EXPECT_EQ("k4", file.largestkey);
+      EXPECT_EQ(
+          LsmInfoAtCreation::Applicable(kLastLevel, /*is_bottommost=*/true),
+          info);
+      EXPECT_EQ(props.filter_size, 0U);
+    }
+  }
+  EXPECT_EQ(1, saw_proximal);
+  EXPECT_EQ(1, saw_last);
+  EXPECT_EQ("cold1", Get("k1"));
+  EXPECT_EQ("hot2", Get("k2"));
+  EXPECT_EQ("hot3", Get("k3"));
+  EXPECT_EQ("cold4", Get("k4"));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// Regression test: a proximal file holding TimedPut entries whose preferred
+// (write-time-derived) seqnos cannot be swapped in while a snapshot is held
+// must not be marked by CompactForTieringCollector. Otherwise every proximal
+// rewrite would be re-marked and the same entries would be compacted again
+// and again until the snapshot is released.
+TEST_F(TieredCompactionTest,
+       ProximalTimedPutWithSnapshotNotMarkedForTieringCompaction) {
+  const int kNumLevels = 7;
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleUniversal;
+  options.preclude_last_level_data_seconds = 60;
+  options.preserve_internal_time_seconds = 0;
+  options.num_levels = kNumLevels;
+  options.last_level_temperature = Temperature::kCold;
+  options.disable_auto_compactions = true;
+  ConfigOptions config_options;
+  config_options.ignore_unsupported_options = false;
+  std::shared_ptr<TablePropertiesCollectorFactory> factory;
+  std::string id = CompactForTieringCollectorFactory::kClassName();
+  ASSERT_OK(TablePropertiesCollectorFactory::CreateFromString(
+      config_options, "compaction_trigger_ratio=0.4; id=" + id, &factory));
+  options.table_properties_collector_factories.push_back(factory);
+  DestroyAndReopen(options);
+
+  // Seed the last level (L6) with old TimedPut entries; with no snapshot
+  // held, their preferred seqnos are swapped in and they go to the last
+  // level.
+  for (int i = 0; i < 10; i++) {
+    ASSERT_OK(TimedPut(Key(i), "seed", 50));
+  }
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ("0,0,0,0,0,0,1", FilesPerLevel());
+
+  // Hold a snapshot, then write TimedPut entries with an old write time.
+  // The snapshot prevents their preferred seqnos from being swapped in, so
+  // by their actual seqnos they stay above the last-level threshold and are
+  // routed to the proximal level (L5), even though the collector would judge
+  // them old enough by their preferred seqnos.
+  const Snapshot* snapshot = db_->GetSnapshot();
+  for (int i = 10; i < 20; i++) {
+    ASSERT_OK(TimedPut(Key(i), "proximal", 50));
+  }
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_EQ("0,0,0,0,0,1,1", FilesPerLevel());
+
+  std::vector<FileMetaData*> proximal_files = GetLevelFileMetadatas(5);
+  ASSERT_EQ(1U, proximal_files.size());
+  // The proximal file must not be marked for another tiering compaction.
+  EXPECT_FALSE(proximal_files[0]->marked_for_compaction);
+  const uint64_t proximal_file_number = proximal_files[0]->fd.GetNumber();
+
+  // Re-enable auto compactions. If the proximal file were (re-)marked,
+  // auto compaction would repeatedly rewrite it and TEST_WaitForCompact()
+  // would not return while the snapshot is held; with the collector off
+  // for proximal outputs, it returns with the file and layout unchanged.
+  ASSERT_OK(dbfull()->SetOptions({{"disable_auto_compactions", "false"}}));
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  EXPECT_EQ("0,0,0,0,0,1,1", FilesPerLevel());
+  proximal_files = GetLevelFileMetadatas(5);
+  ASSERT_EQ(1U, proximal_files.size());
+  EXPECT_EQ(proximal_file_number, proximal_files[0]->fd.GetNumber());
+  EXPECT_FALSE(proximal_files[0]->marked_for_compaction);
+  for (int i = 0; i < 20; i++) {
+    EXPECT_EQ(i < 10 ? "seed" : "proximal", Get(Key(i)));
+  }
+  db_->ReleaseSnapshot(snapshot);
+}
+
 // This test was essentially for a hacked-up version on future functionality.
 // It can be resurrected if/when a form of range-based tiering is properly
 // implemented.
-// FIXME: aside from that, this test reproduces a near-endless compaction
-// cycle that needs to be reproduced independently and fixed before
-// leveled compaction can be used with the preclude feature in production.
+// The near-endless compaction cycle this used to reproduce (a bottommost file
+// whose seqno could not be zeroed within the preserve window being re-marked
+// forever) is now prevented by sharing the seqno-zeroability decision between
+// the compaction output path and bottommost-file marking (see
+// BottommostSeqnoCanBeZeroed and CompactionPickerTest.BottommostFile*
+// PreserveWindow). This test remains disabled only because range-based tiering
+// is not implemented.
 TEST_F(TieredCompactionTest, DISABLED_RangeBasedTieredStorageLevel) {
   const int kNumTrigger = 4;
   const int kNumLevels = 7;
@@ -1490,7 +1709,8 @@ TEST_F(TieredCompactionTest, DISABLED_RangeBasedTieredStorageLevel) {
 
 class PrecludeLastLevelTestBase : public DBTestBase {
  public:
-  PrecludeLastLevelTestBase(std::string test_name = "preclude_last_level_test")
+  explicit PrecludeLastLevelTestBase(
+      const std::string& test_name = "preclude_last_level_test")
       : DBTestBase(test_name, /*env_do_fsync=*/false) {
     mock_clock_ = std::make_shared<MockSystemClock>(env_->GetSystemClock());
     mock_clock_->SetCurrentTime(kMockStartTime);
@@ -1557,6 +1777,188 @@ class PrecludeLastLevelTest : public PrecludeLastLevelTestBase,
                           db_config_change);
   }
 };
+
+// Regression test for an infinite kBottommostFiles compaction loop on a
+// leveled column family that has the seqno->time preserve feature enabled. A
+// bottommost file whose largest sequence number is still within the preserve
+// window cannot have its seqno zeroed by compaction, so it must not be marked
+// for bottommost compaction; otherwise each rewrite makes no progress and the
+// file is re-marked forever. This exercises the DBImpl plumbing that feeds
+// VersionStorageInfo::preserve_time_min_seqno_ (DBImpl::
+// MaybeUpdatePreserveTimeMinSeqno) end to end, complementing the isolated
+// marking-predicate coverage in compaction_picker_test.cc.
+class PrecludeBottommostLoopTest : public PrecludeLastLevelTestBase {};
+
+TEST_F(PrecludeBottommostLoopTest, LeveledPreserveTimeNoBottommostLoop) {
+  const int kNumLevels = 7;
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleLevel;
+  options.preserve_internal_time_seconds = 10000;
+  options.env = mock_env_.get();
+  options.num_levels = kNumLevels;
+  // Prevent the extra L0 file below from auto-triggering an L0 compaction.
+  options.level0_file_num_compaction_trigger = 4;
+  SyncPoint::GetInstance()->EnableProcessing();
+  DestroyAndReopen(options);
+
+  // Populate the seqno->time mapping with recent samples so the preserve window
+  // maps the file's (recent) largest seqno as non-zeroable. Total elapsed mock
+  // time stays far below preserve_internal_time_seconds, so nothing ages out.
+  for (int i = 0; i < 10; i++) {
+    ASSERT_OK(Put("infinite", "v" + std::to_string(i)));
+    dbfull()->TEST_WaitForPeriodicTaskRun(
+        [&] { mock_clock_->MockSleepForSeconds(10); });
+  }
+  ASSERT_OK(Flush());
+  // Push the file with the hot key down to the bottommost level.
+  MoveFilesToLevel(kNumLevels - 1);
+  ASSERT_EQ(1, NumTableFilesAtLevel(kNumLevels - 1));
+
+  // Confirm the bottommost file's largest seqno was not zeroed (it is within
+  // the preserve window), so it is a genuine marking candidate that only the
+  // preserve-window guard should protect -- this keeps the test from passing
+  // vacuously.
+  {
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    bool found_bottommost = false;
+    for (const auto& f : files) {
+      if (f.level == kNumLevels - 1) {
+        ASSERT_GT(f.largest_seqno, 0U);
+        found_bottommost = true;
+      }
+    }
+    ASSERT_TRUE(found_bottommost);
+  }
+
+  // Bump the sequence number above the bottommost file so that releasing a
+  // snapshot advances oldest_snapshot_seqnum_ past the file's largest seqno,
+  // which makes the file a candidate for bottommost marking (the snapshot gate
+  // passes). Only the preserve-window guard should keep it from being marked.
+  ASSERT_OK(Put("bumpseqnum", ""));
+  ASSERT_OK(Flush());
+
+  std::atomic<int> bottommost_compactions{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "LevelCompactionPicker::PickCompaction:Return", [&](void* arg) {
+        auto* c = static_cast<Compaction*>(arg);
+        if (c != nullptr &&
+            c->compaction_reason() == CompactionReason::kBottommostFiles) {
+          bottommost_compactions.fetch_add(1);
+        }
+      });
+
+  const Snapshot* snapshot = db_->GetSnapshot();
+  db_->ReleaseSnapshot(snapshot);
+
+  // The bottommost file's largest seqno is within the preserve window, so it is
+  // not marked and the DB quiesces. Before the fix the file was marked and the
+  // rewrite re-qualified it forever (this wait would hang).
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_EQ(0, bottommost_compactions.load());
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  // Close explicitly because mock_env_ is destroyed before the DB otherwise.
+  Close();
+}
+
+// Regression test for the empty-mapping variant of the same loop: a bottommost
+// file that predates a preserve/preclude rollout has an EMPTY persisted
+// seqno->time mapping. Once the live, DB-wide mapping ages the file out of the
+// preserve window, the marker (which reads the live mapping) marks it. The
+// compaction that rewrites it must use the same version-carried preserve
+// boundary rather than the file's own empty mapping; otherwise it computes
+// preserve_seqno_after_ = 0, zeroes nothing, and re-marks the file forever.
+// With the fix the file's seqno is zeroed in one bounded compaction.
+TEST_F(PrecludeBottommostLoopTest, EmptyMappingAgedOutNoBottommostLoop) {
+  const int kNumLevels = 7;
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleLevel;
+  options.env = mock_env_.get();
+  options.num_levels = kNumLevels;
+  options.level0_file_num_compaction_trigger = 4;
+  // Start with preserve/preclude disabled so the bottommost file below is
+  // written with an EMPTY persisted seqno->time mapping, mimicking a file that
+  // predates a preserve/preclude rollout.
+  options.preserve_internal_time_seconds = 0;
+  options.preclude_last_level_data_seconds = 0;
+  SyncPoint::GetInstance()->EnableProcessing();
+  DestroyAndReopen(options);
+
+  // Hold a snapshot below the "aged" key so moving it to the bottommost level
+  // does not zero its seqno (there is no preserve window yet to protect it).
+  ASSERT_OK(Put("keeplow", "v"));
+  const Snapshot* protect = db_->GetSnapshot();
+  ASSERT_OK(Put("aged", "v"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(kNumLevels - 1);
+  ASSERT_EQ(1, NumTableFilesAtLevel(kNumLevels - 1));
+
+  SequenceNumber aged_seqno = 0;
+  {
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    for (const auto& f : files) {
+      if (f.level == kNumLevels - 1) {
+        aged_seqno = f.largest_seqno;
+      }
+    }
+  }
+  ASSERT_GT(aged_seqno, 0U);
+
+  // Roll out the preserve feature dynamically and let the live, DB-wide
+  // seqno->time mapping accumulate samples while mock time advances well past
+  // preserve_internal_time_seconds, so the pre-existing file's seqno ages out
+  // of the preserve window per the live mapping (even though the file's own
+  // persisted mapping is empty). The protecting snapshot keeps the file from
+  // being marked during this loop (oldest_snapshot_seqnum_ stays below it).
+  ASSERT_OK(db_->SetOptions({{"preserve_internal_time_seconds", "10000"}}));
+  for (int i = 0; i < 100; i++) {
+    ASSERT_OK(Put("hot", "v" + std::to_string(i)));
+    dbfull()->TEST_WaitForPeriodicTaskRun(
+        [&] { mock_clock_->MockSleepForSeconds(200); });
+  }
+
+  std::atomic<int> bottommost_compactions{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "LevelCompactionPicker::PickCompaction:Return", [&](void* arg) {
+        auto* c = static_cast<Compaction*>(arg);
+        if (c != nullptr &&
+            c->compaction_reason() == CompactionReason::kBottommostFiles) {
+          bottommost_compactions.fetch_add(1);
+        }
+      });
+
+  // Release the protecting snapshot so oldest_snapshot_seqnum_ advances past
+  // the file's largest seqno, making it a bottommost marking candidate. The
+  // marker (using the live mapping) marks it; the compaction that rewrites it
+  // must use the same version-carried preserve boundary (not the file's empty
+  // mapping) to actually zero the seqno, otherwise it makes no progress and
+  // loops.
+  db_->ReleaseSnapshot(protect);
+
+  // With the fix the file's seqno is zeroed in a bounded number of bottommost
+  // compactions and the DB quiesces. Before the fix this wait would hang.
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+
+  {
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    for (const auto& f : files) {
+      if (f.level == kNumLevels - 1) {
+        ASSERT_EQ(0U, f.largest_seqno);
+      }
+    }
+  }
+  // The file was genuinely marked and rewritten (not vacuously skipped), and
+  // the rewrite made progress instead of looping.
+  ASSERT_GE(bottommost_compactions.load(), 1);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  Close();
+}
 
 TEST_P(PrecludeLastLevelTest, MigrationFromPreserveTimeManualCompaction) {
   const int kNumTrigger = 4;
@@ -1920,7 +2322,7 @@ class PrecludeWithCompactStyleTest : public PrecludeLastLevelTestBase,
 
 TEST_P(PrecludeWithCompactStyleTest, RangeTombstoneSnapshotMigrateFromLast) {
   // Reproducer for issue originally described in
-  // https://github.com/facebook/rocksdb/pull/9964/files#r1024449523
+  // https://github.com/meta/rocksdb/pull/9964/files#r1024449523
   const bool universal = GetParam();
   const int kNumLevels = 7;
   auto options = CurrentOptions();
@@ -2859,9 +3261,10 @@ TEST_P(PrecludeLastLevelTest, RangeDelsCauseFileEndpointsToOverlap) {
   verify_db();
 
   // Rewrite the middle file only. File endpoints should not change.
-  std::string begin_key_buf = Key(kNumKeysPerFile + 1),
-              end_key_buf = Key(kNumKeysPerFile + 2);
-  Slice begin_key(begin_key_buf), end_key(end_key_buf);
+  std::string begin_key_buf = Key(kNumKeysPerFile + 1);
+  std::string end_key_buf = Key(kNumKeysPerFile + 2);
+  Slice begin_key(begin_key_buf);
+  Slice end_key(end_key_buf);
   ASSERT_OK(db_->SuggestCompactRange(db_->DefaultColumnFamily(), &begin_key,
                                      &end_key));
   ASSERT_OK(dbfull()->TEST_WaitForCompact());
@@ -2950,6 +3353,152 @@ TEST_F(PrecludeLastLevelTestBase,
     l6_range_deletions += f->num_range_deletions;
   }
   ASSERT_GT(l6_range_deletions, 0);
+}
+
+// With a bottom-priority pool and `reduce_file_locking`, a leveled compaction
+// into the last level is replaced by an intended compaction that locks only
+// its last input level while it waits for a bottom-priority thread. That
+// intended compaction must keep the actual LSM level of its inputs. Otherwise
+// its proximal level and proximal output range are derived from a wrong start
+// level, so registering it conflicts with a running compaction into the
+// proximal level that does not overlap the original compaction.
+TEST_F(PrecludeLastLevelTestBase, IntendedBottomPriCompactionKeepsInputLevel) {
+  constexpr int kNumLevels = 7;
+  constexpr int kLastLevel = kNumLevels - 1;
+  constexpr int kProximalLevel = kNumLevels - 2;
+  constexpr uint64_t kPeriodicCompactionSeconds = 1000;
+
+  env_->SetBackgroundThreads(1, Env::Priority::BOTTOM);
+  Defer reset_bottom_pool(
+      [&] { env_->SetBackgroundThreads(0, Env::Priority::BOTTOM); });
+  Defer close_db([&] { Close(); });
+
+  // Original compaction forwarded to the bottom-priority pool:
+  // false: size-triggered L5->L6, true: periodic L6->L6.
+  for (bool last_level_only : {false, true}) {
+    SCOPED_TRACE("last_level_only=" + std::to_string(last_level_only));
+    Options options = CurrentOptions();
+    options.env = mock_env_.get();
+    options.compaction_style = kCompactionStyleLevel;
+    options.num_levels = kNumLevels;
+    options.disable_auto_compactions = true;
+    options.max_background_jobs = 8;
+    options.level_compaction_dynamic_level_bytes = false;
+    // Any file in L1-L5 that is not being compacted triggers a compaction.
+    options.max_bytes_for_level_base = 1;
+    options.max_bytes_for_level_multiplier = 1;
+    options.periodic_compaction_seconds =
+        last_level_only ? kPeriodicCompactionSeconds : 0;
+    options.compaction_options_universal.reduce_file_locking = true;
+    DestroyAndReopen(options);
+
+    auto add_file = [&](int smallest, int largest, int level) {
+      ASSERT_OK(Put(Key(smallest), "v"));
+      ASSERT_OK(Put(Key(largest), "v"));
+      ASSERT_OK(Flush());
+      MoveFilesToLevel(level);
+    };
+    add_file(0, 100, kLastLevel);
+    add_file(10, 20, kProximalLevel);
+    if (!last_level_only) {
+      add_file(30, 40, kProximalLevel);
+    }
+    add_file(12, 15, kProximalLevel - 1);
+    ASSERT_EQ(last_level_only ? "0,0,0,0,1,1,1" : "0,0,0,0,1,2,1",
+              FilesPerLevel());
+
+    const uint64_t last_level_file =
+        GetLevelFileMetadatas(kLastLevel)[0]->fd.GetNumber();
+    const std::vector<std::string> manual_compaction_files = {
+        MakeTableFileName(
+            GetLevelFileMetadatas(kProximalLevel - 1)[0]->fd.GetNumber()),
+        MakeTableFileName(
+            GetLevelFileMetadatas(kProximalLevel)[0]->fd.GetNumber())};
+
+    ASSERT_OK(db_->SetOptions({{"preclude_last_level_data_seconds", "10000"}}));
+    mock_clock_->MockSleepForSeconds(2 * kPeriodicCompactionSeconds);
+
+    bool forwarding = false;
+    std::vector<std::pair<int, uint64_t>> intended_compaction_inputs;
+    // Both callbacks run under the DB mutex.
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::BackgroundCompaction:ForwardToBottomPriPool",
+        [&](void*) { forwarding = true; });
+    SyncPoint::GetInstance()->SetCallBack(
+        "CompactionPicker::RegisterCompaction:Registered", [&](void* arg) {
+          if (!forwarding) {
+            return;
+          }
+          forwarding = false;
+          if (!intended_compaction_inputs.empty()) {
+            return;
+          }
+          auto* c = static_cast<Compaction*>(arg);
+          for (size_t which = 0; which < c->num_input_levels(); ++which) {
+            for (const FileMetaData* f : *c->inputs(which)) {
+              intended_compaction_inputs.emplace_back(c->level(which),
+                                                      f->fd.GetNumber());
+            }
+          }
+        });
+    // Let all data reach the last level so the auto compactions converge.
+    SyncPoint::GetInstance()->SetCallBack(
+        "CompactionJob::PrepareTimes():preclude_last_level_min_seqno",
+        [](void* arg) {
+          *static_cast<SequenceNumber*>(arg) = kMaxSequenceNumber;
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "CompactionJob::ProcessKeyValueCompaction()::Processing",
+        [&](void* arg) {
+          if (static_cast<Compaction*>(arg)->output_level() == kProximalLevel) {
+            TEST_SYNC_POINT(
+                "PrecludeLastLevelTestBase::IntendedBottomPriCompaction:"
+                "ProximalLevelCompactionRunning");
+            TEST_SYNC_POINT(
+                "PrecludeLastLevelTestBase::IntendedBottomPriCompaction:"
+                "ProximalLevelCompactionResume");
+          }
+        });
+    SyncPoint::GetInstance()->LoadDependency({
+        {"PrecludeLastLevelTestBase::IntendedBottomPriCompaction:"
+         "ProximalLevelCompactionRunning",
+         "PrecludeLastLevelTestBase::IntendedBottomPriCompaction:"
+         "EnableAutoCompaction"},
+        {"DBImpl::BGWorkBottomCompaction",
+         "PrecludeLastLevelTestBase::IntendedBottomPriCompaction:"
+         "ProximalLevelCompactionResume"},
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    // Hold a compaction into the proximal level over the first L5 file only.
+    port::Thread manual_compaction_thread([&]() {
+      ASSERT_OK(db_->CompactFiles(CompactionOptions(), manual_compaction_files,
+                                  kProximalLevel));
+    });
+    TEST_SYNC_POINT(
+        "PrecludeLastLevelTestBase::IntendedBottomPriCompaction:"
+        "EnableAutoCompaction");
+    // The held compaction occupies a background compaction slot, so allow
+    // another one to run in parallel.
+    auto pressure_token =
+        dbfull()->TEST_write_controler().GetCompactionPressureToken();
+    // The auto compaction includes the last level file, whose key range
+    // covers the held compaction's, and is forwarded to the bottom-priority
+    // pool.
+    ASSERT_OK(db_->SetOptions({{"disable_auto_compactions", "false"}}));
+    manual_compaction_thread.join();
+    ASSERT_OK(dbfull()->TEST_WaitForCompact());
+    pressure_token.reset();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    const std::vector<std::pair<int, uint64_t>> expected_inputs = {
+        {kLastLevel, last_level_file}};
+    ASSERT_EQ(expected_inputs, intended_compaction_inputs);
+    for (int k : {0, 10, 12, 15, 20, 100}) {
+      ASSERT_EQ("v", Get(Key(k)));
+    }
+  }
 }
 
 // Tests DBIter::GetProperty("rocksdb.iterator.write-time") return a data's

@@ -129,6 +129,7 @@ class WriteThread {
     WriteBatch* trace_batch;
     bool sync;
     bool no_slowdown;
+    bool non_blocking_join;
     bool disable_wal;
     Env::IOPriority rate_limiter_priority;
     bool disable_memtable;
@@ -152,13 +153,14 @@ class WriteThread {
     Writer* link_older;  // read/write only before linking, or as leader
     Writer* link_newer;  // lazy, read/write only before linking, or as leader
 
-    bool ingest_wbwi;
+    bool ingest_wbwi = false;
 
     Writer()
         : batch(nullptr),
           trace_batch(nullptr),
           sync(false),
           no_slowdown(false),
+          non_blocking_join(false),
           disable_wal(false),
           rate_limiter_priority(Env::IOPriority::IO_TOTAL),
           disable_memtable(false),
@@ -189,6 +191,7 @@ class WriteThread {
           // members
           sync(write_options.sync),
           no_slowdown(write_options.no_slowdown),
+          non_blocking_join(false),
           disable_wal(write_options.disableWAL),
           rate_limiter_priority(write_options.rate_limiter_priority),
           disable_memtable(_disable_memtable),
@@ -207,6 +210,12 @@ class WriteThread {
           link_older(nullptr),
           link_newer(nullptr),
           ingest_wbwi(_ingest_wbwi) {}
+
+    // No copying allowed
+    Writer(const Writer&) = delete;
+    Writer& operator=(const Writer&) = delete;
+    Writer(Writer&&) = delete;
+    Writer& operator=(Writer&&) = delete;
 
     ~Writer() {
       if (made_waitable) {
@@ -383,6 +392,10 @@ class WriteThread {
   // InstrumentedMutex* mu:  The db mutex, to unlock while waiting
   // REQUIRES: db mutex held
   void EnterUnbatched(Writer* w, InstrumentedMutex* mu);
+
+  // Refuses an existing or newly started stall. Call ExitUnbatched() only when
+  // this returns true; false leaves `w` unlinked with Incomplete status.
+  bool EnterUnbatchedNonBlocking(Writer* w, InstrumentedMutex* mu);
 
   // Completes a Writer begun with EnterUnbatched, unblocking subsequent
   // writers.

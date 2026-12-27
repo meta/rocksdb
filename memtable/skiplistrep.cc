@@ -3,14 +3,29 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 //
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <new>
 #include <random>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
+#include "db/lookup_key.h"
 #include "db/memtable.h"
+#include "memory/allocator.h"
 #include "memory/arena.h"
 #include "memtable/inlineskiplist.h"
 #include "rocksdb/memtablerep.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/status.h"
 #include "rocksdb/utilities/options_type.h"
-#include "util/string_util.h"
+#include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
@@ -147,9 +162,10 @@ class SkipListRep : public MemTableRep {
     // Option 1 when m > sqrt(N).
     if (target_sample_size >
         static_cast<uint64_t>(std::sqrt(1.0 * num_entries))) {
-      Random* rnd = Random::GetTLSInstance();
+      Random32* rnd = Random32::GetTLSInstance();
       iter.SeekToFirst();
-      uint64_t counter = 0, num_samples_left = target_sample_size;
+      uint64_t counter = 0;
+      uint64_t num_samples_left = target_sample_size;
       for (; iter.Valid() && (num_samples_left > 0); iter.Next(), counter++) {
         // Add entry to sample set with probability
         // num_samples_left/(num_entries - counter).

@@ -9,9 +9,10 @@
 
 #include "memory/concurrent_arena.h"
 
+#include <algorithm>
 #include <thread>
+#include <utility>
 
-#include "port/port.h"
 #include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {

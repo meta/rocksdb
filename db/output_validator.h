@@ -4,7 +4,12 @@
 //  (found in the LICENSE.Apache file in the root directory).
 //
 #pragma once
+
+#include <cstdint>
+#include <string>
+
 #include "db/dbformat.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 
@@ -24,6 +29,13 @@ class OutputValidator {
   // Add a key to the KV sequence, and return whether the key follows
   // criteria, e.g. key is ordered.
   Status Add(const Slice& key, const Slice& value);
+
+  // Add a key that has already been checked with CanAdd().
+  void AddValidated(const Slice& key, const Slice& value);
+
+  // Validate whether Add() would accept this key without updating the
+  // validator state.
+  Status CanAdd(const Slice& key) const;
 
   // Compare result of two key orders are the same. It can be used
   // to compare the keys inserted into a file, and what is read back.

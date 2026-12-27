@@ -6,10 +6,17 @@
 
 #include "table/block_based/filter_block_reader_common.h"
 
+#include <memory>
+
 #include "block_cache.h"
 #include "monitoring/perf_context_imp.h"
+#include "monitoring/perf_step_timer.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/perf_context.h"
+#include "rocksdb/table.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/parsed_full_filter_block.h"
+#include "table/get_context.h"
 
 namespace ROCKSDB_NAMESPACE {
 

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cassert>
 
+#include "cache/cache_reservation_manager.h"
 #include "file/random_access_file_reader.h"
 #include "monitoring/histogram.h"
 #include "monitoring/iostats_context_imp.h"
@@ -72,6 +73,7 @@ void FilePrefetchBuffer::PrepareBufferForRead(
     buf->buffer_.AllocateNewBuffer(
         static_cast<size_t>(roundup_len), copy_data_to_new_buffer,
         aligned_useful_offset_in_buf, static_cast<size_t>(aligned_useful_len));
+    UpdateCacheReservation();
   } else if (aligned_useful_len > 0 && refit_tail) {
     // New buffer not needed. But memmove bytes from tail to the beginning
     // since aligned_useful_len is greater than 0.
@@ -87,23 +89,27 @@ void FilePrefetchBuffer::PrepareBufferForRead(
     buf->buffer_.AllocateNewBuffer(
         static_cast<size_t>(roundup_len), copy_data_to_new_buffer,
         aligned_useful_offset_in_buf, static_cast<size_t>(aligned_useful_len));
+    UpdateCacheReservation();
   }
 }
 
 Status FilePrefetchBuffer::Read(BufferInfo* buf, const IOOptions& opts,
                                 RandomAccessFileReader* reader,
                                 uint64_t read_len, uint64_t aligned_useful_len,
-                                uint64_t start_offset, bool use_fs_buffer) {
+                                uint64_t start_offset, bool use_fs_buffer,
+                                IODebugContext* dbg) {
   Slice result;
   Status s;
+  IODebugContext* source_dbg =
+      dbg != nullptr && dbg->read_source_state != nullptr ? dbg : nullptr;
   char* to_buf = nullptr;
   if (use_fs_buffer) {
     s = FSBufferDirectRead(reader, buf, opts, start_offset + aligned_useful_len,
-                           read_len, result);
+                           read_len, result, source_dbg);
   } else {
     to_buf = buf->buffer_.BufferStart() + aligned_useful_len;
-    s = reader->Read(opts, start_offset + aligned_useful_len, read_len, &result,
-                     to_buf);
+    s = reader->Read(start_offset + aligned_useful_len, read_len, opts, &result,
+                     to_buf, source_dbg);
   }
 
 #ifndef NDEBUG
@@ -139,7 +145,8 @@ Status FilePrefetchBuffer::Read(BufferInfo* buf, const IOOptions& opts,
 
 Status FilePrefetchBuffer::ReadAsync(BufferInfo* buf, const IOOptions& opts,
                                      RandomAccessFileReader* reader,
-                                     uint64_t read_len, uint64_t start_offset) {
+                                     uint64_t read_len, uint64_t start_offset,
+                                     IODebugContext* dbg) {
   TEST_SYNC_POINT("FilePrefetchBuffer::ReadAsync");
   // callback for async read request.
   auto fp = std::bind(&FilePrefetchBuffer::PrefetchAsyncCallback, this,
@@ -151,9 +158,14 @@ Status FilePrefetchBuffer::ReadAsync(BufferInfo* buf, const IOOptions& opts,
   req.result = result;
   req.scratch = buf->buffer_.BufferStart();
   buf->async_req_len_ = req.len;
+  buf->async_debug_context_ =
+      dbg != nullptr && dbg->read_source_state != nullptr
+          ? std::make_shared<IODebugContext>(*dbg)
+          : nullptr;
 
   Status s = reader->ReadAsync(req, opts, fp, buf, &(buf->io_handle_),
-                               &(buf->del_fn_), /*aligned_buf =*/nullptr);
+                               &(buf->del_fn_), /*aligned_buf=*/nullptr,
+                               buf->async_debug_context_.get());
   req.status.PermitUncheckedError();
   if (s.ok()) {
     if (usage_ == FilePrefetchBufferUsage::kUserScanPrefetch) {
@@ -164,21 +176,24 @@ Status FilePrefetchBuffer::ReadAsync(BufferInfo* buf, const IOOptions& opts,
     // Async IO is not available (e.g., io_uring failed to initialize).
     // Fall back to synchronous read so the buffer is populated inline
     // and callers proceed transparently.
-    s = reader->Read(opts, start_offset, read_len, &result,
-                     buf->buffer_.BufferStart());
+    s = reader->Read(start_offset, read_len, opts, &result,
+                     buf->buffer_.BufferStart(),
+                     buf->async_debug_context_.get());
     if (s.ok()) {
       buf->buffer_.Size(buf->CurrentSize() + result.size());
       if (usage_ == FilePrefetchBufferUsage::kUserScanPrefetch) {
         RecordTick(stats_, PREFETCH_BYTES, read_len);
       }
     }
+    buf->async_debug_context_.reset();
   }
   return s;
 }
 
 Status FilePrefetchBuffer::Prefetch(const IOOptions& opts,
                                     RandomAccessFileReader* reader,
-                                    uint64_t offset, size_t n) {
+                                    uint64_t offset, size_t n,
+                                    IODebugContext* dbg) {
   if (!enable_ || reader == nullptr) {
     return Status::OK();
   }
@@ -196,7 +211,9 @@ Status FilePrefetchBuffer::Prefetch(const IOOptions& opts,
   }
 
   size_t alignment = GetRequiredBufferAlignment(reader);
-  uint64_t rounddown_offset = offset, roundup_end = 0, aligned_useful_len = 0;
+  uint64_t rounddown_offset = offset;
+  uint64_t roundup_end = 0;
+  uint64_t aligned_useful_len = 0;
   size_t read_len = 0;
   // TODO: Enable file system buffer reuse optimization. Need to incorporate
   // overlap buffer logic here (similar to what is done in PrefetchInternal).
@@ -213,7 +230,7 @@ Status FilePrefetchBuffer::Prefetch(const IOOptions& opts,
   Status s;
   if (read_len > 0) {
     s = Read(buf, opts, reader, read_len, aligned_useful_len, rounddown_offset,
-             use_fs_buffer);
+             use_fs_buffer, dbg);
   }
 
   if (usage_ == FilePrefetchBufferUsage::kTableOpenPrefetchTail && s.ok()) {
@@ -503,6 +520,7 @@ void FilePrefetchBuffer::HandleOverlappingSyncData(uint64_t offset,
     overlap_buf_->ClearBuffer();
     overlap_buf_->buffer_.Alignment(1);
     overlap_buf_->buffer_.AllocateNewBuffer(length);
+    UpdateCacheReservation();
     overlap_buf_->offset_ = offset;
     CopyDataToOverlapBuffer(buf, tmp_offset, tmp_length);
     UpdateStats(/*found_in_buffer=*/false, overlap_buf_->CurrentSize());
@@ -517,7 +535,7 @@ void FilePrefetchBuffer::HandleOverlappingSyncData(uint64_t offset,
 Status FilePrefetchBuffer::HandleOverlappingAsyncData(
     const IOOptions& opts, RandomAccessFileReader* reader, uint64_t offset,
     size_t length, size_t readahead_size, bool& copy_to_overlap_buffer,
-    uint64_t& tmp_offset, size_t& tmp_length) {
+    uint64_t& tmp_offset, size_t& tmp_length, IODebugContext* dbg) {
   // No Overlapping of data between 2 buffers.
   if (IsBufferQueueEmpty() || NumBuffersAllocated() == 1) {
     return Status::OK();
@@ -558,6 +576,7 @@ Status FilePrefetchBuffer::HandleOverlappingAsyncData(
     overlap_buf_->ClearBuffer();
     overlap_buf_->buffer_.Alignment(alignment);
     overlap_buf_->buffer_.AllocateNewBuffer(length);
+    UpdateCacheReservation();
     overlap_buf_->offset_ = offset;
     copy_to_overlap_buffer = true;
 
@@ -583,7 +602,8 @@ Status FilePrefetchBuffer::HandleOverlappingAsyncData(
       AllocateBuffer();
       BufferInfo* new_buf = GetLastBuffer();
       size_t read_len = 0;
-      uint64_t end_offset = start_offset, aligned_useful_len = 0;
+      uint64_t end_offset = start_offset;
+      uint64_t aligned_useful_len = 0;
 
       ReadAheadSizeTuning(new_buf, /*read_curr_block=*/false,
                           /*refit_tail=*/false, /*use_fs_buffer=*/false,
@@ -591,7 +611,7 @@ Status FilePrefetchBuffer::HandleOverlappingAsyncData(
                           /*length=*/0, readahead_size, start_offset,
                           end_offset, read_len, aligned_useful_len);
       if (read_len > 0) {
-        s = ReadAsync(new_buf, opts, reader, read_len, start_offset);
+        s = ReadAsync(new_buf, opts, reader, read_len, start_offset, dbg);
         if (!s.ok()) {
           DestroyAndClearIOHandle(new_buf);
           FreeLastBuffer();
@@ -621,7 +641,8 @@ Status FilePrefetchBuffer::PrefetchInternal(const IOOptions& opts,
                                             RandomAccessFileReader* reader,
                                             uint64_t offset, size_t length,
                                             size_t readahead_size,
-                                            bool& copy_to_overlap_buffer) {
+                                            bool& copy_to_overlap_buffer,
+                                            IODebugContext* dbg) {
   if (!enable_) {
     return Status::OK();
   }
@@ -643,8 +664,8 @@ Status FilePrefetchBuffer::PrefetchInternal(const IOOptions& opts,
 
   // Handle overlapping data over two buffers (async prefetching case).
   s = HandleOverlappingAsyncData(opts, reader, offset, length, readahead_size,
-                                 copy_to_overlap_buffer, tmp_offset,
-                                 tmp_length);
+                                 copy_to_overlap_buffer, tmp_offset, tmp_length,
+                                 dbg);
   if (!s.ok()) {
     return s;
   }
@@ -739,7 +760,9 @@ Status FilePrefetchBuffer::PrefetchInternal(const IOOptions& opts,
 
   // Go for ReadAsync and Read (if needed).
   // offset and size alignment for first buffer with synchronous prefetching
-  uint64_t start_offset1 = offset, end_offset1 = 0, aligned_useful_len1 = 0;
+  uint64_t start_offset1 = offset;
+  uint64_t end_offset1 = 0;
+  uint64_t aligned_useful_len1 = 0;
   size_t read_len1 = 0;
 
   // For length == 0, skip the synchronous prefetching. read_len1 will be 0.
@@ -758,8 +781,8 @@ Status FilePrefetchBuffer::PrefetchInternal(const IOOptions& opts,
 
   // Prefetch in remaining buffer only if readahead_size > 0.
   if (readahead_size > 0) {
-    s = PrefetchRemBuffers(opts, reader, end_offset1, alignment,
-                           readahead_size);
+    s = PrefetchRemBuffers(opts, reader, end_offset1, alignment, readahead_size,
+                           dbg);
     if (!s.ok()) {
       return s;
     }
@@ -767,7 +790,7 @@ Status FilePrefetchBuffer::PrefetchInternal(const IOOptions& opts,
 
   if (read_len1 > 0) {
     s = Read(buf, opts, reader, read_len1, aligned_useful_len1, start_offset1,
-             use_fs_buffer);
+             use_fs_buffer, dbg);
     if (!s.ok()) {
       AbortAllIOs();
       FreeAllBuffers();
@@ -787,9 +810,10 @@ bool FilePrefetchBuffer::TryReadFromCache(const IOOptions& opts,
                                           RandomAccessFileReader* reader,
                                           uint64_t offset, size_t n,
                                           Slice* result, Status* status,
-                                          bool for_compaction) {
+                                          bool for_compaction,
+                                          IODebugContext* dbg) {
   bool ret = TryReadFromCacheUntracked(opts, reader, offset, n, result, status,
-                                       for_compaction);
+                                       for_compaction, dbg);
   if (usage_ == FilePrefetchBufferUsage::kTableOpenPrefetchTail && enable_) {
     if (ret) {
       RecordTick(stats_, TABLE_OPEN_PREFETCH_TAIL_HIT);
@@ -802,7 +826,8 @@ bool FilePrefetchBuffer::TryReadFromCache(const IOOptions& opts,
 
 bool FilePrefetchBuffer::TryReadFromCacheUntracked(
     const IOOptions& opts, RandomAccessFileReader* reader, uint64_t offset,
-    size_t n, Slice* result, Status* status, bool for_compaction) {
+    size_t n, Slice* result, Status* status, bool for_compaction,
+    IODebugContext* dbg) {
   // We disallow async IO for compaction reads since they are performed in
   // the background anyways and are less latency sensitive compared to
   // user-initiated reads
@@ -871,7 +896,7 @@ bool FilePrefetchBuffer::TryReadFromCacheUntracked(
       s = PrefetchInternal(
           opts, reader, offset, n,
           (num_buffers_ > 1 ? readahead_size_ / 2 : readahead_size_),
-          copy_to_overlap_buffer);
+          copy_to_overlap_buffer, dbg);
       explicit_prefetch_submitted_ = false;
       if (!s.ok()) {
         if (status) {
@@ -941,7 +966,7 @@ void FilePrefetchBuffer::PrefetchAsyncCallback(FSReadRequest& req,
 Status FilePrefetchBuffer::PrefetchAsync(const IOOptions& opts,
                                          RandomAccessFileReader* reader,
                                          uint64_t offset, size_t n,
-                                         Slice* result) {
+                                         Slice* result, IODebugContext* dbg) {
   assert(reader != nullptr);
   if (!enable_) {
     return Status::NotSupported();
@@ -1014,7 +1039,9 @@ Status FilePrefetchBuffer::PrefetchAsync(const IOOptions& opts,
   size_t alignment = GetRequiredBufferAlignment(reader);
   size_t readahead_size = is_eligible_for_prefetching ? readahead_size_ / 2 : 0;
   size_t offset_to_read = static_cast<size_t>(offset);
-  uint64_t start_offset1 = offset, end_offset1 = 0, aligned_useful_len1 = 0;
+  uint64_t start_offset1 = offset;
+  uint64_t end_offset1 = 0;
+  uint64_t aligned_useful_len1 = 0;
   size_t read_len1 = 0;
 
   AllocateBufferIfEmpty();
@@ -1053,7 +1080,7 @@ Status FilePrefetchBuffer::PrefetchAsync(const IOOptions& opts,
     }
 
     if (read_len1 > 0) {
-      s = ReadAsync(buf, opts, reader, read_len1, start_offset1);
+      s = ReadAsync(buf, opts, reader, read_len1, start_offset1, dbg);
       if (!s.ok()) {
         DestroyAndClearIOHandle(buf);
         FreeLastBuffer();
@@ -1065,8 +1092,8 @@ Status FilePrefetchBuffer::PrefetchAsync(const IOOptions& opts,
   }
 
   if (is_eligible_for_prefetching) {
-    s = PrefetchRemBuffers(opts, reader, end_offset1, alignment,
-                           readahead_size);
+    s = PrefetchRemBuffers(opts, reader, end_offset1, alignment, readahead_size,
+                           dbg);
     if (!s.ok()) {
       return s;
     }
@@ -1075,11 +1102,9 @@ Status FilePrefetchBuffer::PrefetchAsync(const IOOptions& opts,
   return (data_found ? Status::OK() : Status::TryAgain());
 }
 
-Status FilePrefetchBuffer::PrefetchRemBuffers(const IOOptions& opts,
-                                              RandomAccessFileReader* reader,
-                                              uint64_t end_offset1,
-                                              size_t alignment,
-                                              size_t readahead_size) {
+Status FilePrefetchBuffer::PrefetchRemBuffers(
+    const IOOptions& opts, RandomAccessFileReader* reader, uint64_t end_offset1,
+    size_t alignment, size_t readahead_size, IODebugContext* dbg) {
   Status s;
   while (NumBuffersAllocated() < num_buffers_) {
     BufferInfo* prev_buf = GetLastBuffer();
@@ -1088,7 +1113,8 @@ Status FilePrefetchBuffer::PrefetchRemBuffers(const IOOptions& opts,
     AllocateBuffer();
     BufferInfo* new_buf = GetLastBuffer();
 
-    uint64_t end_offset2 = start_offset2, aligned_useful_len2 = 0;
+    uint64_t end_offset2 = start_offset2;
+    uint64_t aligned_useful_len2 = 0;
     size_t read_len2 = 0;
     ReadAheadSizeTuning(new_buf, /*read_curr_block=*/false,
                         /*refit_tail=*/false, /*use_fs_buffer=*/false,
@@ -1098,7 +1124,7 @@ Status FilePrefetchBuffer::PrefetchRemBuffers(const IOOptions& opts,
 
     if (read_len2 > 0) {
       TEST_SYNC_POINT("FilePrefetchBuffer::PrefetchAsync:ExtraPrefetching");
-      s = ReadAsync(new_buf, opts, reader, read_len2, start_offset2);
+      s = ReadAsync(new_buf, opts, reader, read_len2, start_offset2, dbg);
       if (!s.ok()) {
         DestroyAndClearIOHandle(new_buf);
         FreeLastBuffer();
@@ -1110,4 +1136,55 @@ Status FilePrefetchBuffer::PrefetchRemBuffers(const IOOptions& opts,
   return s;
 }
 
+void FilePrefetchBuffer::SetCacheReservationManager(
+    std::shared_ptr<AtomicCacheReservationManager> cache_res_mgr) {
+  assert(cache_res_mgr_ == nullptr);
+  cache_res_mgr_ = std::move(cache_res_mgr);
+  UpdateCacheReservation();
+}
+
+size_t FilePrefetchBuffer::TotalBufferCapacity() const {
+  size_t total_capacity =
+      overlap_buf_ != nullptr ? overlap_buf_->buffer_.Capacity() : 0;
+  for (const BufferInfo* buf : bufs_) {
+    total_capacity += buf->buffer_.Capacity();
+  }
+  for (const BufferInfo* buf : free_bufs_) {
+    total_capacity += buf->buffer_.Capacity();
+  }
+  return total_capacity;
+}
+
+void FilePrefetchBuffer::UpdateCacheReservation() {
+  if (cache_res_mgr_ == nullptr) {
+    return;
+  }
+  const size_t total_capacity = TotalBufferCapacity();
+  if (total_capacity == reserved_memory_) {
+    return;
+  }
+  if (total_capacity > reserved_memory_) {
+    // All or nothing, so a failed increase leaves no memory in the shared
+    // total that this buffer never charges or releases.
+    Status s = cache_res_mgr_->TryIncreaseCacheReservation(total_capacity -
+                                                           reserved_memory_);
+    if (!s.ok()) {
+      // Best effort: leave this increase uncharged. A later buffer allocation
+      // retries the charge.
+      return;
+    }
+  } else {
+    cache_res_mgr_->DecreaseCacheReservation(reserved_memory_ - total_capacity);
+  }
+  reserved_memory_ = total_capacity;
+}
+
+void FilePrefetchBuffer::ReleaseCacheReservation() {
+  if (reserved_memory_ == 0) {
+    return;
+  }
+  assert(cache_res_mgr_ != nullptr);
+  cache_res_mgr_->DecreaseCacheReservation(reserved_memory_);
+  reserved_memory_ = 0;
+}
 }  // namespace ROCKSDB_NAMESPACE

@@ -8,33 +8,58 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <initializer_list>
+#include <iterator>
+#include <memory>
 #include <set>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "db/db_impl/db_impl.h"
+#include "db/dbformat.h"
 #include "db/version_set.h"
-#include "db/write_batch_internal.h"
-#include "file/filename.h"
+#include "file/random_access_file_reader.h"
+#include "options/cf_options.h"
+#include "port/port.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/compaction_filter.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
 #include "rocksdb/filter_policy.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/memtablerep.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
+#include "rocksdb/snapshot.h"
+#include "rocksdb/status.h"
 #include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
+#include "rocksdb/write_batch.h"
+#include "table/format.h"
 #include "table/meta_blocks.h"
 #include "table/plain/plain_table_bloom.h"
 #include "table/plain/plain_table_factory.h"
+#include "table/plain/plain_table_index.h"
 #include "table/plain/plain_table_key_coding.h"
 #include "table/plain/plain_table_reader.h"
 #include "table/table_builder.h"
+#include "table/table_reader.h"
+#include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "util/cast_util.h"
-#include "util/hash.h"
-#include "util/mutexlock.h"
+#include "util/coding_lean.h"
 #include "util/random.h"
-#include "util/string_util.h"
-#include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
 class PlainTableKeyDecoderTest : public testing::Test {};
@@ -100,7 +125,7 @@ class PlainTableDBTest : public testing::Test,
   Env* env_;
   std::unique_ptr<DB> db_;
 
-  bool mmap_mode_;
+  bool mmap_mode_ = false;
   Options last_options_;
 
  public:
@@ -568,9 +593,9 @@ TEST_P(PlainTableDBTest, Flush2) {
             plain_table_options.huge_page_tlb_size = huge_page_tlb_size;
             plain_table_options.encoding_type = encoding_type;
             plain_table_options.store_index_in_file = store_index_in_file;
-            options.table_factory.reset(new TestPlainTableFactory(
+            options.table_factory = std::make_shared<TestPlainTableFactory>(
                 &expect_bloom_not_match, plain_table_options,
-                0 /* column_family_id */, kDefaultColumnFamilyName));
+                0 /* column_family_id */, kDefaultColumnFamilyName);
 
             DestroyAndReopen(&options);
             ASSERT_OK(Put("0000000000000bar", "b"));
@@ -682,9 +707,9 @@ TEST_P(PlainTableDBTest, Iterator) {
             plain_table_options.huge_page_tlb_size = huge_page_tlb_size;
             plain_table_options.encoding_type = encoding_type;
 
-            options.table_factory.reset(new TestPlainTableFactory(
+            options.table_factory = std::make_shared<TestPlainTableFactory>(
                 &expect_bloom_not_match, plain_table_options,
-                0 /* column_family_id */, kDefaultColumnFamilyName));
+                0 /* column_family_id */, kDefaultColumnFamilyName);
           } else {
             PlainTableOptions plain_table_options;
             plain_table_options.user_key_len = 16;
@@ -694,9 +719,9 @@ TEST_P(PlainTableDBTest, Iterator) {
             plain_table_options.huge_page_tlb_size = huge_page_tlb_size;
             plain_table_options.encoding_type = encoding_type;
 
-            options.table_factory.reset(new TestPlainTableFactory(
+            options.table_factory = std::make_shared<TestPlainTableFactory>(
                 &expect_bloom_not_match, plain_table_options,
-                0 /* column_family_id */, kDefaultColumnFamilyName));
+                0 /* column_family_id */, kDefaultColumnFamilyName);
           }
           DestroyAndReopen(&options);
 
@@ -812,9 +837,9 @@ TEST_P(PlainTableDBTest, BloomSchema) {
     plain_table_options.encoding_type = kPlain;
 
     bool expect_bloom_not_match = false;
-    options.table_factory.reset(new TestPlainTableFactory(
+    options.table_factory = std::make_shared<TestPlainTableFactory>(
         &expect_bloom_not_match, plain_table_options, 0 /* column_family_id */,
-        kDefaultColumnFamilyName));
+        kDefaultColumnFamilyName);
     DestroyAndReopen(&options);
 
     for (unsigned i = 0; i < 2345; ++i) {

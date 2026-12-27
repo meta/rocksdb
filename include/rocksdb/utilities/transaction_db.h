@@ -5,12 +5,23 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/types.h"
 #include "rocksdb/utilities/stackable_db.h"
 #include "rocksdb/utilities/transaction.h"
 
@@ -21,7 +32,9 @@
 namespace ROCKSDB_NAMESPACE {
 
 class SecondaryIndex;
+class Snapshot;
 class TransactionDBMutexFactory;
+class WriteBatch;
 
 enum TxnDBWritePolicy {
   // Write data at transaction commit time
@@ -29,6 +42,29 @@ enum TxnDBWritePolicy {
 
   // EXPERIMENTAL: The remaining write policies are not as mature, well
   // validated, nor as compatible with other features as WRITE_COMMITTED.
+  //
+  // DB::MultiGet() of two or more keys on a WRITE_PREPARED or WRITE_UNPREPARED
+  // TransactionDB, without ReadOptions::snapshot:
+  // - The batch reads all keys at one implicit snapshot, so it returns one
+  //   point-in-time view, except in the cases below.
+  // - With DBOptions::row_cache, the batch reads each key at its own sequence
+  //   number instead, so it is not point-in-time. Setting
+  //   ReadOptions::snapshot does not fix this: while an older transaction is
+  //   still prepared, a read with a snapshot that hits the row cache can
+  //   return NotFound or an older value.
+  // - If an external file ingestion installs files while the batch reads, the
+  //   batch reads again at a new snapshot. If an attempt must read again and
+  //   a key has a hard error, such as Corruption, the batch stops: each key
+  //   with a hard error keeps its error, and every other key returns TryAgain.
+  //   Otherwise, after 3 rejected attempts, every key returns TryAgain.
+  // - Taking the snapshot can also fail for the whole batch: the batch can
+  //   rarely return TryAgain for every key after a race with commit-cache
+  //   eviction, without any ingestion, and returns NotSupported for every key
+  //   if a memtable does not support snapshots.
+  // - While an older transaction is still prepared, the batch may not see the
+  //   keys of an ingested file that took a global sequence number, while it
+  //   does see later writes, so it can return values that never existed
+  //   together. The file can also become visible to only some keys of a batch.
 
   // Write data after the prepare phase of 2pc
   WRITE_PREPARED,
@@ -55,19 +91,19 @@ class LockManagerHandle {
   // to use.
   virtual LockManager* getLockManager() = 0;
 
-  virtual ~LockManagerHandle() {}
+  virtual ~LockManagerHandle() = default;
 };
 
 // Same as class Endpoint, but use std::string to manage the buffer allocation
 struct EndpointWithString {
   std::string slice;
-  bool inf_suffix;
+  bool inf_suffix = false;
 };
 
 struct RangeDeadlockInfo {
-  TransactionID m_txn_id;
-  uint32_t m_cf_id;
-  bool m_exclusive;
+  TransactionID m_txn_id = 0;
+  uint32_t m_cf_id = 0;
+  bool m_exclusive = false;
 
   EndpointWithString m_start;
   EndpointWithString m_end;
@@ -80,7 +116,9 @@ struct RangeDeadlockPath {
 
   explicit RangeDeadlockPath(std::vector<RangeDeadlockInfo> path_entry,
                              const int64_t& dl_time)
-      : path(path_entry), limit_exceeded(false), deadlock_time(dl_time) {}
+      : path(std::move(path_entry)),
+        limit_exceeded(false),
+        deadlock_time(dl_time) {}
 
   // empty path, limit exceeded constructor and default constructor
   explicit RangeDeadlockPath(const int64_t& dl_time = 0, bool limit = false)
@@ -151,7 +189,7 @@ class RangeLockManagerHandle : public LockManagerHandle {
   virtual std::vector<RangeDeadlockPath> GetRangeDeadlockInfoBuffer() = 0;
   virtual void SetRangeDeadlockInfoBufferSize(uint32_t target_size) = 0;
 
-  ~RangeLockManagerHandle() override {}
+  ~RangeLockManagerHandle() override = default;
 };
 
 // A factory function to create a Range Lock Manager. The created object should
@@ -480,9 +518,9 @@ struct RangeLockInfo {
 };
 
 struct DeadlockInfo {
-  TransactionID m_txn_id;
-  uint32_t m_cf_id;
-  bool m_exclusive;
+  TransactionID m_txn_id = 0;
+  uint32_t m_cf_id = 0;
+  bool m_exclusive = false;
   std::string m_waiting_key;
 };
 
@@ -493,7 +531,9 @@ struct DeadlockPath {
 
   explicit DeadlockPath(std::vector<DeadlockInfo> path_entry,
                         const int64_t& dl_time)
-      : path(path_entry), limit_exceeded(false), deadlock_time(dl_time) {}
+      : path(std::move(path_entry)),
+        limit_exceeded(false),
+        deadlock_time(dl_time) {}
 
   // empty path, limit exceeded constructor and default constructor
   explicit DeadlockPath(const int64_t& dl_time = 0, bool limit = false)
@@ -635,6 +675,8 @@ class TransactionDB : public StackableDB {
   // No copying allowed
   TransactionDB(const TransactionDB&) = delete;
   void operator=(const TransactionDB&) = delete;
+  TransactionDB(TransactionDB&&) = delete;
+  void operator=(TransactionDB&&) = delete;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

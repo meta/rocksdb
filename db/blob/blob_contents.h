@@ -5,10 +5,15 @@
 
 #pragma once
 
+#include <cstddef>
 #include <memory>
+#include <utility>
 
 #include "memory/memory_allocator_impl.h"
 #include "rocksdb/advanced_cache.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/memory_allocator.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"

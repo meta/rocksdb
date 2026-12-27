@@ -23,14 +23,14 @@
 #ifdef GFLAGS
 #pragma once
 #include <fcntl.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <sys/types.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <queue>
 #include <thread>
@@ -42,6 +42,7 @@
 #include "db_stress_tool/db_stress_listener.h"
 #include "db_stress_tool/db_stress_shared_state.h"
 #include "db_stress_tool/db_stress_status.h"
+#include "db_stress_tool/db_stress_structured_key_value.h"
 #include "db_stress_tool/db_stress_test_base.h"
 #include "logging/logging.h"
 #include "monitoring/histogram.h"
@@ -82,6 +83,9 @@ using GFLAGS_NAMESPACE::SetUsageMessage;
 
 DECLARE_uint64(seed);
 DECLARE_bool(read_only);
+DECLARE_bool(merge_before_compaction_filter);
+DECLARE_uint32(merge_before_filter_change_one_in);
+DECLARE_bool(merge_before_filter_remove_deleted);
 DECLARE_int64(max_key);
 DECLARE_double(hot_key_alpha);
 DECLARE_int32(max_key_len);
@@ -107,12 +111,18 @@ DECLARE_bool(destroy_db_and_exit);
 DECLARE_string(delete_dir_and_exit);
 DECLARE_bool(verbose);
 DECLARE_bool(progress_reports);
+DECLARE_string(stress_diagnostics_dir);
+DECLARE_bool(stress_diagnostics_breadcrumbs);
+DECLARE_uint64(stress_diagnostics_breadcrumb_entries);
+DECLARE_bool(stress_diagnostics_scan_witness);
+DECLARE_uint64(stress_diagnostics_scan_witness_entries);
 DECLARE_uint64(db_write_buffer_size);
 DECLARE_int32(write_buffer_size);
 DECLARE_int32(max_write_buffer_number);
 DECLARE_int32(min_write_buffer_number_to_merge);
 DECLARE_int64(max_write_buffer_size_to_maintain);
 DECLARE_bool(use_write_buffer_manager);
+DECLARE_int32(wbm_flush_policy);
 DECLARE_double(memtable_prefix_bloom_size_ratio);
 DECLARE_bool(memtable_whole_key_filtering);
 DECLARE_int32(open_files);
@@ -129,6 +139,7 @@ DECLARE_int32(level0_file_num_compaction_trigger);
 DECLARE_int32(level0_slowdown_writes_trigger);
 DECLARE_int32(level0_stop_writes_trigger);
 DECLARE_int32(block_size);
+DECLARE_uint64(metadata_block_size);
 DECLARE_int32(format_version);
 DECLARE_bool(separate_key_value_in_data_block);
 DECLARE_int32(index_block_restart_interval);
@@ -143,6 +154,8 @@ DECLARE_int32(universal_max_merge_width);
 DECLARE_int32(universal_max_size_amplification_percent);
 DECLARE_int32(universal_max_read_amp);
 DECLARE_int32(clear_column_family_one_in);
+DECLARE_bool(test_cf_lifecycle);
+DECLARE_int32(cf_lifecycle_fault_target);
 DECLARE_int32(get_live_files_apis_one_in);
 DECLARE_bool(checkpoint_atomic_flush);
 DECLARE_int32(get_all_column_family_metadata_one_in);
@@ -158,6 +171,7 @@ DECLARE_bool(charge_filter_construction);
 DECLARE_bool(charge_table_reader);
 DECLARE_bool(charge_file_metadata);
 DECLARE_bool(charge_blob_cache);
+DECLARE_bool(charge_readahead_buffer);
 DECLARE_bool(decouple_partitioned_filters);
 DECLARE_int32(top_level_index_pinning);
 DECLARE_int32(partition_pinning);
@@ -185,10 +199,19 @@ DECLARE_uint32(sqfc_version);
 DECLARE_bool(use_sqfc_for_range_queries);
 DECLARE_int32(index_type);
 DECLARE_int32(data_block_index_type);
+DECLARE_int32(optimize_key_common_prefix);
 DECLARE_int32(index_block_search_type);
 DECLARE_double(uniform_cv_threshold);
 DECLARE_bool(use_trie_index);
-DECLARE_bool(use_udi_as_primary_index);
+DECLARE_bool(use_full_external_table);
+DECLARE_string(table_factory_uri);
+DECLARE_bool(structured_key_value);
+DECLARE_uint64(structured_keys_per_key_space);
+DECLARE_uint64(structured_key_fanout);
+DECLARE_string(structured_key_space_type_weights);
+DECLARE_string(structured_value_version_weights);
+DECLARE_int32(index_mode);
+DECLARE_int32(read_index);
 DECLARE_bool(test_backward_scan);
 DECLARE_string(db);
 DECLARE_string(secondaries_base);
@@ -210,7 +233,9 @@ DECLARE_bool(statistics);
 DECLARE_bool(sync);
 DECLARE_bool(use_fsync);
 DECLARE_uint64(stats_dump_period_sec);
+DECLARE_uint64(mutex_hold_log_threshold_us);
 DECLARE_uint64(max_compaction_trigger_wakeup_seconds);
+DECLARE_int32(periodic_compaction_phase_recovery_percent);
 DECLARE_uint64(bytes_per_sync);
 DECLARE_uint64(wal_bytes_per_sync);
 DECLARE_int32(kill_random_test);
@@ -232,13 +257,16 @@ DECLARE_int32(checkpoint_one_in);
 DECLARE_int32(checkpoint_engine_max_background_operations);
 DECLARE_bool(checkpoint_engine_use_link_file_when_available);
 DECLARE_int32(parallel_checkpoint_one_in);
+DECLARE_int32(subset_cf_checkpoint_one_in);
 DECLARE_int32(ingest_external_file_one_in);
 DECLARE_int32(ingest_external_file_width);
 DECLARE_int32(ingest_external_file_prepare_commit_one_in);
 DECLARE_int32(ingest_external_file_use_file_info_one_in);
+DECLARE_int32(ingest_external_file_atomic_replace_one_in);
 DECLARE_bool(ingest_external_file_with_embedded_blobs);
 DECLARE_int32(compact_files_one_in);
 DECLARE_int32(compact_range_one_in);
+DECLARE_bool(compact_range_skip_missing_blob_files);
 DECLARE_int32(promote_l0_one_in);
 DECLARE_int32(mark_for_compaction_one_file_in);
 DECLARE_int32(flush_one_in);
@@ -274,6 +302,8 @@ DECLARE_int32(compression_max_dict_bytes);
 DECLARE_int32(compression_zstd_max_train_bytes);
 DECLARE_int32(compression_parallel_threads);
 DECLARE_uint64(compression_max_dict_buffer_bytes);
+DECLARE_bool(compression_auto_skip);
+DECLARE_int32(compression_auto_skip_min_sample_every);
 DECLARE_bool(compression_use_zstd_dict_trainer);
 DECLARE_bool(compression_checksum);
 DECLARE_string(checksum_type);
@@ -295,8 +325,10 @@ DECLARE_bool(use_full_merge_v1);
 DECLARE_int32(sync_wal_one_in);
 DECLARE_bool(avoid_unnecessary_blocking_io);
 DECLARE_bool(write_dbid_to_manifest);
+DECLARE_bool(track_options_file_number_in_manifest);
 DECLARE_bool(optimize_manifest_for_recovery);
 DECLARE_bool(write_identity_file);
+DECLARE_bool(prefix_seek_opt_in_only);
 DECLARE_bool(reuse_manifest_on_open);
 DECLARE_bool(avoid_flush_during_recovery);
 DECLARE_bool(enforce_write_buffer_manager_during_recovery);
@@ -346,6 +378,7 @@ DECLARE_bool(enable_blob_direct_write);
 DECLARE_uint64(blob_direct_write_partitions);
 DECLARE_uint64(min_blob_size);
 DECLARE_uint64(blob_file_size);
+DECLARE_uint64(blob_file_writable_file_max_buffer_size);
 DECLARE_string(blob_compression_type);
 DECLARE_bool(enable_blob_garbage_collection);
 DECLARE_double(blob_garbage_collection_age_cutoff);
@@ -378,6 +411,8 @@ DECLARE_bool(two_write_queues);
 DECLARE_bool(use_only_the_last_commit_time_batch_for_recovery);
 DECLARE_uint64(wp_snapshot_cache_bits);
 DECLARE_uint64(wp_commit_cache_bits);
+DECLARE_int64(txn_write_batch_flush_threshold);
+DECLARE_bool(txn_rollback_merge_operands);
 
 DECLARE_bool(adaptive_readahead);
 DECLARE_bool(async_io);
@@ -439,6 +474,7 @@ DECLARE_bool(enable_index_compression);
 DECLARE_uint32(index_shortening);
 DECLARE_uint32(metadata_charge_policy);
 DECLARE_bool(use_adaptive_mutex_lru);
+DECLARE_bool(s3fifo_charge_ghost_metadata);
 DECLARE_uint64(manifest_preallocation_size);
 DECLARE_bool(enable_checksum_handoff);
 DECLARE_string(compression_manager);
@@ -470,11 +506,14 @@ DECLARE_bool(track_and_verify_wals);
 DECLARE_int32(remote_compaction_worker_threads);
 DECLARE_int32(remote_compaction_worker_interval);
 DECLARE_bool(remote_compaction_failure_fall_back_to_local);
+DECLARE_bool(use_separate_remote_compaction_pool);
+DECLARE_uint32(openandcompact_max_secondary_open_retries);
 DECLARE_int32(allow_resumption_one_in);
 DECLARE_bool(auto_refresh_iterator_with_snapshot);
 DECLARE_uint32(memtable_op_scan_flush_trigger);
 DECLARE_uint32(memtable_avg_op_scan_flush_trigger);
 DECLARE_uint32(min_tombstones_for_range_conversion);
+DECLARE_uint32(range_tombstone_conversion_cache_invalidation_threshold);
 DECLARE_uint32(ingest_wbwi_one_in);
 DECLARE_bool(universal_reduce_file_locking);
 DECLARE_bool(use_multiscan);
@@ -513,17 +552,20 @@ extern enum ROCKSDB_NAMESPACE::CompressionType compression_type_e;
 extern enum ROCKSDB_NAMESPACE::CompressionType bottommost_compression_type_e;
 extern enum ROCKSDB_NAMESPACE::ChecksumType checksum_type_e;
 
-enum RepFactory { kSkipList, kHashSkipList, kVectorRep };
+enum RepFactory { kSkipList, kHashSkipList, kVectorRep, kSortedHash };
 
 inline enum RepFactory StringToRepFactory(const char* ctype) {
   assert(ctype);
 
-  if (!strcasecmp(ctype, "skip_list"))
+  if (!strcasecmp(ctype, "skip_list")) {
     return kSkipList;
-  else if (!strcasecmp(ctype, "prefix_hash"))
+  } else if (!strcasecmp(ctype, "prefix_hash")) {
     return kHashSkipList;
-  else if (!strcasecmp(ctype, "vector"))
+  } else if (!strcasecmp(ctype, "vector")) {
     return kVectorRep;
+  } else if (!strcasecmp(ctype, "sorted_hash")) {
+    return kSortedHash;
+  }
 
   fprintf(stdout, "Cannot parse memreptable %s\n", ctype);
   return kSkipList;
@@ -615,7 +657,7 @@ inline std::string TemperatureToString(
   return iter->second;
 }
 
-inline std::vector<std::string> SplitString(std::string src) {
+inline std::vector<std::string> SplitString(const std::string& src) {
   std::vector<std::string> ret;
   if (src.empty()) {
     return ret;
@@ -675,9 +717,10 @@ struct KeyGenContext {
 };
 extern KeyGenContext key_gen_ctx;
 
-// Generate a variable length key string from the given int64 val. The
-// order of the keys is preserved. The key could be anywhere from 8 to
-// max_key_len * 8 bytes.
+// Generate a key string from the given int64 val. With
+// --structured_key_value, StructuredKey() returns a 12- or 20-byte key (see
+// db_stress_structured_key_value.h). Otherwise, the order of the keys is
+// preserved and the key can be anywhere from 8 to max_key_len * 8 bytes.
 // The algorithm picks the length based on the
 // offset of the val within a configured window and the distribution of the
 // number of keys of various lengths in that window. For example, if x, y, x are
@@ -686,6 +729,9 @@ extern KeyGenContext key_gen_ctx;
 // {(x-1),0}..{(x-1),(y-1)},{(x-1),(y-1),0}..{(x-1),(y-1),(z-1)} and so on.
 // Additionally, a trailer of 0-7 bytes could be appended.
 inline std::string Key(int64_t val) {
+  if (FLAGS_structured_key_value) {
+    return StructuredKey(static_cast<uint64_t>(val));
+  }
   uint64_t window = key_gen_ctx.window;
   size_t levels = key_gen_ctx.weights.size();
   std::string key;
@@ -724,6 +770,9 @@ inline std::string Key(int64_t val) {
 
 // Given a string key, map it to an index into the expected values buffer
 inline bool GetIntVal(std::string big_endian_key, uint64_t* key_p) {
+  if (FLAGS_structured_key_value) {
+    return StructuredKeyToIndex(big_endian_key, key_p);
+  }
   size_t size_key = big_endian_key.size();
   std::vector<uint64_t> prefixes;
 
@@ -766,6 +815,10 @@ inline bool GetIntVal(std::string big_endian_key, uint64_t* key_p) {
 // expected values buffer.
 inline bool GetFirstIntValInPrefix(std::string big_endian_prefix,
                                    uint64_t* key_p) {
+  if (FLAGS_structured_key_value) {
+    *key_p = StructuredKeyLowerBound(big_endian_prefix);
+    return true;
+  }
   size_t size_key = big_endian_prefix.size();
   // Pad with zeros to make it a multiple of 8. This function may be called
   // with a prefix, in which case we return the first index that falls
@@ -823,6 +876,8 @@ inline void SanitizeDoubleParam(double* param) {
 void PoolSizeChangeThread(void* v);
 
 void DbVerificationThread(void* v);
+
+void LivenessWatchdogThread(void* v);
 
 void RemoteCompactionWorkerThread(void* v);
 

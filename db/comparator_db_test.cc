@@ -2,20 +2,33 @@
 //  This source code is licensed under both the GPLv2 (found in the
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
+#include <algorithm>
 #include <array>
+#include <cassert>
+#include <compare>
+#include <cstdint>
+#include <cstring>
 #include <map>
+#include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
-#include "memtable/stl_wrappers.h"
+#include "gtest/gtest.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "util/hash.h"
 #include "util/kv_map.h"
 #include "util/random.h"
-#include "util/string_util.h"
-#include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
@@ -124,7 +137,7 @@ void DoRandomIteraratorTest(DB* db, std::vector<std::string> source_strings,
       case 2: {
         // Seek to random key
         auto key_idx = rnd->Uniform(static_cast<int>(source_strings.size()));
-        auto key = source_strings[key_idx];
+        const auto& key = source_strings[key_idx];
         iter->Seek(key);
         result_iter->Seek(key);
         break;
@@ -150,7 +163,7 @@ void DoRandomIteraratorTest(DB* db, std::vector<std::string> source_strings,
       default: {
         assert(type == 5);
         auto key_idx = rnd->Uniform(static_cast<int>(source_strings.size()));
-        auto key = source_strings[key_idx];
+        const auto& key = source_strings[key_idx];
         std::string result;
         auto status = db->Get(ReadOptions(), key, &result);
         if (map.find(key) == map.end()) {
@@ -315,8 +328,9 @@ class ComparatorDBTest
 
 INSTANTIATE_TEST_CASE_P(FormatDef, ComparatorDBTest,
                         testing::Values(test::kDefaultFormatVersion));
-INSTANTIATE_TEST_CASE_P(FormatLatest, ComparatorDBTest,
-                        testing::Values(kLatestBbtFormatVersion));
+INSTANTIATE_TEST_CASE_P(
+    FormatLatest, ComparatorDBTest,
+    testing::Values(BlockBasedTableOptions::kLatestSupportedFormatVersion));
 
 TEST_P(ComparatorDBTest, Bytewise) {
   for (int rand_seed = 301; rand_seed < 306; rand_seed++) {
@@ -340,6 +354,7 @@ TEST_P(ComparatorDBTest, SimpleSuffixReverseComparator) {
     std::vector<std::string> source_strings;
     std::vector<std::string> source_prefixes;
     // Randomly generate 5 prefixes
+    source_prefixes.reserve(5);
     for (int i = 0; i < 5; i++) {
       source_prefixes.push_back(rnd.HumanReadableString(8));
     }
@@ -414,6 +429,7 @@ TEST_P(ComparatorDBTest, HashComparator) {
 
     std::vector<std::string> source_strings;
     // Randomly generate source keys
+    source_strings.reserve(100);
     for (int i = 0; i < 100; i++) {
       source_strings.push_back(test::RandomKey(&rnd, 8));
     }

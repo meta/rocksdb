@@ -95,8 +95,8 @@ runs:
       echo "Building Snappy dependency..."
       curl -Lo snappy-1.2.2.zip https://github.com/google/snappy/archive/refs/tags/1.2.2.zip
       if(!$?) { Exit $LASTEXITCODE }
-      unzip -q snappy-1.2.2.zip
-      if(!$?) { Exit $LASTEXITCODE }
+      Expand-Archive -Path snappy-1.2.2.zip -DestinationPath .
+      if(!$?) { Exit 1 }
       cd snappy-1.2.2
       mkdir build
       cd build

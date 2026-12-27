@@ -2,6 +2,7 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved.
 
 import argparse
+import errno
 import glob
 import math
 import os
@@ -9,6 +10,7 @@ import random
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,16 @@ _IGNORED_SIGTERM_STDERR_RE = re.compile(
     r"returned terminal error: -9\."
     r"|(?:Poll|AbortIO): io_uring_wait_cqe failed: -(?:4|11))$"
 )
+_IGNORED_IO_URING_INIT_STDERR_RE = re.compile(
+    r"^[IE]\d{4} \d{2}:\d{2}:\d{2}\.\d+ +\d+ "
+    r"IoUringBackend\.cpp:\d+\] "
+    r"io_uring_queue_init_params\([^)]*\) failed .*$"
+)
+_IGNORED_CACHELIB_INFO_STDERR_RE = re.compile(
+    r"^I\d{4} \d{2}:\d{2}:\d{2}\.\d+ +\d+ "
+    r"(?:Allocator|BlockCache|Device|Driver|EnginePair|LruPolicy|NavySetup|"
+    r"RegionManager|RejectRandomAP|SlabAllocator|SparseMapIndex)\.cpp:\d+\] .*$"
+)
 _NO_SPACE_SUBSTRINGS = (
     "no space left on device",
     "out of disk space",
@@ -43,7 +55,48 @@ _TSAN_OPTIONS_ENV_VAR = "TSAN_OPTIONS"
 _TSAN_SUPPRESSIONS_FILE = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "tsan_suppressions.txt")
 )
+DEFAULT_LIVENESS_TIMEOUT_SEC = 3600
+DEFAULT_LIVENESS_NO_PROGRESS_TIMEOUT_SEC = 300
+REMOTE_DB_LIVENESS_TIMEOUT_MULTIPLIER = 2
 _FAULT_INJECTION_LOG_DIR_NAME = "fault_injection_logs"
+_STRESS_DIAGNOSTICS_DIR_NAME = "rocksdb_crashtest_diagnostics"
+_EXPECTED_CF_LIFECYCLE_FAULT_EXIT_CODE = 86
+_CF_LIFECYCLE_FAULT_MARKERS = {
+    1: "EXPECTED_CF_LIFECYCLE_FAULT target=options",
+    2: "EXPECTED_CF_LIFECYCLE_FAULT target=manifest",
+}
+_CF_LIFECYCLE_SUCCESS_MARKER = "CF_LIFECYCLE_SUCCESS"
+_CF_LIFECYCLE_MIN_COVERAGE = {"options": 1, "manifest": 1, "success": 2}
+# fault target, tracking enabled, clear-CF frequency. A faulted run is always
+# followed by a run that validates recovery before performing more topology
+# changes. The disabled run covers enabled -> disabled recovery, while the last
+# run covers enabled recovery and successful repeated lifecycle operations.
+_CF_LIFECYCLE_SCHEDULE = (
+    (1, 1, 1),
+    (0, 0, 0),
+    (2, 1, 1),
+    (0, 1, 100),
+)
+_CF_LIFECYCLE_AUTHORITATIVE_FLAGS = (
+    "cf_lifecycle_fault_target",
+    "track_options_file_number_in_manifest",
+    "clear_column_family_one_in",
+    "destroy_db_initially",
+    "max_key",
+    "log2_keys_per_lock",
+)
+_MAX_STRESS_DIAGNOSTIC_PROCESS_GROUPS = 8
+_STRESS_DIAGNOSTIC_FILE_RE = re.compile(
+    r"^[A-Za-z0-9_.-]*\.pid_([0-9]+)\.thread_[0-9]+(?:"
+    r"\.breadcrumbs\.txt(?:\.tmp)?|"
+    r"\."
+    r"(?:multi_scan|prefix_scan|prefix_scan_batched|"
+    r"prefix_scan_cf_consistency)\.witness\.txt(?:\.tmp)?)$"
+)
+_REMOTE_DB_URI_FLAGS = ("--env_uri", "--fs_uri")
+_MIN_WRITE_BUFFER_SIZE = 64 * 1024
+_WBM_FLUSH_POLICIES = (0, 1, 2)
+_WBM_FLUSH_LARGEST_ACROSS_DBS = 2
 
 
 def get_random_seed(override):
@@ -72,6 +125,62 @@ def stress_cmd_env():
     return env
 
 
+def apply_cache_and_write_buffer_size_multiplier(params):
+    """Scale selected per-iteration memory sizes while preserving randomization."""
+    multiplier = params.pop("cache_and_write_buffer_size_multiplier", None)
+    if multiplier is None:
+        return
+    if not math.isfinite(multiplier) or multiplier <= 0:
+        raise ValueError(
+            "cache_and_write_buffer_size_multiplier must be finite and greater than zero"
+        )
+
+    for name, minimum in (
+        ("cache_size", 1),
+        ("write_buffer_size", _MIN_WRITE_BUFFER_SIZE),
+    ):
+        value = params.get(name)
+        if value is not None and value > 0:
+            params[name] = max(int(value * multiplier), minimum)
+
+
+def normalize_remote_db_args(args):
+    """Normalize supported remote URI flags to --flag=value form."""
+    normalized_args = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if (
+            arg in _REMOTE_DB_URI_FLAGS
+            and index + 1 < len(args)
+            and args[index + 1]
+            and not args[index + 1].startswith("-")
+        ):
+            normalized_args.append(arg + "=" + args[index + 1])
+            index += 2
+            continue
+        normalized_args.append(arg)
+        index += 1
+    return normalized_args
+
+
+def parse_remote_db_uri_arg(arg):
+    flag, separator, value = arg.partition("=")
+    if flag not in _REMOTE_DB_URI_FLAGS or not separator:
+        return None
+    return flag, value
+
+
+def remote_db_enabled(args):
+    effective_values = {}
+    for arg in args:
+        parsed_arg = parse_remote_db_uri_arg(arg)
+        if parsed_arg is not None:
+            flag, value = parsed_arg
+            effective_values[flag] = value
+    return any(effective_values.values())
+
+
 def early_argument_parsing_before_main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -92,16 +201,14 @@ def early_argument_parsing_before_main():
 
     global remain_args
     args, remain_args = parser.parse_known_args()
+    remain_args = normalize_remote_db_args(remain_args)
     init_random_seed = get_random_seed(args.initial_random_seed_override)
     global per_iteration_random_seed_override
     per_iteration_random_seed_override = args.per_iteration_random_seed_override
     global is_remote_db
-    # Set is_remote_db if remain_args has a non-empty --env_uri= or --fs_uri= argument
-    for arg in remain_args:
-        parts = arg.split("=", 1)
-        if parts[0] in ["--env_uri", "--fs_uri"] and len(parts) > 1 and parts[1]:
-            is_remote_db = True
-            break
+    # Remote URI arguments are normalized above so all later consumers see
+    # the same representation.
+    is_remote_db = remote_db_enabled(remain_args)
 
     print(f"Start with random seed {init_random_seed}")
     random.seed(init_random_seed)
@@ -120,24 +227,47 @@ early_argument_parsing_before_main()
 
 # params overwrite priority:
 #   for default:
-#       default_params < {blackbox,whitebox}_default_params < args
+#       default_params < {blackbox,whitebox,liveness}_default_params < args
 #   for simple:
-#       default_params < {blackbox,whitebox}_default_params <
+#       default_params < {blackbox,whitebox,liveness}_default_params <
 #       simple_default_params <
 #       {blackbox,whitebox}_simple_default_params < args
 #   for cf_consistency:
-#       default_params < {blackbox,whitebox}_default_params <
+#       default_params < {blackbox,whitebox,liveness}_default_params <
 #       cf_consistency_params < args
 #   for txn:
-#       default_params < {blackbox,whitebox}_default_params < txn_params < args
+#       default_params < {blackbox,whitebox,liveness}_default_params <
+#       txn_params < args
 #   for ts:
-#       default_params < {blackbox,whitebox}_default_params < ts_params < args
+#       default_params < {blackbox,whitebox,liveness}_default_params <
+#       ts_params < args
 #   for multiops_txn:
-#       default_params < {blackbox,whitebox}_default_params < multiops_txn_params < args
+#       default_params < {blackbox,whitebox,liveness}_default_params <
+#       multiops_txn_params < args
+#   for full external table:
+#       default_params < blackbox_default_params <
+#       full_external_table_params < args
+# Liveness mode reapplies liveness_fault_injection_params after args so the
+# base liveness profile cannot accidentally turn fault injection back on.
+
+
+# use_trie_index and index_mode must be the same across invocations so that all
+# SSTs in a DB are opened with matching table options, so they are drawn once
+# here. The custom index modes require the trie factory.
+_USE_TRIE_INDEX = random.choice([0] * 15 + [1])
+# 0=kStandardOnly, 1=kStandardDefault, 2=kCustomDefault, 3=kCustomOnly,
+# 4=kStandardRequired. Without a factory, the default kStandardDefault builds
+# only the standard index.
+_INDEX_MODE = random.choice([0, 1, 2, 2, 3, 3, 4]) if _USE_TRIE_INDEX == 1 else 1
 
 
 default_params = {
     "acquire_snapshot_one_in": lambda: random.choice([100, 10000]),
+    "allow_concurrent_memtable_write": lambda: random.randint(0, 1),
+    # Runs with disable_wal=1 get atomic flush from finalize_and_sanitize(),
+    # except some best-efforts recovery runs; this draw adds it to runs with
+    # the WAL enabled.
+    "atomic_flush": lambda: random.choice([0, 0, 0, 1]),
     "backup_max_size": 100 * 1024 * 1024,
     # Consider larger number when backups considered more stable
     "backup_one_in": lambda: random.choice([1000, 100000]),
@@ -154,10 +284,12 @@ default_params = {
     "charge_filter_construction": lambda: random.choice([0, 1]),
     "charge_table_reader": lambda: random.choice([0, 1]),
     "charge_file_metadata": lambda: random.choice([0, 1]),
+    "charge_readahead_buffer": lambda: random.choice([0, 1]),
     "checkpoint_one_in": lambda: random.choice([0, 0, 10000, 1000000]),
     "checkpoint_engine_max_background_operations": lambda: random.choice([4, 8]),
     "checkpoint_engine_use_link_file_when_available": lambda: random.randint(0, 1),
     "parallel_checkpoint_one_in": lambda: random.choice([0, 1, 2]),
+    "subset_cf_checkpoint_one_in": lambda: random.choice([0, 1, 2]),
     "compression_type": lambda: random.choice(
         ["none", "snappy", "zlib", "lz4", "lz4hc", "xpress", "zstd"]
     ),
@@ -190,26 +322,31 @@ default_params = {
     "db": "",
     "destroy_db_initially": 0,
     "expected_values_dir": "",
+    "stress_diagnostics_dir": "",
+    "stress_diagnostics_breadcrumbs": 1,
+    "stress_diagnostics_breadcrumb_entries": 256,
+    "stress_diagnostics_scan_witness": 1,
+    "stress_diagnostics_scan_witness_entries": 128,
     "num_dbs": 1,
     "enable_pipelined_write": lambda: random.randint(0, 1),
     "enable_compaction_filter": lambda: random.choice([0, 0, 0, 1]),
+    "merge_before_compaction_filter": lambda: random.randint(0, 1),
+    "merge_before_filter_change_one_in": lambda: random.choice([0, 1, 10, 100]),
+    "merge_before_filter_remove_deleted": lambda: random.randint(0, 1),
     "enable_compaction_on_deletion_trigger": lambda: random.choice([0, 0, 0, 1]),
-    # `inplace_update_support` is incompatible with a wide range of features.
-    # The current sanitization process is not sufficient to reliably handle
-    # this. While inplace_update_support is intended to stay on across runs
-    # in default_params, in certain runs it can be toggled off by
-    # sanitization due to some incompatible features being enabled. When
-    # inplace_update_support is off, other incompatible features such as
-    # delete range may be enabled and leave state in the DB. A later run
-    # reads default_params again with inplace_update_support on, but now
-    # operates on a DB containing delete range data from the previous run,
-    # causing stress test failures. Temporarily disabled until the
-    # sanitization can account for cross-run incompatibility.
-    "inplace_update_support": 0,
+    # inplace_update_support is chosen once per crash test series, hence no
+    # lambda; resolve_inplace_update_support() and finalize_and_sanitize() keep
+    # the features incompatible with it off for the whole series. Switching it
+    # between runs of a series has not been tested.
+    "inplace_update_support": random.choice([0] * 9 + [1]),
     "flush_one_in": lambda: random.choice([1000, 1000000]),
     "manual_wal_flush_one_in": lambda: random.choice([0, 1000]),
     "sync_wal_one_in": 0,
-    "tolerate_non_injected_io_errors_for_remote_dbs": 0,
+    # Remote backends can surface transient infrastructure IO errors that are
+    # not RocksDB bugs, so default to tolerating them whenever a remote
+    # --env_uri / --fs_uri is in use. A caller can still pass 0 explicitly, and
+    # finalize_and_sanitize() force-disables it for local DBs.
+    "tolerate_non_injected_io_errors_for_remote_dbs": lambda: 1 if is_remote_db else 0,
     "file_checksum_impl": lambda: random.choice(["none", "crc32c", "xxh64", "big"]),
     "get_live_files_apis_one_in": lambda: random.choice([10000, 1000000]),
     "checkpoint_atomic_flush": lambda: random.choice([0, 1]),
@@ -225,6 +362,7 @@ default_params = {
     "ingest_external_file_one_in": lambda: random.choice([1000, 1000000]),
     "ingest_external_file_prepare_commit_one_in": lambda: random.choice([0, 1, 2]),
     "ingest_external_file_use_file_info_one_in": lambda: random.choice([0, 1, 2]),
+    "ingest_external_file_atomic_replace_one_in": lambda: random.choice([0, 5, 10]),
     "ingest_external_file_with_embedded_blobs": lambda: random.choice([0, 1]),
     "test_ingest_standalone_range_deletion_one_in": lambda: random.choice([0, 5, 10]),
     "iterpercent": 10,
@@ -237,6 +375,7 @@ default_params = {
     "max_key": random.choice([100000, 25000000]),
     "max_sequential_skip_in_iterations": lambda: random.choice([1, 2, 8, 16]),
     "max_write_buffer_number": 3,
+    "metadata_block_size": lambda: random.choice([128, 512, 4096]),
     "mmap_read": lambda: random.choice([0, 0, 1]),
     # Setting `nooverwritepercent > 0` is only possible because we do not vary
     # the random seed, so the same keys are chosen by every run for disallowing
@@ -253,13 +392,14 @@ default_params = {
     "pause_background_one_in": lambda: random.choice([10000, 1000000]),
     "disable_file_deletions_one_in": lambda: random.choice([10000, 1000000]),
     "disable_manual_compaction_one_in": lambda: random.choice([10000, 1000000]),
-    "abort_and_resume_compactions_one_in": lambda: random.choice([10000, 1000000]),
+    "abort_and_resume_compactions_one_in": lambda: random.choice([0, 1000, 10000]),
     "abort_and_resume_cf_compactions_one_in": lambda: random.choice([10000, 1000000]),
     "prefix_size": lambda: random.choice([-1, 1, 5, 7, 8]),
     "prefixpercent": 5,
     "progress_reports": 0,
     "readpercent": 45,
-    # See disabled DBWALTest.RecycleMultipleWalsCrash
+    # Disabled for recovery data loss reproduced by
+    # DBWALTest.RecycleMultipleWalsCrash. TODO: enable at random again.
     "recycle_log_file_num": 0,
     "snapshot_hold_ops": 100000,
     "sqfc_name": lambda: random.choice(["foo", "bar"]),
@@ -285,6 +425,9 @@ default_params = {
             "fixed_hyper_clock_cache",
             "auto_hyper_clock_cache",
             "auto_hyper_clock_cache",
+            # No tiered_ variant: TieredCacheOptions cannot have S3FifoCache as
+            # its primary.
+            "s3fifo_cache",
             "tiered_lru_cache",
             "tiered_fixed_hyper_clock_cache",
             "tiered_auto_hyper_clock_cache",
@@ -294,13 +437,13 @@ default_params = {
     "uncache_aggressiveness": lambda: int(math.pow(10, 4.0 * random.random()) - 1.0),
     "use_full_merge_v1": lambda: random.randint(0, 1),
     "use_merge": lambda: random.randint(0, 1),
-    # use_trie_index must be the same across invocations so that all SSTs
-    # in a DB are opened with matching table options.
-    "use_trie_index": random.choice([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
-    # use_udi_as_primary_index must be the same across invocations (like
-    # use_trie_index) so that SSTs written in primary mode can be read on
-    # reopen.
-    "use_udi_as_primary_index": random.choice([0, 0, 0, 1]),
+    # Drawn above, together with index_mode.
+    "use_trie_index": _USE_TRIE_INDEX,
+    "index_mode": _INDEX_MODE,
+    # ReadOptions::read_index: -1=auto (db_stress selects kPreferCustom when the
+    # trie is the secondary index), 0=kDefault, 1=kBuiltin, 2=kPreferCustom.
+    # finalize_and_sanitize() drops selectors the index mode cannot serve.
+    "read_index": lambda: random.choice([-1, -1, 0, 1, 2]),
     # use_put_entity_one_in has to be the same across invocations for verification to work, hence no lambda
     "use_put_entity_one_in": random.choice([0] * 7 + [1, 5, 10]),
     "use_attribute_group": lambda: random.randint(0, 1),
@@ -314,7 +457,8 @@ default_params = {
     "verify_checksum": 1,
     "write_buffer_size": lambda: random.choice([1024 * 1024, 4 * 1024 * 1024]),
     "writepercent": 35,
-    "format_version": lambda: random.choice([2, 3, 4, 5, 6, 7, 7]),
+    "format_version": lambda: random.choice([2, 3, 4, 5, 6, 7, 8, 8]),
+    "optimize_key_common_prefix": lambda: random.choice([0, 1, 2]),
     "separate_key_value_in_data_block": lambda: random.choice([0, 1, 1]),
     "index_block_restart_interval": lambda: random.choice(range(1, 16)),
     "use_multiget": lambda: random.randint(0, 1),
@@ -329,8 +473,12 @@ default_params = {
     "daily_offpeak_time_utc": lambda: random.choice(
         ["", "", "00:00-23:59", "04:00-08:00", "23:30-03:15"]
     ),
+    "periodic_compaction_phase_recovery_percent": lambda: random.choice(
+        [0, 25, 33, 50, 100]
+    ),
     # 0 = never (used by some), 10 = often (for threading bugs), 600 = default
     "stats_dump_period_sec": lambda: random.choice([0, 10, 600]),
+    "mutex_hold_log_threshold_us": lambda: random.choice([0, 100000, 25000, 500000]),
     "compaction_ttl": lambda: random.choice([0, 0, 1, 2, 10, 100, 1000]),
     "fifo_allow_compaction": lambda: random.randint(0, 1),
     # TODO(T260692223): FIFO compaction drops old SST files when total size
@@ -363,9 +511,12 @@ default_params = {
         [0, 0, 0, 1024 * 1024, 8 * 1024 * 1024, 128 * 1024 * 1024]
     ),
     "use_write_buffer_manager": lambda: random.randint(0, 1),
+    "wbm_flush_policy": lambda: random.choice(_WBM_FLUSH_POLICIES),
     "avoid_unnecessary_blocking_io": random.randint(0, 1),
     "write_dbid_to_manifest": random.randint(0, 1),
+    "track_options_file_number_in_manifest": lambda: random.randint(0, 1),
     "write_identity_file": random.randint(0, 1),
+    "prefix_seek_opt_in_only": lambda: random.randint(0, 1),
     "optimize_manifest_for_recovery": lambda: 1 if random.randint(1, 5) == 1 else 0,
     "reuse_manifest_on_open": lambda: 1 if random.randint(1, 5) == 1 else 0,
     "avoid_flush_during_recovery": lambda: random.choice(
@@ -388,6 +539,11 @@ default_params = {
     "read_fault_one_in": lambda: random.choice([0, 32, 1000]),
     "write_fault_one_in": lambda: random.choice([0, 128, 1000]),
     "exclude_wal_from_write_fault_injection": 0,
+    "file_scope_wal_write_faults": 0,
+    # Run about 1 in 4 crash tests on a file system that supports
+    # FileOpenContract::kAtomicReplaceOnClose, so that CURRENT, IDENTITY and
+    # OPTIONS files are written directly instead of through a temp file.
+    "atomic_replace_on_close": lambda: random.choice([0, 0, 0, 1]),
     "open_metadata_write_fault_one_in": lambda: random.choice([0, 0, 8]),
     "open_metadata_read_fault_one_in": lambda: random.choice([0, 0, 8]),
     "open_write_fault_one_in": lambda: random.choice([0, 0, 16]),
@@ -467,6 +623,7 @@ default_params = {
     "index_shortening": lambda: random.choice([0, 1, 2]),
     "metadata_charge_policy": lambda: random.choice([0, 1]),
     "use_adaptive_mutex_lru": lambda: random.choice([0, 1]),
+    "s3fifo_charge_ghost_metadata": lambda: random.randint(0, 1),
     "manifest_preallocation_size": lambda: random.choice([0, 5 * 1024]),
     "enable_checksum_handoff": lambda: random.choice([0, 1]),
     "max_total_wal_size": lambda: random.choice([0] * 4 + [64 * 1024 * 1024]),
@@ -497,9 +654,7 @@ default_params = {
     "default_temperature": lambda: random.choice(
         ["kUnknown", "kHot", "kWarm", "kCool", "kCold", "kIce"]
     ),
-    # TODO(hx235): enable `enable_memtable_insert_with_hint_prefix_extractor`
-    # after fixing the surfaced issue with delete range
-    "enable_memtable_insert_with_hint_prefix_extractor": 0,
+    "enable_memtable_insert_with_hint_prefix_extractor": lambda: random.choice([0, 1]),
     "check_multiget_consistency": lambda: random.choice([0, 0, 0, 1]),
     "check_multiget_entity_consistency": lambda: random.choice([0, 0, 0, 1]),
     "use_timed_put_one_in": lambda: random.choice([0] * 7 + [1, 5, 10]),
@@ -517,20 +672,27 @@ default_params = {
     "track_and_verify_wals": lambda: random.choice([0]),
     "remote_compaction_worker_threads": lambda: random.choice([0, 8]),
     "allow_resumption_one_in": lambda: random.choice([0, 1, 2, 20]),
-    # TODO(jaykorean): Change to lambda: random.choice([0, 1]) after addressing all remote compaction failures
-    "remote_compaction_failure_fall_back_to_local": 1,
+    "remote_compaction_failure_fall_back_to_local": lambda: random.choice([0, 1]),
+    "use_separate_remote_compaction_pool": lambda: random.choice([0, 1]),
     "auto_refresh_iterator_with_snapshot": lambda: random.choice([0, 1]),
     "memtable_op_scan_flush_trigger": lambda: random.choice([0, 10, 100, 1000]),
     "memtable_avg_op_scan_flush_trigger": lambda: random.choice([0, 2, 20, 200]),
     "min_tombstones_for_range_conversion": lambda: random.choice([0, 2, 2, 4, 16]),
+    "range_tombstone_conversion_cache_invalidation_threshold": lambda: random.choice(
+        [0, 1, 16, 100, 1024]
+    ),
     "ingest_wbwi_one_in": lambda: random.choice([0, 0, 100, 500]),
     "universal_reduce_file_locking": lambda: random.randint(0, 1),
     "compression_manager": lambda: random.choice(
         ["mixed"] * 1
         + ["none"] * 2
-        + ["autoskip"] * 2
         + ["randommixed"] * 2
         + ["custom"] * 3
+    ),
+    # AutoSkip compression is now a CompressionOptions feature (bool).
+    "compression_auto_skip": lambda: random.choice([0] * 4 + [1]),
+    "compression_auto_skip_min_sample_every": lambda: random.choice(
+        [0, 16, 64, 256]
     ),
     # fixed within a run for easier debugging
     # actual frequency is lower after option sanitization
@@ -610,6 +772,130 @@ def setup_multiops_txn_key_spaces_file():
     return multiops_txn_key_spaces_file
 
 
+diagnostics_dir_global = None
+
+
+def is_real_directory(path):
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def create_stress_diagnostics_dir(test_tmpdir):
+    if not test_tmpdir or not os.path.isdir(test_tmpdir):
+        return tempfile.mkdtemp(prefix=_STRESS_DIAGNOSTICS_DIR_NAME)
+
+    diagnostics_dir = os.path.join(test_tmpdir, _STRESS_DIAGNOSTICS_DIR_NAME)
+    if not os.path.lexists(diagnostics_dir):
+        os.mkdir(diagnostics_dir)
+        return diagnostics_dir
+    if not is_real_directory(diagnostics_dir):
+        raise OSError(
+            errno.ENOTDIR,
+            "stress diagnostics path is not a real directory",
+            diagnostics_dir,
+        )
+    return diagnostics_dir
+
+
+def get_diagnostics_dir():
+    # Diagnostics are local process artifacts, independent of whether the DB
+    # itself uses a local or remote filesystem.
+    global diagnostics_dir_global
+    if diagnostics_dir_global is not None:
+        return diagnostics_dir_global
+
+    try:
+        diagnostics_dir_global = create_stress_diagnostics_dir(
+            os.environ.get(_TEST_DIR_ENV_VAR)
+        )
+    except OSError as error:
+        print(f"Failed to create stress diagnostics directory: {error}")
+        diagnostics_dir_global = None
+        return ""
+    return diagnostics_dir_global
+
+
+def stress_diagnostics_enabled(params):
+    return (
+        params.get("stress_diagnostics_breadcrumbs", 0) == 1
+        or params.get("stress_diagnostics_scan_witness", 0) == 1
+    )
+
+
+def set_default_stress_diagnostics_dir(params):
+    if stress_diagnostics_enabled(params) and not params.get("stress_diagnostics_dir"):
+        params["stress_diagnostics_dir"] = get_diagnostics_dir()
+
+
+def cleanup_stress_diagnostics_dir():
+    global diagnostics_dir_global
+    if diagnostics_dir_global is None:
+        return
+
+    try:
+        if is_real_directory(diagnostics_dir_global):
+            with os.scandir(diagnostics_dir_global) as entries:
+                for entry in entries:
+                    if entry.is_file(
+                        follow_symlinks=False
+                    ) and _STRESS_DIAGNOSTIC_FILE_RE.fullmatch(entry.name):
+                        os.remove(entry.path)
+            try:
+                os.rmdir(diagnostics_dir_global)
+            except OSError as error:
+                if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise
+    except OSError as error:
+        print(
+            "Failed to clean up stress diagnostics directory "
+            f"{diagnostics_dir_global}: {error}"
+        )
+    finally:
+        diagnostics_dir_global = None
+
+
+def prune_stress_diagnostics_dir(current_pid):
+    if diagnostics_dir_global is None or not is_real_directory(
+        diagnostics_dir_global
+    ):
+        return
+
+    try:
+        process_files = {}
+        with os.scandir(diagnostics_dir_global) as entries:
+            for entry in entries:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                match = _STRESS_DIAGNOSTIC_FILE_RE.fullmatch(entry.name)
+                if match is None:
+                    continue
+                pid = int(match.group(1))
+                process_files.setdefault(pid, []).append(
+                    (entry.stat(follow_symlinks=False).st_mtime_ns, entry.path)
+                )
+
+        if len(process_files) <= _MAX_STRESS_DIAGNOSTIC_PROCESS_GROUPS:
+            return
+
+        groups_by_age = sorted(
+            process_files.items(),
+            key=lambda item: max(mtime for mtime, _ in item[1]),
+        )
+        groups_to_remove = len(process_files) - _MAX_STRESS_DIAGNOSTIC_PROCESS_GROUPS
+        for pid, files in groups_by_age:
+            if groups_to_remove == 0:
+                break
+            if pid == current_pid:
+                continue
+            for _, path in files:
+                os.remove(path)
+            groups_to_remove -= 1
+    except OSError as error:
+        print(f"Failed to prune stress diagnostics directory: {error}")
+
+
 def is_direct_io_supported(dbname):
     if is_remote_db:
         return False
@@ -657,8 +943,120 @@ whitebox_default_params = {
     "reopen": 20,
 }
 
+# Liveness mode inherits the normal randomized stress-test matrix and mixed
+# workload by default. The C++ watchdog tracks the active operation and
+# per-operation completion counts, so liveness does not need to force an
+# all-write workload to keep the failure signal understandable. Keep fault
+# injection disabled, though: injected read/open/write/sync/cache faults can
+# legitimately put the DB into background-error recovery or a no-progress write
+# stall for longer than the liveness timeout. Those cases are covered by other
+# test modes.
+# The Python wrapper owns duration, so keep db_stress's operation budget high
+# enough for long liveness runs. The C++ abort/resume path is additionally
+# gated on completed compaction progress and backs off when write stall pressure
+# is already visible.
+no_fault_injection_params = {
+    "error_recovery_with_no_fault_injection": 0,
+    "exclude_wal_from_write_fault_injection": 0,
+    "file_scope_wal_write_faults": 0,
+    "metadata_read_fault_one_in": 0,
+    "metadata_write_fault_one_in": 0,
+    "open_metadata_read_fault_one_in": 0,
+    "open_metadata_write_fault_one_in": 0,
+    "open_read_fault_one_in": 0,
+    "open_write_fault_one_in": 0,
+    "read_fault_one_in": 0,
+    "secondary_cache_fault_one_in": 0,
+    "sync_fault_injection": 0,
+    "write_fault_one_in": 0,
+}
+
+liveness_default_params = {
+    "duration": DEFAULT_LIVENESS_TIMEOUT_SEC,
+    "enable_thread_tracking": 1,
+    "liveness_check_interval_sec": 1,
+    "liveness_no_progress_timeout_sec": DEFAULT_LIVENESS_NO_PROGRESS_TIMEOUT_SEC,
+    "ops_per_thread": 100000000,
+    "progress_reports": 1,
+}
+liveness_default_params.update(no_fault_injection_params)
+
+
+def liveness_default_timeout_sec():
+    multiplier = REMOTE_DB_LIVENESS_TIMEOUT_MULTIPLIER if is_remote_db else 1
+    return DEFAULT_LIVENESS_TIMEOUT_SEC * multiplier
+
+
+def apply_liveness_remote_defaults(params, args):
+    if not is_remote_db:
+        return
+
+    # Keep the wrapper duration in the same ratio as the no-progress timeout so
+    # the longer remote DB timeout still has enough run time to exercise
+    # liveness.
+    if getattr(args, "duration", None) is None:
+        params["duration"] = liveness_default_timeout_sec()
+    if getattr(args, "liveness_no_progress_timeout_sec", None) is None:
+        params["liveness_no_progress_timeout_sec"] = (
+            DEFAULT_LIVENESS_NO_PROGRESS_TIMEOUT_SEC
+            * REMOTE_DB_LIVENESS_TIMEOUT_MULTIPLIER
+        )
+    # Run fewer CompactRange calls, so that queued manual compactions do not
+    # starve automatic compaction for longer than the no-progress timeout.
+    #
+    # Background: while an exclusive manual compaction waits in the queue,
+    # RocksDB schedules no automatic compaction for any column family. About
+    # half of the db_stress CompactRange calls are exclusive. On a remote DB,
+    # manual compactions are slow. In one observed run, each one took about 40
+    # to 100 seconds. By default, default_params picks compact_range_one_in
+    # from 1000 and 1000000. At 1000, CompactRange calls arrive about 10 times
+    # faster than the exclusive ones can run one at a time (an estimate from
+    # the same run). The queue then never empties, the number of L0 files
+    # reaches level0_stop_writes_trigger, and writes stay blocked until the
+    # liveness watchdog aborts the test.
+    #
+    # 20000 makes CompactRange 20 times less frequent than 1000. By the same
+    # estimate, exclusive manual compactions then keep their one-at-a-time
+    # queue busy about half of the time, so the queue drains and CompactRange
+    # still gets coverage. The other value, 1000000, is the same as in
+    # default_params.
+    if getattr(args, "compact_range_one_in", None) is None:
+        params["compact_range_one_in"] = lambda: random.choice([20000, 1000000])
+    # A very low periodic_compaction_seconds makes compaction rewrite young files in
+    # a loop, and on a remote DB deleting the obsolete files blocks flushes until
+    # the liveness watchdog aborts. At 1800, each file is rewritten at most about
+    # every half hour. An offpeak window would mark files just rewritten as due
+    # again, so daily_offpeak_time_utc is cleared too.
+    if getattr(args, "periodic_compaction_seconds", None) is None:
+        params["periodic_compaction_seconds"] = lambda: random.choice([0, 1800])
+    if getattr(args, "daily_offpeak_time_utc", None) is None:
+        params["daily_offpeak_time_utc"] = ""
+    # Run one DB, so that its flushes never wait behind another DB's.
+    #
+    # Background: wbm_flush_policy=2 (kFlushLargestAcrossDBs) makes db_stress
+    # run two DBs on one Env. DB::Open() sizes the Env's flush thread pool to
+    # the largest per-DB flush limit, not the sum, so with one flush slot per
+    # DB the two DBs share one flush thread and their flush jobs take turns.
+    # db_stress operations that flush and wait, such as get_live_files, wait
+    # for their own DB's flush. They also wait to switch memtables while one
+    # more immutable memtable or L0 file would slow down or stop writes, so
+    # they can first wait for earlier flushes and compactions. On a remote DB,
+    # flushes are slow, and memtables keep growing while their flush waits for
+    # the other DB's. In one observed run, one DB's 10-column-family flush took
+    # about 500 seconds, the other DB's next flush waited behind it for more
+    # than 7 minutes, and all of that other DB's threads waited in
+    # get_live_files until the liveness watchdog aborted the test.
+    if getattr(args, "wbm_flush_policy", None) is None:
+        params["wbm_flush_policy"] = lambda: random.choice(
+            [
+                policy
+                for policy in _WBM_FLUSH_POLICIES
+                if policy != _WBM_FLUSH_LARGEST_ACROSS_DBS
+            ]
+        )
+
+
 simple_default_params = {
-    "allow_concurrent_memtable_write": lambda: random.randint(0, 1),
     "column_families": 1,
     # TODO: re-enable once internal task T124324915 is fixed.
     # "experimental_mempurge_threshold": lambda: 10.0*random.random(),
@@ -682,10 +1080,55 @@ blackbox_simple_default_params = {
 
 whitebox_simple_default_params = {}
 
+full_external_table_params = {
+    # Backup verification reconstructs Options from strings, but the test-only
+    # full external table factory is not registered for reconstruction.
+    "backup_one_in": 0,
+    # The db_stress full external table integration currently supports one CF.
+    "column_families": 1,
+    # The simple reader loads each open table into memory, so keep generated
+    # files and the number held open small enough to bound the DB's memory use.
+    "open_files": 100,
+    "target_file_size_base": 1024 * 1024,
+    "target_file_size_multiplier": 1,
+    "write_buffer_size": 1024 * 1024,
+    # Exercise range deletions while keeping the workload at 100%.
+    "delpercent": 4,
+    "delrangepercent": 1,
+    # Aggregated table properties are not supported by the simple factory.
+    "get_property_one_in": 0,
+    # This probe cannot distinguish checksum failures from injected read faults.
+    "get_properties_of_all_tables_one_in": 0,
+    # Embedded-blob SST writing requires direct block-based table options.
+    "ingest_external_file_with_embedded_blobs": 0,
+    # WAL-disabled WBWI state can be lost on a crash before the ingested
+    # memtable is flushed, which the expected-state recovery cannot reconstruct.
+    "ingest_wbwi_one_in": 0,
+    # Time-based tiering is not yet validated with full external tables.
+    "preclude_last_level_data_seconds": 0,
+    "preserve_internal_time_seconds": 0,
+    # Remote-compaction workers reconstruct factories by name, but this test
+    # factory is not registered.
+    "remote_compaction_worker_threads": 0,
+    # The randomized option table includes a block_based_table_factory update,
+    # which is invalid when the active factory is external.
+    "set_options_one_in": 0,
+    # Select the table implementation under test.
+    "use_full_external_table": 1,
+    # TimedPut is not an entry type supported by external tables.
+    "use_timed_put_one_in": 0,
+    # External tables reject user-defined timestamps in keys and comparators.
+    "user_timestamp_size": 0,
+}
+
 cf_consistency_params = {
+    # With the WAL enabled, cover both cross-CF consistency from WAL replay
+    # alone and from atomic flush on top of the WAL.
+    "atomic_flush": lambda: random.randint(0, 1),
     "disable_wal": lambda: random.randint(0, 1),
     "reopen": 0,
     "test_cf_consistency": 1,
+    "test_secondary": lambda: random.randint(0, 1),
     # use small value for write_buffer_size so that RocksDB triggers flush
     # more frequently
     "write_buffer_size": 1024 * 1024,
@@ -698,8 +1141,103 @@ cf_consistency_params = {
     "ingest_external_file_one_in": 0,
     # `CfConsistencyStressTest::TestIterateAgainstExpected()` is not implemented.
     "verify_iterator_with_expected_state_one_in": 0,
-    "memtablerep": random.choice(["skip_list"] * 9 + ["vector"]),
+    "memtablerep": random.choice(["skip_list"] * 8 + ["vector", "sorted_hash"]),
 }
+
+cf_lifecycle_params = {
+    "test_cf_lifecycle": 1,
+    "cf_lifecycle_fault_target": 0,
+    "column_families": 2,
+    "threads": 1,
+    "clear_column_family_one_in": 100,
+    "track_options_file_number_in_manifest": 1,
+    # FaultInjectionTestFS cannot wrap an existing MANIFEST reopened from a
+    # prior process. Create a fresh MANIFEST at open so its subsequent CF edit
+    # always crosses the targeted write-fault wrapper.
+    "reuse_manifest_on_open": 0,
+    # This profile deliberately does not use a persistent expected-values
+    # directory because clear_column_family_one_in is incompatible with it.
+    # Restrict the workload to writes and disable data verification so a
+    # restart does not compare the retained DB contents against a fresh
+    # in-memory expected state. The lifecycle consistency oracle still runs
+    # before every writable open, including verification_only runs.
+    "readpercent": 0,
+    "prefixpercent": 0,
+    "writepercent": 100,
+    "delpercent": 0,
+    "delrangepercent": 0,
+    "iterpercent": 0,
+    "customopspercent": 0,
+    "nooverwritepercent": 0,
+    "skip_verifydb": 1,
+    "verify_db_one_in": 0,
+    "continuous_verification_interval": 0,
+    "verify_iterator_with_expected_state_one_in": 0,
+    "acquire_snapshot_one_in": 0,
+    "key_may_exist_one_in": 0,
+    "use_multiget": 0,
+    "use_get_entity": 0,
+    "use_multi_get_entity": 0,
+    "use_attribute_group": 0,
+    "use_multi_cf_iterator": 0,
+    "use_multiscan": 0,
+    "use_async_db_api": 0,
+    "use_merge": 0,
+    "use_put_entity_one_in": 0,
+    "use_timed_put_one_in": 0,
+    "use_write_buffer_manager": 0,
+    "wbm_flush_policy": 0,
+    # Keep the profile focused on foreground writes and CF metadata changes.
+    # Random maintenance APIs can outlive the blackbox SIGTERM grace period
+    # and obscure the restart result with shutdown-only failures.
+    "ingest_external_file_one_in": 0,
+    "set_options_one_in": 0,
+    "compact_files_one_in": 0,
+    "compact_range_one_in": 0,
+    "flush_one_in": 0,
+    "mark_for_compaction_one_file_in": 0,
+    "pause_background_one_in": 0,
+    "disable_file_deletions_one_in": 0,
+    "disable_manual_compaction_one_in": 0,
+    "reset_stats_one_in": 0,
+    "get_property_one_in": 0,
+    "get_properties_of_all_tables_one_in": 0,
+    "get_live_files_apis_one_in": 0,
+    "get_all_column_family_metadata_one_in": 0,
+    "verify_checksum_one_in": 0,
+    "verify_file_checksums_one_in": 0,
+    "verify_manifest_content_on_close": 0,
+    "long_running_snapshots": 0,
+    "periodic_compaction_seconds": 0,
+    "compaction_ttl": 0,
+    "preserve_internal_time_seconds": 0,
+    "remote_compaction_worker_threads": 0,
+    "manual_wal_flush_one_in": 0,
+    "sync_wal_one_in": 0,
+    "lock_wal_one_in": 0,
+    "disable_wal": 0,
+    "reopen": 0,
+    "read_only": 0,
+    "test_batches_snapshots": 0,
+    "test_cf_consistency": 0,
+    "test_multi_ops_txns": 0,
+    "use_txn": 0,
+    "use_optimistic_txn": 0,
+    "ttl": -1,
+    "use_blob_db": 0,
+    "enable_blob_files": 0,
+    "enable_blob_direct_write": 0,
+    "test_secondary": 0,
+    "open_read_only_one_in": 0,
+    "backup_one_in": 0,
+    "checkpoint_one_in": 0,
+    "parallel_checkpoint_one_in": 0,
+    "subset_cf_checkpoint_one_in": 0,
+    "abort_and_resume_compactions_one_in": 0,
+    "abort_and_resume_cf_compactions_one_in": 0,
+    "num_dbs": 1,
+}
+cf_lifecycle_params.update(no_fault_injection_params)
 
 # For pessimistic transaction db
 txn_params = {
@@ -728,6 +1266,11 @@ txn_params = {
     # frequency low to reduce stalls
     "commit_bypass_memtable_one_in": random.choice([0] * 2 + [500, 1000]),
     "two_write_queues": lambda: random.choice([0, 1]),
+    # txn_write_batch_flush_threshold stays at 0; see its db_stress help text.
+
+    # Sets TransactionDBOptions::rollback_merge_operands. Both values are
+    # tested: true makes rollbacks undo merge operands, false is the default.
+    "txn_rollback_merge_operands": lambda: random.choice([0, 1]),
 }
 
 # For optimistic transaction db
@@ -765,6 +1308,9 @@ blob_params = {
     ),
     "blob_garbage_collection_force_threshold": lambda: random.choice([0.5, 0.75, 1.0]),
     "blob_compaction_readahead_size": lambda: random.choice([0, 1048576, 4194304]),
+    "blob_file_writable_file_max_buffer_size": lambda: random.choice(
+        [0, 65536, 131072, 1048576]
+    ),
     "blob_file_starting_level": lambda: random.choice(
         [0] * 4 + [1] * 3 + [2] * 2 + [3]
     ),
@@ -786,6 +1332,9 @@ blob_direct_write_params = {
     "inplace_update_support": 0,
     "min_blob_size": lambda: random.choice([8, 16, 64]),
     "blob_file_size": lambda: random.choice([1048576, 16777216, 268435456]),
+    "blob_file_writable_file_max_buffer_size": lambda: random.choice(
+        [0, 65536, 131072, 1048576]
+    ),
     "blob_compression_type": lambda: random.choice(["none", "snappy", "lz4", "zstd"]),
     "enable_blob_garbage_collection": 0,
     "blob_garbage_collection_age_cutoff": 0.0,
@@ -828,7 +1377,6 @@ ts_params = {
     "user_timestamp_size": 8,
     # Below flag is randomly picked once and kept consistent in following runs.
     "persist_user_defined_timestamps": random.choice([0, 1, 1]),
-    "use_merge": 0,
     # Causing failures and not yet compatible
     "use_multiscan": 0,
     "use_full_merge_v1": 0,
@@ -841,9 +1389,6 @@ ts_params = {
     # TrieIndexFactory requires plain BytewiseComparator, but timestamps use
     # BytewiseComparator.u64ts.
     "use_trie_index": 0,
-    # when test_best_efforts_recovery == true, disable_wal becomes 0.
-    # TODO: Re-enable this once we fix WAL + Remote Compaction in Stress Test
-    "remote_compaction_worker_threads": 0,
 }
 
 tiered_params = {
@@ -904,7 +1449,7 @@ multiops_txn_params = {
     # values will be sanitized to 65536 during db open. SetOptions currently
     # does not sanitize options, but very small write_buffer_size may cause
     # assertion failure in
-    # https://github.com/facebook/rocksdb/blob/7.0.fb/db/memtable.cc#L117.
+    # https://github.com/meta/rocksdb/blob/7.0.fb/db/memtable.cc#L117.
     "write_buffer_size": 65536,
     # flush more frequently to generate more files, thus trigger more
     # compactions.
@@ -936,9 +1481,138 @@ multiops_txn_params = {
     "commit_bypass_memtable_one_in": random.choice([0] * 4 + [100]),
 }
 
+# Settings that select a test profile, fixed for a whole crash test series by a
+# preset or the command line, that cannot be combined with
+# inplace_update_support.
+_INPLACE_UPDATE_INCOMPATIBLE_PROFILE_PARAMS = (
+    "best_efforts_recovery",
+    "enable_blob_direct_write",
+    "file_scope_wal_write_faults",
+    "test_cf_consistency",
+    "test_multi_ops_txns",
+    "use_optimistic_txn",
+    "use_txn",
+)
+# Features that finalize_and_sanitize() turns off in every run of a series with
+# inplace_update_support. Explicitly enabling one of them on the command line
+# keeps inplace_update_support off for the series instead.
+_INPLACE_UPDATE_INCOMPATIBLE_RUN_PARAMS = (
+    "acquire_snapshot_one_in",
+    "allow_concurrent_memtable_write",
+    "check_multiget_consistency",
+    "check_multiget_entity_consistency",
+    "compact_range_one_in",
+    "disable_wal",
+    "iterpercent",
+    "lazy_entity_read_one_in",
+    "manual_wal_flush_one_in",
+    "memtable_verify_per_key_checksum_on_seek",
+    "prefixpercent",
+    "remote_compaction_worker_threads",
+    "sync_fault_injection",
+    "test_batches_snapshots",
+    "unordered_write",
+)
+
+
+def inplace_update_support_profile_conflicts(params):
+    conflicts = [
+        name
+        for name in _INPLACE_UPDATE_INCOMPATIBLE_PROFILE_PARAMS
+        if callable(params.get(name)) or params.get(name) not in (None, 0)
+    ]
+    memtablerep = params.get("memtablerep")
+    if callable(memtablerep) or memtablerep in ("vector", "sorted_hash"):
+        conflicts.append("memtablerep")
+    return conflicts
+
+
+def resolve_inplace_update_support(params, args, unknown_params):
+    # Called once per crash test series, after presets and command line
+    # arguments are merged into `params`, so that every run uses the same
+    # inplace_update_support.
+    if params.get("inplace_update_support", 0) != 1:
+        return
+    conflicts = inplace_update_support_profile_conflicts(params)
+    conflicts += [
+        name
+        for name in _INPLACE_UPDATE_INCOMPATIBLE_RUN_PARAMS
+        if getattr(args, name, None) not in (None, 0)
+    ]
+    # Unknown arguments are forwarded to db_stress without being checked here,
+    # so only use inplace_update_support with them when explicitly requested.
+    if unknown_params and getattr(args, "inplace_update_support", None) is None:
+        conflicts.append("unparsed db_stress arguments")
+    if conflicts:
+        print(
+            "inplace_update_support is off for all runs as it is incompatible "
+            "with: " + ", ".join(conflicts) + "\n"
+        )
+        params["inplace_update_support"] = 0
+
+
+def resolve_atomic_replace_on_close(params, args, unknown_params):
+    # db_stress rejects --atomic_replace_on_close together with
+    # --verify_cpu_corruption_dir (see ValidateAtomicReplaceOnCloseFlags() in
+    # db_stress_tool.cc). This script does not parse --verify_cpu_corruption_dir;
+    # it reaches db_stress only as an unknown argument. So turn the random mode
+    # off when that argument is present, unless the mode was requested
+    # explicitly.
+    if getattr(args, "atomic_replace_on_close", None) is not None:
+        return
+    if any(
+        arg == "--verify_cpu_corruption_dir"
+        or arg.startswith("--verify_cpu_corruption_dir=")
+        for arg in (unknown_params or [])
+    ):
+        params["atomic_replace_on_close"] = 0
+
 
 def finalize_and_sanitize(src_params):
     dest_params = {k: v() if callable(v) else v for (k, v) in src_params.items()}
+    apply_cache_and_write_buffer_size_multiplier(dest_params)
+    # inplace_update_support is fixed for the whole series, so turn off the
+    # features incompatible with it in every run rather than turning it off in
+    # some runs. Profiles that cannot be turned off here must have been ruled
+    # out by resolve_inplace_update_support().
+    if dest_params.get("inplace_update_support", 0) == 1:
+        profile_conflicts = inplace_update_support_profile_conflicts(dest_params)
+        if profile_conflicts:
+            raise ValueError(
+                "inplace_update_support=1 is incompatible with "
+                + ", ".join(profile_conflicts)
+            )
+        # Iterators and seek-time key checksum verification can see an entry
+        # while it is being updated in place.
+        dest_params["readpercent"] += dest_params["prefixpercent"]
+        dest_params["prefixpercent"] = 0
+        dest_params["memtable_verify_per_key_checksum_on_seek"] = 0
+        # Rejected together with inplace_update_support by db_stress or
+        # RocksDB, or otherwise unsupported with it.
+        dest_params["test_batches_snapshots"] = 0
+        dest_params["allow_concurrent_memtable_write"] = 0
+        dest_params["unordered_write"] = 0
+        dest_params["remote_compaction_worker_threads"] = 0
+        # Lazy entity reads are checked against eager reads under a snapshot,
+        # but DB::GetSnapshot() returns nullptr with inplace_update_support.
+        dest_params["lazy_entity_read_one_in"] = 0
+        # inplace_update_support does not update sequence number. Our stress test recovery
+        # logic for unsynced data loss relies on max sequence number stored
+        # in MANIFEST, so they don't work together.
+        dest_params["sync_fault_injection"] = 0
+        dest_params["disable_wal"] = 0
+        dest_params["manual_wal_flush_one_in"] = 0
+    # Merge-before-filter is only interesting with merges, so use them in about
+    # 3/4 of those runs. Do this only when the profile leaves use_merge random:
+    # some profiles, such as cf_lifecycle_params, set use_merge=0 on purpose.
+    # Later rules can still turn merges off.
+    if (
+        callable(src_params.get("use_merge"))
+        and dest_params.get("enable_compaction_filter", 0) == 1
+        and dest_params.get("merge_before_compaction_filter", 0) == 1
+        and dest_params.get("use_merge", 0) == 0
+    ):
+        dest_params["use_merge"] = random.randint(0, 1)
     if is_release_mode():
         dest_params["read_fault_one_in"] = 0
     if dest_params.get("compression_max_dict_bytes") == 0:
@@ -958,8 +1632,6 @@ def finalize_and_sanitize(src_params):
         # range tombstone conversion is enabled, because conversion must see
         # the full relevant SST set before synthesizing a memtable tombstone.
         dest_params["use_sqfc_for_range_queries"] = 0
-        # Delete range not compatible with inplace_update_support
-        dest_params["inplace_update_support"] = 0
     if (
         dest_params["use_direct_io_for_flush_and_compaction"] == 1
         or dest_params["use_direct_reads"] == 1
@@ -979,13 +1651,13 @@ def finalize_and_sanitize(src_params):
 
     # Blob direct write requires concurrent read visibility of files still open
     # for writing (BlobFileReader calls GetFileSize() on active partition files).
-    # Remote file systems such as Warm Storage do not guarantee that writes from
-    # a WritableFile are visible to a separate RandomAccessFile until the writer
-    # is closed, causing "Malformed blob file" corruption.  Disable BDW when a
-    # remote --env_uri / --fs_uri is in use.
+    # Some remote file systems do not guarantee that writes from a WritableFile
+    # are visible to a separate RandomAccessFile until the writer is closed,
+    # causing "Malformed blob file" corruption. Disable BDW when a remote
+    # --env_uri / --fs_uri is in use.
     if is_remote_db:
         dest_params["enable_blob_direct_write"] = 0
-    
+
     # Not to accidentally ignore errors on local dbs
     # (e.g. errors on IO Uring would be categorized as IO error)
     if not is_remote_db:
@@ -1002,7 +1674,7 @@ def finalize_and_sanitize(src_params):
         # Unsupported here:
         #   * WAL replay / best-efforts recovery
         #   * broad dynamic blob option changes and blob GC
-        #   * merge / transaction variants and parallel write queue modes
+        #   * transaction variants and parallel write queue modes
         #   * secondary / backup / checkpoint / ingest style APIs that reason
         #     about active files directly
         dest_params["enable_blob_files"] = 1
@@ -1017,10 +1689,6 @@ def finalize_and_sanitize(src_params):
         dest_params["enable_pipelined_write"] = 0
         dest_params["two_write_queues"] = 0
         dest_params["unordered_write"] = 0
-        # Keep inplace updates off. The later inplace_update_support
-        # sanitization intentionally forces disable_wal=0 for its own recovery
-        # assumptions, which would silently undo the BDW crash-test profile.
-        dest_params["inplace_update_support"] = 0
         # Direct write is implemented only for integrated BlobDB, without
         # dynamic blob option changes or background blob GC.
         dest_params["use_blob_db"] = 0
@@ -1030,8 +1698,6 @@ def finalize_and_sanitize(src_params):
         dest_params["blob_garbage_collection_force_threshold"] = 1.0
         dest_params["blob_compaction_readahead_size"] = 0
         dest_params["blob_file_starting_level"] = 0
-        dest_params["use_merge"] = 0
-        dest_params["use_full_merge_v1"] = 0
         dest_params["use_timed_put_one_in"] = 0
         # Wide-column PutEntity/GetEntity/MultiGetEntity are now compatible
         # with this profile. AttributeGroup exercises a different path that
@@ -1086,8 +1752,12 @@ def finalize_and_sanitize(src_params):
         dest_params["ingest_external_file_one_in"] = 0
         dest_params["ingest_wbwi_one_in"] = 0
 
-    if dest_params.get("memtablerep") == "vector":
-        dest_params["inplace_update_support"] = 0
+    if dest_params.get("memtablerep") == "sorted_hash":
+        dest_params["user_timestamp_size"] = 0
+    # The hash skip list memtable does not support concurrent inserts. The
+    # skip list, vector and sorted hash memtables do.
+    if dest_params.get("memtablerep") == "prefix_hash":
+        dest_params["allow_concurrent_memtable_write"] = 0
 
     # only skip list memtable representation supports paranoid memory checks
     if dest_params.get("memtablerep") != "skip_list":
@@ -1096,7 +1766,6 @@ def finalize_and_sanitize(src_params):
 
     if dest_params["test_batches_snapshots"] == 1:
         dest_params["enable_compaction_filter"] = 0
-        dest_params["inplace_update_support"] = 0
         # TODO(hx235): enable test_batches_snapshots with fault injection after stabilizing the CI
         dest_params["write_fault_one_in"] = 0
         dest_params["metadata_write_fault_one_in"] = 0
@@ -1111,7 +1780,6 @@ def finalize_and_sanitize(src_params):
     # incompatible, so force blob-related toggles off even if they came from
     # command-line overrides or another preset.
     if dest_params.get("best_efforts_recovery") == 1:
-        dest_params["inplace_update_support"] = 0
         dest_params["enable_blob_files"] = 0
         dest_params["enable_blob_garbage_collection"] = 0
         dest_params["allow_setting_blob_options_dynamically"] = 0
@@ -1119,12 +1787,7 @@ def finalize_and_sanitize(src_params):
 
     # Remote Compaction Incompatible Tests and Features
     if dest_params.get("remote_compaction_worker_threads", 0) > 0:
-        # TODO Fix races when both Remote Compaction + BlobDB enabled
-        dest_params["enable_blob_files"] = 0
-        dest_params["enable_blob_garbage_collection"] = 0
-        dest_params["allow_setting_blob_options_dynamically"] = 0
         # Disable Incompatible Ones
-        dest_params["inplace_update_support"] = 0
         dest_params["checkpoint_one_in"] = 0
         dest_params["use_timed_put_one_in"] = 0
         dest_params["test_secondary"] = 0
@@ -1153,33 +1816,33 @@ def finalize_and_sanitize(src_params):
         dest_params["open_read_fault_one_in"] = 0
         dest_params["sync_fault_injection"] = 0
 
-    # UDI now supports all operation types and all iteration directions.
-    # Only parallel compression and mmap_read remain incompatible.
+    # UDI is compatible with all operation types and iteration directions
+    # except mmap_read.
     if dest_params.get("use_trie_index") == 1:
         # Trie UDI uses zero-copy pointers into block data, which is
         # incompatible with mmap_read.
         dest_params["mmap_read"] = 0
-        # Parallel compression is incompatible with UDI
-        dest_params["compression_parallel_threads"] = 1
-        if dest_params.get("use_udi_as_primary_index") == 1:
-            # Primary UDI mode: the standard index is still fully populated,
-            # but partitioned index (kTwoLevelIndexSearch) and partitioned
-            # filters are not compatible with the UDI wrapper layout.
+        index_mode = dest_params.get("index_mode")
+        if index_mode in (2, 3):
+            # kCustomDefault/kCustomOnly reject partitioned index
+            # (kTwoLevelIndexSearch) and partitioned filters.
             dest_params["index_type"] = random.choice([0, 0, 3])
             dest_params["partition_filters"] = 0
-            # Backup/restore serializes Options to strings, losing the
-            # user_defined_index_factory (shared_ptr). The restored DB
-            # opens without UDI support and cannot route reads through
-            # the trie in primary mode.
+            # db_stress rebuilds the restored DB's options from strings that
+            # do not carry the user_defined_index_factory, so the restored DB
+            # cannot read through the trie, and cannot open kCustomOnly SSTs.
             dest_params["backup_one_in"] = 0
-            # Secondary DB opens SSTs with default Options (not a copy of
-            # the primary's), losing the UDI factory. Without the factory,
-            # reads cannot be routed through the trie.
+            # The secondary instance gets the trie through the column family
+            # options, but it has not been crash tested with the trie as the
+            # default read index.
             dest_params["test_secondary"] = 0
-    else:
-        # use_udi_as_primary_index requires use_trie_index
-        dest_params["use_udi_as_primary_index"] = 0
-
+        if index_mode == 3:
+            # kCustomOnly requires format_version >= 6.
+            dest_params["format_version"] = max(6, dest_params["format_version"])
+            # kCustomOnly SSTs have only a stub standard index, so db_stress
+            # rejects kBuiltin reads.
+            if dest_params.get("read_index") == 1:
+                dest_params["read_index"] = -1
     # Multi-key operations are not currently compatible with transactions or
     # timestamp.
     if (
@@ -1194,22 +1857,6 @@ def finalize_and_sanitize(src_params):
     ):
         dest_params["delpercent"] += dest_params["delrangepercent"]
         dest_params["delrangepercent"] = 0
-    # Since the value of inplace_update_support needs to be fixed across runs,
-    # we disable other incompatible options here instead of disabling
-    # inplace_update_support based on other option values, which may change
-    # across runs.
-    if dest_params["inplace_update_support"] == 1:
-        dest_params["delpercent"] += dest_params["delrangepercent"]
-        dest_params["delrangepercent"] = 0
-        dest_params["readpercent"] += dest_params["prefixpercent"]
-        dest_params["prefixpercent"] = 0
-        dest_params["allow_concurrent_memtable_write"] = 0
-        # inplace_update_support does not update sequence number. Our stress test recovery
-        # logic for unsynced data loss relies on max sequence number stored
-        # in MANIFEST, so they don't work together.
-        dest_params["sync_fault_injection"] = 0
-        dest_params["disable_wal"] = 0
-        dest_params["manual_wal_flush_one_in"] = 0
     if (
         dest_params.get("sync_fault_injection") == 1
         or dest_params.get("disable_wal") == 1
@@ -1243,17 +1890,16 @@ def finalize_and_sanitize(src_params):
         else:
             dest_params["unordered_write"] = 0
     if dest_params.get("disable_wal", 0) == 1:
+        # Without the WAL, RocksDB guarantees that a crash recovers a prefix of
+        # the writes across column families only with atomic flush.
+        dest_params["atomic_flush"] = 1
         # WAL-disabled stress runs do not support in-process reopen. Blob
         # direct write v1 relies on this path so crash testing stays within its
         # SST/blob-manifest recovery envelope rather than WAL replay.
-        dest_params["atomic_flush"] = 1
         dest_params["sync"] = 0
         dest_params["write_fault_one_in"] = 0
         dest_params["reopen"] = 0
         dest_params["manual_wal_flush_one_in"] = 0
-        # disableWAL and recycle_log_file_num options are not mutually
-        # compatible at the moment
-        dest_params["recycle_log_file_num"] = 0
     if dest_params.get("open_files", 1) != -1:
         # Compaction TTL and periodic compactions are only compatible
         # with open_files = -1
@@ -1261,7 +1907,8 @@ def finalize_and_sanitize(src_params):
         dest_params["periodic_compaction_seconds"] = 0
     if dest_params.get("compaction_style", 0) == 2:
         # Disable compaction TTL in FIFO compaction, because right
-        # now assertion failures are triggered.
+        # now assertion failures are triggered. FIFO would also delete files
+        # older than the TTL, which the expected state cannot track.
         dest_params["compaction_ttl"] = 0
         dest_params["periodic_compaction_seconds"] = 0
         # FIFO compaction is not supported with open_files_async
@@ -1329,20 +1976,36 @@ def finalize_and_sanitize(src_params):
         dest_params["commit_bypass_memtable_one_in"] = 0
         # not compatible with Remote Compaction yet
         dest_params["remote_compaction_worker_threads"] = 0
+        # Pipelined write does not support seq_per_batch, which WritePrepared
+        # and WriteUnprepared use.
+        dest_params["enable_pipelined_write"] = 0
+    # txn_write_batch_flush_threshold applies only to pessimistic transactions
+    # with the WRITE_UNPREPARED write policy, and txn_rollback_merge_operands
+    # only to pessimistic transactions.
+    is_pessimistic_txn = (
+        dest_params.get("use_txn", 0) == 1
+        and dest_params.get("use_optimistic_txn", 0) != 1
+    )
+    if not is_pessimistic_txn or dest_params.get("txn_write_policy", 0) != 2:
+        dest_params["txn_write_batch_flush_threshold"] = 0
+    if not is_pessimistic_txn:
+        dest_params["txn_rollback_merge_operands"] = 0
     # TODO(hx235): enable test_multi_ops_txns with fault injection after stabilizing the CI
     if dest_params.get("test_multi_ops_txns") == 1:
         dest_params["write_fault_one_in"] = 0
         dest_params["metadata_write_fault_one_in"] = 0
         dest_params["read_fault_one_in"] = 0
         dest_params["metadata_read_fault_one_in"] = 0
+        dest_params["open_write_fault_one_in"] = 0
+        dest_params["open_metadata_write_fault_one_in"] = 0
+        dest_params["open_read_fault_one_in"] = 0
+        dest_params["open_metadata_read_fault_one_in"] = 0
         if dest_params.get("txn_write_policy", 0) != 0:
             # TODO: should any of this change for WUP (txn_write_policy==2)?
             dest_params["wp_snapshot_cache_bits"] = 1
             # try small wp_commit_cache_bits, e.g. 0 once we explore storing full
             # commit sequence numbers in commit cache
             dest_params["wp_commit_cache_bits"] = 10
-            # pipeline write is not currnetly compatible with WritePrepared txns
-            dest_params["enable_pipelined_write"] = 0
             # OpenReadOnly after checkpoint is not currently compatible with WritePrepared txns
             dest_params["checkpoint_one_in"] = 0
             # Required to be 1 in order to use commit-time-batch
@@ -1382,9 +2045,32 @@ def finalize_and_sanitize(src_params):
         if dest_params["secondary_cache_uri"]:
             dest_params["compressed_secondary_cache_size"] = 0
             dest_params["compressed_secondary_cache_ratio"] = 0.0
+    # A service selects S3FifoCache with an s3fifo_cache:// string. That string
+    # cannot attach a secondary cache, and num_shard_bits is automatic unless
+    # the string sets it. Crash-test runs otherwise always draw a secondary
+    # cache and use 64 shards, so without these coins that configuration (no
+    # secondary cache, automatic shards) would never run. For S3FifoCache runs
+    # only, two coins each apply to about half of the runs: one drops the
+    # secondary cache, and one sets cache_numshardbits=-1. A secondary cache set
+    # on the command line (not callable in src_params) is kept. A
+    # --cache_numshardbits given on the command line is passed through after
+    # the generated flags, so it wins.
+    if dest_params["cache_type"] == "s3fifo_cache":
+        if (
+            callable(src_params.get("compressed_secondary_cache_size"))
+            and callable(src_params.get("secondary_cache_uri"))
+            and random.randint(0, 1) == 1
+        ):
+            dest_params["secondary_cache_uri"] = ""
+            dest_params["compressed_secondary_cache_size"] = 0
+            dest_params["compressed_secondary_cache_ratio"] = 0.0
+        if random.randint(0, 1) == 1:
+            dest_params["cache_numshardbits"] = -1
     if dest_params["use_write_buffer_manager"]:
         if dest_params["cache_size"] <= 0 or dest_params["db_write_buffer_size"] <= 0:
             dest_params["use_write_buffer_manager"] = 0
+    if not dest_params["use_write_buffer_manager"]:
+        dest_params["wbm_flush_policy"] = 0
     if (
         dest_params["user_timestamp_size"] > 0
         and dest_params["persist_user_defined_timestamps"] == 0
@@ -1415,10 +2101,30 @@ def finalize_and_sanitize(src_params):
         dest_params["index_block_search_type"] = 0
         # TrieIndexFactory requires BytewiseComparator.
         dest_params["use_trie_index"] = 0
+    # Select the new-order stress filter only with a compatible active filter;
+    # other profiles keep their existing filter policy and
+    # unsupported-configuration coverage.
+    if (
+        dest_params.get("enable_compaction_filter", 0) != 1
+        or dest_params.get("use_txn", 0) == 1
+        or dest_params.get("use_optimistic_txn", 0) == 1
+        or dest_params.get("test_multi_ops_txns", 0) == 1
+        or dest_params.get("user_timestamp_size", 0) > 0
+        or dest_params.get("use_blob_db", 0) == 1
+    ):
+        dest_params["merge_before_compaction_filter"] = 0
+    if dest_params.get("merge_before_compaction_filter", 0) == 0:
+        dest_params["merge_before_filter_change_one_in"] = 0
+        dest_params["merge_before_filter_remove_deleted"] = 0
+    # Removing records (either order) can change what a snapshot reads. The
+    # new-order filter without removal never changes what a reader sees.
     if (
         dest_params.get("enable_compaction_filter", 0) == 1
-        or dest_params.get("inplace_update_support", 0) == 1
-    ):
+        and (
+            dest_params.get("merge_before_compaction_filter", 0) == 0
+            or dest_params.get("merge_before_filter_remove_deleted", 0) == 1
+        )
+    ) or dest_params.get("inplace_update_support", 0) == 1:
         # Compaction filter, inplace update support are incompatible with snapshots. Need to avoid taking
         # snapshots, as well as avoid operations that use snapshots for
         # verification.
@@ -1476,22 +2182,26 @@ def finalize_and_sanitize(src_params):
         or dest_params.get("compression_manager") == "randommixed"
     ):
         dest_params["block_align"] = 0
-    elif dest_params.get("compression_manager") == "autoskip":
-        # ensuring the compression is being used
-        if dest_params.get("compression_type") == "none":
-            dest_params["compression_type"] = random.choice(
-                ["snappy", "zlib", "lz4", "lz4hc", "xpress", "zstd"]
-            )
-        if dest_params.get("bottommost_compression_type") == "none":
-            dest_params["bottommost_compression_type"] = random.choice(
-                ["snappy", "zlib", "lz4", "lz4hc", "xpress", "zstd"]
-            )
-        dest_params["block_align"] = 0
     else:
         # Enabling block_align with compression is not supported
         if dest_params.get("block_align") == 1:
             dest_params["compression_type"] = "none"
             dest_params["bottommost_compression_type"] = "none"
+    if dest_params.get("compression_auto_skip", 0) == 1:
+        # AutoSkip only does anything when compression is actually configured,
+        # and it is incompatible with block_align (like other compression).
+        dest_params["block_align"] = 0
+        if dest_params.get("compression_type") == "none":
+            dest_params["compression_type"] = random.choice(
+                ["snappy", "zlib", "lz4", "lz4hc", "xpress", "zstd"]
+            )
+        # Also ensure the bottommost level actually compresses, so AutoSkip is
+        # exercised on bottommost output too (parity with the pre-integration
+        # autoskip compression manager coverage).
+        if dest_params.get("bottommost_compression_type") == "none":
+            dest_params["bottommost_compression_type"] = random.choice(
+                ["snappy", "zlib", "lz4", "lz4hc", "xpress", "zstd"]
+            )
     # If periodic_compaction_seconds is not set, daily_offpeak_time_utc doesn't do anything
     if dest_params.get("periodic_compaction_seconds") == 0:
         dest_params["daily_offpeak_time_utc"] = ""
@@ -1519,6 +2229,19 @@ def finalize_and_sanitize(src_params):
         or dest_params.get("delrangepercent") == 0
     ):
         dest_params["test_ingest_standalone_range_deletion_one_in"] = 0
+    if (
+        dest_params.get("ingest_external_file_one_in") == 0
+        or (
+            dest_params.get("ingest_external_file_width") is not None
+            and dest_params["ingest_external_file_width"] < 2
+        )
+        or dest_params.get("compaction_style", 0) != 1
+        or dest_params.get("user_timestamp_size", 0) > 0
+        or dest_params.get("use_multiscan") == 1
+    ):
+        dest_params["ingest_external_file_atomic_replace_one_in"] = 0
+    elif dest_params.get("ingest_external_file_atomic_replace_one_in", 0) > 0:
+        dest_params["acquire_snapshot_one_in"] = 0
     # Embedded blobs in ingested files require ingestion to be enabled and
     # block-based table format_version >= 7.
     if (
@@ -1545,9 +2268,6 @@ def finalize_and_sanitize(src_params):
         or dest_params.get("user_timestamp_size", 0)
     ):
         dest_params["ingest_wbwi_one_in"] = 0
-    # Continuous verification fails with secondaries inside NonBatchedOpsStressTest
-    if dest_params.get("test_secondary") == 1:
-        dest_params["continuous_verification_interval"] = 0
     # Opening a read-only DB on the primary's directory needs a plain read-write
     # primary; it is not wired up for transactions, BlobDB, or TTL DBs.
     if (
@@ -1572,6 +2292,7 @@ def finalize_and_sanitize(src_params):
         # existing key range, which will cause a reseek that's currently not
         # supported by multiscan
         dest_params["test_ingest_standalone_range_deletion_one_in"] = 0
+        dest_params["ingest_external_file_atomic_replace_one_in"] = 0
         # LevelIterator multiscan currently relies on num_entries and num_range_deletions,
         # which are not updated if skip_stats_update_on_db_open is true
         dest_params["skip_stats_update_on_db_open"] = 0
@@ -1583,11 +2304,6 @@ def finalize_and_sanitize(src_params):
     # synchronous I/O in UpdateAccumulatedStats during DB open
     if dest_params.get("skip_stats_update_on_db_open", 0) == 0:
         dest_params["open_files_async"] = 0
-
-    # inplace update and key checksum verification during seek would cause race condition
-    # Therefore, when inplace_update_support is enabled, disable memtable_verify_per_key_checksum_on_seek
-    if dest_params["inplace_update_support"] == 1:
-        dest_params["memtable_verify_per_key_checksum_on_seek"] = 0
 
     # allow_resumption requires remote compaction
     if dest_params.get("remote_compaction_worker_threads", 0) == 0:
@@ -1604,16 +2320,102 @@ def finalize_and_sanitize(src_params):
     if dest_params.get("disable_wal", 0) == 1:
         dest_params["test_batches_snapshots"] = 0
 
+    if dest_params.get("file_scope_wal_write_faults", 0) == 1:
+        # Exercise the supported file-scoped WAL recovery envelope without
+        # unrelated injected faults obscuring failures. The production path
+        # deliberately fails closed for the options disabled here.
+        dest_params["disable_wal"] = 0
+        # IngestWriteBatchWithIndex only supports disableWAL=true; this profile
+        # forces disable_wal=0 after the earlier ingest_wbwi_one_in guard has
+        # already run, so re-disable it here to avoid an unsupported pairing.
+        dest_params["ingest_wbwi_one_in"] = 0
+        dest_params["manual_wal_flush_one_in"] = 0
+        dest_params["use_txn"] = 0
+        dest_params["txn_write_policy"] = 0
+        dest_params["use_optimistic_txn"] = 0
+        dest_params["test_multi_ops_txns"] = 0
+        dest_params["test_batches_snapshots"] = 0
+        dest_params["two_write_queues"] = 0
+        dest_params["enable_pipelined_write"] = 0
+        dest_params["unordered_write"] = 0
+        dest_params["recycle_log_file_num"] = 0
+        dest_params["WAL_ttl_seconds"] = 0
+        dest_params["WAL_size_limit_MB"] = 0
+        dest_params["track_and_verify_wals"] = 0
+        dest_params["enable_blob_direct_write"] = 0
+        dest_params["reopen"] = 0
+        dest_params["exclude_wal_from_write_fault_injection"] = 0
+        dest_params["inject_error_severity"] = 1
+        if dest_params.get("write_fault_one_in", 0) <= 0:
+            dest_params["write_fault_one_in"] = 128
+        dest_params["max_write_buffer_number"] = max(
+            dest_params["max_write_buffer_number"], 10
+        )
+        dest_params["sync_fault_injection"] = 0
+        dest_params["metadata_read_fault_one_in"] = 0
+        dest_params["metadata_write_fault_one_in"] = 0
+        dest_params["read_fault_one_in"] = 0
+        dest_params["secondary_cache_fault_one_in"] = 0
+        dest_params["open_metadata_read_fault_one_in"] = 0
+        dest_params["open_metadata_write_fault_one_in"] = 0
+        dest_params["open_read_fault_one_in"] = 0
+        dest_params["open_write_fault_one_in"] = 0
+        # See ValidateAtomicReplaceOnCloseFlags() in db_stress_tool.cc.
+        dest_params["atomic_replace_on_close"] = 0
+
     if dest_params.get("num_dbs", 1) > 1:
         # These features assume a single DB instance.
         # See ValidateNumDbsFlags() in db_stress_tool.cc for C++ guards.
         dest_params["clear_column_family_one_in"] = 0
         dest_params["test_multi_ops_txns"] = 0
 
+    if dest_params.get("test_cf_lifecycle", 0):
+        # LockColumnFamily() can acquire many expected-state key locks at once.
+        # Bound that lock set so TSAN's deadlock detector can observe the CF
+        # lifecycle path without exceeding its implementation-specific lock
+        # limit. DB operations remain concurrent; this only coarsens the stress
+        # harness's expected-state locking.
+        max_key = max(1, dest_params["max_key"])
+        log2_keys_per_lock = 0
+        while max_key >> log2_keys_per_lock > 16:
+            log2_keys_per_lock += 1
+        dest_params["log2_keys_per_lock"] = log2_keys_per_lock
+
+    # Occasionally shrink block, readahead and cache together so the
+    # SeekToFirst()-after-Seek() iterator coverage can trim readahead across a
+    # block boundary. Runs last so the tiered-cache split above sees the
+    # original cache_size; clears use_write_buffer_manager so cache_size is the
+    # block cache size.
+    if (
+        dest_params["prefix_size"] > 0
+        and dest_params["auto_readahead_size"] == 1
+        and random.choice([0, 0, 0, 1]) == 1
+    ):
+        dest_params["block_size"] = 1024
+        dest_params["readahead_size"] = 4096
+        dest_params["cache_size"] = 65536
+        dest_params["use_write_buffer_manager"] = 0
+
+    # Some sanitizers, such as user timestamps, can disable trie after the
+    # UDI-specific rules above have run. Keep the final mode and per-read
+    # selection valid without a custom factory.
+    if dest_params.get("use_trie_index") != 1:
+        if dest_params.get("index_mode", 1) in (2, 3, 4):
+            dest_params["index_mode"] = 1
+        if dest_params.get("read_index", -1) > 0:
+            dest_params["read_index"] = -1
+
+    # `db_stress` rejects either verification knob when `skip_verifydb` is set.
+    # Must stay last: sanitization above can turn a verification knob back on
+    # after `skip_verifydb` was decided.
+    if dest_params.get("skip_verifydb", 0):
+        dest_params["continuous_verification_interval"] = 0
+        dest_params["verify_db_one_in"] = 0
+
     return dest_params
 
 
-def gen_cmd_params(args):
+def gen_cmd_params(args, unknown_params=None):
     params = {}
 
     params.update(default_params)
@@ -1621,6 +2423,8 @@ def gen_cmd_params(args):
         params.update(blackbox_default_params)
     if args.test_type == "whitebox":
         params.update(whitebox_default_params)
+    if args.test_type == "liveness":
+        params.update(liveness_default_params)
     if args.simple:
         params.update(simple_default_params)
         if args.test_type == "blackbox":
@@ -1629,6 +2433,8 @@ def gen_cmd_params(args):
             params.update(whitebox_simple_default_params)
     if args.cf_consistency:
         params.update(cf_consistency_params)
+    if args.cf_lifecycle:
+        params.update(cf_lifecycle_params)
     if args.txn:
         params.update(txn_params)
     if args.optimistic_txn:
@@ -1641,40 +2447,171 @@ def gen_cmd_params(args):
         params.update(multiops_txn_params)
     if args.test_tiered_storage:
         params.update(tiered_params)
+    if args.test_full_external_table:
+        params.update(full_external_table_params)
 
-    # Best-effort recovery, tiered storage are currently incompatible with
-    # BlobDB and blob direct write. Test BE recovery if specified on the
-    # command line; otherwise, apply one of the blob feature overrides with a
-    # 10% chance.
+    # These specialized profiles use fixed table configurations. Otherwise,
+    # apply a blob feature override with a 10% chance.
     if (
         not args.test_best_efforts_recovery
         and not args.test_tiered_storage
+        and not args.test_full_external_table
+        and args.test_type != "liveness"
+        and not args.cf_lifecycle
         and params.get("test_secondary", 0) == 0
         and random.choice([0] * 9 + [1]) == 1
     ):
-        params.update(
-            random.choice(
-                [
-                    blob_params,
-                    blob_direct_write_params,
-                    blob_direct_write_get_entity_params,
-                    blob_direct_write_multi_get_entity_params,
-                ]
-            )
-        )
+        blob_profiles = [blob_params]
+        # Blob direct write turns off transactions and user-defined timestamps,
+        # so it would silently drop the feature these flavors exist to test.
+        if not (
+            args.txn or args.optimistic_txn or args.test_multiops_txn or args.enable_ts
+        ) and getattr(args, "inplace_update_support", None) != 1:
+            blob_profiles += [
+                blob_direct_write_params,
+                blob_direct_write_get_entity_params,
+                blob_direct_write_multi_get_entity_params,
+            ]
+        params.update(random.choice(blob_profiles))
 
     if "compaction_style" not in params:
-        # Default to leveled compaction
-        # TODO: Fix "Unsafe to store Seq later" with tiered+leveled and
-        # enable that combination rather than falling back to universal.
-        # TODO: There is also an alleged bug with leveled compaction
-        # infinite looping but that likely would not fail the crash test.
-        params["compaction_style"] = 0 if not args.test_tiered_storage else 1
+        # Fixed for the series, so that each run reopens the DB with the
+        # compaction style that wrote it. (Whitebox check modes 1 and 2 switch
+        # to universal and FIFO on a fresh DB.)
+        if args.test_tiered_storage:
+            params["compaction_style"] = random.choice([0, 1])
+        elif (
+            args.test_type == "liveness"
+            or args.cf_lifecycle
+            or args.test_full_external_table
+        ):
+            # These profiles do not kill and verify (liveness), do not verify
+            # data (CF lifecycle), or fix their own table setup.
+            params["compaction_style"] = 0
+        else:
+            # 70% leveled, 25% universal, 5% FIFO. finalize_and_sanitize()
+            # keeps FIFO from dropping files, which the expected state cannot
+            # track.
+            params["compaction_style"] = random.choice([0] * 14 + [1] * 5 + [2])
 
     for k, v in vars(args).items():
         if v is not None:
             params[k] = v
+
+    if (
+        params["compaction_style"] == 1
+        and not args.test_tiered_storage
+        and random.randint(0, 1) == 1
+    ):
+        # Single-level universal has a lot of special logic. num_levels must
+        # not shrink between runs of a series.
+        params["num_levels"] = 1
+
+    # Reserve a small fraction of ordinary crash-test invocations for the
+    # file-scoped WAL recovery state machine. Do this after merging command
+    # line arguments so automatic selection cannot override an explicit opt-out
+    # or an explicitly requested incompatible mode.
+    explicit_incompatible_file_scope_flags = [
+        "best_efforts_recovery",
+        "disable_wal",
+        "manual_wal_flush_one_in",
+        "test_cf_consistency",
+        "test_cf_lifecycle",
+        "use_txn",
+        "test_multi_ops_txns",
+        "test_batches_snapshots",
+        "two_write_queues",
+        "enable_pipelined_write",
+        "unordered_write",
+        "recycle_log_file_num",
+        "WAL_ttl_seconds",
+        "WAL_size_limit_MB",
+        "track_and_verify_wals",
+        "enable_blob_direct_write",
+        "reopen",
+        "exclude_wal_from_write_fault_injection",
+        "sync_fault_injection",
+        "metadata_read_fault_one_in",
+        "metadata_write_fault_one_in",
+        "read_fault_one_in",
+        "secondary_cache_fault_one_in",
+        "open_metadata_read_fault_one_in",
+        "open_metadata_write_fault_one_in",
+        "open_read_fault_one_in",
+        "open_write_fault_one_in",
+        "inplace_update_support",
+        "atomic_replace_on_close",
+    ]
+    has_explicit_file_scope_conflict = any(
+        getattr(args, flag, None) not in (None, 0)
+        for flag in explicit_incompatible_file_scope_flags
+    )
+    # Unknown arguments are forwarded to db_stress after the generated flags,
+    # so they can change the effective configuration without being visible in
+    # `args`. Only auto-select this specialized profile when every option was
+    # parsed and checked here. Explicit selection remains available.
+    has_unparsed_file_scope_args = bool(unknown_params)
+    if (
+        getattr(args, "file_scope_wal_write_faults", None) is None
+        and getattr(args, "write_fault_one_in", None) != 0
+        and (
+            getattr(args, "inject_error_severity", None) is None
+            or getattr(args, "inject_error_severity") == 1
+        )
+        and not has_explicit_file_scope_conflict
+        and not has_unparsed_file_scope_args
+        and args.test_type != "liveness"
+        and not args.cf_consistency
+        and not args.cf_lifecycle
+        and not args.txn
+        and not args.optimistic_txn
+        and not args.test_best_efforts_recovery
+        and not args.enable_ts
+        and not args.test_multiops_txn
+        and not args.test_tiered_storage
+        and params.get("test_batches_snapshots", 0) == 0
+        and params.get("enable_blob_direct_write", 0) == 0
+        and random.choice([0] * 19 + [1]) == 1
+    ):
+        params["file_scope_wal_write_faults"] = 1
+    if args.test_type == "liveness":
+        apply_liveness_remote_defaults(params, args)
+        params.update(no_fault_injection_params)
+    resolve_inplace_update_support(params, args, unknown_params)
+    resolve_atomic_replace_on_close(params, args, unknown_params)
+
+    # DB paths must not change between the crash and recovery processes.
+    wbm_flush_policy = params["wbm_flush_policy"]
+    if callable(wbm_flush_policy):
+        wbm_flush_policy = wbm_flush_policy()
+        params["wbm_flush_policy"] = wbm_flush_policy
+    use_write_buffer_manager = params["use_write_buffer_manager"]
+    if (
+        wbm_flush_policy == _WBM_FLUSH_LARGEST_ACROSS_DBS
+        and (callable(use_write_buffer_manager) or use_write_buffer_manager)
+    ):
+        params["num_dbs"] = max(params.get("num_dbs", 1), 2)
     return params
+
+
+def stress_cmd_tail(finalized_params, unknown_params, destroy_db_and_exit):
+    # The db_stress arguments after the generated flags, in both the workload
+    # and the cleanup command: the passed-through arguments, then flags whose
+    # values must win over them, also over values from --flagfile, --fromenv
+    # or --tryfromenv. gflags stops parsing flags at "--", so these flags go
+    # right before the first "--". gflags gives a string flag without "=value"
+    # the next argument as its value, so a passed-through one at the end takes
+    # --test_cf_lifecycle, in both commands, and never --destroy_db_and_exit.
+    args = list(unknown_params)
+    end = args.index("--") if "--" in args else len(args)
+    return (
+        args[:end]
+        + [
+            f"--test_cf_lifecycle={finalized_params.get('test_cf_lifecycle', 0)}",
+            f"--destroy_db_and_exit={destroy_db_and_exit}",
+        ]
+        + args[end:]
+    )
 
 
 def gen_cmd(params, unknown_params):
@@ -1708,6 +2645,7 @@ def gen_cmd(params, unknown_params):
                 "interval",
                 "random_kill_odd",
                 "cf_consistency",
+                "cf_lifecycle",
                 "txn",
                 "optimistic_txn",
                 "test_best_efforts_recovery",
@@ -1715,14 +2653,20 @@ def gen_cmd(params, unknown_params):
                 "test_multiops_txn",
                 "stress_cmd",
                 "test_tiered_storage",
+                "test_full_external_table",
                 "cleanup_cmd",
                 "print_stderr_separately",
                 "verify_timeout",
             }
             and v is not None
         ]
-        + unknown_params
+        + stress_cmd_tail(finalzied_params, unknown_params, destroy_db_and_exit=0)
     )
+    if finalzied_params.get("test_cf_lifecycle"):
+        cmd.extend(
+            f"--{name}={finalzied_params[name]}"
+            for name in _CF_LIFECYCLE_AUTHORITATIVE_FLAGS
+        )
     return cmd, finalzied_params
 
 
@@ -1970,10 +2914,11 @@ def diagnostic_paths(finalized_params):
     return [
         finalized_params.get("db"),
         finalized_params.get("expected_values_dir"),
+        finalized_params.get("stress_diagnostics_dir"),
     ]
 
 
-def execute_cmd(cmd, timeout=None, timeout_pstack=False):
+def execute_cmd(cmd, timeout=None, timeout_pstack=False, expected_to_timeout=True):
     child = subprocess.Popen(
         cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE, env=stress_cmd_env()
     )
@@ -1986,11 +2931,20 @@ def execute_cmd(cmd, timeout=None, timeout_pstack=False):
     try:
         outs, errs = child.communicate(timeout=timeout)
         hit_timeout = False
-        print("WARNING: db_stress ended before kill: exitcode=%d\n" % child.returncode)
+        if expected_to_timeout:
+            print(
+                "WARNING: db_stress ended before kill: exitcode=%d\n"
+                % child.returncode
+            )
+        else:
+            print("db_stress ended: exitcode=%d\n" % child.returncode)
     except subprocess.TimeoutExpired:
         hit_timeout = True
         if timeout_pstack:
-            os.system("pstack %d" % pid)
+            try:
+                subprocess.call(["pstack", str(pid)], env=stress_cmd_env())
+            except OSError as exc:
+                print("WARNING: failed to run pstack for pid %d: %s\n" % (pid, exc))
         child.terminate()  # SIGTERM -- triggers TerminationHandler
         try:
             outs, errs = child.communicate(timeout=3)
@@ -2000,6 +2954,7 @@ def execute_cmd(cmd, timeout=None, timeout_pstack=False):
             print("KILLED %d (SIGTERM did not work)\n" % child.pid)
             outs, errs = child.communicate()
 
+    prune_stress_diagnostics_dir(pid)
     return (
         hit_timeout,
         child.returncode,
@@ -2030,7 +2985,12 @@ def print_output_and_exit_on_error(
     sys.exit(2)
 
 
-def print_run_output_and_exit_on_error(args, finalized_params, stdout, stderr):
+def print_run_output_and_exit_on_error(
+    args, finalized_params, stdout, stderr, hit_timeout=False
+):
+    stdout, stderr = sanitize_known_stderr(
+        stdout, stderr, hit_timeout, finalized_params
+    )
     print_output_and_exit_on_error(
         stdout,
         stderr,
@@ -2039,17 +2999,40 @@ def print_run_output_and_exit_on_error(args, finalized_params, stdout, stderr):
     )
 
 
-def strip_expected_sigterm_stderr(stdout, stderr, hit_timeout):
+def sanitize_known_stderr(stdout, stderr, hit_timeout, finalized_params):
     # Blackbox crash tests intentionally terminate db_stress with SIGTERM.
-    # Filter this known post-SIGTERM io_uring stderr so it does not mask other
-    # stderr or fail the timeout path spuriously.
-    if not hit_timeout or _SIGTERM_STDOUT_MARKER not in stdout or len(stderr) == 0:
+    ignore_sigterm_stderr = hit_timeout and _SIGTERM_STDOUT_MARKER in stdout
+    # RocksDB falls back to synchronous reads if Folly cannot initialize io_uring.
+    ignore_io_uring_init_stderr = finalized_params.get("use_async_db_api") == 1
+    # cachelibwrapper construction and reset can emit normal CacheLib INFO to
+    # stderr when its XLOG header is not suppressed. Filter only those INFO
+    # sources so the harness can accept an intentional whitebox SIGTERM without
+    # hiding warnings, errors, or unrelated output.
+    secondary_cache_uri = finalized_params.get("secondary_cache_uri") or ""
+    ignore_cachelib_info_stderr = secondary_cache_uri.startswith(
+        "cachelibwrapper://"
+    )
+    if len(stderr) == 0 or not (
+        ignore_sigterm_stderr
+        or ignore_io_uring_init_stderr
+        or ignore_cachelib_info_stderr
+    ):
         return stdout, stderr
 
     kept_lines = []
     ignored_lines = []
     for line in stderr.splitlines(keepends=True):
-        if _IGNORED_SIGTERM_STDERR_RE.fullmatch(line.rstrip("\n")):
+        stripped_line = line.rstrip("\n")
+        if (
+            ignore_sigterm_stderr
+            and _IGNORED_SIGTERM_STDERR_RE.fullmatch(stripped_line)
+        ) or (
+            ignore_io_uring_init_stderr
+            and _IGNORED_IO_URING_INIT_STDERR_RE.fullmatch(stripped_line)
+        ) or (
+            ignore_cachelib_info_stderr
+            and _IGNORED_CACHELIB_INFO_STDERR_RE.fullmatch(stripped_line)
+        ):
             ignored_lines.append(line)
         else:
             kept_lines.append(line)
@@ -2059,7 +3042,7 @@ def strip_expected_sigterm_stderr(stdout, stderr, hit_timeout):
 
     if stdout and not stdout.endswith("\n"):
         stdout += "\n"
-    stdout += "Ignored expected post-SIGTERM stderr while handling timeout:\n"
+    stdout += "Ignored known stderr:\n"
     stdout += "".join(ignored_lines)
 
     stderr = "".join(kept_lines)
@@ -2068,22 +3051,24 @@ def strip_expected_sigterm_stderr(stdout, stderr, hit_timeout):
     return stdout, stderr
 
 
-def cleanup_after_success(db_arg, num_dbs=1):
+def cleanup_after_success(finalized_params, unknown_args):
     # Delegates to db_stress --destroy_db_and_exit so cleanup uses the same
-    # Env (local or remote) that created the DB.
-    # `db_arg` is the --db value (DB path for num_dbs=1, parent dir for num_dbs>1).
+    # Env (local or remote) and DB as the workload. `finalized_params` are the
+    # parameters of the last workload command, and `unknown_args` its
+    # passed-through db_stress arguments. Pass all of them, not only
+    # --env_uri / --fs_uri: a build can register other flags that configure
+    # the Env or FileSystem created from the URI (for example, the tenant of a
+    # remote storage plugin), and db_stress handles --destroy_db_and_exit
+    # before it uses most other flags. As in the workload command, --db and
+    # --num_dbs go before them, so that a passed-through value wins in both,
+    # and stress_cmd_tail() after them, so that gflags parses them the same
+    # way and --destroy_db_and_exit=1 wins.
     cleanup_cmd_parts = [
         stress_cmd,
-        "--destroy_db_and_exit=1",
-        "--db=" + db_arg,
-        "--num_dbs=" + str(num_dbs),
-    ]
-    # Pass through relevant arguments for remote DB access
-    for arg in remain_args:
-        parts = arg.split("=", 1)
-        if parts[0] in ["--env_uri", "--fs_uri"]:
-            cleanup_cmd_parts.append(arg)
-    print("Running DB cleanup command - %s\n" % " ".join(cleanup_cmd_parts))
+        "--db=%s" % finalized_params["db"],
+        "--num_dbs=%s" % finalized_params.get("num_dbs", 1),
+    ] + stress_cmd_tail(finalized_params, unknown_args, destroy_db_and_exit=1)
+    print("Running DB cleanup command - %s\n" % shlex.join(cleanup_cmd_parts))
     ret = subprocess.call(cleanup_cmd_parts, env=stress_cmd_env())
     if ret != 0:
         print("ERROR: DB cleanup returned error %d\n" % ret)
@@ -2127,18 +3112,113 @@ def print_fault_injection_log(pid):
             )
 
 
-# This script runs and kills db_stress multiple times. It checks consistency
-# in case of unsafe crashes in RocksDB.
-def blackbox_crash_main(args, unknown_args):
-    cmd_params = gen_cmd_params(args)
-    db_parent_dir = get_db_parent_dir("blackbox")
-    ev_parent_dir = get_ev_parent_dir()
-    num_dbs = cmd_params.get("num_dbs", 1)
+def liveness_timeout(cmd_params):
+    duration = cmd_params.get("duration", 0)
+    if duration is None or duration <= 0:
+        return liveness_default_timeout_sec()
+    return duration
+
+
+def liveness_main(args, unknown_args):
+    cmd_params = gen_cmd_params(args, unknown_args)
+    db_parent_dir = get_db_parent_dir("liveness")
 
     if not cmd_params.get("db"):
         cmd_params["db"] = db_parent_dir
-    if not cmd_params.get("expected_values_dir"):
-        cmd_params["expected_values_dir"] = ev_parent_dir
+    if is_remote_db and not cmd_params.get("expected_values_dir"):
+        cmd_params["expected_values_dir"] = get_ev_parent_dir()
+    set_default_stress_diagnostics_dir(cmd_params)
+
+    apply_random_seed_per_iteration()
+    wrapper_timeout = liveness_timeout(cmd_params)
+
+    print(
+        "Running liveness-test with \n"
+        + "liveness_check_interval_sec="
+        + str(cmd_params["liveness_check_interval_sec"])
+        + "\n"
+        + "liveness_no_progress_timeout_sec="
+        + str(cmd_params["liveness_no_progress_timeout_sec"])
+        + "\n"
+        + "wrapper-duration="
+        + str(wrapper_timeout)
+        + "\n"
+    )
+
+    cmd, finalized_params = gen_cmd(dict(list(cmd_params.items())), unknown_args)
+    hit_timeout, retcode, outs, errs, pid = execute_cmd(
+        cmd, wrapper_timeout, False, False
+    )
+
+    print_fault_injection_log(pid)
+    print_run_output_and_exit_on_error(
+        args, finalized_params, outs, errs, hit_timeout
+    )
+
+    if hit_timeout:
+        if retcode == -9:
+            print("TEST FAILED. db_stress ignored SIGTERM on wrapper timeout\n")
+            sys.exit(1)
+        print("db_stress reached liveness wrapper duration\n")
+        cleanup_after_success(finalized_params, unknown_args)
+        return
+    if retcode != 0:
+        print("TEST FAILED. db_stress exited with code %d\n" % retcode)
+        sys.exit(1)
+
+    cleanup_after_success(finalized_params, unknown_args)
+
+
+def cf_lifecycle_iteration_overrides(iteration):
+    fault_target, tracking, clear_one_in = _CF_LIFECYCLE_SCHEDULE[
+        iteration % len(_CF_LIFECYCLE_SCHEDULE)
+    ]
+    return {
+        "cf_lifecycle_fault_target": fault_target,
+        "track_options_file_number_in_manifest": tracking,
+        "clear_column_family_one_in": clear_one_in,
+    }
+
+
+def expected_cf_lifecycle_fault_observed(params, hit_timeout, retcode, stdout):
+    marker = _CF_LIFECYCLE_FAULT_MARKERS.get(
+        params.get("cf_lifecycle_fault_target", 0)
+    )
+    return (
+        marker is not None
+        and not hit_timeout
+        and retcode == _EXPECTED_CF_LIFECYCLE_FAULT_EXIT_CODE
+        and marker in stdout.splitlines()
+    )
+
+
+def count_cf_lifecycle_successes(stdout):
+    return sum(line == _CF_LIFECYCLE_SUCCESS_MARKER for line in stdout.splitlines())
+
+
+def missing_cf_lifecycle_coverage(coverage):
+    return [
+        name
+        for name, minimum in _CF_LIFECYCLE_MIN_COVERAGE.items()
+        if coverage.get(name, 0) < minimum
+    ]
+
+
+def cf_lifecycle_final_verification_failed(args, hit_timeout, retcode):
+    return args.cf_lifecycle and (hit_timeout or retcode != 0)
+
+
+# This script runs and kills db_stress multiple times. It checks consistency
+# in case of unsafe crashes in RocksDB.
+def blackbox_crash_main(args, unknown_args):
+    cmd_params = gen_cmd_params(args, unknown_args)
+    db_parent_dir = get_db_parent_dir("blackbox")
+
+    if not cmd_params.get("db"):
+        cmd_params["db"] = db_parent_dir
+    if not args.cf_lifecycle and not cmd_params.get("expected_values_dir"):
+        cmd_params["expected_values_dir"] = get_ev_parent_dir()
+    set_default_stress_diagnostics_dir(cmd_params)
 
     exit_time = time.time() + cmd_params["duration"]
 
@@ -2152,35 +3232,89 @@ def blackbox_crash_main(args, unknown_args):
         + "\n"
     )
 
+    cf_lifecycle_iteration = 0
+    cf_lifecycle_coverage = {"options": 0, "manifest": 0, "success": 0}
+
     while time.time() < exit_time:
         apply_random_seed_per_iteration()
-        cmd, finalized_params = gen_cmd(dict(list(cmd_params.items())), unknown_args)
+        additional_opts = {}
+        if args.cf_lifecycle:
+            additional_opts = cf_lifecycle_iteration_overrides(
+                cf_lifecycle_iteration
+            )
+        cmd, finalized_params = gen_cmd(
+            dict(list(cmd_params.items()) + list(additional_opts.items())),
+            unknown_args,
+        )
 
         hit_timeout, retcode, outs, errs, pid = execute_cmd(cmd, cmd_params["interval"])
 
         print_fault_injection_log(pid)
-        outs, errs = strip_expected_sigterm_stderr(outs, errs, hit_timeout)
-
         # Reset destroy_db_initially after each run (it may have been set by
         # command line for first run only)
         cmd_params["destroy_db_initially"] = 0
 
+        fault_target = finalized_params.get("cf_lifecycle_fault_target", 0)
+        if args.cf_lifecycle and fault_target != 0:
+            print_run_output_and_exit_on_error(
+                args, finalized_params, outs, errs, hit_timeout
+            )
+            if not expected_cf_lifecycle_fault_observed(
+                finalized_params, hit_timeout, retcode, outs
+            ):
+                print(
+                    "TEST FAILED. Targeted CF lifecycle fault was not "
+                    "observed as expected\n"
+                )
+                sys.exit(2)
+            target_name = "options" if fault_target == 1 else "manifest"
+            cf_lifecycle_coverage[target_name] += 1
+            cf_lifecycle_iteration += 1
+            time.sleep(1)
+            continue
+
         if not hit_timeout:
             print("Exit Before Killing")
-            print_run_output_and_exit_on_error(args, finalized_params, outs, errs)
+            print_run_output_and_exit_on_error(
+                args, finalized_params, outs, errs, hit_timeout
+            )
             sys.exit(2)
 
-        print_run_output_and_exit_on_error(args, finalized_params, outs, errs)
+        print_run_output_and_exit_on_error(
+            args, finalized_params, outs, errs, hit_timeout
+        )
+
+        if args.cf_lifecycle:
+            cf_lifecycle_coverage["success"] += count_cf_lifecycle_successes(outs)
+        cf_lifecycle_iteration += 1
 
         time.sleep(1)  # time to stabilize before the next run
 
-        time.sleep(1)  # time to stabilize before the next run
+    if args.cf_lifecycle:
+        missing_coverage = missing_cf_lifecycle_coverage(cf_lifecycle_coverage)
+        if missing_coverage:
+            print(
+                "TEST FAILED. Missing CF lifecycle coverage: "
+                + ", ".join(missing_coverage)
+                + "\n"
+            )
+            sys.exit(2)
+        print("CF lifecycle coverage: %s\n" % cf_lifecycle_coverage)
 
-    # We should run the test one more time with VerifyOnly setup and no-timeout
-    # Only do this if the tests are not failed for total-duration
+    # Run one final verification process. Lifecycle mode requires it to finish
+    # before the wrapper timeout; ordinary profiles keep legacy timeout handling.
     print("Running final time for verification")
     cmd_params.update({"verification_only": 1})
     cmd_params.update({"skip_verifydb": 0})
+    if args.cf_lifecycle:
+        cmd_params.update(
+            {
+                "cf_lifecycle_fault_target": 0,
+                "track_options_file_number_in_manifest": 1,
+                "clear_column_family_one_in": 0,
+                "skip_verifydb": 1,
+            }
+        )
 
     cmd, finalized_params = gen_cmd(dict(list(cmd_params.items())), unknown_args)
     hit_timeout, retcode, outs, errs, pid = execute_cmd(
@@ -2190,24 +3324,32 @@ def blackbox_crash_main(args, unknown_args):
     print_fault_injection_log(pid)
 
     # For the final run
-    print_run_output_and_exit_on_error(args, finalized_params, outs, errs)
+    print_run_output_and_exit_on_error(
+        args, finalized_params, outs, errs, hit_timeout
+    )
+    if cf_lifecycle_final_verification_failed(args, hit_timeout, retcode):
+        print(
+            "TEST FAILED. Final verification did not complete successfully: "
+            "hit_timeout=%s retcode=%d\n" % (hit_timeout, retcode)
+        )
+        sys.exit(2)
 
     # we need to clean up after ourselves -- only do this on test success
-    cleanup_after_success(cmd_params["db"], num_dbs)
+    cleanup_after_success(finalized_params, unknown_args)
 
 
 # This python script runs db_stress multiple times. Some runs with
 # kill_random_test that causes rocksdb to crash at various points in code.
 def whitebox_crash_main(args, unknown_args):
-    cmd_params = gen_cmd_params(args)
+    cmd_params = gen_cmd_params(args, unknown_args)
     db_parent_dir = get_db_parent_dir("whitebox")
     ev_parent_dir = get_ev_parent_dir()
-    num_dbs = cmd_params.get("num_dbs", 1)
 
     if not cmd_params.get("db"):
         cmd_params["db"] = db_parent_dir
     if not cmd_params.get("expected_values_dir"):
         cmd_params["expected_values_dir"] = ev_parent_dir
+    set_default_stress_diagnostics_dir(cmd_params)
 
     cur_time = time.time()
     exit_time = cur_time + cmd_params["duration"]
@@ -2227,6 +3369,7 @@ def whitebox_crash_main(args, unknown_args):
     prev_compaction_style = -1
     succeeded = True
     hit_timeout = False
+    finalized_params = None
     while time.time() < exit_time:
         apply_random_seed_per_iteration()
         if check_mode == 0:
@@ -2291,7 +3434,7 @@ def whitebox_crash_main(args, unknown_args):
                 "compaction_style": 2,
             }
             # TODO: test transition from non-FIFO to FIFO with num_levels > 1.
-            # See https://github.com/facebook/rocksdb/pull/10348
+            # See https://github.com/meta/rocksdb/pull/10348
             # For now, tiered storage FIFO (file_temperature_age_thresholds)
             # requires num_levels == 1 and non-tiered operates that way.
             if args.test_tiered_storage:
@@ -2378,8 +3521,10 @@ def whitebox_crash_main(args, unknown_args):
 
     # If successfully finished or timed out (we currently treat timed out test as passing)
     # Clean up after ourselves
-    if succeeded or hit_timeout:
-        cleanup_after_success(cmd_params["db"], num_dbs)
+    if finalized_params is None:
+        print("No db_stress command ran, so there is no DB to clean up\n")
+    elif succeeded or hit_timeout:
+        cleanup_after_success(finalized_params, unknown_args)
 
 
 def main():
@@ -2389,9 +3534,10 @@ def main():
         description="This script runs and kills \
         db_stress multiple times"
     )
-    parser.add_argument("test_type", choices=["blackbox", "whitebox"])
+    parser.add_argument("test_type", choices=["blackbox", "whitebox", "liveness"])
     parser.add_argument("--simple", action="store_true")
     parser.add_argument("--cf_consistency", action="store_true")
+    parser.add_argument("--cf_lifecycle", action="store_true")
     parser.add_argument("--txn", action="store_true")
     parser.add_argument("--optimistic_txn", action="store_true")
     parser.add_argument("--test_best_efforts_recovery", action="store_true")
@@ -2399,13 +3545,20 @@ def main():
     parser.add_argument("--test_multiops_txn", action="store_true")
     parser.add_argument("--stress_cmd")
     parser.add_argument("--test_tiered_storage", action="store_true")
+    parser.add_argument("--test_full_external_table", action="store_true")
     parser.add_argument("--cleanup_cmd")  # ignore old option for now
     parser.add_argument("--print_stderr_separately", action="store_true", default=False)
+    parser.add_argument(
+        "--cache_and_write_buffer_size_multiplier",
+        type=float,
+        help="Scale each iteration's cache_size and write_buffer_size",
+    )
 
     all_params = dict(
         list(default_params.items())
         + list(blackbox_default_params.items())
         + list(whitebox_default_params.items())
+        + list(liveness_default_params.items())
         + list(simple_default_params.items())
         + list(blackbox_simple_default_params.items())
         + list(whitebox_simple_default_params.items())
@@ -2417,16 +3570,39 @@ def main():
         + list(multiops_txn_params.items())
         + list(best_efforts_recovery_params.items())
         + list(cf_consistency_params.items())
+        + list(cf_lifecycle_params.items())
         + list(tiered_params.items())
+        + list(full_external_table_params.items())
         + list(txn_params.items())
         + list(optimistic_txn_params.items())
     )
 
     for k, v in all_params.items():
         parser.add_argument("--" + k, type=type(v() if callable(v) else v))
+    # Parsed so that sanitization sees an explicit compaction style.
+    parser.add_argument("--compaction_style", type=int, choices=[0, 1, 2])
     # unknown_args are passed directly to db_stress
 
     args, unknown_args = parser.parse_known_args(remain_args)
+    if (
+        args.test_cf_lifecycle is not None
+        or args.cf_lifecycle_fault_target is not None
+    ):
+        parser.error(
+            "--test_cf_lifecycle and --cf_lifecycle_fault_target are managed "
+            "by --cf_lifecycle"
+        )
+    if args.cf_lifecycle and args.test_type != "blackbox":
+        parser.error("--cf_lifecycle currently requires blackbox mode")
+    if args.cf_lifecycle and args.cf_consistency:
+        parser.error("--cf_lifecycle cannot be combined with --cf_consistency")
+    if args.cf_lifecycle and "--" in unknown_args:
+        parser.error("--cf_lifecycle does not support the -- argument terminator")
+    multiplier = args.cache_and_write_buffer_size_multiplier
+    if multiplier is not None and (not math.isfinite(multiplier) or multiplier <= 0):
+        parser.error(
+            "--cache_and_write_buffer_size_multiplier must be finite and greater than zero"
+        )
     test_tmpdir = os.environ.get(_TEST_DIR_ENV_VAR)
     if test_tmpdir is not None and not is_remote_db:
         isdir = False
@@ -2447,6 +3623,8 @@ def main():
         blackbox_crash_main(args, unknown_args)
     if args.test_type == "whitebox":
         whitebox_crash_main(args, unknown_args)
+    if args.test_type == "liveness":
+        liveness_main(args, unknown_args)
     # Delete the expected values base dir if test passes.
     # Per-DB subdirectories (db_0, db_1, ...) live under the base,
     # so rmtree of the parent cleans everything.
@@ -2455,6 +3633,7 @@ def main():
             shutil.rmtree(ev_parent_dir_global)
     if multiops_txn_key_spaces_file is not None:
         os.remove(multiops_txn_key_spaces_file)
+    cleanup_stress_diagnostics_dir()
 
 
 if __name__ == "__main__":

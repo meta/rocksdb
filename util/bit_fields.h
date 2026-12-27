@@ -6,6 +6,9 @@
 #pragma once
 
 #include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <type_traits>
 #include <vector>
 
 #include "rocksdb/rocksdb_namespace.h"
@@ -94,6 +97,7 @@ struct BitFields {
     Reference& operator=(const Reference&) = default;
     Reference(Reference&&) = default;
     Reference& operator=(Reference&&) = default;
+    ~Reference() = default;
 
     void operator=(typename BitFieldT::V value) { bf_.Set<BitFieldT>(value); }
     void operator+=(typename BitFieldT::V value) {

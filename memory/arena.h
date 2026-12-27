@@ -13,12 +13,15 @@
 
 #pragma once
 
+#include <cassert>
 #include <cstddef>
 #include <deque>
+#include <memory>
 
 #include "memory/allocator.h"
 #include "port/mmap.h"
 #include "rocksdb/env.h"
+#include "rocksdb/rocksdb_namespace.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -27,6 +30,8 @@ class Arena : public Allocator {
   // No copying allowed
   Arena(const Arena&) = delete;
   void operator=(const Arena&) = delete;
+  Arena(Arena&&) = delete;
+  void operator=(Arena&&) = delete;
 
   static constexpr size_t kInlineSize = 2048;
   static constexpr size_t kMinBlockSize = 4096;
@@ -41,7 +46,7 @@ class Arena : public Allocator {
   // page TLB first. If allocation fails, will fall back to normal case.
   explicit Arena(size_t block_size = kMinBlockSize,
                  AllocTracker* tracker = nullptr, size_t huge_page_size = 0);
-  ~Arena();
+  ~Arena() override;
 
   char* Allocate(size_t bytes) override;
 

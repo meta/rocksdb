@@ -6,8 +6,11 @@
 #include "format.h"
 
 #include <algorithm>
+#include <cassert>
+#include <limits>
 #include <map>
 #include <memory>
+#include <utility>
 
 #include "utilities/cassandra/serialize.h"
 

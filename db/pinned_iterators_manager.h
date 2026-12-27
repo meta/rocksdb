@@ -5,10 +5,14 @@
 //
 #pragma once
 #include <algorithm>
+#include <cassert>
+#include <iterator>
 #include <memory>
 #include <utility>
 #include <vector>
 
+#include "rocksdb/cleanable.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "table/internal_iterator.h"
 
 namespace ROCKSDB_NAMESPACE {

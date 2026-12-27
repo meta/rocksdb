@@ -6,12 +6,19 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <fstream>
+#include <memory>
+#include <string>
 
 #include "monitoring/instrumented_mutex.h"
 #include "port/lang.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/trace_reader_writer.h"
 #include "rocksdb/trace_record.h"
 #include "trace_replay/trace_replay.h"
 

@@ -25,19 +25,32 @@ struct CoroutineStatsConfig {
   PerfLevel perf_level = PerfLevel::kEnableCount;
   bool per_level_perf_context_enabled = false;
   bool iostats_disabled = false;
+  bool cpu_time_enabled = false;
 };
 
 CoroutineStatsConfig CaptureCoroutineStatsConfig();
+CoroutineStatsConfig CaptureAndDisableCoroutineStatsConfig();
+// For a coroutine API that serves the read synchronously on the calling
+// thread. SetAsyncReadCPUTimeEnabled() does not time such a read: its caller
+// already measures that thread.
+CoroutineStatsConfig WithoutAsyncReadCPUTime(CoroutineStatsConfig stats_config);
+bool IsCoroutineStatsEnabled(const CoroutineStatsConfig& stats_config);
 
-// Installs request-scoped perf and IO stats while a coroutine is active. Folly
-// request context is used to save the request stats on suspension and reload
-// them with the captured configuration on resumption, so multiple coroutines
-// can share a single executor thread, but each own separate stats contexts.
-// Call Finalize() once operation has completed, to ensure stats are flushed.
+// Installs the captured stats configuration for one coroutine call. Enabled
+// calls preserve their counters across suspensions and publish them on exit.
+// All calls leave TLS stats collection disabled.
+//
+// Requires: `env` outlives the scope. Scopes do not nest within one request
+// context, and the scope is destroyed while its own request context is
+// current.
+// Thread safety: counters are collected only on the thread that created the
+// scope, and are published there when the scope is destroyed.
+// Ensures: restoring a captured context on another thread, or after the scope
+// ends, changes no stats and never calls `env`, so a captured context may
+// outlive both the scope and `env`.
 class CoroutineStatsContextScope {
  public:
-  explicit CoroutineStatsContextScope(CoroutineStatsConfig stats_config,
-                                      Env* env);
+  CoroutineStatsContextScope(CoroutineStatsConfig stats_config, Env* env);
   ~CoroutineStatsContextScope();
 
   CoroutineStatsContextScope(const CoroutineStatsContextScope&) = delete;
@@ -46,10 +59,8 @@ class CoroutineStatsContextScope {
   CoroutineStatsContextScope(CoroutineStatsContextScope&&) = delete;
   CoroutineStatsContextScope& operator=(CoroutineStatsContextScope&&) = delete;
 
-  void Finalize() const;
-
  private:
-  folly::RequestData* request_data_;
+  folly::RequestData* request_data_ = nullptr;
   std::unique_ptr<folly::ShallowCopyRequestContextScopeGuard> guard_;
 };
 

@@ -4,15 +4,25 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+#include "rocksdb/memory_allocator.h"
+
 #include <cstdio>
+#include <memory>
+#include <set>
+#include <string>
+#include <tuple>
 
 #include "memory/jemalloc_nodump_allocator.h"
 #include "memory/memkind_kmem_allocator.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
 #include "rocksdb/options.h"
-#include "table/block_based/block_based_table_factory.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
 #include "test_util/testharness.h"
 #include "utilities/memory_allocators.h"
 
@@ -37,7 +47,7 @@ class MemoryAllocatorTest
   std::string id_;
 
  private:
-  bool supported_;
+  bool supported_ = false;
 };
 
 TEST_P(MemoryAllocatorTest, Allocate) {
@@ -55,7 +65,8 @@ TEST_P(MemoryAllocatorTest, CreateAllocator) {
   ConfigOptions config_options;
   config_options.ignore_unknown_options = false;
   config_options.ignore_unsupported_options = false;
-  std::shared_ptr<MemoryAllocator> orig, copy;
+  std::shared_ptr<MemoryAllocator> orig;
+  std::shared_ptr<MemoryAllocator> copy;
   Status s = MemoryAllocator::CreateFromString(config_options, id_, &orig);
   if (!IsSupported()) {
     ASSERT_TRUE(s.IsNotSupported());
@@ -208,6 +219,48 @@ TEST_F(CreateMemoryAllocatorTest, NewJemallocNodumpAllocator) {
   ASSERT_EQ(opts->tcache_size_lower_bound, jopts.tcache_size_lower_bound);
   ASSERT_EQ(opts->limit_tcache_size, jopts.limit_tcache_size);
 }
+
+#ifdef ROCKSDB_JEMALLOC
+TEST_F(CreateMemoryAllocatorTest, JemallocNodumpAllocatorUsesAllArenas) {
+  if (!JemallocNodumpAllocator::IsSupported()) {
+    ROCKSDB_GTEST_BYPASS("JEMALLOC not supported");
+    return;
+  }
+  // Each allocation goes to an arena chosen by a thread-local pseudorandom
+  // generator. With this many allocations, a correct allocator leaves some
+  // arena unused with probability below 1e-57, so the test does not fail by
+  // chance.
+  constexpr int kNumAllocations = 1000;
+  for (size_t num_arenas : {2, 3, 4, 8}) {
+    SCOPED_TRACE("num_arenas=" + std::to_string(num_arenas));
+    JemallocAllocatorOptions jopts;
+    jopts.num_arenas = num_arenas;
+    // Allocations of this size bypass the thread cache, so each comes from
+    // the arena chosen for it
+    constexpr size_t kAllocationSize = 64 * 1024;
+    jopts.limit_tcache_size = true;
+    jopts.tcache_size_upper_bound = kAllocationSize / 2;
+    std::shared_ptr<MemoryAllocator> allocator;
+    ASSERT_OK(NewJemallocNodumpAllocator(jopts, &allocator));
+
+    std::set<unsigned> arenas_used;
+    for (int i = 0; i < kNumAllocations; ++i) {
+      void* p = allocator->Allocate(kAllocationSize);
+      ASSERT_NE(p, nullptr);
+      unsigned arena = 0;
+      size_t arena_size = sizeof(arena);
+      int ret = mallctl("arenas.lookup", &arena, &arena_size, &p, sizeof(p));
+      allocator->Deallocate(p);
+      if (ret != 0) {
+        ROCKSDB_GTEST_BYPASS("arenas.lookup not supported");
+        return;
+      }
+      arenas_used.insert(arena);
+    }
+    EXPECT_EQ(arenas_used.size(), num_arenas);
+  }
+}
+#endif  // ROCKSDB_JEMALLOC
 
 INSTANTIATE_TEST_CASE_P(DefaultMemoryAllocator, MemoryAllocatorTest,
                         ::testing::Values(std::make_tuple(

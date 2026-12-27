@@ -6,10 +6,15 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
+#include <utility>
 
 #include "port/port.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {

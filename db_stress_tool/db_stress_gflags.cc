@@ -9,14 +9,27 @@
 
 #include "rocksdb/cache.h"
 #include "rocksdb/options.h"
+#include "rocksdb/universal_compaction.h"
 #include "rocksdb/utilities/backup_engine.h"
 #ifdef GFLAGS
 #include "db_stress_tool/db_stress_common.h"
+#include "util/cast_util.h"
 
 static bool ValidateUint32Range(const char* flagname, uint64_t value) {
   if (value > std::numeric_limits<uint32_t>::max()) {
     fprintf(stderr, "Invalid value for --%s: %lu, overflow\n", flagname,
             (unsigned long)value);
+    return false;
+  }
+  return true;
+}
+
+static bool ValidateStressDiagnosticEntryCount(const char* flagname,
+                                               uint64_t value) {
+  constexpr uint64_t kMaxStressDiagnosticEntries = 64 * 1024;
+  if (value > kMaxStressDiagnosticEntries) {
+    fprintf(stderr, "Invalid value for --%s: %lu, maximum is %lu\n", flagname,
+            (unsigned long)value, (unsigned long)kMaxStressDiagnosticEntries);
     return false;
   }
   return true;
@@ -106,8 +119,8 @@ DEFINE_int32(lock_wal_one_in, 1000000,
 
 DEFINE_bool(test_cf_consistency, false,
             "If set, runs the stress test dedicated to verifying writes to "
-            "multiple column families are consistent. Setting this implies "
-            "`atomic_flush=true` is set true if `disable_wal=false`.\n");
+            "multiple column families are consistent. Setting this together "
+            "with `disable_wal=true` implies `atomic_flush=true`.\n");
 
 DEFINE_bool(test_multi_ops_txns, false,
             "If set, runs stress test dedicated to verifying multi-ops "
@@ -156,12 +169,63 @@ DEFINE_bool(verbose, false, "Verbose");
 DEFINE_bool(progress_reports, true,
             "If true, db_stress will report number of finished operations");
 
+DEFINE_uint64(
+    liveness_check_interval_sec, 0,
+    "If non-zero, check periodically whether db_stress operations are making "
+    "progress. Requires --liveness_no_progress_timeout_sec to be non-zero.");
+
+DEFINE_uint64(
+    liveness_no_progress_timeout_sec, 0,
+    "If non-zero with --liveness_check_interval_sec, terminate db_stress when "
+    "no operation completes for this many seconds during the operation phase.");
+
+DEFINE_string(stress_diagnostics_dir, "",
+              "Directory where db_stress writes optional diagnostic artifacts. "
+              "If empty, diagnostics that require file output are disabled.");
+
+DEFINE_bool(stress_diagnostics_breadcrumbs, false,
+            "If true, keep a bounded per-thread memory-mapped ring of recent "
+            "stress operations in --stress_diagnostics_dir when set.");
+
+DEFINE_uint64(stress_diagnostics_breadcrumb_entries, 256,
+              "Number of recent operation breadcrumbs retained per stress "
+              "thread when --stress_diagnostics_breadcrumbs is true. Maximum "
+              "is 65536.");
+// NOLINTNEXTLINE(cert-err58-cpp)
+static const bool FLAGS_stress_diagnostics_breadcrumb_entries_dummy
+    __attribute__((__unused__)) =
+        RegisterFlagValidator(&FLAGS_stress_diagnostics_breadcrumb_entries,
+                              &ValidateStressDiagnosticEntryCount);
+
+DEFINE_bool(stress_diagnostics_scan_witness, false,
+            "If true, retain a bounded in-memory witness log for PrefixScan "
+            "and MultiScan operations and write it to --stress_diagnostics_dir "
+            "only when the operation reports a verification failure.");
+
+DEFINE_uint64(stress_diagnostics_scan_witness_entries, 128,
+              "Number of recent public iterator events retained per "
+              "PrefixScan/MultiScan operation when "
+              "--stress_diagnostics_scan_witness is true. Maximum is 65536.");
+// NOLINTNEXTLINE(cert-err58-cpp)
+static const bool FLAGS_stress_diagnostics_scan_witness_entries_dummy
+    __attribute__((__unused__)) =
+        RegisterFlagValidator(&FLAGS_stress_diagnostics_scan_witness_entries,
+                              &ValidateStressDiagnosticEntryCount);
+
 DEFINE_uint64(db_write_buffer_size,
               ROCKSDB_NAMESPACE::Options().db_write_buffer_size,
               "Number of bytes to buffer in all memtables before compacting");
 
 DEFINE_bool(use_write_buffer_manager, false,
             "Charge WriteBufferManager memory to the block cache");
+
+DEFINE_int32(
+    wbm_flush_policy,
+    ROCKSDB_NAMESPACE::lossless_cast<int32_t>(
+        ROCKSDB_NAMESPACE::WriteBufferFlushPolicy::kFlushOldest),
+    "Which memtable the WriteBufferManager flushes to free memory (see `enum "
+    "class WriteBufferFlushPolicy` in write_buffer_manager.h): 0 = oldest, 1 = "
+    "largest in the same DB, 2 = largest across all DBs sharing the manager");
 
 DEFINE_int32(
     write_buffer_size,
@@ -263,6 +327,10 @@ DEFINE_int32(block_size,
                  ROCKSDB_NAMESPACE::BlockBasedTableOptions().block_size),
              "Number of bytes in a block.");
 
+DEFINE_uint64(metadata_block_size,
+              ROCKSDB_NAMESPACE::BlockBasedTableOptions().metadata_block_size,
+              "Block size for partitioned metadata (index and filter blocks).");
+
 DEFINE_int32(format_version,
              static_cast<int32_t>(
                  ROCKSDB_NAMESPACE::BlockBasedTableOptions().format_version),
@@ -327,6 +395,17 @@ DEFINE_int32(clear_column_family_one_in, 1000000,
              "With a chance of 1/N, delete a column family and then recreate "
              "it again. If N == 0, never drop/create column families. "
              "When test_batches_snapshots is true, this flag has no effect");
+
+DEFINE_bool(test_cf_lifecycle, false,
+            "Run bounded column-family lifecycle stress. This mode uses two "
+            "column families so a failed replacement create can be recovered "
+            "without changing expected-state slot ordering.");
+
+DEFINE_int32(
+    cf_lifecycle_fault_target, 0,
+    "Target the replacement CreateColumnFamily persistence path with an "
+    "injected error: 0=none, 1=OPTIONS, 2=MANIFEST. Requires "
+    "--test_cf_lifecycle and tracked OPTIONS.");
 
 DEFINE_int32(
     get_live_files_apis_one_in, 1000000,
@@ -400,6 +479,11 @@ DEFINE_bool(charge_blob_cache, false,
             "Setting for "
             "CacheEntryRoleOptions::charged of "
             "kBlobCache");
+
+DEFINE_bool(charge_readahead_buffer, false,
+            "Setting for "
+            "CacheEntryRoleOptions::charged of "
+            "kReadaheadBuffer");
 
 DEFINE_bool(
     decouple_partitioned_filters,
@@ -526,6 +610,13 @@ DEFINE_uint64(min_blob_size,
 DEFINE_uint64(blob_file_size,
               ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions().blob_file_size,
               "[Integrated BlobDB] The size limit for blob files.");
+
+DEFINE_uint64(
+    blob_file_writable_file_max_buffer_size,
+    ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions()
+        .blob_file_writable_file_max_buffer_size,
+    "[Integrated BlobDB] Max WritableFileWriter buffer size for blob files. "
+    "0 means inherit writable_file_max_buffer_size.");
 
 DEFINE_string(blob_compression_type, "none",
               "[Integrated BlobDB] The compression algorithm to use for large "
@@ -667,6 +758,13 @@ DEFINE_int32(
         ROCKSDB_NAMESPACE::BlockBasedTableOptions().data_block_index_type),
     "Index type for data blocks (see `enum DataBlockIndexType` in table.h)");
 
+DEFINE_int32(optimize_key_common_prefix,
+             static_cast<int32_t>(ROCKSDB_NAMESPACE::BlockBasedTableOptions()
+                                      .optimize_key_common_prefix),
+             "When/whether data blocks store the common user-key prefix once "
+             "(see `enum OptimizeKeyCommonPrefix` in table.h): 0=kDisabled, "
+             "1=kIfFastSeek, 2=kEnabled. Requires format_version >= 8.");
+
 DEFINE_int32(index_block_search_type,
              static_cast<int32_t>(ROCKSDB_NAMESPACE::BlockBasedTableOptions()
                                       .index_block_search_type),
@@ -682,15 +780,55 @@ DEFINE_bool(use_trie_index, false,
             "Use trie-based user defined index (UDI) for SST files. "
             "Compatible with all operation types (Put, Delete, Merge, etc.) "
             "and all iteration directions (forward and reverse). "
-            "Combined with use_udi_as_primary_index to control whether the "
-            "UDI is the primary or secondary index.");
+            "Combined with index_mode to control the UDI role.");
 
-DEFINE_bool(use_udi_as_primary_index, false,
-            "When use_trie_index is enabled, use the UDI as the primary "
-            "index. All reads automatically go through the UDI (both "
-            "the standard index and UDI are always built). When false, "
-            "the UDI is a secondary index and reads require "
-            "ReadOptions::table_index_factory to be set.");
+DEFINE_int32(index_mode,
+             static_cast<int32_t>(
+                 ROCKSDB_NAMESPACE::BlockBasedTableOptions().index_mode),
+             "BlockBasedTableOptions::index_mode: 0=kStandardOnly, "
+             "1=kStandardDefault, 2=kCustomDefault, 3=kCustomOnly, "
+             "4=kStandardRequired. Values 2-4 require use_trie_index.");
+
+DEFINE_int32(read_index, -1,
+             "Per-read index selection (ReadOptions::read_index). -1=auto "
+             "(kPreferCustom when use_trie_index=1 and the custom index is "
+             "secondary, kDefault otherwise), 0=kDefault, 1=kBuiltin, "
+             "2=kPreferCustom. A value above 0 requires use_trie_index; "
+             "kBuiltin is incompatible with index_mode=3 (kCustomOnly).");
+
+DEFINE_bool(use_full_external_table, false,
+            "Use the simple full external table test factory.");
+
+DEFINE_string(table_factory_uri, "",
+              "URI of a TableFactory to create with "
+              "TableFactory::CreateFromString(), such as one registered with "
+              "ObjectLibrary. Replaces the block-based table factory, so the "
+              "block-based table flags, the shared block cache and the filter "
+              "policy do not apply to it. Empty means none.");
+
+DEFINE_bool(structured_key_value, false,
+            "Generate schema-like keys and versioned row values instead of "
+            "the default keys and values. See "
+            "db_stress_structured_key_value.h for the formats.");
+
+DEFINE_uint64(structured_keys_per_key_space, 4096,
+              "Number of consecutive key indexes in each key space of "
+              "structured_key_value.");
+
+DEFINE_uint64(structured_key_fanout, 16,
+              "Number of keys that share the first 8-byte field of a two-field "
+              "structured_key_value key.");
+
+DEFINE_string(structured_key_space_type_weights, "2,3,2",
+              "Comma-separated weights of the key-space types of "
+              "structured_key_value, at most 8. Type 0 key spaces have "
+              "single-field keys, the other types two-field keys.");
+
+DEFINE_string(structured_value_version_weights,
+              "1:30,2:30,3:20,4:3,5:8,6:4,7:3,128:2",
+              "Comma-separated version:weight pairs of the row versions of "
+              "structured_key_value values. Versions are in [1, 255], and a "
+              "version that is a multiple of 4 has an opaque layout.");
 
 DEFINE_bool(test_backward_scan, true,
             "Test backward iteration (Prev, SeekForPrev) in stress tests.");
@@ -874,6 +1012,12 @@ DEFINE_int32(parallel_checkpoint_one_in, 0,
              "probability 1/N, else the legacy serial API (0 = always serial, "
              "1 = always parallel).");
 
+DEFINE_int32(subset_cf_checkpoint_one_in, 0,
+             "Each checkpoint covers only a random proper subset of the column "
+             "families with probability 1/N (0 = always all column families, "
+             "1 = always a subset). Ignored when there is only the default "
+             "column family.");
+
 DEFINE_int32(ingest_external_file_one_in, 0,
              "If non-zero, then IngestExternalFile() will be called once for "
              "every N operations on average.  0 indicates IngestExternalFile() "
@@ -895,6 +1039,13 @@ DEFINE_int32(ingest_external_file_use_file_info_one_in, 0,
              "SstFileWriter::Finish) once every N ingestions on average, so "
              "ingestion skips re-opening and scanning the files.");
 
+DEFINE_int32(
+    ingest_external_file_atomic_replace_one_in, 0,
+    "If non-zero, file ingestion atomically replaces a range strictly inside "
+    "an existing SST once every N ingestion operations on average. Requires "
+    "universal compaction, ingest_external_file_width >= 2, no user-defined "
+    "timestamps, and no acquired snapshots.");
+
 DEFINE_bool(
     ingest_external_file_with_embedded_blobs, false,
     "If true, external files for ingestion are written with embedded "
@@ -910,6 +1061,12 @@ DEFINE_int32(compact_files_one_in, 0,
 DEFINE_int32(compact_range_one_in, 0,
              "If non-zero, then CompactRange() will be called once for every N "
              "operations on average.  0 indicates CompactRange() is disabled.");
+
+DEFINE_bool(
+    compact_range_skip_missing_blob_files, false,
+    "Enable missing blob reference repair in explicit CompactRange calls. "
+    "This deliberately deletes unavailable values whose external blob files "
+    "are absent from the input Version; FIFO compaction is unsupported.");
 
 DEFINE_int32(promote_l0_one_in, 0,
              "If non-zero, then PromoteL0() will be called once for every N "
@@ -1023,6 +1180,15 @@ DEFINE_bool(remote_compaction_failure_fall_back_to_local, true,
             "If true, remote compaction failures will be ignored and "
             "compactions will fall back to local and retried");
 
+DEFINE_bool(use_separate_remote_compaction_pool, false,
+            "Sets DBOptions.use_separate_remote_compaction_pool");
+
+DEFINE_uint32(
+    openandcompact_max_secondary_open_retries,
+    ROCKSDB_NAMESPACE::OpenAndCompactOptions().max_secondary_open_retries,
+    "Maximum number of retries when OpenAndCompact opens the source DB as a "
+    "secondary");
+
 DEFINE_int32(allow_resumption_one_in, 0,
              "If non-zero, enable resumable compaction with 1/N probability "
              "for each OpenAndCompact call.Requires "
@@ -1109,6 +1275,15 @@ DEFINE_uint64(compression_max_dict_buffer_bytes, 0,
               "Buffering limit for SST file data to sample for dictionary "
               "compression.");
 
+DEFINE_bool(compression_auto_skip, false,
+            "Enable AutoSkip compression: stop attempting compression on data "
+            "blocks once it is not paying off (reuses max_compressed_bytes_per_"
+            "kb as the bar).");
+
+DEFINE_int32(compression_auto_skip_min_sample_every, 0,
+             "AutoSkip nominal sampling interval (skipped data blocks between "
+             "forced compression samples). 0 selects an internal default.");
+
 DEFINE_bool(
     compression_use_zstd_dict_trainer, true,
     "Use zstd's trainer to generate dictionary. If the options is false, "
@@ -1161,10 +1336,16 @@ DEFINE_bool(in_place_update, false, "On true, does inplace update in memtable");
 
 DEFINE_string(memtablerep, "skip_list", "");
 
+// db_stress_tool.cc further limits the prefix size to the shortest key of the
+// configured key generator.
 inline static bool ValidatePrefixSize(const char* flagname, int32_t value) {
-  if (value < -1 || value > 8) {
-    fprintf(stderr, "Invalid value for --%s: %d. -1 <= PrefixSize <= 8\n",
-            flagname, value);
+  if (value < -1 ||
+      value > static_cast<int32_t>(
+                  ROCKSDB_NAMESPACE::kStructuredSingleFieldKeySize)) {
+    fprintf(
+        stderr, "Invalid value for --%s: %d. -1 <= PrefixSize <= %d\n",
+        flagname, value,
+        static_cast<int32_t>(ROCKSDB_NAMESPACE::kStructuredSingleFieldKeySize));
     return false;
   }
   return true;
@@ -1206,6 +1387,10 @@ DEFINE_bool(write_dbid_to_manifest,
             ROCKSDB_NAMESPACE::Options().write_dbid_to_manifest,
             "Write DB_ID to manifest");
 
+DEFINE_bool(track_options_file_number_in_manifest,
+            ROCKSDB_NAMESPACE::Options().track_options_file_number_in_manifest,
+            "Publish the committed OPTIONS file number in MANIFEST");
+
 DEFINE_bool(optimize_manifest_for_recovery,
             ROCKSDB_NAMESPACE::Options().optimize_manifest_for_recovery,
             "Reduce recovery work after a clean shutdown");
@@ -1213,6 +1398,10 @@ DEFINE_bool(optimize_manifest_for_recovery,
 DEFINE_bool(write_identity_file,
             ROCKSDB_NAMESPACE::Options().write_identity_file,
             "Write DB_ID to IDENTITY file");
+
+DEFINE_bool(prefix_seek_opt_in_only,
+            ROCKSDB_NAMESPACE::Options().prefix_seek_opt_in_only,
+            "Set DBOptions::prefix_seek_opt_in_only");
 
 DEFINE_bool(reuse_manifest_on_open,
             ROCKSDB_NAMESPACE::Options().reuse_manifest_on_open,
@@ -1300,6 +1489,21 @@ DEFINE_bool(enable_compaction_filter, false,
             "If true, configures a compaction filter that returns a kRemove "
             "decision for deleted keys.");
 
+DEFINE_bool(merge_before_compaction_filter, false,
+            "Make the compaction filter declare merge-before-filter order. "
+            "Requires enable_compaction_filter. Its decisions never change "
+            "what a reader sees.");
+
+DEFINE_uint32(merge_before_filter_change_one_in, 0,
+              "With merge_before_compaction_filter, return kChangeValue with "
+              "the same bytes for about 1 in N records. 0 disables it.");
+
+DEFINE_bool(merge_before_filter_remove_deleted, false,
+            "With merge_before_compaction_filter, remove records of keys that "
+            "are deleted in the expected state, and skip them in full "
+            "compactions. Requires the same no-snapshot settings as the "
+            "default-order compaction filter.");
+
 DEFINE_bool(paranoid_file_checks, true,
             "After writing every SST file, reopen it and read all the keys "
             "and validate checksums");
@@ -1330,6 +1534,19 @@ DEFINE_int32(write_fault_one_in, 0,
 
 DEFINE_bool(exclude_wal_from_write_fault_injection, false,
             "If true, we won't inject write fault when writing to WAL file");
+
+DEFINE_bool(atomic_replace_on_close, false,
+            "If true, the DB runs on a FaultInjectionTestFS in atomic-replace "
+            "mode: the file system supports "
+            "FileOpenContract::kAtomicReplaceOnClose, so RocksDB writes "
+            "CURRENT, IDENTITY and OPTIONS files directly with that contract "
+            "instead of through a temp file and a rename. See "
+            "FaultInjectionTestFS::SetAtomicReplaceOnClose().");
+
+DEFINE_bool(file_scope_wal_write_faults, false,
+            "If true, injected write faults on WAL files have file scope so "
+            "the file-scoped WAL recovery protocol is exercised. Other fault "
+            "injection and unsupported recovery options must be disabled");
 
 DEFINE_int32(metadata_write_fault_one_in, 1000,
              "On non-zero, enables fault injection on metadata write (i.e, "
@@ -1392,6 +1609,27 @@ DEFINE_uint64(wp_commit_cache_bits, 23ull,
               "Number of bits to represent write-prepared transaction db's "
               "commit cache. Default: 23 (8M entries)");
 
+DEFINE_int64(txn_write_batch_flush_threshold, 0,
+             "Sets TransactionDBOptions::default_write_batch_flush_threshold. "
+             "With the WRITE_UNPREPARED write policy, a transaction whose "
+             "write batch grows larger than this many bytes writes the batch "
+             "to the DB before Prepare(). 0 means no limit. db_crashtest.py "
+             "does not set this flag because of a known WRITE_UNPREPARED bug: "
+             "DB open writes the rollback of a recovered transaction without "
+             "adding it to the commit cache, so the rollback of a later "
+             "transaction that writes the same key can restore the value of "
+             "the recovered transaction. Use this flag only in manual runs "
+             "without write fault injection: an injected write fault in "
+             "another thread can set a background error, and then the "
+             "read-your-own-write check fails to write its batch and stops "
+             "db_stress, or its failed rollback makes the transaction "
+             "destructor assert. Default: 0");
+
+DEFINE_bool(txn_rollback_merge_operands, false,
+            "Sets TransactionDBOptions::rollback_merge_operands. When false, "
+            "the rollback of a transaction does not undo its merge operands "
+            "that are already in the DB. Default: false");
+
 DEFINE_bool(adaptive_readahead, false,
             "Carry forward internal auto readahead size from one file to next "
             "file at each level during iteration");
@@ -1448,6 +1686,11 @@ DEFINE_bool(
     "be preserved similarly under `FLAGS_expected_values_dir/unverified` when "
     "`--expected_values_dir` is nonempty.");
 
+DEFINE_uint64(mutex_hold_log_threshold_us,
+              ROCKSDB_NAMESPACE::Options().mutex_hold_log_threshold_us,
+              "Completed global mutex hold threshold in microseconds; 0 "
+              "disables hold logs.");
+
 DEFINE_uint64(stats_dump_period_sec,
               ROCKSDB_NAMESPACE::Options().stats_dump_period_sec,
               "Gap between printing stats to log in seconds");
@@ -1456,6 +1699,11 @@ DEFINE_uint64(
     max_compaction_trigger_wakeup_seconds,
     ROCKSDB_NAMESPACE::Options().max_compaction_trigger_wakeup_seconds,
     "Sets DB option max_compaction_trigger_wakeup_seconds.");
+
+DEFINE_int32(
+    periodic_compaction_phase_recovery_percent,
+    ROCKSDB_NAMESPACE::Options().periodic_compaction_phase_recovery_percent,
+    "Sets DB option periodic_compaction_phase_recovery_percent.");
 
 DEFINE_bool(verification_only, false,
             "If true, tests will only execute verification step");
@@ -1589,6 +1837,11 @@ DEFINE_uint32(metadata_charge_policy,
 DEFINE_bool(use_adaptive_mutex_lru,
             ROCKSDB_NAMESPACE::LRUCacheOptions().use_adaptive_mutex,
             "LRUCacheOptions.use_adaptive_mutex");
+
+DEFINE_bool(s3fifo_charge_ghost_metadata,
+            ROCKSDB_NAMESPACE::S3FifoCacheOptions().charge_ghost_metadata,
+            "S3FifoCacheOptions.charge_ghost_metadata, for "
+            "--cache_type=s3fifo_cache");
 
 DEFINE_uint64(manifest_preallocation_size,
               ROCKSDB_NAMESPACE::Options().manifest_preallocation_size,
@@ -1760,6 +2013,12 @@ DEFINE_uint32(min_tombstones_for_range_conversion,
               ROCKSDB_NAMESPACE::ColumnFamilyOptions()
                   .min_tombstones_for_range_conversion,
               "Sets CF option min_tombstones_for_range_conversion.");
+
+DEFINE_uint32(
+    range_tombstone_conversion_cache_invalidation_threshold,
+    ROCKSDB_NAMESPACE::ColumnFamilyOptions()
+        .range_tombstone_conversion_cache_invalidation_threshold,
+    "Sets CF option range_tombstone_conversion_cache_invalidation_threshold.");
 
 DEFINE_bool(
     universal_reduce_file_locking,

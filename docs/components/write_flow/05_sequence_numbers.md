@@ -12,7 +12,7 @@ Every key written to RocksDB is tagged with a monotonically increasing sequence 
 |---------|--------|-------|-------------|
 | `LastSequence` | `VersionSet::LastSequence()` | `[0, kMaxSequenceNumber]` | Highest sequence visible to readers |
 | `LastAllocatedSequence` | `VersionSet::LastAllocatedSequence()` | `>= LastSequence` | Highest allocated sequence (may be ahead of `LastSequence` in two-queue or unordered write mode) |
-| `LastPublishedSequence` | `VersionSet::LastPublishedSequence()` | `>= LastSequence` | Highest sequence published to readers; equals `LastSequence` in simple mode, may differ in two-queue mode |
+| `LastPublishedSequence` | `VersionSet::LastPublishedSequence()` | `<= LastAllocatedSequence` | Highest sequence published to readers. Only maintained when it is kept separately (sequence per batch with two write queues: WritePrepared and WriteUnprepared transactions); otherwise `DBImpl::GetLastPublishedSequence()` returns `LastSequence`. When kept separately, it can be below `LastSequence` (a prepare on the main write queue moves only `LastSequence`) or above it (a commit published by the second write queue moves only the published sequence) |
 
 `kMaxSequenceNumber` is `(1 << 56) - 1`, defined in `db/dbformat.h`. The sequence number occupies the upper 56 bits of the 64-bit packed tag, with the lower 8 bits storing the `ValueType`.
 
@@ -38,7 +38,7 @@ Step 6 - After memtable insertion completes, publish the new sequence: `versions
 
 ## Two-Queue Path
 
-With `two_write_queues_`, sequence allocation uses `versions_->FetchAddLastAllocatedSequence(total_count)` atomically under `wal_write_mutex_`. The `LastAllocatedSequence` may advance ahead of `LastSequence` because WAL-only writes (e.g., 2PC prepare) allocate sequences before the corresponding memtable writes publish them.
+With `two_write_queues_`, sequence allocation uses `versions_->FetchAddLastAllocatedSequence(total_count)` atomically under `wal_write_mutex_`. The `LastAllocatedSequence` may advance ahead of `LastSequence`: commit markers that WritePrepared and WriteUnprepared write on the second write queue allocate sequence numbers without moving `LastSequence` (WriteCommitted's WAL-only prepares on that queue consume no sequence numbers), and a write that fails after allocating leaves its sequence numbers counted only in `LastAllocatedSequence`.
 
 `ConcurrentWriteGroupToWAL()` performs the WAL write and sequence allocation under `wal_write_mutex_`, ensuring WAL order matches sequence order even with concurrent write groups.
 

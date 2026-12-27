@@ -5,12 +5,19 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
 
+#include "rocksdb/configurable.h"
 #include "rocksdb/customizable.h"
 #include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -31,7 +38,7 @@ std::shared_ptr<FileSystem> NewEncryptedFS(
 // blocks). E.g. CTR (Counter operation mode) supports this requirement.
 class BlockAccessCipherStream {
  public:
-  virtual ~BlockAccessCipherStream() {}
+  virtual ~BlockAccessCipherStream() = default;
 
   // BlockSize returns the size of each block supported by this cipher stream.
   virtual size_t BlockSize() = 0;
@@ -66,7 +73,7 @@ class BlockAccessCipherStream {
 // including data loss, unreported corruption, deadlocks, and more.
 class BlockCipher : public Customizable {
  public:
-  virtual ~BlockCipher() {}
+  ~BlockCipher() override = default;
 
   // Creates a new BlockCipher from the input config_options and value
   // The value describes the type of provider (and potentially optional
@@ -113,7 +120,7 @@ class BlockCipher : public Customizable {
 // including data loss, unreported corruption, deadlocks, and more.
 class EncryptionProvider : public Customizable {
  public:
-  virtual ~EncryptionProvider() {}
+  ~EncryptionProvider() override = default;
 
   // Creates a new EncryptionProvider from the input config_options and value.
   // The value describes the type of provider (and potentially optional
@@ -137,7 +144,8 @@ class EncryptionProvider : public Customizable {
 
   static const char* Type() { return "EncryptionProvider"; }
 
-  // Short-cut method to create a CTR-provider
+  // Short-cut method to create a CTR-provider. This is a demo implementation
+  // that has not been evaluated by security professionals.
   static std::shared_ptr<EncryptionProvider> NewCTRProvider(
       const std::shared_ptr<BlockCipher>& cipher);
 

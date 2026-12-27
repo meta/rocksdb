@@ -5,9 +5,12 @@
 //
 #pragma once
 
+#include <cstdint>
 #include <memory>
 
 #include "db/blob/blob_log_format.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 
 #define MAX_HEADER_SIZE(a, b, c) (a > b ? (a > c ? a : c) : (b > c ? b : c))
@@ -43,6 +46,8 @@ class BlobLogSequentialReader {
   // No copying allowed
   BlobLogSequentialReader(const BlobLogSequentialReader&) = delete;
   BlobLogSequentialReader& operator=(const BlobLogSequentialReader&) = delete;
+  BlobLogSequentialReader(BlobLogSequentialReader&&) = delete;
+  BlobLogSequentialReader& operator=(BlobLogSequentialReader&&) = delete;
 
   ~BlobLogSequentialReader();
 

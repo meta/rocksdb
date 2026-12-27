@@ -9,18 +9,28 @@
 
 #pragma once
 
+#include <cassert>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 
 #include "cache/cache_key.h"
 #include "cache/sharded_cache.h"
 #include "port/mmap.h"
+#include "port/port.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/cache.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "table/unique_id_impl.h"
 #include "util/atomic.h"
 #include "util/bit_fields.h"
+#include "util/hash.h"
 #include "util/math.h"
 
 namespace ROCKSDB_NAMESPACE {

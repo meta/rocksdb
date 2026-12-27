@@ -6,6 +6,8 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <unordered_map>
@@ -22,8 +24,7 @@ class FileSystem;
 class Statistics;
 
 // Forward declaration for internal implementation
-struct IODispatcherImplData;
-struct PendingPrefetchRequest;
+class PrefetchScheduler;
 
 // EXPERIMENTAL
 // The interface defined in this file is experimental and the behavior and
@@ -50,6 +51,9 @@ struct IODispatcherOptions {
  *
  * ReadSets have RAII semantics, meaning on destruction they will cancel any on
  * going IO, and release the underlying pinned blocks.
+ * Read-source state and its request ID are captured at SubmitJob so deferred
+ * work does not borrow the initiating diagnostic context. The other IOJob
+ * inputs, including its table reader, retain their existing lifetime rules.
  *
  * IODispatcher main goal is to act as control plane for all readers using the
  * dispatcher, allowing for future ratelimiting and smarter dispatching policies
@@ -151,12 +155,27 @@ class BlockBasedTable;
 
 struct JobOptions {
   uint64_t io_coalesce_threshold = 16 * 1024;
+
+  // Maximum physical span of one rolling window and the initial batch budget.
+  // Each batch contains the longest prefix of windows that fits; a single
+  // oversized window is submitted alone.
+  uint64_t rolling_prefetch_window_size = 0;
+
+  // Maximum adaptive rolling batch budget. Zero uses
+  // rolling_prefetch_window_size. A foreground wait doubles the current budget
+  // up to this limit.
+  uint64_t rolling_prefetch_max_batch_size = 0;
   ReadOptions read_options;
 
   // True when IOJob::block_handles is already sorted by file offset. Callers
   // that can guarantee sorted order may set this to let IODispatcher skip
   // defensive sorting before cache lookup and coalescing.
   bool block_handles_are_sorted = false;
+
+  // Use the table's Env::Priority::READ pool to materialize asynchronously
+  // read blocks in parallel. A READ pool with no workers preserves inline
+  // materialization.
+  bool use_parallel_async_io_block_decompression = false;
 };
 
 class IOJob {
@@ -237,6 +256,11 @@ class ReadSet {
   // Job data
   std::shared_ptr<IOJob> job_;
 
+  // Submission-time diagnostic snapshot for deferred I/O. Present only when
+  // read-source collection is enabled; owns the request ID and shared byte.
+  std::shared_ptr<IODebugContext> read_source_debug_context_;
+  ReadOptions GetReadOptions() const;
+
   // FileSystem for calling AbortIO in destructor
   std::shared_ptr<FileSystem> fs_;
 
@@ -253,9 +277,11 @@ class ReadSet {
   // blocks are coalesced into a single IO request.
   std::unordered_map<size_t, std::shared_ptr<AsyncIOState>> async_io_map_;
 
-  // For memory release notifications back to dispatcher (weak ref to avoid
-  // cycles)
-  std::weak_ptr<IODispatcherImplData> dispatcher_data_;
+  // Owns the configured scheduling policy and its per-ReadSet state. Null when
+  // SubmitJob finds every requested block in cache, since that ReadSet has no
+  // prefetch work or prefetch memory to schedule or release. I/O buffers and
+  // asynchronous operations remain owned by ReadSet.
+  std::shared_ptr<PrefetchScheduler> prefetch_scheduler_;
 
   // Size of each block (parallel to pinned_blocks_) for memory accounting
   std::vector<size_t> block_sizes_;
@@ -273,7 +299,8 @@ class ReadSet {
 
   // Poll and process a specific async IO request. Takes ownership by value so
   // async_io_map_ entries can be erased without destroying the state mid-loop.
-  Status PollAndProcessAsyncIO(std::shared_ptr<AsyncIOState> async_state);
+  Status PollAndProcessAsyncIO(std::shared_ptr<AsyncIOState> async_state,
+                               bool* poll_stalled);
 
   // Release memory budget acquired for a prefetched block.
   void ReleasePrefetchMemory(size_t block_index);
@@ -289,15 +316,6 @@ class ReadSet {
   // Perform synchronous read for a specific block
   Status SyncRead(size_t block_index);
 
-  // Remove a block from pending prefetch (called by ReadIndex/ReleaseBlock)
-  void RemoveFromPending(size_t block_index);
-
-  // Atomic flags indicating if block is pending prefetch (lock-free check)
-  std::unique_ptr<std::atomic<bool>[]> pending_prefetch_flags_;
-  size_t pending_prefetch_flags_size_ = 0;
-
-  // Reference to pending request (for removal notification)
-  std::shared_ptr<PendingPrefetchRequest> pending_request_;
 };
 
 /*

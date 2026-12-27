@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #endif  // OS_WIN
 
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
@@ -82,11 +83,13 @@ class MemMapping {
 template <typename T>
 class TypedMemMapping : public MemMapping {
  public:
+  // NOLINTNEXTLINE(google-explicit-constructor)
   /*implicit*/ TypedMemMapping(MemMapping&& v) noexcept
       : MemMapping(std::move(v)) {}
   TypedMemMapping& operator=(MemMapping&& v) noexcept {
     MemMapping& base = *this;
     base = std::move(v);
+    return *this;
   }
 
   inline T* Get() const { return static_cast<T*>(MemMapping::Get()); }

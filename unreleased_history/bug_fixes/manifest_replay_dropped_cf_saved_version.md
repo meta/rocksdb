@@ -1,0 +1,1 @@
+Fixed a use-after-free when opening a secondary or follower instance (including the one that `DB::OpenAndCompact()` opens), or a DB with `best_efforts_recovery` or `best_efforts_blob_db_repair`, if the MANIFEST still had the records of a dropped column family, for example one that was created again with the same name.

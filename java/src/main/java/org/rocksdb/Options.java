@@ -1908,6 +1908,18 @@ public class Options extends RocksObject
   }
 
   @Override
+  public Options setTrackOptionsFileNumberInManifest(final boolean track) {
+    setTrackOptionsFileNumberInManifest(nativeHandle_, track);
+    return this;
+  }
+
+  @Override
+  public boolean trackOptionsFileNumberInManifest() {
+    assert (isOwningHandle());
+    return trackOptionsFileNumberInManifest(nativeHandle_);
+  }
+
+  @Override
   public Options setLogReadaheadSize(final long logReadaheadSize) {
     setLogReadaheadSize(nativeHandle_, logReadaheadSize);
     return this;
@@ -1987,6 +1999,17 @@ public class Options extends RocksObject
   @Override
   public int minTombstonesForRangeConversion() {
     return minTombstonesForRangeConversion(nativeHandle_);
+  }
+
+  @Override
+  public Options setRangeTombstoneConversionCacheInvalidationThreshold(final int threshold) {
+    setRangeTombstoneConversionCacheInvalidationThreshold(nativeHandle_, threshold);
+    return this;
+  }
+
+  @Override
+  public int rangeTombstoneConversionCacheInvalidationThreshold() {
+    return rangeTombstoneConversionCacheInvalidationThreshold(nativeHandle_);
   }
 
   @Override
@@ -2494,6 +2517,9 @@ public class Options extends RocksObject
   private static native void setMinTombstonesForRangeConversion(
       final long handle, final int minTombstonesForRangeConversion);
   private static native int minTombstonesForRangeConversion(final long handle);
+  private static native void setRangeTombstoneConversionCacheInvalidationThreshold(
+      final long handle, final int threshold);
+  private static native int rangeTombstoneConversionCacheInvalidationThreshold(final long handle);
   private static native void setCompactionThreadLimiter(
       final long nativeHandle_, final long newLimiterHandle);
   private static native void setAvoidUnnecessaryBlockingIO(
@@ -2505,6 +2531,9 @@ public class Options extends RocksObject
   private static native void setWriteDbidToManifest(
       final long handle, final boolean writeDbidToManifest);
   private static native boolean writeDbidToManifest(final long handle);
+  private static native void setTrackOptionsFileNumberInManifest(
+      final long handle, final boolean track);
+  private static native boolean trackOptionsFileNumberInManifest(final long handle);
   private static native void setLogReadaheadSize(final long handle, final long logReadaheadSize);
   private static native long logReadaheadSize(final long handle);
   private static native void setBestEffortsRecovery(

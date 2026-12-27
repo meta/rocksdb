@@ -9,11 +9,13 @@
 #ifndef JAVA_ROCKSJNI_STATISTICSJNI_H_
 #define JAVA_ROCKSJNI_STATISTICSJNI_H_
 
+#include <cstdint>
 #include <memory>
 #include <set>
 #include <string>
 
 #include "monitoring/statistics_impl.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/statistics.h"
 
 namespace ROCKSDB_NAMESPACE {

@@ -6,8 +6,14 @@
 
 #include "db/periodic_task_scheduler.h"
 
+#include <atomic>
+#include <memory>
+
+#include "port/lang.h"
+#include "port/port.h"
 #include "rocksdb/system_clock.h"
 #include "test_util/sync_point.h"
+#include "util/mutexlock.h"
 
 namespace ROCKSDB_NAMESPACE {
 

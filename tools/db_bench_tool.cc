@@ -38,13 +38,13 @@
 #include <optional>
 #include <queue>
 #include <thread>
-#include <unordered_map>
 
 #include "db/db_impl/db_impl.h"
 #include "db/malloc_stats.h"
 #include "db/version_set.h"
 #include "env/composite_env_wrapper.h"
 #include "monitoring/histogram.h"
+#include "monitoring/iostats_context_imp.h"
 #include "monitoring/statistics_impl.h"
 #include "options/cf_options.h"
 #include "port/port.h"
@@ -57,6 +57,8 @@
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/io_dispatcher.h"
 #include "rocksdb/io_status.h"
+#include "rocksdb/iostats_context.h"
+#include "rocksdb/lazy_wide_columns.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/options.h"
 #include "rocksdb/perf_context.h"
@@ -66,6 +68,7 @@
 #include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
 #include "rocksdb/sst_file_writer.h"
+#include "rocksdb/sst_partitioner.h"
 #include "rocksdb/stats_history.h"
 #include "rocksdb/table.h"
 #include "rocksdb/tool_hooks.h"
@@ -89,6 +92,7 @@
 #include "util/crc32c.h"
 #include "util/file_checksum_helper.h"
 #include "util/gflags_compat.h"
+#include "util/hash_containers.h"
 #include "util/mutexlock.h"
 #include "util/random.h"
 #include "util/simple_mixed_compressor.h"
@@ -111,19 +115,26 @@
 #endif
 
 #if USE_COROUTINES
-#include "folly/coro/Baton.h"
-#include "folly/coro/CurrentExecutor.h"
+#include "folly/coro/Nothrow.h"
 #include "folly/coro/Task.h"
 #include "folly/executors/IOExecutor.h"
 #include "folly/futures/Future.h"
 #include "folly/io/async/EventBase.h"
-#include "folly/io/async/Request.h"
+#include "rocksdb/coro_db.h"
 #endif  // USE_COROUTINES
 
 using GFLAGS_NAMESPACE::ParseCommandLineFlags;
 using GFLAGS_NAMESPACE::RegisterFlagValidator;
 using GFLAGS_NAMESPACE::SetUsageMessage;
 using GFLAGS_NAMESPACE::SetVersionString;
+
+bool CommandLineFlagWasSpecified(const char* flag_name) {
+  GFLAGS_NAMESPACE::CommandLineFlagInfo info;
+  if (!GFLAGS_NAMESPACE::GetCommandLineFlagInfo(flag_name, &info)) {
+    return false;
+  }
+  return !info.is_default;
+}
 
 DEFINE_string(
     benchmarks,
@@ -204,7 +215,8 @@ DEFINE_string(
     "\treadtocache   -- 1 thread reading database sequentially\n"
     "\treadreverse   -- read N times in reverse order\n"
     "\treadrandom    -- read N times in random order\n"
-    "\treadrandomcoroutine -- read N times in random order using async Get\n"
+    "\treadrandomcoroutine -- read N times in random order using "
+    "GetCoroutine\n"
     "\treadmissing   -- read N missing keys in random order\n"
     "\treadwhilewriting      -- 1 writer, N threads doing random "
     "reads\n"
@@ -265,7 +277,16 @@ DEFINE_string(
     "\tfillembeddedblob -- Create and ingest an SST of whole-value embedded "
     "(same-file) blobs; read with readrandom. Requires format_version>=7\n"
     "\treadrandomentity -- read N times in random order via GetEntity\n"
+    "\treadrandomentitylazy -- read N times in random order via GetEntityLazy, "
+    "resolving lazy_entity_read_length bytes of each column "
+    "(byte-range/partial "
+    "blob reads); requires open_files=-1\n"
     "\tmultireadentity -- read N in random batches via MultiGetEntity\n"
+    "\tmultireadrandomentitylazy -- read N in random batches via "
+    "MultiGetEntityLazy, then one batch MultiResolve of "
+    "lazy_entity_read_length "
+    "bytes of each column (cross-key coalesced blob reads); requires "
+    "open_files=-1\n"
     "\topenandcompact -- Open DB and compact all files to bottommost level, "
     "writing output to separate directory without modifying source DB. "
     "Designed for remote compaction service testing\n"
@@ -314,6 +335,15 @@ DEFINE_int64(merge_keys, -1,
              "Number of distinct keys to use for MergeRandom and "
              "ReadRandomMergeRandom. "
              "If negative, there will be FLAGS_num keys.");
+DEFINE_int32(
+    sub_block_estimation_mode, 0,
+    "SizeApproximationOptions::sub_block_estimation_mode for "
+    "approximatesizerandom (0=kNone, 1=kBlockCacheOnly, 2=kReadDataBlocks).");
+DEFINE_int64(
+    approximate_size_max_range_keys, 0,
+    "If > 0, cap random range width in approximatesizerandom to at most this "
+    "many key IDs.");
+
 DEFINE_int32(num_column_families, 1, "Number of Column Families to use.");
 
 DEFINE_int32(
@@ -407,6 +437,15 @@ static bool ValidateUint32Range(const char* flagname, uint64_t value) {
   return true;
 }
 
+static bool ValidatePositiveUint32Range(const char* flagname, uint64_t value) {
+  if (value == 0) {
+    fprintf(stderr, "Invalid value for --%s: must be greater than zero\n",
+            flagname);
+    return false;
+  }
+  return ValidateUint32Range(flagname, value);
+}
+
 DEFINE_int32(key_size, 16, "size of each key");
 
 DEFINE_int32(user_timestamp_size, 0,
@@ -418,6 +457,26 @@ DEFINE_int32(num_multi_db, 0,
 DEFINE_double(compression_ratio, 0.5,
               "Arrange to generate values that shrink to this fraction of "
               "their original size after compression");
+
+DEFINE_double(
+    compressible_data_fraction, 1.0,
+    "Fraction of generated values that are compressible (to "
+    "--compression_ratio). The remaining values are generated incompressible "
+    "(random, ~1.0 ratio). 1.0 (default) reproduces the historical behavior "
+    "where every value uses --compression_ratio. Combined with a large value "
+    "size (>= block size) this lets db_bench exercise AutoSkip regimes: a "
+    "random mix of compressible/incompressible data BLOCKS (see also "
+    "--compressible_data_run_length).");
+
+DEFINE_int32(
+    compressible_data_run_length, 1,
+    "Number of consecutive generated values that share the same "
+    "compressible-or-incompressible choice. 1 (default) makes the choice "
+    "i.i.d. per value (Bernoulli with p=--compressible_data_fraction); larger "
+    "values create alternating compressible/incompressible REGIONS, so with "
+    "--compressible_data_fraction=0.5 the data has abrupt transitions between "
+    "large compressible and incompressible regions. Ignored when "
+    "--compressible_data_fraction >= 1.0.");
 
 DEFINE_double(
     overwrite_probability, 0.0,
@@ -577,6 +636,16 @@ DEFINE_uint64(subcompactions, 1,
 static const bool FLAGS_subcompactions_dummy __attribute__((__unused__)) =
     RegisterFlagValidator(&FLAGS_subcompactions, &ValidateUint32Range);
 
+DEFINE_bool(
+    compact_range_skip_missing_blob_files, false,
+    "Enable offline missing blob reference repair for manual CompactRange "
+    "calls. Deliberately deletes unavailable values whose external blob files "
+    "are absent from the input Version; FIFO compaction is unsupported.");
+
+DEFINE_uint64(compact_all_parallelism, 1,
+              "Maximum number of independent DBs compacted concurrently by "
+              "the compactall benchmark.");
+
 DEFINE_int32(max_background_flushes,
              ROCKSDB_NAMESPACE::Options().max_background_flushes,
              "The maximum number of concurrent background flushes"
@@ -718,8 +787,27 @@ DEFINE_bool(index_with_first_key, false, "Include first key in the index");
 DEFINE_bool(use_trie_index, false,
             "Use trie-based user-defined index (UDI) for block-based tables. "
             "Builds a LOUDS-encoded succinct trie from separator keys, "
-            "providing space reduction compared to the default binary search "
-            "index. Requires BytewiseComparator.");
+            "providing space reduction compared to the standard index. "
+            "Requires BytewiseComparator.");
+
+DEFINE_int32(index_mode,
+             static_cast<int32_t>(
+                 ROCKSDB_NAMESPACE::BlockBasedTableOptions().index_mode),
+             "BlockBasedTableOptions::index_mode: 0=kStandardOnly, "
+             "1=kStandardDefault (trie built, standard index read by default), "
+             "2=kCustomDefault (trie read by default), 3=kCustomOnly (only the "
+             "trie is built), 4=kStandardRequired (like kStandardDefault, but "
+             "an SST without the trie is an error). Values 2-4 require "
+             "--use_trie_index.");
+
+DEFINE_int32(
+    read_index, -1,
+    "Per-read ReadOptions::ReadIndex override (only meaningful with "
+    "--use_trie_index=1). -1=auto (kPreferCustom for secondary UDI modes, "
+    "kDefault otherwise), 0=kDefault (use whatever index_mode says), "
+    "1=kBuiltin (force the standard index), "
+    "2=kPreferCustom (use the UDI when this SST has one, fall back to "
+    "standard otherwise).");
 
 DEFINE_bool(
     optimize_filters_for_memory,
@@ -795,6 +883,10 @@ DEFINE_bool(separate_key_value_in_data_block,
             ROCKSDB_NAMESPACE::BlockBasedTableOptions()
                 .separate_key_value_in_data_block,
             "If true, data blocks store keys and values separately.");
+
+DEFINE_string(optimize_key_common_prefix, "",
+              "BlockBasedTableOptions::optimize_key_common_prefix: one of "
+              "'disabled', 'auto', 'enabled'. Empty leaves the default.");
 
 DEFINE_int64(prepopulate_block_cache, 0,
              "Pre-populate hot/warm blocks in block cache. 0 to disable, 1 "
@@ -906,6 +998,12 @@ DEFINE_bool(read_cache_direct_read, true,
 
 DEFINE_bool(use_keep_filter, false, "Whether to use a noop compaction filter");
 
+DEFINE_bool(merge_before_compaction_filter, false,
+            "Use merge-before-filter order for merge_filter_benchmark.");
+DEFINE_string(merge_filter_benchmark, "",
+              "Compaction filter for merge benchmarks: v2_keep, v4_keep, or "
+              "remove_operands (removes about 90% of operand keys).");
+
 static bool ValidateCacheNumshardbits(const char* flagname, int32_t value) {
   if (value >= 20) {
     fprintf(stderr, "Invalid value for --%s: %d, must be < 20\n", flagname,
@@ -937,6 +1035,9 @@ DEFINE_bool(finish_after_writes, false,
 DEFINE_bool(sync, false, "Sync all writes to disk");
 
 DEFINE_bool(use_fsync, false, "If true, issue fsync instead of fdatasync");
+
+DEFINE_bool(use_separate_remote_compaction_pool, false,
+            "Sets DBOptions.use_separate_remote_compaction_pool");
 
 DEFINE_bool(disable_wal, false, "If true, do not write WAL for write.");
 
@@ -1158,7 +1259,12 @@ DEFINE_uint64(blob_direct_write_partitions,
               "[Integrated BlobDB] Number of partitions for direct-write blob "
               "files.");
 
-static void RegisterDbBenchBdwFlagValidators() {
+static void RegisterDbBenchFlagValidators() {
+  static const bool compact_all_parallelism_validator_registered =
+      RegisterFlagValidator(&FLAGS_compact_all_parallelism,
+                            &ValidatePositiveUint32Range);
+  (void)compact_all_parallelism_validator_registered;
+
   static const bool blob_direct_write_partitions_validator_registered =
       RegisterFlagValidator(&FLAGS_blob_direct_write_partitions,
                             &ValidateUint32Range);
@@ -1173,6 +1279,13 @@ DEFINE_uint64(min_blob_size,
 DEFINE_uint64(blob_file_size,
               ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions().blob_file_size,
               "[Integrated BlobDB] The size limit for blob files.");
+
+DEFINE_uint64(
+    blob_file_writable_file_max_buffer_size,
+    ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions()
+        .blob_file_writable_file_max_buffer_size,
+    "[Integrated BlobDB] Max WritableFileWriter buffer size for blob files. "
+    "0 means inherit writable_file_max_buffer_size.");
 
 DEFINE_string(blob_compression_type, "none",
               "[Integrated BlobDB] The compression algorithm to use for large "
@@ -1261,6 +1374,14 @@ DEFINE_int32(num_short_wide_columns, 1,
              "columns per entity (tiny values that stay inline). If >= 1, the "
              "default column is one of these inline columns; if 0, the default "
              "column is an embedded blob.");
+
+DEFINE_int64(
+    lazy_entity_read_length, -1,
+    "For the readrandomentitylazy benchmark: number of bytes to resolve from "
+    "the start of each column via LazyWideColumns::MultiResolve. -1 resolves "
+    "the whole column; a smaller value exercises byte-range (partial) blob "
+    "reads, which read only the requested bytes of an uncompressed blob column "
+    "(see rocksdb.blobdb.lazy.* statistics). Requires -open_files=-1.");
 
 // Secondary DB instance Options
 DEFINE_bool(use_secondary_db, false,
@@ -1358,6 +1479,11 @@ DEFINE_bool(charge_blob_cache, false,
             "CacheEntryRoleOptions::charged of "
             "CacheEntryRole::kBlobCache");
 
+DEFINE_bool(charge_readahead_buffer, false,
+            "Setting for "
+            "CacheEntryRoleOptions::charged of "
+            "CacheEntryRole::kReadaheadBuffer");
+
 DEFINE_uint64(backup_rate_limit, 0ull,
               "If non-zero, db_bench will rate limit reads and writes for DB "
               "backup. This "
@@ -1446,6 +1572,10 @@ DEFINE_bool(explicit_snapshot, false,
             "When set to true iterators will be initialized with explicit "
             "snapshot");
 
+DEFINE_bool(read_with_metadata, false,
+            "Use GetWithMetadata/MultiGetWithMetadata with an explicit "
+            "snapshot in readrandom and multireadrandom");
+
 DEFINE_uint32(memtable_op_scan_flush_trigger,
               ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions()
                   .memtable_op_scan_flush_trigger,
@@ -1455,6 +1585,12 @@ DEFINE_uint32(min_tombstones_for_range_conversion,
               ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions()
                   .min_tombstones_for_range_conversion,
               "Setting for CF option min_tombstones_for_range_conversion.");
+
+DEFINE_uint32(range_tombstone_conversion_cache_invalidation_threshold,
+              ROCKSDB_NAMESPACE::AdvancedColumnFamilyOptions()
+                  .range_tombstone_conversion_cache_invalidation_threshold,
+              "Setting for CF option "
+              "range_tombstone_conversion_cache_invalidation_threshold.");
 
 DEFINE_bool(verify_compression, false,
             "See BlockBasedTableOptions::verify_compression");
@@ -1501,13 +1637,13 @@ ROCKSDB_NAMESPACE::ToolHooks* hooks_ = nullptr;
 // for db_stress in PR #14850 and need guard-context-aware handling.
 [[noreturn]] void db_bench_exit(int status) {
   if (hooks_ == nullptr) {
-    exit(status);
+    exit(status);  // NOLINT(concurrency-mt-unsafe)
   }
 
   hooks_->Exit(status);
 
   // We should exit here but in case they don't we exit anyway.
-  exit(-1);
+  exit(-1);  // NOLINT(concurrency-mt-unsafe)
 };
 
 static enum ROCKSDB_NAMESPACE::CompressionType StringToCompressionType(
@@ -1599,6 +1735,18 @@ DEFINE_int32(compression_parallel_threads, 1,
              "compression configurations can quietly override this setting to "
              "non-parallel, for efficiency");
 
+DEFINE_bool(compression_auto_skip,
+            ROCKSDB_NAMESPACE::CompressionOptions().auto_skip,
+            "Enable AutoSkip compression: stop attempting compression on data "
+            "blocks once it is not paying off (reuses max_compressed_bytes_per_"
+            "kb as the bar).");
+
+DEFINE_int32(
+    compression_auto_skip_min_sample_every,
+    ROCKSDB_NAMESPACE::CompressionOptions().auto_skip_min_sample_every,
+    "AutoSkip nominal sampling interval (skipped data blocks between forced "
+    "compression samples). 0 selects an internal default.");
+
 DEFINE_uint64(compression_max_dict_buffer_bytes,
               ROCKSDB_NAMESPACE::CompressionOptions().max_dict_buffer_bytes,
               "Maximum bytes to buffer to collect samples for dictionary.");
@@ -1664,6 +1812,10 @@ DEFINE_int32(stats_per_interval, 0,
              "Reports additional stats per interval when this is greater than "
              "0.");
 
+DEFINE_bool(report_interval_percentiles, false,
+            "Report aggregate per-interval latency percentiles when histogram "
+            "and stats_interval_seconds are enabled.");
+
 DEFINE_uint64(slow_usecs, 1000000,
               "A message is printed for operations that take at least this "
               "many microseconds.");
@@ -1682,6 +1834,8 @@ DEFINE_int32(thread_status_per_interval, 0,
 
 DEFINE_int32(perf_level, ROCKSDB_NAMESPACE::PerfLevel::kDisable,
              "Level of perf collection");
+
+DEFINE_bool(io_stats, true, "Enable IOStatsContext collection");
 
 DEFINE_uint64(soft_pending_compaction_bytes_limit, 64ull * 1024 * 1024 * 1024,
               "Slowdown writes if pending compaction bytes exceed this number");
@@ -1874,6 +2028,9 @@ DEFINE_bool(advise_random_on_open,
 DEFINE_bool(use_tailing_iterator, false,
             "Use tailing iterator to access a series of keys instead of get");
 
+DEFINE_bool(pin_data, ROCKSDB_NAMESPACE::ReadOptions().pin_data,
+            "Set ReadOptions::pin_data for reads.");
+
 DEFINE_bool(use_adaptive_mutex, ROCKSDB_NAMESPACE::Options().use_adaptive_mutex,
             "Use adaptive mutex");
 
@@ -1944,6 +2101,11 @@ DEFINE_bool(
     seek_missing_prefix, false,
     "Iterator seek to keys with non-exist prefixes. Require prefix_size > 8");
 
+DEFINE_int32(sst_partitioner_fixed_prefix_len, 0,
+             "If non-zero, configure a SstPartitionerFixedPrefixFactory with "
+             "this prefix length so compaction splits output SST files on that "
+             "fixed key prefix. 0 disables (no SST partitioner).");
+
 DEFINE_int32(memtable_insert_with_hint_prefix_size, 0,
              "If non-zero, enable "
              "memtable insert with hint with the given prefix size.");
@@ -1955,6 +2117,10 @@ DEFINE_bool(identity_as_first_hash, false,
             "the first hash function of cuckoo table becomes an identity "
             "function. This is only valid when key is 8 bytes");
 DEFINE_bool(dump_malloc_stats, true, "Dump malloc stats in LOG ");
+DEFINE_uint64(mutex_hold_log_threshold_us,
+              ROCKSDB_NAMESPACE::Options().mutex_hold_log_threshold_us,
+              "Completed global mutex hold threshold in microseconds; 0 "
+              "disables hold logs.");
 DEFINE_uint64(stats_dump_period_sec,
               ROCKSDB_NAMESPACE::Options().stats_dump_period_sec,
               "Gap between printing stats to log in seconds");
@@ -1962,6 +2128,11 @@ DEFINE_uint64(
     max_compaction_trigger_wakeup_seconds,
     ROCKSDB_NAMESPACE::Options().max_compaction_trigger_wakeup_seconds,
     "Maximum interval in seconds between periodic compaction trigger checks.");
+DEFINE_int32(
+    periodic_compaction_phase_recovery_percent,
+    ROCKSDB_NAMESPACE::Options().periodic_compaction_phase_recovery_percent,
+    "Sets DB option periodic_compaction_phase_recovery_percent (0 disables "
+    "periodic compaction phasing).");
 DEFINE_uint64(stats_persist_period_sec,
               ROCKSDB_NAMESPACE::Options().stats_persist_period_sec,
               "Gap between persisting stats in seconds");
@@ -2107,6 +2278,15 @@ DEFINE_uint64(
     "Limits cumulative compressed data block size pinned per SST file. "
     "0 means unlimited.");
 
+DEFINE_bool(
+    multiscan_rolling_prefetch, false,
+    "Enable rolling prefetch with multiscan_rolling_prefetch_window_size-byte "
+    "windows and multiscan_max_prefetch_size as its maximum batch budget.");
+
+DEFINE_uint64(multiscan_rolling_prefetch_window_size, 0,
+              "Physical span and initial batch budget for rolling prefetch. "
+              "Must be nonzero when multiscan_rolling_prefetch is enabled.");
+
 DEFINE_bool(use_multiscan, true,
             "If true, multiscanrandom uses MultiScan API. If false, uses "
             "normal iterators (Seek + Next) for each range.");
@@ -2114,6 +2294,12 @@ DEFINE_bool(use_multiscan, true,
 DEFINE_bool(openandcompact_allow_resumption, false,
             "Whether to keep existing progress and enable resume compaction in "
             "OpenAndCompact benchmark");
+
+DEFINE_uint32(
+    openandcompact_max_secondary_open_retries,
+    ROCKSDB_NAMESPACE::OpenAndCompactOptions().max_secondary_open_retries,
+    "Maximum number of retries when OpenAndCompact opens the source DB as a "
+    "secondary");
 
 DEFINE_bool(openandcompact_test_cancel_on_odd, false,
             "During OpenAndCompact[Xn], odd runs gets cancelled "
@@ -2130,12 +2316,12 @@ static Status CreateMemTableRepFactory(
     std::shared_ptr<MemTableRepFactory>* factory) {
   Status s;
   if (!strcasecmp(FLAGS_memtablerep.c_str(), SkipListFactory::kNickName())) {
-    factory->reset(new SkipListFactory(FLAGS_skip_list_lookahead));
+    *factory = std::make_shared<SkipListFactory>(FLAGS_skip_list_lookahead);
   } else if (!strcasecmp(FLAGS_memtablerep.c_str(), "prefix_hash")) {
     factory->reset(NewHashSkipListRepFactory(FLAGS_hash_bucket_count));
   } else if (!strcasecmp(FLAGS_memtablerep.c_str(),
                          VectorRepFactory::kNickName())) {
-    factory->reset(new VectorRepFactory());
+    *factory = std::make_shared<VectorRepFactory>();
   } else if (!strcasecmp(FLAGS_memtablerep.c_str(), "hash_linkedlist")) {
     factory->reset(NewHashLinkListRepFactory(FLAGS_hash_bucket_count));
   } else {
@@ -2209,7 +2395,7 @@ class BaseDistribution {
 
 class FixedDistribution : public BaseDistribution {
  public:
-  FixedDistribution(unsigned int size)
+  explicit FixedDistribution(unsigned int size)
       : BaseDistribution(size, size), size_(size) {}
 
  private:
@@ -2234,7 +2420,7 @@ class NormalDistribution : public BaseDistribution,
     return static_cast<unsigned int>((*this)(gen_));
   }
   std::random_device rd_;
-  std::mt19937 gen_;
+  Random32 gen_;
 };
 
 class UniformDistribution : public BaseDistribution,
@@ -2249,7 +2435,7 @@ class UniformDistribution : public BaseDistribution,
   unsigned int Get() override { return (*this)(gen_); }
   bool NeedTruncate() override { return false; }
   std::random_device rd_;
-  std::mt19937 gen_;
+  Random32 gen_;
 };
 
 // Helper for quickly generating random data.
@@ -2257,8 +2443,30 @@ class RandomGenerator {
  private:
   std::string data_;
   unsigned int pos_;
+  // For --compressible_data_fraction < 1.0: a second pool of incompressible
+  // (fully random) data, plus per-value run-based selection state so db_bench
+  // can generate a mix of compressible and incompressible blocks (i.i.d. or in
+  // alternating regions) to exercise AutoSkip.
+  bool mixed_;
+  double compressible_fraction_;
+  uint64_t run_length_;
+  std::string incompressible_data_;
+  unsigned int incompressible_pos_;
+  uint64_t value_counter_;
   std::unique_ptr<BaseDistribution> dist_;
   Random rnd;
+
+  // Deterministic (thread-interleaving-independent) decision of whether the
+  // run with the given index is compressible, so a given seed always produces
+  // the same data layout. splitmix64-based hash mapped to [0,1).
+  bool RunIsCompressible(uint64_t run_index) const {
+    uint64_t x = run_index + 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    x = x ^ (x >> 31);
+    double u = static_cast<double>(x >> 11) * (1.0 / 9007199254740992.0);
+    return u < compressible_fraction_;
+  }
 
  public:
   RandomGenerator() : rnd(301) {
@@ -2280,17 +2488,51 @@ class RandomGenerator {
     // We use a limited amount of data over and over again and ensure
     // that it is larger than the compression window (32KB), and also
     // large enough to serve all typical value sizes we want to write.
+    const size_t kPoolSize =
+        static_cast<size_t>(std::max(1048576, max_value_size));
     std::string piece;
-    while (data_.size() < (unsigned)std::max(1048576, max_value_size)) {
+    while (data_.size() < kPoolSize) {
       // Add a short fragment that is as compressible as specified
       // by FLAGS_compression_ratio.
       test::CompressibleString(&rnd, FLAGS_compression_ratio, 100, &piece);
       data_.append(piece);
     }
     pos_ = 0;
+
+    compressible_fraction_ = FLAGS_compressible_data_fraction;
+    run_length_ =
+        static_cast<uint64_t>(std::max(1, FLAGS_compressible_data_run_length));
+    mixed_ = compressible_fraction_ < 1.0;
+    incompressible_pos_ = 0;
+    value_counter_ = 0;
+    if (mixed_) {
+      // Build a fully-random (incompressible) pool the same way, using
+      // compressed_to_fraction == 1.0 (no repetition -> ~1.0 ratio).
+      while (incompressible_data_.size() < kPoolSize) {
+        test::CompressibleString(&rnd, 1.0, 100, &piece);
+        incompressible_data_.append(piece);
+      }
+    }
   }
 
   Slice Generate(unsigned int len) {
+    if (mixed_) {
+      // Choose the compressible or incompressible pool for this value based on
+      // its run, so runs of length --compressible_data_run_length share a
+      // choice (1 => i.i.d. per value; large => compressible/incompressible
+      // regions with abrupt transitions).
+      uint64_t run_index = value_counter_ / run_length_;
+      ++value_counter_;
+      bool compressible = RunIsCompressible(run_index);
+      std::string& pool = compressible ? data_ : incompressible_data_;
+      unsigned int& pos = compressible ? pos_ : incompressible_pos_;
+      assert(len <= pool.size());
+      if (pos + len > pool.size()) {
+        pos = 0;
+      }
+      pos += len;
+      return Slice(pool.data() + pos - len, len);
+    }
     assert(len <= data_.size());
     if (rnd.PercentTrue(FLAGS_same_value_percentage)) {
       return Slice(data_.data(), len);
@@ -2439,7 +2681,7 @@ struct DBWithColumnFamilies {
 
   // stage: assume CF from 0 to stage * num_hot has be created. Need to create
   //        stage * num_hot + 1 to stage * (num_hot + 1).
-  void CreateNewCf(ColumnFamilyOptions options, int64_t stage) {
+  void CreateNewCf(const ColumnFamilyOptions& options, int64_t stage) {
     MutexLock l(&create_cf_mutex);
     if ((stage + 1) * num_hot <= num_created) {
       // Already created.
@@ -2485,6 +2727,12 @@ class ReporterAgent {
 
     reporting_thread_ = port::Thread([&]() { SleepAndReport(); });
   }
+
+  // No copying allowed
+  ReporterAgent(const ReporterAgent&) = delete;
+  ReporterAgent& operator=(const ReporterAgent&) = delete;
+  ReporterAgent(ReporterAgent&&) = delete;
+  ReporterAgent& operator=(ReporterAgent&&) = delete;
 
   ~ReporterAgent() {
     {
@@ -2565,36 +2813,198 @@ enum OperationType : unsigned char {
   kMultiScan
 };
 
-static std::unordered_map<OperationType, std::string, std::hash<unsigned char>>
+static UnorderedMapH<OperationType, std::string, std::hash<unsigned char>>
     OperationTypeString = {{kRead, "read"},         {kWrite, "write"},
                            {kDelete, "delete"},     {kSeek, "seek"},
                            {kMerge, "merge"},       {kUpdate, "update"},
-                           {kCompress, "compress"}, {kCompress, "uncompress"},
+                           {kCompress, "compress"}, {kUncompress, "uncompress"},
                            {kCrc, "crc"},           {kHash, "hash"},
                            {kOthers, "op"},         {kMultiScan, "multiscan"}};
+
+static const OperationType kAllOperationTypes[] = {
+    kRead,     kWrite,      kDelete, kSeek, kMerge,  kUpdate,
+    kCompress, kUncompress, kCrc,    kHash, kOthers, kMultiScan,
+};
+
+using OperationHistograms =
+    UnorderedMapH<OperationType, std::shared_ptr<HistogramImpl>,
+                  std::hash<unsigned char>>;
+using OperationCounts =
+    UnorderedMapH<OperationType, uint64_t, std::hash<unsigned char>>;
+
+class Stats;
+
+class IntervalStatsReporter {
+ public:
+  IntervalStatsReporter(SystemClock* clock, uint64_t report_interval_secs)
+      : clock_(clock), report_interval_secs_(report_interval_secs) {}
+
+  ~IntervalStatsReporter();
+  IntervalStatsReporter(const IntervalStatsReporter&) = delete;
+  IntervalStatsReporter& operator=(const IntervalStatsReporter&) = delete;
+  IntervalStatsReporter(IntervalStatsReporter&&) = delete;
+  IntervalStatsReporter& operator=(IntervalStatsReporter&&) = delete;
+
+  void RegisterStats(Stats* stats);
+  void Start(uint64_t start);
+  void Stop();
+
+ private:
+  void SleepAndReport();
+  void ReportAndReset(uint64_t now);
+
+  SystemClock* clock_;
+  const uint64_t report_interval_secs_;
+  uint64_t start_ = 0;
+  uint64_t interval_index_ = 0;
+  std::vector<UnownedPtr<Stats>> stats_;
+  ROCKSDB_NAMESPACE::port::Thread reporting_thread_;
+  std::mutex mutex_;
+  std::condition_variable stop_cv_;
+  bool stop_ = false;
+  bool started_ = false;
+};
 
 class CombinedStats;
 class Stats {
  private:
+  struct IntervalStatsBuffer {
+    OperationHistograms histograms;
+    OperationCounts ops;
+    std::atomic<uint64_t> writers{0};
+  };
+
+  struct IntervalStatsState {
+    IntervalStatsBuffer buffers[2];
+    std::atomic<unsigned int> active_buffer{0};
+  };
+
   SystemClock* clock_;
-  int id_;
+  int id_ = -1;
   uint64_t start_ = 0;
-  uint64_t sine_interval_;
-  uint64_t finish_;
-  double seconds_;
-  uint64_t done_;
-  uint64_t last_report_done_;
-  uint64_t next_report_;
-  uint64_t bytes_;
-  uint64_t last_op_finish_;
-  uint64_t last_report_finish_;
-  std::unordered_map<OperationType, std::shared_ptr<HistogramImpl>,
-                     std::hash<unsigned char>>
-      hist_;
+  uint64_t sine_interval_ = 0;
+  uint64_t finish_ = 0;
+  double seconds_ = 0;
+  uint64_t done_ = 0;
+  uint64_t last_report_done_ = 0;
+  uint64_t next_report_ = 0;
+  uint64_t bytes_ = 0;
+  uint64_t last_op_finish_ = 0;
+  uint64_t last_report_finish_ = 0;
+  OperationHistograms hist_;
+  std::shared_ptr<IntervalStatsState> interval_stats_;
   std::string message_;
-  bool exclude_from_merge_;
-  ReporterAgent* reporter_agent_;  // does not own
+  PerfContext perf_context_;
+  IOStatsContext iostats_context_;
+  bool has_perf_context_ = false;
+  std::shared_ptr<std::atomic<bool>> exclude_from_merge_ =
+      std::make_shared<std::atomic<bool>>(false);
+  UnownedPtr<ReporterAgent> reporter_agent_;
+  UnownedPtr<IntervalStatsReporter> interval_stats_reporter_;
   friend class CombinedStats;
+  friend class IntervalStatsReporter;
+
+  void InitializeIntervalHistograms() {
+    if (interval_stats_ == nullptr) {
+      interval_stats_ = std::make_shared<IntervalStatsState>();
+    }
+    for (auto& buffer : interval_stats_->buffers) {
+      for (OperationType op_type : kAllOperationTypes) {
+        if (buffer.histograms.find(op_type) == buffer.histograms.end()) {
+          buffer.histograms.insert(
+              {op_type, std::make_shared<HistogramImpl>()});
+        }
+        buffer.ops.try_emplace(op_type, 0);
+      }
+    }
+  }
+
+  static void ResetIntervalStatsBuffer(IntervalStatsBuffer* buffer) {
+    assert(buffer->writers.load(std::memory_order_relaxed) == 0);
+    for (auto& entry : buffer->histograms) {
+      entry.second->Clear();
+    }
+    for (auto& entry : buffer->ops) {
+      entry.second = 0;
+    }
+  }
+
+  void ResetIntervalHistograms() {
+    assert(interval_stats_ != nullptr);
+    interval_stats_->active_buffer.store(0, std::memory_order_relaxed);
+    for (auto& buffer : interval_stats_->buffers) {
+      ResetIntervalStatsBuffer(&buffer);
+    }
+  }
+
+  void AddIntervalMicros(OperationType op_type, uint64_t micros,
+                         uint64_t num_ops) {
+    // The reporter flips the active buffer before reading it. Recheck the
+    // index after registering as a writer so it cannot clear a buffer that a
+    // worker is still updating. Sequential consistency is intentional because
+    // this protocol orders observations across two different atomics.
+    assert(interval_stats_ != nullptr);
+    IntervalStatsBuffer* buffer;
+    while (true) {
+      const unsigned int index =
+          interval_stats_->active_buffer.load(std::memory_order_seq_cst);
+      buffer = &interval_stats_->buffers[index];
+      buffer->writers.fetch_add(1, std::memory_order_seq_cst);
+      if (index ==
+          interval_stats_->active_buffer.load(std::memory_order_seq_cst)) {
+        break;
+      }
+      buffer->writers.fetch_sub(1, std::memory_order_seq_cst);
+    }
+
+    auto it = buffer->histograms.find(op_type);
+    if (it != buffer->histograms.end()) {
+      it->second->Add(micros);
+    }
+    auto ops_it = buffer->ops.find(op_type);
+    if (ops_it != buffer->ops.end()) {
+      ops_it->second += num_ops;
+    }
+    buffer->writers.fetch_sub(1, std::memory_order_seq_cst);
+  }
+
+  void MergeAndResetIntervalHistograms(OperationHistograms* merged_histograms,
+                                       OperationCounts* merged_ops) {
+    // New samples immediately move to the other buffer. Once existing writers
+    // drain, this buffer is stable until it is cleared and reused.
+    assert(interval_stats_ != nullptr);
+    const unsigned int inactive_index =
+        interval_stats_->active_buffer.fetch_xor(1, std::memory_order_seq_cst);
+    IntervalStatsBuffer* buffer = &interval_stats_->buffers[inactive_index];
+    while (buffer->writers.load(std::memory_order_seq_cst) != 0) {
+      std::this_thread::yield();
+    }
+
+    if (exclude_from_merge_->load(std::memory_order_acquire)) {
+      ResetIntervalStatsBuffer(buffer);
+      return;
+    }
+
+    for (const auto& entry : buffer->histograms) {
+      HistogramImpl* histogram = entry.second.get();
+      if (histogram == nullptr || histogram->num() == 0) {
+        continue;
+      }
+
+      auto& merged_histogram = (*merged_histograms)[entry.first];
+      if (merged_histogram == nullptr) {
+        merged_histogram = std::make_shared<HistogramImpl>();
+      }
+      merged_histogram->Merge(*histogram);
+    }
+
+    for (const auto& entry : buffer->ops) {
+      if (entry.second > 0) {
+        (*merged_ops)[entry.first] += entry.second;
+      }
+    }
+    ResetIntervalStatsBuffer(buffer);
+  }
 
  public:
   Stats() : clock_(FLAGS_env->GetSystemClock().get()) { Start(-1); }
@@ -2603,11 +3013,23 @@ class Stats {
     reporter_agent_ = reporter_agent;
   }
 
+  void SetIntervalStatsReporter(
+      IntervalStatsReporter* interval_stats_reporter) {
+    interval_stats_reporter_ = interval_stats_reporter;
+    if (interval_stats_reporter_) {
+      InitializeIntervalHistograms();
+      ResetIntervalHistograms();
+    }
+  }
+
   void Start(int id) {
     id_ = id;
     next_report_ = FLAGS_stats_interval ? FLAGS_stats_interval : 100;
     last_op_finish_ = start_;
     hist_.clear();
+    if (interval_stats_reporter_) {
+      ResetIntervalHistograms();
+    }
     done_ = 0;
     last_report_done_ = 0;
     bytes_ = 0;
@@ -2617,12 +3039,15 @@ class Stats {
     finish_ = start_;
     last_report_finish_ = start_;
     message_.clear();
+    perf_context_.Reset();
+    iostats_context_.Reset();
+    has_perf_context_ = false;
     // When set, stats from this thread won't be merged with others.
-    exclude_from_merge_ = false;
+    exclude_from_merge_->store(false, std::memory_order_release);
   }
 
   void Merge(const Stats& other) {
-    if (other.exclude_from_merge_) {
+    if (other.exclude_from_merge_->load(std::memory_order_acquire)) {
       return;
     }
 
@@ -2644,6 +3069,11 @@ class Stats {
     if (other.finish_ > finish_) {
       finish_ = other.finish_;
     }
+    if (other.has_perf_context_) {
+      perf_context_.Merge(other.perf_context_);
+      iostats_context_.Merge(other.iostats_context_);
+      has_perf_context_ = true;
+    }
 
     // Just keep the messages from one thread.
     if (message_.empty()) {
@@ -2658,8 +3088,17 @@ class Stats {
 
   void AddMessage(Slice msg) { AppendWithSpace(&message_, msg); }
 
+  void AddPerfContext(const PerfContext& context,
+                      const IOStatsContext& io_context) {
+    perf_context_.Merge(context);
+    iostats_context_.Merge(io_context);
+    has_perf_context_ = true;
+  }
+
   void SetId(int id) { id_ = id; }
-  void SetExcludeFromMerge() { exclude_from_merge_ = true; }
+  void SetExcludeFromMerge() {
+    exclude_from_merge_->store(true, std::memory_order_release);
+  }
 
   void PrintThreadStatus() {
     std::vector<ThreadStatus> thread_list;
@@ -2704,24 +3143,38 @@ class Stats {
 
   void FinishedOps(DBWithColumnFamilies* db_with_cfh, DB* db, int64_t num_ops,
                    enum OperationType op_type = kOthers) {
+    const bool report_interval_percentiles =
+        static_cast<bool>(interval_stats_reporter_);
+    uint64_t micros = 0;
+    uint64_t op_finish = 0;
+    if (FLAGS_histogram) {
+      op_finish = clock_->NowMicros();
+      micros = op_finish - last_op_finish_;
+    }
+
     if (reporter_agent_) {
       reporter_agent_->ReportFinishedOps(num_ops);
     }
-    if (FLAGS_histogram) {
-      uint64_t now = clock_->NowMicros();
-      uint64_t micros = now - last_op_finish_;
 
-      if (hist_.find(op_type) == hist_.end()) {
+    if (FLAGS_histogram) {
+      auto hist_it = hist_.find(op_type);
+      if (hist_it == hist_.end()) {
         auto hist_temp = std::make_shared<HistogramImpl>();
-        hist_.insert({op_type, std::move(hist_temp)});
+        hist_it = hist_.insert({op_type, std::move(hist_temp)}).first;
       }
-      hist_[op_type]->Add(micros);
+      hist_it->second->Add(micros);
+      if (interval_stats_reporter_) {
+        AddIntervalMicros(op_type, micros,
+                          num_ops > 0 ? static_cast<uint64_t>(num_ops) : 0);
+      }
 
       if (micros >= FLAGS_slow_usecs && !FLAGS_stats_interval) {
         fprintf(stderr, "long op: %" PRIu64 " micros%30s\r", micros, "");
         fflush(stderr);
       }
-      last_op_finish_ = now;
+      if (!report_interval_percentiles) {
+        last_op_finish_ = op_finish;
+      }
     }
 
     done_ += num_ops;
@@ -2826,6 +3279,9 @@ class Stats {
       }
       fflush(stderr);
     }
+    if (FLAGS_histogram && report_interval_percentiles) {
+      last_op_finish_ = clock_->NowMicros();
+    }
   }
 
   void AddBytes(int64_t n) { bytes_ += n; }
@@ -2848,6 +3304,12 @@ class Stats {
       extra = rate;
     }
     AppendWithSpace(&extra, message_);
+    if (has_perf_context_) {
+      AppendWithSpace(
+          &extra, std::string("PERF_CONTEXT:\n") + perf_context_.ToString());
+      AppendWithSpace(&extra, std::string("IOSTATS_CONTEXT:\n") +
+                                  iostats_context_.ToString());
+    }
     double throughput = (double)done_ / elapsed;
 
     fprintf(stdout,
@@ -2872,6 +3334,81 @@ class Stats {
     fflush(stdout);
   }
 };
+
+IntervalStatsReporter::~IntervalStatsReporter() { Stop(); }
+
+void IntervalStatsReporter::RegisterStats(Stats* stats) {
+  assert(!started_);
+  stats_.emplace_back(stats);
+}
+
+void IntervalStatsReporter::Start(uint64_t start) {
+  assert(!started_);
+  start_ = start;
+  stop_ = false;
+  started_ = true;
+  reporting_thread_ = port::Thread([this]() { SleepAndReport(); });
+}
+
+void IntervalStatsReporter::Stop() {
+  if (!started_) {
+    return;
+  }
+  {
+    std::unique_lock<std::mutex> lk(mutex_);
+    stop_ = true;
+    stop_cv_.notify_all();
+  }
+  reporting_thread_.join();
+  ReportAndReset(clock_->NowMicros());
+  started_ = false;
+}
+
+void IntervalStatsReporter::SleepAndReport() {
+  while (true) {
+    {
+      std::unique_lock<std::mutex> lk(mutex_);
+      if (stop_ ||
+          stop_cv_.wait_for(lk, std::chrono::seconds(report_interval_secs_),
+                            [this]() { return stop_; })) {
+        break;
+      }
+    }
+    ReportAndReset(clock_->NowMicros());
+  }
+}
+
+void IntervalStatsReporter::ReportAndReset(uint64_t now) {
+  ++interval_index_;
+  const double elapsed = (now - start_) * 1e-6;
+  OperationHistograms merged_histograms;
+  OperationCounts merged_ops;
+
+  for (UnownedPtr<Stats> stats : stats_) {
+    stats->MergeAndResetIntervalHistograms(&merged_histograms, &merged_ops);
+  }
+
+  for (auto& entry : merged_histograms) {
+    HistogramImpl* histogram = entry.second.get();
+    if (histogram == nullptr || histogram->num() == 0) {
+      continue;
+    }
+
+    auto op_type_it = OperationTypeString.find(entry.first);
+    const char* op_type = op_type_it == OperationTypeString.end()
+                              ? "op"
+                              : op_type_it->second.c_str();
+    const uint64_t interval_ops = merged_ops[entry.first];
+    fprintf(stderr,
+            "IntervalPercentiles: interval=%" PRIu64
+            " elapsed=%.6f op=%s count=%" PRIu64 " ops=%" PRIu64
+            " P50: %.2f P75: %.2f P99: %.2f P99.9: %.2f P99.99: %.2f\n",
+            interval_index_, elapsed, op_type, histogram->num(), interval_ops,
+            histogram->Median(), histogram->Percentile(75),
+            histogram->Percentile(99), histogram->Percentile(99.9),
+            histogram->Percentile(99.99));
+  }
+}
 
 class CombinedStats {
  public:
@@ -3120,7 +3657,7 @@ inline void ArmFatalShutdownWatchdog() {
 struct SharedState {
   port::Mutex mu;
   port::CondVar cv;
-  int total;
+  int total = 0;
   int perf_level;
   std::shared_ptr<RateLimiter> write_rate_limiter;
   std::shared_ptr<RateLimiter> read_rate_limiter;
@@ -3131,9 +3668,9 @@ struct SharedState {
   //    (3) running
   //    (4) done
 
-  long num_initialized;
-  long num_done;
-  bool start;
+  long num_initialized = 0;
+  long num_done = 0;
+  bool start = false;
 
   // Cooperative fatal-error handling for worker threads. When a worker hits a
   // fatal error mid-operation it records the error here and unwinds (returns
@@ -3178,6 +3715,7 @@ struct SharedState {
     Duration& operator=(Duration&&) = default;
     Duration(const Duration&) = delete;
     Duration& operator=(const Duration&) = delete;
+    ~Duration() = default;
 
     int64_t GetStage() { return std::min(ops_, max_ops_ - 1) / ops_per_stage_; }
 
@@ -3268,7 +3806,7 @@ struct ThreadState {
   int tid;        // 0..n-1 when running in n threads
   Random64 rand;  // Has different seeds for different threads
   Stats stats;
-  SharedState* shared;
+  SharedState* shared = nullptr;
 
   explicit ThreadState(int index, int my_seed)
       : tid(index), rand(*seed_base + my_seed) {}
@@ -3328,18 +3866,18 @@ class Benchmark {
   int total_thread_count_;
   int64_t keys_per_prefix_;
   int64_t entries_per_batch_;
-  int64_t writes_before_delete_range_;
-  int64_t writes_per_range_tombstone_;
-  int64_t range_tombstone_width_;
-  int64_t max_num_range_tombstones_;
+  int64_t writes_before_delete_range_ = 0;
+  int64_t writes_per_range_tombstone_ = 0;
+  int64_t range_tombstone_width_ = 0;
+  int64_t max_num_range_tombstones_ = 0;
   ReadOptions read_options_;
   WriteOptions write_options_;
-  std::shared_ptr<ROCKSDB_NAMESPACE::UserDefinedIndexFactory> udi_factory_;
+  std::shared_ptr<ROCKSDB_NAMESPACE::IndexFactory> udi_factory_;
   Options open_options_;  // keep options around to properly destroy db later
   TraceOptions trace_options_;
   TraceOptions block_cache_trace_options_;
   int64_t reads_;
-  int64_t deletes_;
+  int64_t deletes_ = 0;
   double read_random_exp_range_;
   int64_t writes_;
   int64_t readwrites_;
@@ -3349,6 +3887,10 @@ class Benchmark {
   bool read_operands_;     // read via GetMergeOperands()
   bool read_entity_;       // read via GetEntity() (readrandomentity)
   bool multiread_entity_;  // read via MultiGetEntity() (multireadentity)
+  bool read_entity_lazy_;  // read via GetEntityLazy() (readrandomentitylazy)
+  // read via MultiGetEntityLazy() + one batch MultiResolve
+  // (multireadrandomentitylazy)
+  bool multiread_entity_lazy_;
   std::vector<std::string> keys_;
 
   class ErrorHandlerListener : public EventListener {
@@ -3408,6 +3950,43 @@ class Benchmark {
       fprintf(stderr, "compression_ratio should be between 0 and 1\n");
       return false;
     }
+    if (FLAGS_index_mode < 0 || FLAGS_index_mode > 4) {
+      fprintf(stderr, "--index_mode=%d out of range [0..4]\n",
+              FLAGS_index_mode);
+      return false;
+    }
+    if (!FLAGS_use_trie_index && FLAGS_index_mode > 1) {
+      fprintf(stderr,
+              "--index_mode=%d requires --use_trie_index=1; only "
+              "kStandardOnly (0) or kStandardDefault (1) is valid without a "
+              "UDI factory\n",
+              FLAGS_index_mode);
+      return false;
+    }
+    if (FLAGS_read_index < -1 || FLAGS_read_index > 2) {
+      fprintf(stderr, "--read_index=%d out of range [-1..2]\n",
+              FLAGS_read_index);
+      return false;
+    }
+    if (!FLAGS_use_trie_index && FLAGS_read_index > 0) {
+      // Without a UDI factory no custom index reader is ever installed, so a
+      // non-default read_index would silently do nothing. Reject it instead of
+      // reporting numbers from a setting that never took effect.
+      fprintf(stderr,
+              "--read_index=%d requires --use_trie_index=1; without a UDI "
+              "factory only auto (-1) or kDefault (0) has any effect\n",
+              FLAGS_read_index);
+      return false;
+    }
+    if (FLAGS_read_index == 1 && FLAGS_index_mode == 3) {
+      // kBuiltin against a kCustomOnly SST fails loudly by design: that file
+      // has only a standard-index stub.
+      fprintf(stderr,
+              "--read_index=1 (kBuiltin) is incompatible with "
+              "--index_mode=3 (kCustomOnly); those SSTs have only a "
+              "standard-index stub\n");
+      return false;
+    }
     return true;
   }
 
@@ -3432,17 +4011,27 @@ class Benchmark {
             "Keys:       %d bytes each (+ %d bytes user-defined timestamp)\n",
             FLAGS_key_size, FLAGS_user_timestamp_size);
     auto avg_value_size = FLAGS_value_size;
+    // When only a fraction of values are compressible
+    // (--compressible_data_fraction < 1.0), the rest are generated
+    // ~incompressible (ratio ~1.0), so the effective ratio applied to the data
+    // is a blend of --compression_ratio and 1.0.
+    const double compressible_fraction =
+        std::min(1.0, FLAGS_compressible_data_fraction);
+    const double effective_compression_ratio =
+        compressible_fraction * FLAGS_compression_ratio +
+        (1.0 - compressible_fraction);
     if (FLAGS_value_size_distribution_type_e == kFixed) {
-      fprintf(stdout,
-              "Values:     %d bytes each (%d bytes after compression)\n",
-              avg_value_size,
-              static_cast<int>(avg_value_size * FLAGS_compression_ratio + 0.5));
+      fprintf(
+          stdout, "Values:     %d bytes each (%d bytes after compression)\n",
+          avg_value_size,
+          static_cast<int>(avg_value_size * effective_compression_ratio + 0.5));
     } else {
       avg_value_size = (FLAGS_value_size_min + FLAGS_value_size_max) / 2;
-      fprintf(stdout,
-              "Values:     %d avg bytes each (%d bytes after compression)\n",
-              avg_value_size,
-              static_cast<int>(avg_value_size * FLAGS_compression_ratio + 0.5));
+      fprintf(
+          stdout,
+          "Values:     %d avg bytes each (%d bytes after compression)\n",
+          avg_value_size,
+          static_cast<int>(avg_value_size * effective_compression_ratio + 0.5));
       fprintf(stdout, "Values Distribution: %s (min: %d, max: %d)\n",
               FLAGS_value_size_distribution_type.c_str(), FLAGS_value_size_min,
               FLAGS_value_size_max);
@@ -3450,13 +4039,17 @@ class Benchmark {
     fprintf(stdout, "Entries:    %" PRIu64 "\n", num_);
     fprintf(stdout, "Prefix:    %d bytes\n", FLAGS_prefix_size);
     fprintf(stdout, "Keys per prefix:    %" PRIu64 "\n", keys_per_prefix_);
+    if (FLAGS_sst_partitioner_fixed_prefix_len > 0) {
+      fprintf(stdout, "SST partitioner: fixed prefix len %d\n",
+              FLAGS_sst_partitioner_fixed_prefix_len);
+    }
     fprintf(stdout, "RawSize:    %.1f MB (estimated)\n",
             ((static_cast<int64_t>(FLAGS_key_size + avg_value_size) * num_) /
              1048576.0));
-    fprintf(
-        stdout, "FileSize:   %.1f MB (estimated)\n",
-        (((FLAGS_key_size + avg_value_size * FLAGS_compression_ratio) * num_) /
-         1048576.0));
+    fprintf(stdout, "FileSize:   %.1f MB (estimated)\n",
+            (((FLAGS_key_size + avg_value_size * effective_compression_ratio) *
+              num_) /
+             1048576.0));
     fprintf(stdout, "Write rate: %" PRIu64 " bytes/second\n",
             FLAGS_benchmark_write_rate_limit);
     fprintf(stdout, "Read rate: %" PRIu64 " ops/second\n",
@@ -3676,6 +4269,72 @@ class Benchmark {
     const char* Name() const override { return "KeepFilter"; }
   };
 
+  class MergeBenchmarkFilter : public CompactionFilter {
+   public:
+    MergeBenchmarkFilter(MergeOrder order, bool remove_operands)
+        : order_(order), remove_operands_(remove_operands) {}
+
+    MergeOrder GetMergeOrder() const override { return order_; }
+    const char* Name() const override { return "MergeBenchmarkFilterV2"; }
+
+    Decision FilterV2(int /*level*/, const Slice& key, ValueType type,
+                      const Slice& /*value*/, std::string* /*new_value*/,
+                      std::string* /*skip_until*/) const override {
+      return remove_operands_ && type == ValueType::kMergeOperand &&
+                     XXH64(key.data(), key.size(), 301) % 10 != 0
+                 ? Decision::kRemove
+                 : Decision::kKeep;
+    }
+
+   private:
+    const MergeOrder order_;
+    const bool remove_operands_;
+  };
+
+  class MergeBenchmarkFilterV4 : public MergeBenchmarkFilter {
+   public:
+    explicit MergeBenchmarkFilterV4(MergeOrder order)
+        : MergeBenchmarkFilter(order, false) {}
+
+    const char* Name() const override { return "MergeBenchmarkFilterV4"; }
+    bool SupportsFilterV4() const override { return true; }
+
+    Decision FilterV4(
+        int /*level*/, const Slice& /*key*/, ValueType /*type*/,
+        const Slice* /*value*/, const WideColumns* /*columns*/,
+        std::string* /*new_value*/,
+        std::vector<std::pair<std::string, std::string>>* /*new_columns*/,
+        std::string* /*skip_until*/,
+        WideColumnBlobResolver* /*resolver*/) const override {
+      return Decision::kKeep;
+    }
+  };
+
+  class MergeBenchmarkFilterFactory : public CompactionFilterFactory {
+   public:
+    MergeBenchmarkFilterFactory(CompactionFilter::MergeOrder order,
+                                const std::string& style)
+        : order_(order), style_(style) {}
+
+    CompactionFilter::MergeOrder GetMergeOrder() const override {
+      return order_;
+    }
+    const char* Name() const override { return "MergeBenchmarkFilterFactory"; }
+
+    std::unique_ptr<CompactionFilter> CreateCompactionFilter(
+        const CompactionFilter::Context& /*context*/) override {
+      if (style_ == "v4_keep") {
+        return std::make_unique<MergeBenchmarkFilterV4>(order_);
+      }
+      return std::make_unique<MergeBenchmarkFilter>(
+          order_, style_ == "remove_operands");
+    }
+
+   private:
+    const CompactionFilter::MergeOrder order_;
+    const std::string style_;
+  };
+
   static std::shared_ptr<MemoryAllocator> GetCacheAllocator() {
     std::shared_ptr<MemoryAllocator> allocator;
 
@@ -3857,7 +4516,9 @@ class Benchmark {
         use_blob_db_(FLAGS_use_blob_db),  // Stacked BlobDB
         read_operands_(false),
         read_entity_(false),
-        multiread_entity_(false) {
+        multiread_entity_(false),
+        read_entity_lazy_(false),
+        multiread_entity_lazy_(false) {
     // use simcache instead of cache
     if (FLAGS_simcache_size >= 0) {
       if (FLAGS_cache_numshardbits >= 1) {
@@ -3909,11 +4570,17 @@ class Benchmark {
       }
     }
 
-    listener_.reset(new ErrorHandlerListener());
+    listener_ = std::make_shared<ErrorHandlerListener>();
     if (user_timestamp_size_ > 0) {
       mock_app_clock_.reset(new TimestampEmulator());
     }
   }
+
+  // No copying allowed
+  Benchmark(const Benchmark&) = delete;
+  Benchmark& operator=(const Benchmark&) = delete;
+  Benchmark(Benchmark&&) = delete;
+  Benchmark& operator=(Benchmark&&) = delete;
 
   void DeleteDBs() {
     // Caller MUST hold DbStateMutationGuard (proven by ownership flag).
@@ -4064,7 +4731,7 @@ class Benchmark {
     fprintf(stderr, "...Verified\n");
   }
 
-  void ErrorExit() {
+  [[noreturn]] void ErrorExit() {
     if (holds_db_use_guard_ || is_secondary_update_thread_) {
       // Neither kind of DB-user context can safely run the mutation cleanup
       // path:
@@ -4119,6 +4786,7 @@ class Benchmark {
       read_options_.rate_limiter_priority =
           FLAGS_rate_limit_user_ops ? Env::IO_USER : Env::IO_TOTAL;
       read_options_.tailing = FLAGS_use_tailing_iterator;
+      read_options_.pin_data = FLAGS_pin_data;
       read_options_.readahead_size = FLAGS_readahead_size;
       read_options_.adaptive_readahead = FLAGS_adaptive_readahead;
       read_options_.async_io = FLAGS_async_io;
@@ -4126,8 +4794,19 @@ class Benchmark {
       read_options_.auto_readahead_size = FLAGS_auto_readahead_size;
       read_options_.auto_refresh_iterator_with_snapshot =
           FLAGS_auto_refresh_iterator_with_snapshot;
-      if (FLAGS_use_trie_index && udi_factory_) {
-        read_options_.table_index_factory = udi_factory_.get();
+      const BlockBasedTableOptions::IndexMode index_mode =
+          static_cast<BlockBasedTableOptions::IndexMode>(FLAGS_index_mode);
+      if (FLAGS_read_index >= 0) {
+        read_options_.read_index =
+            static_cast<ReadOptions::ReadIndex>(FLAGS_read_index);
+      } else if (udi_factory_ &&
+                 (index_mode ==
+                      BlockBasedTableOptions::IndexMode::kStandardDefault ||
+                  index_mode ==
+                      BlockBasedTableOptions::IndexMode::kStandardRequired)) {
+        // Read through the trie when it is the secondary index, as
+        // --use_trie_index did before --index_mode existed.
+        read_options_.read_index = ReadOptions::ReadIndex::kPreferCustom;
       }
 
       void (Benchmark::*method)(ThreadState*) = nullptr;
@@ -4143,6 +4822,8 @@ class Benchmark {
       read_operands_ = false;
       read_entity_ = false;
       multiread_entity_ = false;
+      read_entity_lazy_ = false;
+      multiread_entity_lazy_ = false;
 
       int num_repeat = 1;
       int num_warmup = 0;
@@ -4254,8 +4935,8 @@ class Benchmark {
       } else if (name == "readrandomcoroutine") {
         fprintf(stderr, "read executor pool size (threads) = %d\n",
                 FLAGS_threads > 0 ? FLAGS_threads : 1);
-        // A single db_bench driver thread issues concurrent async Get calls
-        // onto the configured read executor.
+        // A single db_bench driver thread starts concurrent GetCoroutine tasks
+        // on the configured read executor.
         num_threads = 1;
         method = &Benchmark::ReadRandomCoroutine;
       } else if (name == "readrandomfast") {
@@ -4269,18 +4950,26 @@ class Benchmark {
                 entries_per_batch_);
         fprintf(stderr, "read executor pool size (threads) = %d\n",
                 FLAGS_threads > 0 ? FLAGS_threads : 1);
-        // A single db_bench driver thread issues concurrent async MultiGet
-        // calls onto the configured read executor.
+        // A single db_bench driver thread starts concurrent MultiGetCoroutine
+        // tasks on the configured read executor.
         num_threads = 1;
         method = &Benchmark::MultiReadRandomCoroutine;
       } else if (name == "readrandomentity") {
         method = &Benchmark::ReadRandom;
         read_entity_ = true;
+      } else if (name == "readrandomentitylazy") {
+        method = &Benchmark::ReadRandom;
+        read_entity_lazy_ = true;
       } else if (name == "multireadentity") {
         fprintf(stderr, "entries_per_batch = %" PRIi64 "\n",
                 entries_per_batch_);
         method = &Benchmark::MultiReadRandom;
         multiread_entity_ = true;
+      } else if (name == "multireadrandomentitylazy") {
+        fprintf(stderr, "entries_per_batch = %" PRIi64 "\n",
+                entries_per_batch_);
+        method = &Benchmark::MultiReadRandom;
+        multiread_entity_lazy_ = true;
       } else if (name == "multiscan") {
         fprintf(stderr, "multiscan_stride = %" PRIi64 "\n",
                 FLAGS_multiscan_stride);
@@ -4291,6 +4980,11 @@ class Benchmark {
                 FLAGS_io_dispatcher_max_prefetch_memory_bytes);
         fprintf(stderr, "multiscan_max_prefetch_size = %" PRIu64 "\n",
                 FLAGS_multiscan_max_prefetch_size);
+        fprintf(stderr, "multiscan_rolling_prefetch = %s\n",
+                FLAGS_multiscan_rolling_prefetch ? "true" : "false");
+        fprintf(stderr,
+                "multiscan_rolling_prefetch_window_size = %" PRIu64 "\n",
+                FLAGS_multiscan_rolling_prefetch_window_size);
         fprintf(stderr, "reverse_iterator = %s\n",
                 FLAGS_reverse_iterator ? "true" : "false");
         method = &Benchmark::MultiScan;
@@ -4306,6 +5000,11 @@ class Benchmark {
                 FLAGS_io_dispatcher_max_prefetch_memory_bytes);
         fprintf(stderr, "multiscan_max_prefetch_size = %" PRIu64 "\n",
                 FLAGS_multiscan_max_prefetch_size);
+        fprintf(stderr, "multiscan_rolling_prefetch = %s\n",
+                FLAGS_multiscan_rolling_prefetch ? "true" : "false");
+        fprintf(stderr,
+                "multiscan_rolling_prefetch_window_size = %" PRIu64 "\n",
+                FLAGS_multiscan_rolling_prefetch_window_size);
         fprintf(stderr, "multiscan_use_async_io = %s\n",
                 FLAGS_multiscan_use_async_io ? "true" : "false");
         fprintf(stderr, "use_multiscan = %s\n",
@@ -4430,7 +5129,7 @@ class Benchmark {
         fresh_db = true;
         method = &Benchmark::RandomReplaceKeys;
       } else if (name == "timeseries") {
-        timestamp_emulator_.reset(new TimestampEmulator());
+        timestamp_emulator_ = std::make_shared<TimestampEmulator>();
         if (FLAGS_expire_style == "compaction_filter") {
           filter.reset(new ExpiredTimeFilter(timestamp_emulator_));
           fprintf(stdout, "Compaction filter is used to remove expired data");
@@ -4761,15 +5460,20 @@ class Benchmark {
     }
 
     SetPerfLevel(static_cast<PerfLevel>(shared->perf_level));
-    perf_context.EnablePerLevelPerfContext();
+    IOSTATS_SET_DISABLE(!FLAGS_io_stats);
+    get_perf_context()->Reset();
+    get_iostats_context()->Reset();
+    get_perf_context()->EnablePerLevelPerfContext();
     thread->stats.Start(thread->tid);
     {
       DbUseGuard db_guard(arg->bm);
       (arg->bm->*(arg->method))(thread);
     }
+    // PerfLevel governs both PerfContext and IOStatsContext. At kDisable,
+    // iostats may contain only an implementation-dependent subset of counters,
+    // so keep both output blocks behind the explicit collection setting.
     if (FLAGS_perf_level > ROCKSDB_NAMESPACE::PerfLevel::kDisable) {
-      thread->stats.AddMessage(std::string("PERF_CONTEXT:\n") +
-                               get_perf_context()->ToString());
+      thread->stats.AddPerfContext(*get_perf_context(), *get_iostats_context());
     }
     thread->stats.Stop();
 
@@ -4804,6 +5508,17 @@ class Benchmark {
       reporter_agent.reset(new ReporterAgent(FLAGS_env, FLAGS_report_file,
                                              FLAGS_report_interval_seconds));
     }
+    std::unique_ptr<IntervalStatsReporter> interval_stats_reporter;
+    if (FLAGS_report_interval_percentiles) {
+      if (FLAGS_histogram && FLAGS_stats_interval_seconds > 0) {
+        interval_stats_reporter.reset(new IntervalStatsReporter(
+            FLAGS_env->GetSystemClock().get(), FLAGS_stats_interval_seconds));
+      } else {
+        fprintf(stderr,
+                "WARNING: --report_interval_percentiles requires --histogram "
+                "and --stats_interval_seconds > 0\n");
+      }
+    }
 
     ThreadArg* arg = new ThreadArg[n];
 
@@ -4831,6 +5546,11 @@ class Benchmark {
       total_thread_count_++;
       arg[i].thread = new ThreadState(i, total_thread_count_);
       arg[i].thread->stats.SetReporterAgent(reporter_agent.get());
+      arg[i].thread->stats.SetIntervalStatsReporter(
+          interval_stats_reporter.get());
+      if (interval_stats_reporter != nullptr) {
+        interval_stats_reporter->RegisterStats(&arg[i].thread->stats);
+      }
       arg[i].thread->shared = &shared;
       FLAGS_env->StartThread(ThreadBody, &arg[i]);
     }
@@ -4840,12 +5560,24 @@ class Benchmark {
       shared.cv.Wait();
     }
 
+    const uint64_t benchmark_start = FLAGS_env->GetSystemClock()->NowMicros();
     shared.start = true;
     shared.cv.SignalAll();
+    shared.mu.Unlock();
+
+    if (interval_stats_reporter != nullptr) {
+      interval_stats_reporter->Start(benchmark_start);
+    }
+
+    shared.mu.Lock();
     while (shared.num_done < n) {
       shared.cv.Wait();
     }
     shared.mu.Unlock();
+
+    if (interval_stats_reporter != nullptr) {
+      interval_stats_reporter->Stop();
+    }
 
     // Stats for some threads can be excluded.
     Stats merge_stats;
@@ -5132,6 +5864,78 @@ class Benchmark {
     return false;
   }
 
+  size_t GetDbWriteBufferSizeFromFlag() {
+    if (FLAGS_db_write_buffer_size < 0) {
+      fprintf(stderr, "--db_write_buffer_size must be >= 0\n");
+      db_bench_exit(1);
+    }
+    return static_cast<size_t>(FLAGS_db_write_buffer_size);
+  }
+
+  void ApplyDbOptionFlagOverrides(Options* opts, bool initialized_from_file) {
+    Options& options = *opts;
+    if (!initialized_from_file ||
+        CommandLineFlagWasSpecified("db_write_buffer_size")) {
+      options.db_write_buffer_size = GetDbWriteBufferSizeFromFlag();
+    }
+    if (!initialized_from_file) {
+      return;
+    }
+
+    if (CommandLineFlagWasSpecified("write_buffer_size")) {
+      options.write_buffer_size = FLAGS_write_buffer_size;
+    }
+    if (CommandLineFlagWasSpecified("max_write_buffer_number")) {
+      options.max_write_buffer_number = FLAGS_max_write_buffer_number;
+    }
+    if (CommandLineFlagWasSpecified("max_background_jobs")) {
+      options.max_background_jobs = FLAGS_max_background_jobs;
+    }
+    if (CommandLineFlagWasSpecified("max_background_compactions")) {
+      options.max_background_compactions = FLAGS_max_background_compactions;
+    }
+    if (CommandLineFlagWasSpecified("max_background_flushes")) {
+      options.max_background_flushes = FLAGS_max_background_flushes;
+    }
+    if (CommandLineFlagWasSpecified("disable_auto_compactions")) {
+      options.disable_auto_compactions = FLAGS_disable_auto_compactions;
+    }
+    if (CommandLineFlagWasSpecified("use_direct_reads")) {
+      options.use_direct_reads = FLAGS_use_direct_reads;
+    }
+  }
+
+  void ConfigureSharedWriteBufferManager(Options* opts,
+                                         bool initialized_from_file) {
+    Options& options = *opts;
+    if (initialized_from_file && options.write_buffer_manager != nullptr &&
+        !FLAGS_cost_write_buffer_to_cache) {
+      // Preserve non-serialized manager tuning such as allow_stall and cache
+      // charging. An explicit size override can be applied in place without
+      // replacing the manager; zero explicitly disables it.
+      if (CommandLineFlagWasSpecified("db_write_buffer_size")) {
+        if (options.db_write_buffer_size == 0) {
+          options.write_buffer_manager.reset();
+        } else {
+          options.write_buffer_manager->SetBufferSize(
+              options.db_write_buffer_size);
+        }
+      }
+      return;
+    }
+    if (!FLAGS_cost_write_buffer_to_cache &&
+        options.db_write_buffer_size == 0) {
+      return;
+    }
+
+    std::shared_ptr<Cache> charge_cache;
+    if (FLAGS_cost_write_buffer_to_cache) {
+      charge_cache = cache_;
+    }
+    options.write_buffer_manager = std::make_shared<WriteBufferManager>(
+        options.db_write_buffer_size, std::move(charge_cache));
+  }
+
   void InitializeOptionsFromFlags(Options* opts) {
     printf("Initializing RocksDB Options from command-line flags\n");
     Options& options = *opts;
@@ -5145,8 +5949,11 @@ class Benchmark {
     options.dump_malloc_stats = FLAGS_dump_malloc_stats;
     options.stats_dump_period_sec =
         static_cast<unsigned int>(FLAGS_stats_dump_period_sec);
+    options.mutex_hold_log_threshold_us = FLAGS_mutex_hold_log_threshold_us;
     options.max_compaction_trigger_wakeup_seconds =
         FLAGS_max_compaction_trigger_wakeup_seconds;
+    options.periodic_compaction_phase_recovery_percent =
+        FLAGS_periodic_compaction_phase_recovery_percent;
     options.stats_persist_period_sec =
         static_cast<unsigned int>(FLAGS_stats_persist_period_sec);
     options.persist_stats_to_disk = FLAGS_persist_stats_to_disk;
@@ -5154,7 +5961,6 @@ class Benchmark {
         static_cast<size_t>(FLAGS_stats_history_buffer_size);
     options.avoid_flush_during_recovery = FLAGS_avoid_flush_during_recovery;
     options.avoid_flush_during_shutdown = FLAGS_avoid_flush_during_shutdown;
-
     options.compression_opts.level = FLAGS_compression_level;
     options.compression_opts.max_dict_bytes = FLAGS_compression_max_dict_bytes;
     options.compression_opts.zstd_max_train_bytes =
@@ -5165,12 +5971,11 @@ class Benchmark {
         FLAGS_compression_max_dict_buffer_bytes;
     options.compression_opts.use_zstd_dict_trainer =
         FLAGS_compression_use_zstd_dict_trainer;
+    options.compression_opts.auto_skip = FLAGS_compression_auto_skip;
+    options.compression_opts.auto_skip_min_sample_every =
+        FLAGS_compression_auto_skip_min_sample_every;
 
     options.max_open_files = FLAGS_open_files;
-    if (FLAGS_cost_write_buffer_to_cache || FLAGS_db_write_buffer_size != 0) {
-      options.write_buffer_manager.reset(
-          new WriteBufferManager(FLAGS_db_write_buffer_size, cache_));
-    }
     options.max_manifest_file_size = FLAGS_max_manifest_file_size;
     options.max_manifest_space_amp_pct = FLAGS_max_manifest_space_amp_pct;
     options.verify_manifest_content_on_close =
@@ -5207,6 +6012,10 @@ class Benchmark {
     options.compaction_options_fifo.use_kv_ratio_compaction =
         FLAGS_fifo_compaction_use_kv_ratio_compaction;
     options.prefix_extractor = prefix_extractor_;
+    if (FLAGS_sst_partitioner_fixed_prefix_len > 0) {
+      options.sst_partitioner_factory = NewSstPartitionerFixedPrefixFactory(
+          FLAGS_sst_partitioner_fixed_prefix_len);
+    }
     if (FLAGS_use_uint64_comparator) {
       options.comparator = test::Uint64Comparator();
       if (FLAGS_key_size != 8) {
@@ -5233,6 +6042,8 @@ class Benchmark {
     options.log_readahead_size = FLAGS_log_readahead_size;
     options.writable_file_max_buffer_size = FLAGS_writable_file_max_buffer_size;
     options.use_fsync = FLAGS_use_fsync;
+    options.use_separate_remote_compaction_pool =
+        FLAGS_use_separate_remote_compaction_pool;
     options.num_levels = FLAGS_num_levels;
     options.target_file_size_base = FLAGS_target_file_size_base;
     options.target_file_size_multiplier = FLAGS_target_file_size_multiplier;
@@ -5408,6 +6219,11 @@ class Benchmark {
            {/*.charged = */ FLAGS_charge_blob_cache
                 ? CacheEntryRoleOptions::Decision::kEnabled
                 : CacheEntryRoleOptions::Decision::kDisabled}});
+      block_based_options.cache_usage_options.options_overrides.insert(
+          {CacheEntryRole::kReadaheadBuffer,
+           {/*.charged = */ FLAGS_charge_readahead_buffer
+                ? CacheEntryRoleOptions::Decision::kEnabled
+                : CacheEntryRoleOptions::Decision::kDisabled}});
       block_based_options.block_size = FLAGS_block_size;
       block_based_options.block_restart_interval = FLAGS_block_restart_interval;
       block_based_options.index_block_restart_interval =
@@ -5421,6 +6237,22 @@ class Benchmark {
       block_based_options.block_align = FLAGS_block_align;
       block_based_options.separate_key_value_in_data_block =
           FLAGS_separate_key_value_in_data_block;
+      if (!FLAGS_optimize_key_common_prefix.empty()) {
+        if (FLAGS_optimize_key_common_prefix == "disabled") {
+          block_based_options.optimize_key_common_prefix =
+              BlockBasedTableOptions::OptimizeKeyCommonPrefix::kDisabled;
+        } else if (FLAGS_optimize_key_common_prefix == "auto") {
+          block_based_options.optimize_key_common_prefix =
+              BlockBasedTableOptions::OptimizeKeyCommonPrefix::kIfFastSeek;
+        } else if (FLAGS_optimize_key_common_prefix == "enabled") {
+          block_based_options.optimize_key_common_prefix =
+              BlockBasedTableOptions::OptimizeKeyCommonPrefix::kEnabled;
+        } else {
+          fprintf(stderr, "Unknown --optimize_key_common_prefix: %s\n",
+                  FLAGS_optimize_key_common_prefix.c_str());
+          db_bench_exit(1);
+        }
+      }
       block_based_options.uniform_cv_threshold = FLAGS_uniform_cv_threshold;
       block_based_options.whole_key_filtering = FLAGS_whole_key_filtering;
       block_based_options.max_auto_readahead_size =
@@ -5539,6 +6371,8 @@ class Benchmark {
         fprintf(stdout, "Integrated BlobDB: blob cache disabled\n");
       }
 
+      block_based_options.index_mode =
+          static_cast<BlockBasedTableOptions::IndexMode>(FLAGS_index_mode);
       if (FLAGS_use_trie_index) {
         udi_factory_ = std::make_shared<trie_index::TrieIndexFactory>();
         block_based_options.user_defined_index_factory = udi_factory_;
@@ -5571,8 +6405,6 @@ class Benchmark {
     } else if (!strcasecmp(FLAGS_compression_manager.c_str(),
                            "costpredictor")) {
       mgr = CreateCostAwareCompressionManager();
-    } else if (!strcasecmp(FLAGS_compression_manager.c_str(), "autoskip")) {
-      mgr = CreateAutoSkipCompressionManager();
     } else if (!strcasecmp(FLAGS_compression_manager.c_str(), "none")) {
       options.compression = FLAGS_compression_type_e;
     } else {
@@ -5721,6 +6553,8 @@ class Benchmark {
         static_cast<uint32_t>(FLAGS_blob_direct_write_partitions);
     options.min_blob_size = FLAGS_min_blob_size;
     options.blob_file_size = FLAGS_blob_file_size;
+    options.blob_file_writable_file_max_buffer_size =
+        FLAGS_blob_file_writable_file_max_buffer_size;
     options.blob_compression_type =
         StringToCompressionType(FLAGS_blob_compression_type.c_str());
     options.enable_blob_garbage_collection =
@@ -5755,6 +6589,8 @@ class Benchmark {
         FLAGS_memtable_op_scan_flush_trigger;
     options.min_tombstones_for_range_conversion =
         FLAGS_min_tombstones_for_range_conversion;
+    options.range_tombstone_conversion_cache_invalidation_threshold =
+        FLAGS_range_tombstone_conversion_cache_invalidation_threshold;
     options.compaction_options_universal.reduce_file_locking =
         FLAGS_universal_reduce_file_locking;
   }
@@ -5846,9 +6682,37 @@ class Benchmark {
 
     if (options.file_checksum_gen_factory == nullptr) {
       if (FLAGS_file_checksum) {
-        options.file_checksum_gen_factory.reset(
-            new FileChecksumGenCrc32cFactory());
+        options.file_checksum_gen_factory =
+            std::make_shared<FileChecksumGenCrc32cFactory>();
       }
+    }
+
+    if (!FLAGS_merge_filter_benchmark.empty()) {
+      if (FLAGS_merge_filter_benchmark != "v2_keep" &&
+          FLAGS_merge_filter_benchmark != "v4_keep" &&
+          FLAGS_merge_filter_benchmark != "remove_operands") {
+        fprintf(stderr, "Invalid merge_filter_benchmark\n");
+        db_bench_exit(1);
+      }
+      if (options.compaction_filter ||
+          (options.compaction_filter_factory &&
+           !options.compaction_filter_factory->IsInstanceOf(
+               "MergeBenchmarkFilterFactory"))) {
+        fprintf(stderr,
+                "merge_filter_benchmark requires no configured filter\n");
+        db_bench_exit(1);
+      }
+      const CompactionFilter::MergeOrder order =
+          FLAGS_merge_before_compaction_filter
+              ? CompactionFilter::MergeOrder::kMergeBeforeFilter
+              : CompactionFilter::MergeOrder::kFilterBeforeMerge;
+      options.compaction_filter_factory =
+          std::make_shared<MergeBenchmarkFilterFactory>(
+              order, FLAGS_merge_filter_benchmark);
+      fprintf(stdout, "Merge benchmark filter=%s order=%s\n",
+              FLAGS_merge_filter_benchmark.c_str(),
+              FLAGS_merge_before_compaction_filter ? "merge-before-filter"
+                                                   : "legacy");
     }
 
     if (FLAGS_num_multi_db <= 1) {
@@ -5889,9 +6753,12 @@ class Benchmark {
   }
 
   void Open(Options* opts, ToolHooks& hooks) {
-    if (!InitializeOptionsFromFile(opts)) {
+    const bool initialized_from_file = InitializeOptionsFromFile(opts);
+    if (!initialized_from_file) {
       InitializeOptionsFromFlags(opts);
     }
+    ApplyDbOptionFlagOverrides(opts, initialized_from_file);
+    ConfigureSharedWriteBufferManager(opts, initialized_from_file);
 
     InitializeOptionsGeneral(opts, hooks);
   }
@@ -5910,6 +6777,7 @@ class Benchmark {
         FLAGS_num_hot_column_families = FLAGS_num_column_families;
       }
       std::vector<ColumnFamilyDescriptor> column_families;
+      column_families.reserve(num_hot);
       for (size_t i = 0; i < num_hot; i++) {
         column_families.emplace_back(ColumnFamilyName(i),
                                      ColumnFamilyOptions(options));
@@ -6176,8 +7044,12 @@ class Benchmark {
     fprintf(stdout, "\nInput files: %" PRIu64 " files, %" PRIu64 " keys\n",
             total_input_files, total_input_keys);
 
-    std::string output_directory =
-        FLAGS_secondary_path + "/openandcompact_" + std::to_string(thread->tid);
+    const std::string output_directory_name =
+        "openandcompact_" + std::to_string(thread->tid);
+    const std::string output_directory = RemoteCompactionJobDir(
+        FLAGS_db,
+        db_.db->GetDBOptions().use_session_tmp_dir_for_remote_compaction,
+        output_directory_name);
 
     // Always clean up in odd run, depending on
     // !FLAGS_openandcompact_allow_resumption in even run
@@ -6187,9 +7059,10 @@ class Benchmark {
       std::vector<std::string> children;
       Status list_status = FLAGS_env->GetChildren(output_directory, &children);
       if (list_status.ok()) {
+        const std::string dir_prefix = output_directory + "/";
         for (const auto& child : children) {
           if (child != "." && child != "..") {
-            std::string child_path = output_directory + "/" + child;
+            std::string child_path = dir_prefix + child;
             Status del_status = FLAGS_env->DeleteFile(child_path);
             if (!del_status.ok()) {
               fprintf(stderr, "Warning: Failed to delete file %s: %s\n",
@@ -6205,15 +7078,6 @@ class Benchmark {
       }
     }
 
-    Status create_output_status =
-        FLAGS_env->CreateDirIfMissing(output_directory);
-    if (!create_output_status.ok()) {
-      fprintf(stderr, "Failed to create output directory %s: %s\n",
-              output_directory.c_str(),
-              create_output_status.ToString().c_str());
-      return;
-    }
-
     std::string result_string;
 
     CompactionServiceOptionsOverride options_override;
@@ -6226,6 +7090,8 @@ class Benchmark {
     std::atomic<bool> should_cancel{false};
     options.canceled = &should_cancel;
     options.allow_resumption = FLAGS_openandcompact_allow_resumption;
+    options.max_secondary_open_retries =
+        FLAGS_openandcompact_max_secondary_open_retries;
 
     Status s;
     uint64_t start_time = FLAGS_env->NowMicros();
@@ -6233,7 +7099,7 @@ class Benchmark {
 
     if (FLAGS_openandcompact_test_cancel_on_odd && is_odd_run) {
       std::thread compaction_thread([&]() {
-        s = DB::OpenAndCompact(options, FLAGS_db, output_directory,
+        s = DB::OpenAndCompact(options, FLAGS_db, output_directory_name,
                                input_string, &result_string, options_override);
         end_time = FLAGS_env->NowMicros();
       });
@@ -6249,8 +7115,8 @@ class Benchmark {
     } else {
       // Normal synchronous operation for even runs or when test_cancel_on_odd
       // is false
-      s = DB::OpenAndCompact(options, FLAGS_db, output_directory, input_string,
-                             &result_string, options_override);
+      s = DB::OpenAndCompact(options, FLAGS_db, output_directory_name,
+                             input_string, &result_string, options_override);
       end_time = FLAGS_env->NowMicros();
     }
 
@@ -6412,7 +7278,9 @@ class Benchmark {
     std::unique_ptr<const char[]> end_key_guard;
     Slice end_key = AllocateKey(&end_key_guard);
     double p = 0.0;
-    uint64_t num_overwrites = 0, num_unique_keys = 0, num_selective_deletes = 0;
+    uint64_t num_overwrites = 0;
+    uint64_t num_unique_keys = 0;
+    uint64_t num_selective_deletes = 0;
     // If user set overwrite_probability flag,
     // check if value is in [0.0,1.0].
     if (FLAGS_overwrite_probability > 0.0) {
@@ -6452,7 +7320,8 @@ class Benchmark {
     // done on the first set of keys S1. The next sequence can start as soon
     // as the last disposable entry in the set S1 of this sequence is
     // inserted, if the delay is non negligible"
-    bool skip_for_loop = false, is_disposable_entry = true;
+    bool skip_for_loop = false;
+    bool is_disposable_entry = true;
     std::vector<uint64_t> disposable_entries_index(num_key_gens, 0);
     std::vector<uint64_t> persistent_ent_and_del_index(num_key_gens, 0);
     const uint64_t kNumDispAndPersEntries =
@@ -6656,7 +7525,9 @@ class Benchmark {
           blob_db::BlobDB* blobdb =
               static_cast<blob_db::BlobDB*>(db_with_cfh->db);
           if (FLAGS_blob_db_max_ttl_range > 0) {
+            // NOLINTBEGIN(concurrency-mt-unsafe,cert-msc30-c,cert-msc50-cpp)
             int ttl = rand() % FLAGS_blob_db_max_ttl_range;
+            // NOLINTEND(concurrency-mt-unsafe,cert-msc30-c,cert-msc50-cpp)
             s = blobdb->PutWithTTL(write_options_, key, val, ttl);
           } else {
             s = blobdb->Put(write_options_, key, val);
@@ -6683,11 +7554,11 @@ class Benchmark {
           // start inserting the selective deletes) starting_idx = index in the
           // keygen of the rand_num to generate the key of the first KV entry to
           // delete (= key of the first selective delete).
-          disposable_entries_q[id].push(std::make_pair(
+          disposable_entries_q[id].emplace(
               FLAGS_env->NowMicros() +
                   FLAGS_disposable_entries_delete_delay /* timestamp */,
               disposable_entries_index[id] - kNumDispAndPersEntries
-              /*starting idx*/));
+              /*starting idx*/);
         }
         if (writes_per_range_tombstone_ > 0 &&
             num_written > writes_before_delete_range_ &&
@@ -6990,7 +7861,16 @@ class Benchmark {
       auto compactionOptions = CompactRangeOptions();
       compactionOptions.max_subcompactions =
           static_cast<uint32_t>(FLAGS_subcompactions);
-      db->CompactRange(compactionOptions, nullptr, nullptr);
+      compactionOptions.skip_missing_blob_files =
+          FLAGS_compact_range_skip_missing_blob_files;
+      const Status status =
+          db->CompactRange(compactionOptions, nullptr, nullptr);
+      if (!status.ok()) {
+        thread->shared->SetFatal(
+            status, "DoDeterministicCompact: CompactRange failed: " +
+                        status.ToString());
+        return status;
+      }
     } else {
       fprintf(stdout,
               "%-12s : skipped (-compaction_stype=kCompactionStyleNone)\n",
@@ -7027,7 +7907,8 @@ class Benchmark {
         level = static_cast<int>(max_level - i);
         SequenceNumber sorted_run_smallest_seqno = kMaxSequenceNumber;
         SequenceNumber sorted_run_largest_seqno = 0;
-        std::string sorted_run_smallest_key, sorted_run_largest_key;
+        std::string sorted_run_smallest_key;
+        std::string sorted_run_largest_key;
         bool first_key = true;
         for (const auto& fileMeta : sorted_runs[k][i]) {
           sorted_run_smallest_seqno =
@@ -7353,8 +8234,33 @@ class Benchmark {
       fprintf(stderr, "readrandomentity does not support user timestamps\n");
       db_bench_exit(1);
     }
+    if (read_entity_lazy_) {
+      if (user_timestamp_size_ > 0) {
+        fprintf(stderr,
+                "readrandomentitylazy does not support user timestamps\n");
+        db_bench_exit(1);
+      }
+      if (open_options_.max_open_files != -1) {
+        // The lazy API pins table readers via the immortal-table-cache mode.
+        fprintf(stderr, "readrandomentitylazy requires max_open_files == -1\n");
+        db_bench_exit(1);
+      }
+    }
+    // Reusable buffers for the lazy (readrandomentitylazy) path; empty and
+    // unused otherwise. lazy_read_length == kLazyWholeColumn resolves whole
+    // columns; a smaller value drives byte-range (partial) blob reads.
+    LazyWideColumns lazy_columns;
+    std::vector<PinnableSlice> lazy_results;
+    std::vector<Status> lazy_statuses;
+    std::vector<LazyColumnReadRequest> lazy_reads;
+    const size_t lazy_read_length =
+        FLAGS_lazy_entity_read_length < 0
+            ? kLazyWholeColumn
+            : static_cast<size_t>(FLAGS_lazy_entity_read_length);
     std::unique_ptr<char[]> ts_guard;
     Slice ts;
+    std::unordered_map<DB*, std::unique_ptr<ManagedSnapshot>>
+        metadata_snapshots;
     if (user_timestamp_size_ > 0) {
       ts_guard.reset(new char[user_timestamp_size_]);
     }
@@ -7391,6 +8297,9 @@ class Benchmark {
       Status s;
       pinnable_val.Reset();
       pinnable_columns.Reset();
+      // Release the previous iteration's resolved slices before GetEntityLazy
+      // resets lazy_columns (whose resolver backs those slices).
+      lazy_results.clear();
       for (size_t i = 0; i < pinnable_vals.size(); ++i) {
         pinnable_vals[i].Reset();
       }
@@ -7399,6 +8308,13 @@ class Benchmark {
         cfh = db_with_cfh->GetCfh(key_rand);
       } else {
         cfh = db_with_cfh->db->DefaultColumnFamily();
+      }
+      if (FLAGS_read_with_metadata) {
+        auto& snapshot = metadata_snapshots[db_with_cfh->db];
+        if (snapshot == nullptr) {
+          snapshot = std::make_unique<ManagedSnapshot>(db_with_cfh->db);
+        }
+        options.snapshot = snapshot->snapshot();
       }
       if (read_operands_) {
         GetMergeOperandsOptions get_merge_operands_options;
@@ -7422,8 +8338,20 @@ class Benchmark {
         }
       } else if (read_entity_) {
         s = db_with_cfh->db->GetEntity(options, cfh, key, &pinnable_columns);
+      } else if (read_entity_lazy_) {
+        s = db_with_cfh->db->GetEntityLazy(options, cfh, key, &lazy_columns);
       } else {
-        s = db_with_cfh->db->Get(options, cfh, key, &pinnable_val, ts_ptr);
+        if (FLAGS_read_with_metadata) {
+          OutputMetadata output_metadata;
+          output_metadata.WantNewerVersionPresent();
+          if (ts_ptr != nullptr) {
+            output_metadata.WantTimestamp();
+          }
+          s = db_with_cfh->db->GetWithMetadata(options, cfh, key, &pinnable_val,
+                                               &output_metadata);
+        } else {
+          s = db_with_cfh->db->Get(options, cfh, key, &pinnable_val, ts_ptr);
+        }
       }
 
       if (s.ok()) {
@@ -7436,6 +8364,37 @@ class Benchmark {
         if (read_entity_) {
           for (const auto& column : pinnable_columns.columns()) {
             bytes += column.name().size() + column.value().size();
+          }
+        }
+        if (read_entity_lazy_) {
+          // Resolve lazy_read_length bytes of each column in one MultiResolve
+          // call. For an uncompressed blob column a strict sub-range reads only
+          // the requested bytes from storage (see rocksdb.blobdb.lazy.*);
+          // inline columns and whole-column reads resolve as usual.
+          const size_t n = lazy_columns.size();
+          lazy_results.resize(n);
+          lazy_statuses.assign(n, Status::OK());
+          lazy_reads.resize(n);
+          for (size_t c = 0; c < n; ++c) {
+            lazy_reads[c].column = &lazy_columns[c];
+            lazy_reads[c].offset = 0;
+            lazy_reads[c].length = lazy_read_length;
+            lazy_reads[c].result = &lazy_results[c];
+            lazy_reads[c].status = &lazy_statuses[c];
+          }
+          const Status rs = lazy_columns.MultiResolve(lazy_reads);
+          if (rs.ok()) {
+            for (size_t c = 0; c < n; ++c) {
+              if (lazy_statuses[c].ok()) {
+                bytes += lazy_columns[c].name().size() + lazy_results[c].size();
+              } else if (!lazy_statuses[c].IsNotFound()) {
+                HandleBenchmarkIOError(lazy_statuses[c],
+                                       "MultiResolve column read returned "
+                                       "an error");
+              }
+            }
+          } else if (!rs.IsNotFound()) {
+            HandleBenchmarkIOError(rs, "MultiResolve returned an error");
           }
         }
       } else if (!s.IsNotFound()) {
@@ -7467,6 +8426,30 @@ class Benchmark {
       fprintf(stderr, "multireadentity does not support user timestamps\n");
       db_bench_exit(1);
     }
+    if (multiread_entity_lazy_) {
+      if (user_timestamp_size_ > 0) {
+        fprintf(stderr,
+                "multireadrandomentitylazy does not support user timestamps\n");
+        db_bench_exit(1);
+      }
+      if (open_options_.max_open_files != -1) {
+        fprintf(stderr,
+                "multireadrandomentitylazy requires max_open_files == -1\n");
+        db_bench_exit(1);
+      }
+    }
+    // Batch + reusable buffers for multireadrandomentitylazy; unused otherwise.
+    // lazy_read_length == kLazyWholeColumn resolves whole columns; a smaller
+    // value drives byte-range (partial) blob reads, coalesced across the batch.
+    LazyWideColumnsBatch lazy_batch;
+    std::vector<Status> lazy_get_statuses(entries_per_batch_);
+    std::vector<PinnableSlice> lazy_results;
+    std::vector<Status> lazy_read_statuses;
+    std::vector<LazyColumnReadRequest> lazy_reads;
+    const size_t lazy_read_length =
+        FLAGS_lazy_entity_read_length < 0
+            ? kLazyWholeColumn
+            : static_cast<size_t>(FLAGS_lazy_entity_read_length);
     int64_t read = 0;
     int64_t bytes = 0;
     int64_t num_multireads = 0;
@@ -7492,6 +8475,8 @@ class Benchmark {
     }
 
     std::unique_ptr<char[]> ts_guard;
+    std::unordered_map<DB*, std::unique_ptr<ManagedSnapshot>>
+        metadata_snapshots;
     if (user_timestamp_size_ > 0) {
       ts_guard.reset(new char[user_timestamp_size_]);
     }
@@ -7519,7 +8504,78 @@ class Benchmark {
         ts = mock_app_clock_->GetTimestampForRead(thread->rand, ts_guard.get());
         options.timestamp = &ts;
       }
-      if (multiread_entity_) {
+      if (FLAGS_read_with_metadata) {
+        auto& snapshot = metadata_snapshots[db];
+        if (snapshot == nullptr) {
+          snapshot = std::make_unique<ManagedSnapshot>(db);
+        }
+        options.snapshot = snapshot->snapshot();
+      }
+      if (multiread_entity_lazy_) {
+        db->MultiGetEntityLazy(options, db->DefaultColumnFamily(), keys.size(),
+                               keys.data(), &lazy_batch,
+                               lazy_get_statuses.data());
+        read += entries_per_batch_;
+        num_multireads++;
+
+        // Build one batch MultiResolve of lazy_read_length bytes of every
+        // column of every found entity, so blob reads coalesce across keys.
+        lazy_reads.clear();
+        size_t total_columns = 0;
+        for (int64_t i = 0; i < entries_per_batch_; ++i) {
+          if (lazy_get_statuses[i].ok()) {
+            total_columns += lazy_batch[i].size();
+          }
+        }
+        lazy_results.clear();
+        lazy_results.resize(total_columns);
+        lazy_read_statuses.assign(total_columns, Status::OK());
+        lazy_reads.reserve(total_columns);
+        size_t slot = 0;
+        for (int64_t i = 0; i < entries_per_batch_; ++i) {
+          if (!lazy_get_statuses[i].ok()) {
+            if (!lazy_get_statuses[i].IsNotFound()) {
+              HandleBenchmarkIOError(lazy_get_statuses[i],
+                                     "MultiGetEntityLazy returned an error");
+            }
+            continue;
+          }
+          ++found;
+          bytes += keys[i].size();
+          const LazyWideColumns& entity = lazy_batch[i];
+          for (size_t c = 0; c < entity.size(); ++c) {
+            LazyColumnReadRequest req;
+            req.column = &entity[c];
+            req.offset = 0;
+            req.length = lazy_read_length;
+            req.result = &lazy_results[slot];
+            req.status = &lazy_read_statuses[slot];
+            lazy_reads.push_back(req);
+            ++slot;
+          }
+        }
+        if (!lazy_reads.empty()) {
+          const Status rs = lazy_batch.MultiResolve(lazy_reads);
+          if (rs.ok()) {
+            for (size_t r = 0; r < lazy_reads.size(); ++r) {
+              if (lazy_read_statuses[r].ok()) {
+                bytes += lazy_reads[r].column->name().size() +
+                         lazy_results[r].size();
+              } else if (!lazy_read_statuses[r].IsNotFound()) {
+                HandleBenchmarkIOError(
+                    lazy_read_statuses[r],
+                    "batch MultiResolve column read returned an error");
+              }
+            }
+          } else if (!rs.IsNotFound()) {
+            HandleBenchmarkIOError(rs, "batch MultiResolve returned an error");
+          }
+        }
+        // Release resolved slices before the batch (and its resolvers) is reset
+        // on the next iteration.
+        lazy_results.clear();
+        lazy_batch.Reset();
+      } else if (multiread_entity_) {
         db->MultiGetEntity(options, db->DefaultColumnFamily(), keys.size(),
                            keys.data(), pin_columns, stat_list.data());
 
@@ -7541,7 +8597,18 @@ class Benchmark {
           pin_columns[i].Reset();
         }
       } else if (!FLAGS_multiread_batched) {
-        std::vector<Status> statuses = db->MultiGet(options, keys, &values);
+        std::vector<Status> statuses;
+        if (FLAGS_read_with_metadata) {
+          MultiGetOutputMetadata output_metadata;
+          output_metadata.WantNewerVersionPresent();
+          if (user_timestamp_size_ > 0) {
+            output_metadata.WantTimestamps();
+          }
+          statuses = db->MultiGetWithMetadata(options, keys, &values,
+                                              &output_metadata);
+        } else {
+          statuses = db->MultiGet(options, keys, &values);
+        }
         assert(static_cast<int64_t>(statuses.size()) == entries_per_batch_);
 
         read += entries_per_batch_;
@@ -7556,8 +8623,19 @@ class Benchmark {
           }
         }
       } else {
-        db->MultiGet(options, db->DefaultColumnFamily(), keys.size(),
-                     keys.data(), pin_values, stat_list.data());
+        if (FLAGS_read_with_metadata) {
+          MultiGetOutputMetadata output_metadata;
+          output_metadata.WantNewerVersionPresent();
+          if (user_timestamp_size_ > 0) {
+            output_metadata.WantTimestamps();
+          }
+          db->MultiGetWithMetadata(options, db->DefaultColumnFamily(),
+                                   keys.size(), keys.data(), pin_values,
+                                   stat_list.data(), &output_metadata);
+        } else {
+          db->MultiGet(options, db->DefaultColumnFamily(), keys.size(),
+                       keys.data(), pin_values, stat_list.data());
+        }
 
         read += entries_per_batch_;
         num_multireads++;
@@ -7591,11 +8669,23 @@ class Benchmark {
   }
 
 #if USE_COROUTINES
+  template <typename IOExecutor>
+  static folly::Executor::KeepAlive<folly::EventBase>
+  GetEventBaseKeepAliveForCoroutineBenchmark(IOExecutor* executor) {
+    // Public builds can pin Folly before the owning acquisition API.
+    constexpr auto kHasEBKA = requires(IOExecutor& io_executor) {
+      io_executor.getEventBaseKeepAlive();
+    };
+    if constexpr (kHasEBKA) {
+      return executor->getEventBaseKeepAlive();
+    } else {
+      return folly::getKeepAliveToken(executor->getEventBase());
+    }
+  }
+
   folly::IOExecutor* GetReadExecutorForCoroutineBenchmark(
-      const char* benchmark_name, int pool_threads) {
-    Env* env =
-        open_options_.env != nullptr ? open_options_.env : Env::Default();
-    auto fs = env->GetFileSystem();
+      DB* db, const char* benchmark_name, int pool_threads) {
+    auto* fs = db->GetFileSystem();
     if (fs != nullptr) {
       fs->SetReadIOExecutorThreads(pool_threads);
     }
@@ -7610,67 +8700,28 @@ class Benchmark {
     return read_executor;
   }
 
-  struct AsyncAwaitCallback : public DB::AsyncCallback {
-    AsyncAwaitCallback(
-        PerfContext* job_perf_context,
-        std::shared_ptr<folly::RequestContext> caller_request_context)
-        : job_perf_context_(job_perf_context),
-          caller_request_context_(std::move(caller_request_context)) {}
-
-    bool EnableStats() const override { return job_perf_context_ != nullptr; }
-
-    void OnComplete(const PerfContext* callback_perf_context,
-                    const IOStatsContext* /*iostats_context*/) override {
-      if (job_perf_context_ != nullptr && callback_perf_context != nullptr) {
-        job_perf_context_->Merge(*callback_perf_context);
-      }
-      folly::RequestContextScopeGuard context_scope(caller_request_context_);
-      baton.post();
-    }
-
-    PerfContext* job_perf_context_;
-    std::shared_ptr<folly::RequestContext> caller_request_context_;
-    folly::coro::Baton baton;
-  };
-
   void PrepareCoroutineJobPerfContext(PerfContext* job_perf_context) {
     SetPerfLevel(static_cast<PerfLevel>(FLAGS_perf_level));
-    if (job_perf_context == nullptr) {
-      return;
-    }
+    IOSTATS_SET_DISABLE(!FLAGS_io_stats);
 #ifndef NPERF_CONTEXT
-    get_perf_context()->EnablePerLevelPerfContext();
+    if (job_perf_context != nullptr) {
+      get_perf_context()->EnablePerLevelPerfContext();
+    } else {
+      get_perf_context()->DisablePerLevelPerfContext();
+    }
+#else
+    (void)job_perf_context;
 #endif
   }
 
-  folly::coro::Task<Status> AwaitGetAsync(DB* db, const ReadOptions& options,
-                                          ColumnFamilyHandle* cfh,
-                                          const Slice& key,
-                                          PinnableSlice* value,
-                                          std::string* timestamp,
-                                          PerfContext* job_perf_context) {
-    PrepareCoroutineJobPerfContext(job_perf_context);
-    AsyncAwaitCallback callback(job_perf_context,
-                                folly::RequestContext::saveContext());
-    Status status;
-    db->GetAsync(options, cfh, key, value, timestamp, status, callback);
-    co_await callback.baton;
-    co_await folly::coro::co_reschedule_on_current_executor;
-    co_return status;
-  }
-
-  folly::coro::Task<void> AwaitMultiGetAsync(
-      DB* db, const ReadOptions& options, size_t num_keys,
-      ColumnFamilyHandle** column_families, const Slice* keys,
-      PinnableSlice* values, Status* statuses, PerfContext* job_perf_context) {
-    PrepareCoroutineJobPerfContext(job_perf_context);
-    AsyncAwaitCallback callback(job_perf_context,
-                                folly::RequestContext::saveContext());
-    db->MultiGetAsync(options, num_keys, column_families, keys, values,
-                      statuses, callback);
-    co_await callback.baton;
-    co_await folly::coro::co_reschedule_on_current_executor;
-    co_return;
+  void MergeCoroutineJobPerfContext(PerfContext* job_perf_context) {
+#ifndef NPERF_CONTEXT
+    if (job_perf_context != nullptr) {
+      job_perf_context->Merge(*get_perf_context());
+    }
+#else
+    (void)job_perf_context;
+#endif
   }
 
   void SetCoroutineJobPerfContextMessage(
@@ -7685,7 +8736,8 @@ class Benchmark {
   }
 
   folly::coro::Task<void> ReadRandomCoroutineJob(
-      uint64_t seed, int64_t ops, std::atomic<int64_t>* total_ops,
+      const std::vector<DBWithColumnFamilies*>& db_choices, uint64_t seed,
+      int64_t ops, std::atomic<int64_t>* total_ops,
       std::atomic<int64_t>* total_found, std::atomic<int64_t>* total_bytes,
       int job_id, std::vector<std::string>* job_perf_contexts) {
     Random64 rng(seed);
@@ -7703,8 +8755,12 @@ class Benchmark {
     int64_t job_found = 0;
     int64_t job_bytes = 0;
     PerfContext job_perf_context;
+    PerfContext* const job_perf_context_ptr =
+        job_perf_contexts != nullptr ? &job_perf_context : nullptr;
     for (int64_t done = 0; done < ops; ++done) {
-      DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(rng.Next());
+      const uint64_t db_rand = rng.Next();
+      DBWithColumnFamilies* db_with_cfh =
+          db_choices[db_rand % db_choices.size()];
       const int64_t key_rand = GetRandomKey(&rng);
       GenerateKeyFromInt(key_rand, FLAGS_num, &key);
 
@@ -7724,15 +8780,22 @@ class Benchmark {
         cfh = db_with_cfh->db->DefaultColumnFamily();
       }
 
-      Status s = co_await AwaitGetAsync(
-          db_with_cfh->db, options, cfh, key, &pinnable_val, ts_ptr,
-          job_perf_contexts != nullptr ? &job_perf_context : nullptr);
+      if (db_with_cfh->db->GetCoroDB() == nullptr) {
+        fprintf(stderr,
+                "readrandomcoroutine requires a DB with native coroutine "
+                "reads\n");
+        abort();
+      }
+      PrepareCoroutineJobPerfContext(job_perf_context_ptr);
+      Status s = co_await folly::coro::co_nothrow(CoroDB::CoGet(
+          db_with_cfh->db, options, cfh, key, &pinnable_val, ts_ptr));
+      MergeCoroutineJobPerfContext(job_perf_context_ptr);
       ++job_ops;
       if (s.ok()) {
         ++job_found;
         job_bytes += key.size() + pinnable_val.size() + user_timestamp_size_;
       } else if (!s.IsNotFound()) {
-        fprintf(stderr, "GetAsync returned an error: %s\n",
+        fprintf(stderr, "GetCoroutine returned an error: %s\n",
                 s.ToString().c_str());
         abort();
       }
@@ -7747,10 +8810,10 @@ class Benchmark {
   }
 
   // One coroutine "job": mirrors a single multireadrandom thread -- a loop of
-  // batched async MultiGet reads -- but as a coroutine, so it yields its
+  // batched MultiGetCoroutine reads -- but as a coroutine, so it yields its
   // executor thread while its IO is in flight. Per-job buffers and RNG mean
   // jobs share no mutable state; results are folded into the shared counters.
-  folly::coro::Task<void> MultiGetAsyncCoroutineJob(
+  folly::coro::Task<void> MultiGetCoroutineJob(
       DB* db, ColumnFamilyHandle* cfh, uint64_t seed, int64_t ops,
       std::atomic<int64_t>* total_ops, std::atomic<int64_t>* total_found,
       std::atomic<int64_t>* total_bytes, int job_id,
@@ -7771,23 +8834,27 @@ class Benchmark {
     int64_t job_found = 0;
     int64_t job_bytes = 0;
     PerfContext job_perf_context;
+    PerfContext* const job_perf_context_ptr =
+        job_perf_contexts != nullptr ? &job_perf_context : nullptr;
     for (int64_t done = 0; done < ops; done += entries_per_batch_) {
       for (int64_t i = 0; i < entries_per_batch_; ++i) {
         GenerateKeyFromInt(GetRandomKey(&rng), FLAGS_num, &keys[i]);
         statuses[i] = Status::OK();
         values[i].Reset();
       }
-      co_await AwaitMultiGetAsync(
+      PrepareCoroutineJobPerfContext(job_perf_context_ptr);
+      co_await folly::coro::co_nothrow(CoroDB::CoMultiGet(
           db, options, entries_per_batch_, cfs.data(), keys.data(),
-          values.get(), statuses.data(),
-          job_perf_contexts != nullptr ? &job_perf_context : nullptr);
+          values.get(), /*timestamps=*/nullptr, statuses.data(),
+          /*sorted_input=*/false));
+      MergeCoroutineJobPerfContext(job_perf_context_ptr);
       job_ops += entries_per_batch_;
       for (int64_t i = 0; i < entries_per_batch_; ++i) {
         if (statuses[i].ok()) {
           job_bytes += keys[i].size() + values[i].size();
           ++job_found;
         } else if (!statuses[i].IsNotFound()) {
-          fprintf(stderr, "MultiGetAsync returned an error: %s\n",
+          fprintf(stderr, "MultiGetCoroutine returned an error: %s\n",
                   statuses[i].ToString().c_str());
           abort();
         }
@@ -7804,7 +8871,7 @@ class Benchmark {
 #endif  // USE_COROUTINES
 
   // Coroutine variant of ReadRandom. A single db_bench driver thread launches
-  // (-coro_jobs_per_thread * -threads) async Get jobs onto the FileSystem
+  // (-coro_jobs_per_thread * -threads) GetCoroutine jobs onto the FileSystem
   // read executor and waits for them all.
   void ReadRandomCoroutine(ThreadState* thread) {
 #if USE_COROUTINES
@@ -7812,9 +8879,16 @@ class Benchmark {
     const int jobs_per_thread =
         FLAGS_coro_jobs_per_thread > 0 ? FLAGS_coro_jobs_per_thread : 1;
     const int num_jobs = jobs_per_thread * pool_threads;
-    auto* read_executor = GetReadExecutorForCoroutineBenchmark(
-        "readrandomcoroutine", pool_threads);
     DB* db = SelectDB(thread);
+    const size_t db_count = db_.db != nullptr ? 1 : multi_dbs_.size();
+    std::vector<DBWithColumnFamilies*> db_choices;
+    db_choices.reserve(db_count);
+    for (size_t i = 0; i < db_count; ++i) {
+      db_choices.push_back(SelectDBWithCfh(i));
+    }
+    assert(!db_choices.empty());
+    auto* read_executor = GetReadExecutorForCoroutineBenchmark(
+        db, "readrandomcoroutine", pool_threads);
 
     std::atomic<int64_t> total_ops{0};
     std::atomic<int64_t> total_found{0};
@@ -7843,9 +8917,9 @@ class Benchmark {
     for (int j = 0; j < num_jobs; ++j) {
       futures.push_back(
           folly::coro::co_withExecutor(
-              folly::Executor::getKeepAliveToken(read_executor->getEventBase()),
-              ReadRandomCoroutineJob(thread->rand.Next(), ops, &total_ops,
-                                     &total_found, &total_bytes, j,
+              GetEventBaseKeepAliveForCoroutineBenchmark(read_executor),
+              ReadRandomCoroutineJob(db_choices, thread->rand.Next(), ops,
+                                     &total_ops, &total_found, &total_bytes, j,
                                      job_perf_contexts_ptr))
               .start());
     }
@@ -7872,7 +8946,7 @@ class Benchmark {
   }
 
   // Coroutine variant of MultiReadRandom. A single db_bench driver thread
-  // launches (-coro_jobs_per_thread * -threads) async MultiGet jobs onto the
+  // launches (-coro_jobs_per_thread * -threads) MultiGetCoroutine jobs onto the
   // FileSystem read executor and waits for them all. Because each job suspends
   // while its IO is in flight, jobs over-subscribe the executor and keep its
   // threads busy.
@@ -7882,9 +8956,16 @@ class Benchmark {
     const int jobs_per_thread =
         FLAGS_coro_jobs_per_thread > 0 ? FLAGS_coro_jobs_per_thread : 1;
     const int num_jobs = jobs_per_thread * pool_threads;
-    auto* read_executor = GetReadExecutorForCoroutineBenchmark(
-        "multireadrandomcoroutine", pool_threads);
     DB* db = SelectDB(thread);
+    auto* read_executor = GetReadExecutorForCoroutineBenchmark(
+        db, "multireadrandomcoroutine", pool_threads);
+    CoroDB* coro_db = db->GetCoroDB();
+    if (coro_db == nullptr) {
+      fprintf(stderr,
+              "multireadrandomcoroutine requires a DB with native coroutine "
+              "reads\n");
+      ErrorExit();
+    }
     ColumnFamilyHandle* cfh = db->DefaultColumnFamily();
 
     std::atomic<int64_t> total_ops{0};
@@ -7918,10 +8999,10 @@ class Benchmark {
     for (int j = 0; j < num_jobs; ++j) {
       futures.push_back(
           folly::coro::co_withExecutor(
-              folly::Executor::getKeepAliveToken(read_executor->getEventBase()),
-              MultiGetAsyncCoroutineJob(db, cfh, thread->rand.Next(), ops,
-                                        &total_ops, &total_found, &total_bytes,
-                                        j, job_perf_contexts_ptr))
+              GetEventBaseKeepAliveForCoroutineBenchmark(read_executor),
+              MultiGetCoroutineJob(db, cfh, thread->rand.Next(), ops,
+                                   &total_ops, &total_found, &total_bytes, j,
+                                   job_perf_contexts_ptr))
               .start());
     }
     for (auto& f : futures) {
@@ -7975,6 +9056,9 @@ class Benchmark {
       opts.io_coalesce_threshold = FLAGS_multiscan_coalesce_threshold;
       opts.use_async_io = FLAGS_multiscan_use_async_io;
       opts.max_prefetch_size = FLAGS_multiscan_max_prefetch_size;
+      opts.rolling_prefetch = FLAGS_multiscan_rolling_prefetch;
+      opts.rolling_prefetch_window_size =
+          FLAGS_multiscan_rolling_prefetch_window_size;
       opts.reverse = FLAGS_reverse_iterator;
       if (io_dispatcher) {
         opts.io_dispatcher = io_dispatcher;
@@ -8111,6 +9195,9 @@ class Benchmark {
         opts.io_coalesce_threshold = FLAGS_multiscan_coalesce_threshold;
         opts.use_async_io = FLAGS_multiscan_use_async_io;
         opts.max_prefetch_size = FLAGS_multiscan_max_prefetch_size;
+        opts.rolling_prefetch = FLAGS_multiscan_rolling_prefetch;
+        opts.rolling_prefetch_window_size =
+            FLAGS_multiscan_rolling_prefetch_window_size;
         opts.reverse = FLAGS_reverse_iterator;
         if (io_dispatcher) {
           opts.io_dispatcher = io_dispatcher;
@@ -8258,20 +9345,41 @@ class Benchmark {
       ranges.emplace_back(lkeys.back(), rkeys.back());
       sizes.push_back(0);
     }
+    SizeApproximationOptions sao;
+    sao.include_files = true;
+    sao.sub_block_estimation_mode =
+        static_cast<SizeApproximationOptions::SubBlockEstimationMode>(
+            FLAGS_sub_block_estimation_mode);
     auto duration = thread->shared->MakeDuration(FLAGS_duration, reads_);
     while (!duration.Done(1)) {
       DB* db = SelectDB(thread);
       for (size_t i = 0; i < batch_size; ++i) {
         int64_t lkey = GetRandomKey(&thread->rand);
-        int64_t rkey = GetRandomKey(&thread->rand);
-        if (lkey > rkey) {
-          std::swap(lkey, rkey);
+        int64_t rkey;
+        if (FLAGS_approximate_size_max_range_keys > 0) {
+          const int64_t max_delta =
+              std::min(FLAGS_approximate_size_max_range_keys,
+                       std::max<int64_t>(1, FLAGS_num - lkey));
+          rkey = lkey +
+                 static_cast<int64_t>(
+                     thread->rand.Uniform(static_cast<uint64_t>(max_delta))) +
+                 1;
+        } else {
+          rkey = GetRandomKey(&thread->rand);
+          if (lkey > rkey) {
+            std::swap(lkey, rkey);
+          }
         }
         GenerateKeyFromInt(lkey, FLAGS_num, &lkeys[i]);
         GenerateKeyFromInt(rkey, FLAGS_num, &rkeys[i]);
       }
-      db->GetApproximateSizes(
-          ranges.data(), static_cast<int>(entries_per_batch_), sizes.data());
+      Status s = db->GetApproximateSizes(
+          sao, db->DefaultColumnFamily(), ranges.data(),
+          static_cast<int>(entries_per_batch_), sizes.data());
+      if (!s.ok()) {
+        thread->shared->SetFatal(s, "GetApproximateSizes");
+        return;
+      }
       num_sizes += entries_per_batch_;
       for (int64_t size : sizes) {
         size_sum += size;
@@ -8308,6 +9416,7 @@ class Benchmark {
       return origin;
     }
     int band_int = static_cast<int>(FLAGS_sine_a);
+    // NOLINTNEXTLINE(concurrency-mt-unsafe,cert-msc30-c,cert-msc50-cpp)
     double delta = (rand() % band_int - band_int / 2) * noise_ratio;
     if (origin + delta < 0) {
       return origin;
@@ -8322,12 +9431,12 @@ class Benchmark {
    public:
     std::vector<int> type_;
     std::vector<double> ratio_;
-    int range_;
+    int range_ = 0;
 
     QueryDecider() = default;
     ~QueryDecider() = default;
 
-    Status Initiate(std::vector<double> ratio_input) {
+    Status Initiate(const std::vector<double>& ratio_input) {
       int range_max = 1000;
       double sum = 0.0;
       for (auto& ratio : ratio_input) {
@@ -8422,7 +9531,7 @@ class Benchmark {
 
         // Step 3. For each key-range, we calculate its position in the
         // [0, amplify] range, including the start, the size (keyrange_access)
-        KeyrangeUnit p_unit;
+        KeyrangeUnit p_unit{};
         p_unit.keyrange_start = keyrange_start;
         if (0.0 >= keyrange_p) {
           p_unit.keyrange_access = 0;
@@ -8467,7 +9576,8 @@ class Benchmark {
       int64_t keyrange_rand = ini_rand % keyrange_rand_max_;
 
       // Calculate and select one key-range that contains the new key
-      int64_t start = 0, end = static_cast<int64_t>(keyrange_set_.size());
+      int64_t start = 0;
+      int64_t end = static_cast<int64_t>(keyrange_set_.size());
       while (start + 1 < end) {
         int64_t mid = start + (end - start) / 2;
         assert(mid >= 0 && mid < static_cast<int64_t>(keyrange_set_.size()));
@@ -8480,7 +9590,8 @@ class Benchmark {
       int64_t keyrange_id = start;
 
       // Select one key in the key-range and compose the keyID
-      int64_t key_offset = 0, key_seed;
+      int64_t key_offset = 0;
+      int64_t key_seed;
       if (key_dist_a == 0.0 || key_dist_b == 0.0) {
         key_offset = ini_rand % keyrange_size_;
       } else {
@@ -8557,7 +9668,10 @@ class Benchmark {
     auto duration = thread->shared->MakeDuration(FLAGS_duration, reads_);
     while (!duration.Done(1)) {
       DBWithColumnFamilies* db_with_cfh = SelectDBWithCfh(thread);
-      int64_t ini_rand, rand_v, key_rand, key_seed;
+      int64_t ini_rand;
+      int64_t rand_v;
+      int64_t key_rand;
+      int64_t key_seed;
       ini_rand = GetRandomKey(&thread->rand);
       rand_v = ini_rand % FLAGS_num;
       double u = static_cast<double>(rand_v) / FLAGS_num;
@@ -10252,7 +11366,12 @@ class Benchmark {
     cro.bottommost_level_compaction =
         BottommostLevelCompaction::kForceOptimized;
     cro.max_subcompactions = static_cast<uint32_t>(FLAGS_subcompactions);
-    db->CompactRange(cro, nullptr, nullptr);
+    cro.skip_missing_blob_files = FLAGS_compact_range_skip_missing_blob_files;
+    const Status status = db->CompactRange(cro, nullptr, nullptr);
+    if (!status.ok()) {
+      thread->shared->SetFatal(
+          status, "Compact: CompactRange failed: " + status.ToString());
+    }
   }
 
   // Creates SST files with SstFileWriter and ingests them into the DB via
@@ -10530,13 +11649,96 @@ class Benchmark {
   void FillEmbeddedBlob(ThreadState* thread) { FillEmbedded(thread, false); }
 
   void CompactAll() {
-    CompactRangeOptions cro;
-    cro.max_subcompactions = static_cast<uint32_t>(FLAGS_subcompactions);
+    std::vector<DB*> dbs;
     if (db_.db != nullptr) {
-      db_.db->CompactRange(cro, nullptr, nullptr);
+      dbs.push_back(db_.db);
+    } else {
+      dbs.reserve(multi_dbs_.size());
+      for (const auto& db_with_cfh : multi_dbs_) {
+        dbs.push_back(db_with_cfh.db);
+      }
     }
-    for (const auto& db_with_cfh : multi_dbs_) {
-      db_with_cfh.db->CompactRange(cro, nullptr, nullptr);
+
+    if (dbs.empty()) {
+      return;
+    }
+
+    const uint32_t max_subcompactions =
+        static_cast<uint32_t>(FLAGS_subcompactions);
+    const size_t parallelism = std::min(
+        dbs.size(), static_cast<size_t>(FLAGS_compact_all_parallelism));
+    fprintf(stdout,
+            "compactall: compacting %zu DB(s) with %zu concurrent DB(s) and "
+            "%u subcompaction(s) per DB\n",
+            dbs.size(), parallelism, max_subcompactions);
+    fflush(stdout);
+
+    std::atomic<size_t> next_db{0};
+    std::atomic<bool> failed{false};
+    std::mutex error_mutex;
+    Status first_error;
+    std::string first_error_db;
+
+    auto compact_worker = [&]() {
+      DbUseGuard db_guard(this);
+      while (!failed.load(std::memory_order_acquire)) {
+        const size_t db_index = next_db.fetch_add(1, std::memory_order_relaxed);
+        if (db_index >= dbs.size()) {
+          return;
+        }
+
+        DB* db = dbs[db_index];
+        const std::string db_name = db->GetName();
+        const auto start = std::chrono::steady_clock::now();
+        fprintf(stdout, "compactall: DB %zu/%zu (%s) started\n", db_index + 1,
+                dbs.size(), db_name.c_str());
+        fflush(stdout);
+
+        CompactRangeOptions cro;
+        cro.max_subcompactions = max_subcompactions;
+        cro.skip_missing_blob_files =
+            FLAGS_compact_range_skip_missing_blob_files;
+        Status status = db->CompactRange(cro, nullptr, nullptr);
+
+        const double elapsed_seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                          start)
+                .count();
+        fprintf(stdout,
+                "compactall: DB %zu/%zu (%s) finished in %.3f seconds with "
+                "status %s\n",
+                db_index + 1, dbs.size(), db_name.c_str(), elapsed_seconds,
+                status.ToString().c_str());
+        fflush(stdout);
+
+        if (!status.ok()) {
+          {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (first_error.ok()) {
+              first_error = status;
+              first_error_db = db_name;
+            }
+          }
+          failed.store(true, std::memory_order_release);
+          return;
+        }
+      }
+    };
+
+    std::vector<port::Thread> workers;
+    workers.reserve(parallelism - 1);
+    for (size_t i = 1; i < parallelism; ++i) {
+      workers.emplace_back(compact_worker);
+    }
+    compact_worker();
+    for (auto& worker : workers) {
+      worker.join();
+    }
+
+    if (!first_error.ok()) {
+      fprintf(stderr, "compactall failed for DB %s: %s\n",
+              first_error_db.c_str(), first_error.ToString().c_str());
+      ErrorExit();
     }
   }
 
@@ -10941,7 +12143,7 @@ int db_bench_tool(int argc, char** argv, ToolHooks& hooks) {
     SetVersionString(GetRocksVersionAsString(true));
     initialized = true;
   }
-  RegisterDbBenchBdwFlagValidators();
+  RegisterDbBenchFlagValidators();
   ParseCommandLineFlags(&argc, &argv, true);
   FLAGS_compaction_style_e =
       (ROCKSDB_NAMESPACE::CompactionStyle)FLAGS_compaction_style;
@@ -11054,6 +12256,13 @@ int db_bench_tool(int argc, char** argv, ToolHooks& hooks) {
     fprintf(stderr,
             "`-bgwriter_num` must be less than or equal to `-num` when "
             "`-use_existing_keys` is set\n");
+    db_bench_exit(1);
+  }
+  if (FLAGS_sub_block_estimation_mode < 0 ||
+      FLAGS_sub_block_estimation_mode > 2) {
+    fprintf(stderr,
+            "Invalid -sub_block_estimation_mode=%d (expected 0, 1, or 2)\n",
+            FLAGS_sub_block_estimation_mode);
     db_bench_exit(1);
   }
 

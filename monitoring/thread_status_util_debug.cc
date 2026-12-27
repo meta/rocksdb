@@ -4,9 +4,11 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #include <atomic>
+#include <memory>
 
 #include "monitoring/thread_status_updater.h"
 #include "monitoring/thread_status_util.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/system_clock.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -53,6 +55,10 @@ Env::IOActivity ThreadStatusUtil::TEST_GetExpectedIOActivity(
     case ThreadStatus::OperationType::
         OP_GET_FILE_CHECKSUMS_FROM_CURRENT_MANIFEST:
       return Env::IOActivity::kGetFileChecksumsFromCurrentManifest;
+    case ThreadStatus::OperationType::OP_LAZY_RESOLVE:
+      return Env::IOActivity::kLazyResolve;
+    case ThreadStatus::OperationType::OP_UNKNOWN:
+    case ThreadStatus::OperationType::NUM_OP_TYPES:
     default:
       return Env::IOActivity::kUnknown;
   }

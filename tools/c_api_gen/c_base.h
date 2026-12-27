@@ -497,6 +497,11 @@ extern ROCKSDB_LIBRARY_API char* rocksdb_get(
     rocksdb_t* db, const rocksdb_readoptions_t* options, const char* key,
     size_t keylen, size_t* vallen, char** errptr);
 
+extern ROCKSDB_LIBRARY_API char* rocksdb_get_with_metadata(
+    rocksdb_t* db, const rocksdb_readoptions_t* options, const char* key,
+    size_t keylen, size_t* vallen, char** timestamp, size_t* timestamp_len,
+    unsigned char* newer_version_present, char** errptr);
+
 extern ROCKSDB_LIBRARY_API char* rocksdb_get_with_ts(
     rocksdb_t* db, const rocksdb_readoptions_t* options, const char* key,
     size_t keylen, size_t* vallen, char** ts, size_t* tslen, char** errptr);
@@ -505,6 +510,12 @@ extern ROCKSDB_LIBRARY_API char* rocksdb_get_cf(
     rocksdb_t* db, const rocksdb_readoptions_t* options,
     rocksdb_column_family_handle_t* column_family, const char* key,
     size_t keylen, size_t* vallen, char** errptr);
+
+extern ROCKSDB_LIBRARY_API char* rocksdb_get_cf_with_metadata(
+    rocksdb_t* db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* column_family, const char* key,
+    size_t keylen, size_t* vallen, char** timestamp, size_t* timestamp_len,
+    unsigned char* newer_version_present, char** errptr);
 
 extern ROCKSDB_LIBRARY_API char* rocksdb_get_cf_with_ts(
     rocksdb_t* db, const rocksdb_readoptions_t* options,
@@ -534,6 +545,13 @@ extern ROCKSDB_LIBRARY_API void rocksdb_multi_get(
     const char* const* keys_list, const size_t* keys_list_sizes,
     char** values_list, size_t* values_list_sizes, char** errs);
 
+extern ROCKSDB_LIBRARY_API void rocksdb_multi_get_with_metadata(
+    rocksdb_t* db, const rocksdb_readoptions_t* options, size_t num_keys,
+    const char* const* keys_list, const size_t* keys_list_sizes,
+    char** values_list, size_t* values_list_sizes, char** timestamp_list,
+    size_t* timestamp_list_sizes, unsigned char* newer_version_present,
+    char** errs);
+
 extern ROCKSDB_LIBRARY_API void rocksdb_multi_get_with_ts(
     rocksdb_t* db, const rocksdb_readoptions_t* options, size_t num_keys,
     const char* const* keys_list, const size_t* keys_list_sizes,
@@ -546,6 +564,15 @@ extern ROCKSDB_LIBRARY_API void rocksdb_multi_get_cf(
     size_t num_keys, const char* const* keys_list,
     const size_t* keys_list_sizes, char** values_list,
     size_t* values_list_sizes, char** errs);
+
+extern ROCKSDB_LIBRARY_API void rocksdb_multi_get_cf_with_metadata(
+    rocksdb_t* db, const rocksdb_readoptions_t* options,
+    const rocksdb_column_family_handle_t* const* column_families,
+    size_t num_keys, const char* const* keys_list,
+    const size_t* keys_list_sizes, char** values_list,
+    size_t* values_list_sizes, char** timestamp_list,
+    size_t* timestamp_list_sizes, unsigned char* newer_version_present,
+    char** errs);
 
 extern ROCKSDB_LIBRARY_API void rocksdb_multi_get_cf_with_ts(
     rocksdb_t* db, const rocksdb_readoptions_t* options,
@@ -598,6 +625,43 @@ extern ROCKSDB_LIBRARY_API void rocksdb_batched_multi_get_cf_slice(
     char** errs, const bool sorted_input);
 
 /*
+ * Runs one batched MultiGet where each key can be in a different column family,
+ * unlike rocksdb_batched_multi_get_cf(). Unlike rocksdb_multi_get_cf(), found
+ * values are returned as pinnable slices instead of malloc() copies. Each found
+ * key gets its own rocksdb_pinnableslice_t, so values can be released
+ * separately.
+ *
+ * column_families[i] is the handle for key i's column family and must belong to
+ * db. Use the same handle object for all keys of one column family. Keys may
+ * be in any order. All arrays have num_keys entries, and results are returned
+ * in input order, including duplicates. For num_keys == 0, the arrays may be
+ * NULL.
+ *
+ * Keys do not include timestamps. One read timestamp from options applies to
+ * the whole batch, so it cannot mix column families with and without
+ * user-defined timestamps.
+ *
+ * For a hit, values[i] owns the value and errs[i] is NULL.
+ * rocksdb_pinnableslice_value() returns borrowed bytes and their length; do not
+ * free the bytes. Destroy each result with rocksdb_pinnableslice_destroy()
+ * before destroying the last handle of its column family if it has been
+ * dropped, and before closing db. For a miss, both outputs are NULL. For any
+ * other error, values[i] is NULL and errs[i] must be freed with rocksdb_free().
+ */
+extern ROCKSDB_LIBRARY_API void rocksdb_batched_multi_get_multi_cf(
+    rocksdb_t* db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* const* column_families, size_t num_keys,
+    const char* const* keys_list, const size_t* keys_list_sizes,
+    rocksdb_pinnableslice_t** values, char** errs);
+
+/* Same as rocksdb_batched_multi_get_multi_cf() with a slice array for keys. */
+extern ROCKSDB_LIBRARY_API void rocksdb_batched_multi_get_multi_cf_slice(
+    rocksdb_t* db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* const* column_families, size_t num_keys,
+    const rocksdb_slice_t* keys_list, rocksdb_pinnableslice_t** values,
+    char** errs);
+
+/*
  * Result states returned by rocksdb_pinnable_multi_get_result().
  */
 enum {
@@ -611,6 +675,10 @@ enum {
  * Runs a batched MultiGet for one column family and returns one owner for all
  * pinned values and error messages. Result indexes match the input key order,
  * including duplicate keys.
+ *
+ * Destroy the batch with rocksdb_pinnable_multi_get_destroy() before closing
+ * db and, if the column family has been dropped, before destroying its last
+ * handle.
  *
  * If sorted_input is nonzero, keys must be sorted using the column family's
  * comparator.
@@ -628,8 +696,7 @@ rocksdb_pinnable_multi_get_count(const rocksdb_pinnable_multi_get_t* multi_get);
  * Returns the result state at index. For a found value, value and value_size
  * describe borrowed value bytes. For an error, error and error_size describe a
  * borrowed null-terminated error message. The borrowed data remains valid until
- * rocksdb_pinnable_multi_get_destroy() is called. The batch must be destroyed
- * before closing the DB used to create it.
+ * rocksdb_pinnable_multi_get_destroy() is called.
  *
  * Unused outputs are set to NULL and zero. An index greater than or equal to
  * rocksdb_pinnable_multi_get_count() returns
@@ -1181,6 +1248,34 @@ rocksdb_block_based_options_clear_user_defined_index_factory(
 extern ROCKSDB_LIBRARY_API const char*
 rocksdb_block_based_options_get_user_defined_index_factory_name(
     const rocksdb_block_based_table_options_t* options, size_t* name_len);
+extern ROCKSDB_LIBRARY_API void
+rocksdb_block_based_options_set_use_udi_as_primary_index(
+    rocksdb_block_based_table_options_t* opt, unsigned char v);
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_block_based_options_get_use_udi_as_primary_index(
+    rocksdb_block_based_table_options_t* opt);
+extern ROCKSDB_LIBRARY_API void
+rocksdb_block_based_options_set_fail_if_no_udi_on_open(
+    rocksdb_block_based_table_options_t* opt, unsigned char v);
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_block_based_options_get_fail_if_no_udi_on_open(
+    rocksdb_block_based_table_options_t* opt);
+/* EXPERIMENTAL: selects which index tiers an SST is written with and which one
+ * reads use by default. Takes a rocksdb_block_based_table_index_mode_* value.
+ * An explicit index_mode wins over the deprecated
+ * use_udi_as_primary_index / fail_if_no_udi_on_open setters regardless of the
+ * order they are called in. */
+extern ROCKSDB_LIBRARY_API void rocksdb_block_based_options_set_index_mode(
+    rocksdb_block_based_table_options_t* opt, int v);
+extern ROCKSDB_LIBRARY_API int rocksdb_block_based_options_get_index_mode(
+    rocksdb_block_based_table_options_t* opt);
+enum {
+  rocksdb_block_based_table_index_mode_standard_only = 0,
+  rocksdb_block_based_table_index_mode_standard_default = 1,
+  rocksdb_block_based_table_index_mode_custom_default = 2,
+  rocksdb_block_based_table_index_mode_custom_only = 3,
+  rocksdb_block_based_table_index_mode_standard_required = 4,
+};
 enum {
   rocksdb_block_based_table_index_type_binary_search = 0,
   rocksdb_block_based_table_index_type_hash_search = 1,
@@ -1215,6 +1310,13 @@ extern ROCKSDB_LIBRARY_API void rocksdb_options_set_sst_file_manager(
 #include "c_api_gen/c_generated_jobinfo_auto.h.inc"
 #include "c_api_gen/c_generated_jobinfo_metadata_subset.h.inc"
 #include "c_api_gen/c_generated_metadata_structs_auto.h.inc"
+/* Compatibility aliases for the captured compaction pool selection. */
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_compactionjobinfo_use_separate_remote_compaction_pool(
+    const rocksdb_compactionjobinfo_t* info);
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_subcompactionjobinfo_use_separate_remote_compaction_pool(
+    const rocksdb_subcompactionjobinfo_t* info);
 extern ROCKSDB_LIBRARY_API rocksdb_compactionjobinfo_t*
 rocksdb_compactionjobinfo_create(void);
 extern ROCKSDB_LIBRARY_API void rocksdb_compactionjobinfo_destroy(
@@ -1228,6 +1330,14 @@ rocksdb_table_properties_has_key_largest_seqno(
     const rocksdb_table_properties_t* props);
 extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_table_properties_has_key_smallest_seqno(
+    const rocksdb_table_properties_t* props);
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_table_properties_has_referenced_blob_bytes(
+    const rocksdb_table_properties_t* props);
+/* Returns zero when the property is unknown; use the has accessor to
+ * distinguish unknown from a known zero value. */
+extern ROCKSDB_LIBRARY_API uint64_t
+rocksdb_table_properties_referenced_blob_bytes(
     const rocksdb_table_properties_t* props);
 extern ROCKSDB_LIBRARY_API size_t
 rocksdb_table_properties_user_collected_properties_count(
@@ -2349,6 +2459,20 @@ extern ROCKSDB_LIBRARY_API void rocksdb_readoptions_clear_table_index_factory(
 extern ROCKSDB_LIBRARY_API const char*
 rocksdb_readoptions_get_table_index_factory_name(const rocksdb_readoptions_t*,
                                                  size_t* name_len);
+/* EXPERIMENTAL: overrides, for this read only, which index the SST is read
+ * through. Takes a rocksdb_readoptions_read_index_* value.
+ * rocksdb_readoptions_set_table_index_factory_from_string() also sets this to
+ * prefer_custom as a side effect, so call this after it if you want a
+ * different selection. */
+extern ROCKSDB_LIBRARY_API void rocksdb_readoptions_set_read_index(
+    rocksdb_readoptions_t*, int v);
+extern ROCKSDB_LIBRARY_API int rocksdb_readoptions_get_read_index(
+    const rocksdb_readoptions_t*);
+enum {
+  rocksdb_readoptions_read_index_default = 0,
+  rocksdb_readoptions_read_index_builtin = 1,
+  rocksdb_readoptions_read_index_prefer_custom = 2,
+};
 
 /* Write options */
 
@@ -2469,12 +2593,26 @@ rocksdb_cache_get_occupancy_count(const rocksdb_cache_t* cache);
 
 /* WriteBufferManager */
 
+enum {
+  rocksdb_write_buffer_manager_flush_policy_oldest = 0,
+  rocksdb_write_buffer_manager_flush_policy_largest = 1,
+  rocksdb_write_buffer_manager_flush_policy_largest_across_dbs = 2
+};
+
 extern ROCKSDB_LIBRARY_API rocksdb_write_buffer_manager_t*
 rocksdb_write_buffer_manager_create(size_t buffer_size, bool allow_stall);
+extern ROCKSDB_LIBRARY_API rocksdb_write_buffer_manager_t*
+rocksdb_write_buffer_manager_create_with_policy(size_t buffer_size,
+                                                bool allow_stall,
+                                                int flush_policy);
 extern ROCKSDB_LIBRARY_API rocksdb_write_buffer_manager_t*
 rocksdb_write_buffer_manager_create_with_cache(size_t buffer_size,
                                                const rocksdb_cache_t* cache,
                                                bool allow_stall);
+extern ROCKSDB_LIBRARY_API rocksdb_write_buffer_manager_t*
+rocksdb_write_buffer_manager_create_with_cache_and_policy(
+    size_t buffer_size, const rocksdb_cache_t* cache, bool allow_stall,
+    int flush_policy);
 
 extern ROCKSDB_LIBRARY_API void rocksdb_write_buffer_manager_destroy(
     rocksdb_write_buffer_manager_t* wbm);
@@ -2496,7 +2634,10 @@ extern ROCKSDB_LIBRARY_API void rocksdb_write_buffer_manager_set_buffer_size(
     rocksdb_write_buffer_manager_t* wbm, size_t new_size);
 extern ROCKSDB_LIBRARY_API void rocksdb_write_buffer_manager_set_allow_stall(
     rocksdb_write_buffer_manager_t* wbm, bool new_allow_stall);
-
+extern ROCKSDB_LIBRARY_API int rocksdb_write_buffer_manager_flush_policy(
+    rocksdb_write_buffer_manager_t* wbm);
+extern ROCKSDB_LIBRARY_API void rocksdb_write_buffer_manager_set_flush_policy(
+    rocksdb_write_buffer_manager_t* wbm, int flush_policy);
 /* SstFileManager */
 
 extern ROCKSDB_LIBRARY_API rocksdb_sst_file_manager_t*
@@ -3347,6 +3488,55 @@ extern ROCKSDB_LIBRARY_API void rocksdb_transactiondb_multi_get_cf(
     size_t num_keys, const char* const* keys_list,
     const size_t* keys_list_sizes, char** values_list,
     size_t* values_list_sizes, char** errs);
+
+extern ROCKSDB_LIBRARY_API void rocksdb_transactiondb_batched_multi_get_cf(
+    rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* column_family, size_t num_keys,
+    const char* const* keys_list, const size_t* keys_list_sizes,
+    rocksdb_pinnableslice_t** values, char** errs, const bool sorted_input);
+
+extern ROCKSDB_LIBRARY_API void
+rocksdb_transactiondb_batched_multi_get_cf_slice(
+    rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* column_family, size_t num_keys,
+    const rocksdb_slice_t* keys_list, rocksdb_pinnableslice_t** values,
+    char** errs, const bool sorted_input);
+
+/*
+ * Reads keys across column families using TransactionDB. Unlike
+ * rocksdb_transactiondb_batched_multi_get_cf(), each key can have a different
+ * column family. Unlike rocksdb_transactiondb_multi_get_cf(), each found key
+ * gets a pinnable slice instead of a malloc() copy, so callers can release
+ * each value independently.
+ *
+ * The input, output and ownership rules of rocksdb_batched_multi_get_multi_cf()
+ * apply. Each handle must belong to txn_db. Use the same handle object for all
+ * keys of one column family. Destroy each slice before closing txn_db and
+ * before destroying the last handle of its dropped column family.
+ *
+ * Only WriteCommitted supports column families with user-defined timestamps.
+ * Keys do not include timestamps. One read timestamp from options applies to
+ * the whole batch, so it cannot mix column families with and without
+ * timestamps. This call does not return timestamps.
+ *
+ * WritePrepared and WriteUnprepared read one key at a time; use a snapshot in
+ * options for a consistent view across keys.
+ */
+extern ROCKSDB_LIBRARY_API void
+rocksdb_transactiondb_batched_multi_get_multi_cf(
+    rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* const* column_families, size_t num_keys,
+    const char* const* keys_list, const size_t* keys_list_sizes,
+    rocksdb_pinnableslice_t** values, char** errs);
+
+/* Same as rocksdb_transactiondb_batched_multi_get_multi_cf() with slices. */
+extern ROCKSDB_LIBRARY_API void
+rocksdb_transactiondb_batched_multi_get_multi_cf_slice(
+    rocksdb_transactiondb_t* txn_db, const rocksdb_readoptions_t* options,
+    rocksdb_column_family_handle_t* const* column_families, size_t num_keys,
+    const rocksdb_slice_t* keys_list, rocksdb_pinnableslice_t** values,
+    char** errs);
+
 #include "c_api_gen/c_generated_transactiondb_subset.h.inc"
 
 extern ROCKSDB_LIBRARY_API rocksdb_iterator_t*

@@ -3,9 +3,30 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+#include <cassert>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
 #include "db/db_test_util.h"
 #include "db/wide/wide_column_test_util.h"
 #include "rocksdb/attribute_groups.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/db.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/snapshot.h"
+#include "rocksdb/status.h"
+#include "rocksdb/wide_columns.h"
+#include "test_util/sync_point.h"
+#include "test_util/testharness.h"
+#include "test_util/testutil.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -578,6 +599,33 @@ TEST_F(CoalescingIteratorTest, EmptyCfs) {
   }
 }
 
+TEST_F(CoalescingIteratorTest, SeekClearsErrorStatus) {
+  // Under prefix_seek_opt_in_only, SeekToFirst() and SeekToLast() of a
+  // prefix_same_as_start iterator fail with NotSupported. A later seek must
+  // clear that error, as for any Iterator.
+  Options options = GetDefaultOptions();
+  options.prefix_extractor.reset(NewFixedPrefixTransform(4));
+  options.prefix_seek_opt_in_only = true;
+  CreateAndReopenWithCF({"cf_1"}, options);
+  ASSERT_OK(Put(0, "kkkk1", "cf_0_val"));
+  ASSERT_OK(Put(1, "kkkk2", "cf_1_val"));
+
+  ReadOptions read_options;
+  read_options.prefix_same_as_start = true;
+  std::unique_ptr<Iterator> iter =
+      db_->NewCoalescingIterator(read_options, handles_);
+  iter->SeekToFirst();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_TRUE(iter->status().IsNotSupported());
+  iter->Seek("kkkk");
+  ASSERT_EQ(IterStatus(iter.get()), "kkkk1->cf_0_val");
+  iter->SeekToLast();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_TRUE(iter->status().IsNotSupported());
+  iter->SeekForPrev("kkkk9");
+  ASSERT_EQ(IterStatus(iter.get()), "kkkk2->cf_1_val");
+}
+
 TEST_F(CoalescingIteratorTest, WideColumns) {
   // Set up the DB and Column Families
   Options options = GetDefaultOptions();
@@ -874,7 +922,7 @@ TEST_F(CoalescingIteratorTest, AllowUnpreparedValue) {
   }
 }
 
-TEST_F(CoalescingIteratorTest, AllowUnpreparedValue_Corruption) {
+TEST_F(CoalescingIteratorTest, AllowUnpreparedValueCorruption) {
   Options options = GetDefaultOptions();
   options.enable_blob_files = true;
 

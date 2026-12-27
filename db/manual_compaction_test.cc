@@ -4,12 +4,22 @@
 //  (found in the LICENSE.Apache file in the root directory).
 //
 // Test for issue 178: a manual compaction causes deleted data to reappear.
+#include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
 
-#include "port/port.h"
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/compaction_filter.h"
+#include "rocksdb/compression_type.h"
 #include "rocksdb/db.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #include "rocksdb/write_batch.h"
 #include "test_util/testharness.h"
 

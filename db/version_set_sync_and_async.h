@@ -61,11 +61,17 @@ DEFINE_SYNC_AND_ASYNC(void, Version::Get)
                 &storage_info_.file_indexer_, user_comparator(),
                 internal_comparator());
   FdWithKeyRange* f = fp.GetNextFile();
+  // Whether f is the next file in the level (above L0) of the file searched
+  // before it.
+  bool continues_level = false;
 
   while (f != nullptr) {
-    if (*max_covering_tombstone_seq > 0) {
-      // The remaining files we look at will only contain covered keys, so we
-      // stop here.
+    // A covering range tombstone hides every version of the key in the levels
+    // below, which are older than it, so we stop there. The next file in the
+    // same level is different: the versions of one user key can be split
+    // across two adjacent files of a level, and the versions in the second
+    // file can be newer than the tombstone.
+    if (*max_covering_tombstone_seq > 0 && !continues_level) {
       break;
     }
     if (get_context.sample()) {
@@ -183,7 +189,10 @@ DEFINE_SYNC_AND_ASYNC(void, Version::Get)
         *status = Status::Corruption(Status::SubCode::kMergeOperatorFailed);
         CO_RETURN;
     }
+    const unsigned int searched_level = fp.GetHitFileLevel();
     f = fp.GetNextFile();
+    continues_level = f != nullptr && searched_level > 0 &&
+                      fp.GetHitFileLevel() == searched_level;
   }
   if (db_statistics_ != nullptr) {
     get_context.ReportCounters();
@@ -415,6 +424,9 @@ DEFINE_SYNC_AND_ASYNC(void, Version::MultiGet)
         &iter->max_covering_tombstone_seq, clock_, nullptr,
         merge_operator_ ? &pinned_iters_mgr : nullptr, callback,
         &iter->is_blob_index, tracing_mget_id, &blob_fetcher);
+    if (callback != nullptr && callback->GetMetadataReadBounds() != nullptr) {
+      get_ctx.back().SetNewerVersionResult(&iter->newer_version_present);
+    }
     // MergeInProgress status, if set, has been transferred to the get_context
     // state, so we set status to ok here. From now on, the iter status will
     // be used for IO errors, and get_context state will be used for any
@@ -431,12 +443,19 @@ DEFINE_SYNC_AND_ASYNC(void, Version::MultiGet)
   // blob_file => [[blob_idx, it], ...]
   std::unordered_map<uint64_t, BlobReadContexts> blob_ctxs;
   MultiGetRange keys_with_blobs_range(*range, range->begin(), range->end());
+#if defined(WITHOUT_COROUTINES)
+  // Posix async IO support depends on the calling thread because its io_uring
+  // instances are thread-local. Check on the thread executing MultiGet rather
+  // than caching the result when the Version is constructed.
+  const bool use_async_io = using_coroutines() && read_options.async_io &&
+                            CheckFSFeatureSupport(env_->GetFileSystem().get(),
+                                                  FSSupportedOps::kAsyncIO);
+#endif  // WITHOUT_COROUTINES
 #if defined(WITHOUT_COROUTINES) && defined(USE_COROUTINES)
   // optimize_multiget_for_io overlaps reads across levels via blockingWait; it
   // is only used by the synchronous variant. The coroutine variant overlaps
   // within a level via co_await below.
-  if (read_options.async_io && read_options.optimize_multiget_for_io &&
-      using_coroutines() && use_async_io_) {
+  if (use_async_io && read_options.optimize_multiget_for_io) {
     s = MultiGetAsync(read_options, range, &blob_ctxs);
   } else
 #endif  // WITHOUT_COROUTINES && USE_COROUTINES
@@ -465,8 +484,8 @@ DEFINE_SYNC_AND_ASYNC(void, Version::MultiGet)
 #ifdef WITH_COROUTINES
       if (fp.GetHitFileLevel() == 0 || !fp.RemainingOverlapInLevel()) {
 #else
-      if (!read_options.async_io || !using_coroutines() || !use_async_io_ ||
-          fp.GetHitFileLevel() == 0 || !fp.RemainingOverlapInLevel()) {
+      if (!use_async_io || fp.GetHitFileLevel() == 0 ||
+          !fp.RemainingOverlapInLevel()) {
 #endif
         if (f) {
           bool skip_filters =

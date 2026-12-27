@@ -5,13 +5,20 @@
 
 #include "file/sst_file_manager_impl.h"
 
+#include <algorithm>
+#include <cassert>
 #include <cinttypes>
+#include <cstddef>
+#include <utility>
 #include <vector>
 
 #include "db/db_impl/db_impl.h"
+#include "db/version_edit.h"
+#include "file/filename.h"
 #include "logging/logging.h"
-#include "port/port.h"
+#include "options/cf_options.h"
 #include "rocksdb/env.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/sst_file_manager.h"
 #include "test_util/sync_point.h"
 #include "util/mutexlock.h"
@@ -327,10 +334,12 @@ void SstFileManagerImpl::ClearError() {
         // immediately got another error. If that's the case, and the new
         // error is also a NoSpace() non-fatal error, leave the instance in
         // the list
-        Status err = cur_instance_->GetBGError();
-        if (s.ok() && err.subcode() == IOStatus::SubCode::kNoSpace &&
-            err.severity() < Status::Severity::kFatalError) {
-          s = err;
+        if (s.ok()) {
+          Status err = cur_instance_->GetBGError();
+          if (err.subcode() == IOStatus::SubCode::kNoSpace &&
+              err.severity() < Status::Severity::kFatalError) {
+            s = err;
+          }
         }
         cur_instance_ = nullptr;
       }
@@ -361,7 +370,7 @@ void SstFileManagerImpl::ClearError() {
 }
 
 void SstFileManagerImpl::StartErrorRecovery(ErrorHandler* handler,
-                                            Status bg_error) {
+                                            const Status& bg_error) {
   MutexLock l(&mu_);
   if (bg_error.severity() == Status::Severity::kSoftError) {
     if (bg_err_.ok()) {
@@ -442,8 +451,23 @@ Status SstFileManagerImpl::ScheduleUnaccountedFileDeletion(
                                                  force_bg, bucket);
 }
 
+Status SstFileManagerImpl::ScheduleExistingTrashFileDeletion(
+    const std::string& file_path, const std::string& dir_to_sync,
+    const bool force_bg, std::optional<int32_t> bucket) {
+  TEST_SYNC_POINT_CALLBACK(
+      "SstFileManagerImpl::ScheduleExistingTrashFileDeletion",
+      const_cast<std::string*>(&file_path));
+  return delete_scheduler_.DeleteExistingTrashFile(file_path, dir_to_sync,
+                                                   force_bg, bucket);
+}
+
 void SstFileManagerImpl::WaitForEmptyTrash() {
   delete_scheduler_.WaitForEmptyTrash();
+}
+
+void SstFileManagerImpl::WaitForEmptyTrashInDirectory(
+    const std::string& dir_to_sync) {
+  delete_scheduler_.WaitForEmptyTrashInDirectory(dir_to_sync);
 }
 
 std::optional<int32_t> SstFileManagerImpl::NewTrashBucket() {
@@ -479,7 +503,7 @@ void SstFileManagerImpl::OnDeleteFileImpl(const std::string& file_path) {
 }
 
 SstFileManager* NewSstFileManager(Env* env, std::shared_ptr<Logger> info_log,
-                                  std::string trash_dir,
+                                  const std::string& trash_dir,
                                   int64_t rate_bytes_per_sec,
                                   bool delete_existing_trash, Status* status,
                                   double max_trash_db_ratio,
@@ -509,8 +533,9 @@ SstFileManager* NewSstFileManager(Env* env, std::shared_ptr<FileSystem> fs,
     std::vector<std::string> files_in_trash;
     s = fs->GetChildren(trash_dir, IOOptions(), &files_in_trash, nullptr);
     if (s.ok()) {
+      const std::string trash_dir_prefix = trash_dir + "/";
       for (const std::string& trash_file : files_in_trash) {
-        std::string path_in_trash = trash_dir + "/" + trash_file;
+        std::string path_in_trash = trash_dir_prefix + trash_file;
         res->OnAddFile(path_in_trash);
         Status file_delete =
             res->ScheduleFileDeletion(path_in_trash, trash_dir);

@@ -19,6 +19,29 @@ public class MutableOptionsGetSetTest {
 
   @Rule public TemporaryFolder dbFolder = new TemporaryFolder();
 
+  @Test
+  public void rangeTombstoneConversionCacheInvalidationThreshold() throws RocksDBException {
+    final int maxThreshold = 0xFFFF_FFFF;
+    try (final Options options = new Options().setCreateIfMissing(true);
+        final ColumnFamilyOptions cfOptions = new ColumnFamilyOptions()) {
+      assertThat(options.rangeTombstoneConversionCacheInvalidationThreshold()).isEqualTo(300);
+      assertThat(cfOptions.rangeTombstoneConversionCacheInvalidationThreshold()).isEqualTo(300);
+      cfOptions.setRangeTombstoneConversionCacheInvalidationThreshold(maxThreshold);
+      assertThat(cfOptions.rangeTombstoneConversionCacheInvalidationThreshold())
+          .isEqualTo(maxThreshold);
+
+      options.setRangeTombstoneConversionCacheInvalidationThreshold(0);
+      try (final RocksDB db = RocksDB.open(options, dbFolder.getRoot().getAbsolutePath())) {
+        assertThat(db.getOptions().rangeTombstoneConversionCacheInvalidationThreshold()).isZero();
+        db.setOptions(MutableColumnFamilyOptions.builder()
+                .setRangeTombstoneConversionCacheInvalidationThreshold(maxThreshold)
+                .build());
+        assertThat(db.getOptions().rangeTombstoneConversionCacheInvalidationThreshold())
+            .isEqualTo(maxThreshold);
+      }
+    }
+  }
+
   /**
    * Validate the round-trip of  blob options into and out of the C++ core of RocksDB
    * From CF options on CF Creation to {RocksDB#getOptions}

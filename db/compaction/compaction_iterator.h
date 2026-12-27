@@ -5,23 +5,40 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <cassert>
 #include <cinttypes>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "db/blob/blob_index.h"
+#include "db/column_family.h"
 #include "db/compaction/compaction.h"
 #include "db/compaction/compaction_iteration_stats.h"
+#include "db/dbformat.h"
 #include "db/merge_helper.h"
 #include "db/pinned_iterators_manager.h"
 #include "db/range_del_aggregator.h"
 #include "db/snapshot_checker.h"
+#include "db/version_set.h"
 #include "options/cf_options.h"
 #include "rocksdb/compaction_filter.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/env.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/types.h"
+#include "rocksdb/wide_columns.h"
+#include "table/internal_iterator.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -29,6 +46,7 @@ class BlobFileBuilder;
 class BlobFileCache;
 class BlobFetcher;
 class Version;
+class MissingBlobRepairIterator;
 class PrefetchBufferCollection;
 class FilePrefetchBuffer;
 class Version;
@@ -274,7 +292,8 @@ class CompactionIterator {
       const std::string* full_history_ts_low = nullptr,
       std::optional<SequenceNumber> preserve_seqno_min = {},
       const Version* input_version = nullptr,
-      Env::IOActivity blob_read_io_activity = Env::IOActivity::kCompaction);
+      Env::IOActivity blob_read_io_activity = Env::IOActivity::kCompaction,
+      std::optional<uint64_t> blob_gc_cutoff_file_number = {});
 
   // Constructor with custom CompactionProxy, used for tests.
   CompactionIterator(
@@ -296,7 +315,8 @@ class CompactionIterator {
       const std::string* full_history_ts_low = nullptr,
       std::optional<SequenceNumber> preserve_seqno_min = {},
       const Version* input_version = nullptr,
-      Env::IOActivity blob_read_io_activity = Env::IOActivity::kCompaction);
+      Env::IOActivity blob_read_io_activity = Env::IOActivity::kCompaction,
+      std::optional<uint64_t> blob_gc_cutoff_file_number = {});
 
   ~CompactionIterator();
 
@@ -309,15 +329,35 @@ class CompactionIterator {
                       Env::IOActivity io_activity,
                       bool allow_write_path_fallback);
 
+  // Install before the first seek; the normalizer must outlive this iterator.
+  void SetMissingBlobRepairIterator(const MissingBlobRepairIterator* iterator) {
+    assert(key_.empty());
+    missing_blob_repair_iterator_ = iterator;
+  }
+
+  static uint64_t ComputeBlobGarbageCollectionCutoffFileNumber(
+      const CompactionProxy* compaction);
+
   // Seek to the beginning of the compaction iterator output.
   //
   // REQUIRED: Call only once.
   void SeekToFirst();
 
+  // Positions at the first output without extracting/relocating blobs yet.
+  // CompactionJob uses this when an SST checkpoint may need to be persisted
+  // before the current key is added to a blob file.
+  void SeekToFirstWithoutPreparingOutput();
+
   // Produces the next record in the compaction.
   //
   // REQUIRED: SeekToFirst() has been called.
   void Next();
+
+  // Advances without extracting/relocating blobs for the new current key.
+  void NextWithoutPreparingOutput();
+
+  // Completes output preparation once for the current key.
+  void PrepareOutputIfNeeded();
 
   // Getters
   const Slice& key() const { return key_; }
@@ -348,6 +388,15 @@ class CompactionIterator {
     return at_next_ || merge_out_iter_.Valid();
   }
 
+  // Returns true if an earlier input entry for the current valid user key was
+  // consumed without being output.
+  //
+  // REQUIRED: Valid() must be true
+  bool HasConsumedEarlierEntriesOfCurrentKey() const {
+    assert(Valid());
+    return has_consumed_earlier_entries_of_current_key_;
+  }
+
   Status InputStatus() const { return input_.status(); }
 
   bool IsDeleteRangeSentinelKey() const { return is_range_del_; }
@@ -355,6 +404,8 @@ class CompactionIterator {
  private:
   // Processes the input stream to find the next output
   void NextFromInput();
+
+  void NextImpl();
 
   // Do final preparations before presenting the output to the callee.
   void PrepareOutput();
@@ -421,7 +472,21 @@ class CompactionIterator {
 
   // Invoke compaction filter if needed.
   // Return true on success, false on failures (e.g.: kIOError).
-  bool InvokeFilterIfNeeded(bool* need_skip, Slice* skip_until);
+  bool InvokeFilterIfNeeded(bool* need_skip, Slice* skip_until,
+                            bool merge_output);
+
+  // Selects the next merge output to return. Returns false, with
+  // merge_out_iter_ and this iterator !Valid(), when no merge output is
+  // selected, including when the selection stops early for a shutdown or a
+  // manual compaction pause.
+  bool SelectMergeOutput(uint8_t valid_context);
+  bool PrefilterUncombinedOutputs(uint8_t valid_context);
+  bool ProcessDeletion(SequenceNumber prev_snapshot,
+                       bool input_already_advanced);
+
+  bool DeletionIsObsolete();
+
+  Status OutputHasExternalBlobReferences(bool* has_external_refs) const;
 
   // Given a sequence number, return the sequence number of the
   // earliest snapshot that this sequence number is visible in.
@@ -456,8 +521,6 @@ class CompactionIterator {
     }
   }
 
-  static uint64_t ComputeBlobGarbageCollectionCutoffFileNumber(
-      const CompactionProxy* compaction);
   static std::unique_ptr<BlobFetcher> CreateBlobFetcherIfNeeded(
       const CompactionProxy* compaction, const Version* input_version,
       Env::IOActivity blob_read_io_activity);
@@ -465,6 +528,7 @@ class CompactionIterator {
   CreatePrefetchBufferCollectionIfNeeded(const CompactionProxy* compaction);
 
   SequenceIterWrapper input_;
+  const MissingBlobRepairIterator* missing_blob_repair_iterator_ = nullptr;
   const Comparator* cmp_;
   MergeHelper* merge_helper_;
   const std::vector<SequenceNumber>* snapshots_;
@@ -484,6 +548,7 @@ class CompactionIterator {
   BlobFileBuilder* blob_file_builder_;
   std::unique_ptr<CompactionProxy> compaction_;
   const CompactionFilter* compaction_filter_;
+  const CompactionFilter::MergeOrder merge_order_;
   const bool filter_supports_v4_;
   const std::atomic<bool>* shutting_down_;
   const std::atomic<bool>& manual_compaction_canceled_;
@@ -557,6 +622,8 @@ class CompactionIterator {
   // If false, the iterator holds a copy of the current compaction iterator
   // output (or current key in the underlying iterator during NextFromInput()).
   bool at_next_ = false;
+  // Whether an earlier input entry of the current user key was not output.
+  bool has_consumed_earlier_entries_of_current_key_ = false;
 
   // A copy of the current internal key.
   IterKey current_key_;
@@ -574,6 +641,17 @@ class CompactionIterator {
   bool clear_and_output_next_key_ = false;
 
   MergeOutputIterator merge_out_iter_;
+  // Merge-before-filter decisions for the current batch of uncombined
+  // operands. They are made before any operand is output, so
+  // kRemoveAndSkipUntil drops the whole batch, as in the legacy order.
+  struct UncombinedDecision {
+    bool keep = true;
+    bool changed = false;
+    std::string value;
+  };
+  std::vector<UncombinedDecision> uncombined_decisions_;
+  size_t uncombined_index_ = 0;
+  bool uncombined_prefiltered_ = false;
   Status merge_until_status_;
   // PinnedIteratorsManager used to pin input_ Iterator blocks while reading
   // merge operands and then releasing them after consuming them.
@@ -614,6 +692,7 @@ class CompactionIterator {
   // it) and PrepareOutput() can skip redundant work. Reset for each candidate
   // input record and whenever the filter rewrites the entity value.
   bool entity_deserialized_{false};
+  bool output_prepared_{false};
   // "level_ptrs" holds indices that remember which file of an associated
   // level we were last checking during the last call to compaction->
   // KeyNotExistsBeyondOutputLevel(). This allows future calls to the function
@@ -636,12 +715,56 @@ class CompactionIterator {
   // just been zeroed out during bottommost compaction.
   bool last_key_seq_zeroed_{false};
 
+  // Who uses it: the swap of a kTypeValuePreferredSeqno entry (a TimedPut) to
+  // its preferred seqno in NextFromInput(), in a compaction that is not
+  // bottommost. The swap is skipped for user keys inside these ranges.
+  //
+  // Why: an atomic compaction unit is a run of adjacent files of one level
+  // that a later compaction must read together (see
+  // Compaction::PopulateWithAtomicBoundaries()). The LevelIterator of a
+  // non-L0 input level truncates the range tombstones of a file at the bounds
+  // of its whole unit, and adds them to range_del_agg_ only when it opens that
+  // file. So a tombstone in a later file of a unit can cover a key in an
+  // earlier file, or a key from another input level, after the swap, while
+  // the swap's tombstone check does not see it yet. See
+  // BuildMultiFileUnitRanges() for an example.
+  //
+  // What: the user-key ranges of the units with two or more files, over all
+  // non-L0 input levels, merged into disjoint ranges and sorted with cmp_.
+  // They are built on the first entry that needs them, so a compaction
+  // without such entries does not build them. The ranges also cover keys in
+  // the last file of a unit, where the swap would be safe. An entry whose swap
+  // is skipped keeps its own seqno and type until a later compaction swaps it.
+  //
+  // Temporary fix: this list is a narrow, temporary fix for the swap only. It
+  // also skips some swaps that are safe. Two alternatives can replace it:
+  // 1. Load every range tombstone of a unit when the LevelIterator opens the
+  //    first file of that unit. This fixes the root cause: every reader of
+  //    range_del_agg_ then sees the full coverage of the unit, and this list
+  //    is not needed. The cost is that table readers open earlier.
+  // 2. Keep the check, but make IsInMultiFileUnit() binary-search each
+  //    level's Compaction::boundaries() directly, instead of keeping a merged
+  //    copy here. This is less code with the same behavior.
+  std::vector<std::pair<std::string, std::string>> multi_file_unit_ranges_;
+  bool multi_file_unit_ranges_built_{false};
+  void BuildMultiFileUnitRanges();
+  bool IsInMultiFileUnit(const Slice& user_key);
+
   // Max seqno that can be zeroed out at last level (various reasons)
   const SequenceNumber preserve_seqno_after_ = kMaxSequenceNumber;
 
   void AdvanceInputIter() { input_.Next(); }
 
-  void SkipUntil(const Slice& skip_until) { input_.Seek(skip_until); }
+  // Advances past an input entry that will not be emitted as output.
+  void AdvanceInputIterWithoutOutput() {
+    has_consumed_earlier_entries_of_current_key_ = true;
+    input_.Next();
+  }
+
+  void SkipUntil(const Slice& skip_until) {
+    has_consumed_earlier_entries_of_current_key_ = true;
+    input_.Seek(skip_until);
+  }
 
   bool IsShuttingDown() {
     // This is a best-effort facility, so memory_order_relaxed is sufficient.

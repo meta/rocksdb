@@ -67,6 +67,11 @@ uint64_t rocksdb_table_properties_udi_is_primary_index(
   return props->rep.udi_is_primary_index;
 }
 
+uint64_t rocksdb_table_properties_standard_index_is_stub(
+    const rocksdb_table_properties_t* props) {
+  return props->rep.standard_index_is_stub;
+}
+
 uint64_t rocksdb_table_properties_filter_size(
     const rocksdb_table_properties_t* props) {
   return props->rep.filter_size;
@@ -142,6 +147,11 @@ uint64_t rocksdb_table_properties_column_family_id(
   return props->rep.column_family_id;
 }
 
+uint64_t rocksdb_table_properties_oldest_ancestor_time(
+    const rocksdb_table_properties_t* props) {
+  return props->rep.oldest_ancestor_time;
+}
+
 uint64_t rocksdb_table_properties_creation_time(
     const rocksdb_table_properties_t* props) {
   return props->rep.creation_time;
@@ -170,11 +180,6 @@ uint64_t rocksdb_table_properties_slow_compression_estimated_data_size(
 uint64_t rocksdb_table_properties_fast_compression_estimated_data_size(
     const rocksdb_table_properties_t* props) {
   return props->rep.fast_compression_estimated_data_size;
-}
-
-uint64_t rocksdb_table_properties_external_sst_file_global_seqno_offset(
-    const rocksdb_table_properties_t* props) {
-  return props->rep.external_sst_file_global_seqno_offset;
 }
 
 uint64_t rocksdb_table_properties_tail_start_offset(
@@ -210,6 +215,11 @@ uint64_t rocksdb_table_properties_index_block_restart_interval(
 uint64_t rocksdb_table_properties_separate_key_value_in_data_block(
     const rocksdb_table_properties_t* props) {
   return props->rep.separate_key_value_in_data_block;
+}
+
+uint64_t rocksdb_table_properties_lsm_info_at_creation(
+    const rocksdb_table_properties_t* props) {
+  return props->rep.lsm_info_at_creation;
 }
 
 const char* rocksdb_table_properties_db_id(
@@ -478,6 +488,16 @@ uint64_t rocksdb_compaction_file_info_file_number(
 uint64_t rocksdb_compaction_file_info_oldest_blob_file_number(
     const rocksdb_compaction_file_info_t* info) {
   return info->rep.oldest_blob_file_number;
+}
+
+uint64_t rocksdb_compaction_file_info_file_size(
+    const rocksdb_compaction_file_info_t* info) {
+  return info->rep.file_size;
+}
+
+uint32_t rocksdb_compaction_file_info_temperature(
+    const rocksdb_compaction_file_info_t* info) {
+  return static_cast<uint32_t>(info->rep.temperature);
 }
 
 /* BlobFileAdditionInfo */

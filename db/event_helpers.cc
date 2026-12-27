@@ -73,9 +73,9 @@ void EventHelpers::LogAndNotifyTableFileCreationFinished(
     const std::vector<std::shared_ptr<EventListener>>& listeners,
     const std::string& db_name, const std::string& cf_name,
     const std::string& file_path, int job_id, const FileDescriptor& fd,
-    uint64_t oldest_blob_file_number, const TableProperties& table_properties,
-    TableFileCreationReason reason, const Status& s,
-    const std::string& file_checksum,
+    uint64_t oldest_blob_file_number, Temperature temperature,
+    const TableProperties& table_properties, TableFileCreationReason reason,
+    const Status& s, const std::string& file_checksum,
     const std::string& file_checksum_func_name) {
   if (!event_logger && listeners.empty()) {
     s.PermitUncheckedError();
@@ -136,9 +136,9 @@ void EventHelpers::LogAndNotifyTableFileCreationFinished(
               << table_properties.property_collectors_names << "compression"
               << table_properties.compression_name << "compression_options"
               << table_properties.compression_options << "creation_time"
-              << table_properties.creation_time << "oldest_key_time"
-              << table_properties.newest_key_time << "newest_key_time"
-              << table_properties.oldest_key_time << "file_creation_time"
+              << table_properties.oldest_ancestor_time << "oldest_key_time"
+              << table_properties.oldest_key_time << "newest_key_time"
+              << table_properties.newest_key_time << "file_creation_time"
               << table_properties.file_creation_time
               << "slow_compression_estimated_data_size"
               << table_properties.slow_compression_estimated_data_size
@@ -186,6 +186,7 @@ void EventHelpers::LogAndNotifyTableFileCreationFinished(
   info.cf_name = cf_name;
   info.file_path = file_path;
   info.file_size = fd.file_size;
+  info.temperature = temperature;
   info.job_id = job_id;
   info.table_properties = table_properties;
   info.reason = reason;
@@ -201,7 +202,7 @@ void EventHelpers::LogAndNotifyTableFileCreationFinished(
 void EventHelpers::LogAndNotifyTableFileDeletion(
     EventLogger* event_logger, int job_id, uint64_t file_number,
     const std::string& file_path, const Status& status,
-    const std::string& dbname,
+    const std::string& dbname, const std::string& db_session_id,
     const std::vector<std::shared_ptr<EventListener>>& listeners) {
   if (!event_logger && listeners.empty()) {
     status.PermitUncheckedError();
@@ -213,7 +214,8 @@ void EventHelpers::LogAndNotifyTableFileDeletion(
     AppendCurrentTime(&jwriter);
 
     jwriter << "job" << job_id << "event" << "table_file_deletion"
-            << "file_number" << file_number << "status" << status.ToString();
+            << "file_number" << file_number << "db_session_id" << db_session_id
+            << "status" << status.ToString();
 
     jwriter.EndObject();
 
@@ -322,7 +324,7 @@ void EventHelpers::LogAndNotifyBlobFileDeletion(
     EventLogger* event_logger,
     const std::vector<std::shared_ptr<EventListener>>& listeners, int job_id,
     uint64_t file_number, const std::string& file_path, const Status& status,
-    const std::string& dbname) {
+    const std::string& dbname, const std::string& db_session_id) {
   if (!event_logger && listeners.empty()) {
     status.PermitUncheckedError();
     return;
@@ -333,7 +335,8 @@ void EventHelpers::LogAndNotifyBlobFileDeletion(
     AppendCurrentTime(&jwriter);
 
     jwriter << "job" << job_id << "event" << "blob_file_deletion"
-            << "file_number" << file_number << "status" << status.ToString();
+            << "file_number" << file_number << "db_session_id" << db_session_id
+            << "status" << status.ToString();
 
     jwriter.EndObject();
     event_logger->Log(jwriter);

@@ -23,23 +23,34 @@
 #include "rocksdb/options.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "util/cast_util.h"
+#include "util/coro_utils.h"
 #include "util/set_comparator.h"
 #include "util/string_util.h"
 #include "utilities/transactions/pessimistic_transaction.h"
 #include "utilities/transactions/pessimistic_transaction_db.h"
 #include "utilities/transactions/write_prepared_txn.h"
 
+#if USE_COROUTINES
+#include "rocksdb/utilities/coro_stackable_db.h"
+#endif
+
 namespace ROCKSDB_NAMESPACE {
 enum SnapshotBackup : bool { kUnbackedByDBSnapshot, kBackedByDBSnapshot };
+
+#if USE_COROUTINES
+using WritePreparedTxnDBBase = CoroStackableDBBase<PessimisticTransactionDB>;
+#else
+using WritePreparedTxnDBBase = PessimisticTransactionDB;
+#endif
 
 // A PessimisticTransactionDB that writes data to DB after prepare phase of 2PC.
 // In this way some data in the DB might not be committed. The DB provides
 // mechanisms to tell such data apart from committed data.
-class WritePreparedTxnDB : public PessimisticTransactionDB {
+class WritePreparedTxnDB : public WritePreparedTxnDBBase {
  public:
   explicit WritePreparedTxnDB(DB* db,
                               const TransactionDBOptions& txn_db_options)
-      : PessimisticTransactionDB(db, txn_db_options),
+      : WritePreparedTxnDBBase(db, txn_db_options),
         SNAPSHOT_CACHE_BITS(txn_db_options.wp_snapshot_cache_bits),
         SNAPSHOT_CACHE_SIZE(static_cast<size_t>(1ull << SNAPSHOT_CACHE_BITS)),
         COMMIT_CACHE_BITS(txn_db_options.wp_commit_cache_bits),
@@ -50,7 +61,7 @@ class WritePreparedTxnDB : public PessimisticTransactionDB {
 
   explicit WritePreparedTxnDB(StackableDB* db,
                               const TransactionDBOptions& txn_db_options)
-      : PessimisticTransactionDB(db, txn_db_options),
+      : WritePreparedTxnDBBase(db, txn_db_options),
         SNAPSHOT_CACHE_BITS(txn_db_options.wp_snapshot_cache_bits),
         SNAPSHOT_CACHE_SIZE(static_cast<size_t>(1ull << SNAPSHOT_CACHE_BITS)),
         COMMIT_CACHE_BITS(txn_db_options.wp_commit_cache_bits),
@@ -59,7 +70,7 @@ class WritePreparedTxnDB : public PessimisticTransactionDB {
     Init(txn_db_options);
   }
 
-  virtual ~WritePreparedTxnDB();
+  ~WritePreparedTxnDB() override;
 
   Status Initialize(const std::vector<size_t>& compaction_enabled_cf_indices,
                     const std::vector<ColumnFamilyHandle*>& handles) override;
@@ -83,15 +94,96 @@ class WritePreparedTxnDB : public PessimisticTransactionDB {
                        size_t batch_cnt, WritePreparedTxn* txn);
 
   using DB::Get;
-  Status Get(const ReadOptions& _read_options,
-             ColumnFamilyHandle* column_family, const Slice& key,
-             PinnableSlice* value, std::string* timestamp) override;
+  DECLARE_SYNC_AND_ASYNC_OVERRIDE(Status, Get, const ReadOptions& _read_options,
+                                  ColumnFamilyHandle* column_family,
+                                  const Slice& key, PinnableSlice* value,
+                                  std::string* timestamp);
+  using DB::GetAsync;
+
+  using DB::GetEntity;
+  DECLARE_SYNC_AND_ASYNC_OVERRIDE(Status, GetEntity, const ReadOptions& options,
+                                  ColumnFamilyHandle* column_family,
+                                  const Slice& key,
+                                  PinnableWideColumns* columns);
+  DECLARE_SYNC_AND_ASYNC_OVERRIDE(Status, GetEntity, const ReadOptions& options,
+                                  const Slice& key,
+                                  PinnableAttributeGroups* result);
+
+  using DB::GetWithMetadata;
+  Status GetWithMetadata(const ReadOptions& options,
+                         ColumnFamilyHandle* column_family, const Slice& key,
+                         PinnableSlice* value,
+                         OutputMetadata* output_metadata) override;
+
+  using DB::GetEntityWithMetadata;
+  Status GetEntityWithMetadata(const ReadOptions& options,
+                               ColumnFamilyHandle* column_family,
+                               const Slice& key, PinnableWideColumns* columns,
+                               OutputMetadata* output_metadata) override;
 
   using DB::MultiGet;
-  void MultiGet(const ReadOptions& _read_options, const size_t num_keys,
-                ColumnFamilyHandle** column_families, const Slice* keys,
-                PinnableSlice* values, std::string* timestamps,
-                Status* statuses, const bool sorted_input) override;
+  // Without ReadOptions::snapshot, a batch of two or more keys reads all keys
+  // at one implicit snapshot, as ReadOptions::snapshot describes, with these
+  // limits:
+  // - With DBOptions::row_cache, the batch reads each key at its own sequence
+  //   number, so a concurrent write can be visible to some keys and not to
+  //   others, and each key can return TryAgain on its own. See the comment in
+  //   the implementation for why.
+  // - Without row_cache, the batch can rarely return TryAgain for every key,
+  //   when a concurrent commit-cache eviction races with taking the snapshot.
+  //   The caller can retry the call.
+  // - Without row_cache, on a DB whose memtable does not support snapshots,
+  //   the batch returns NotSupported for every key.
+  // - Without row_cache, the batch reads again when an external file
+  //   ingestion into any column family installs its files during the read,
+  //   because each key takes the current SuperVersion, and an ingested file
+  //   with sequence number 0 is visible to every snapshot. Before each new
+  //   attempt the batch waits until no ingestion is installing files. The
+  //   wait does not check ReadOptions::deadline. After kMaxBatchReadAttempts
+  //   attempts that each overlap an ingestion install, the batch returns
+  //   TryAgain for every key. Because the batch reads again when an ingestion
+  //   installs files during its read, its snapshot does not count as a live
+  //   snapshot for an ingestion (see SnapshotImpl::ignored_by_ingestion_), so
+  //   it does not make the ingested files take a global sequence number.
+  //   If an attempt that must read again has a key with a hard error (any
+  //   status other than OK, NotFound and Incomplete), the batch does not read
+  //   again: each key with a hard error keeps its error, and every other key
+  //   returns TryAgain.
+  // - An ingested file that took a global sequence number has no commit-cache
+  //   entry, so while an older transaction is still prepared, the batch may
+  //   not see its keys until the commit-cache eviction boundary passes the
+  //   file's sequence number. If the boundary passes it during the batch, some
+  //   keys can see the file and others not. A planned follow-up change fixes
+  //   the visibility of ingested sequence numbers.
+  DECLARE_SYNC_AND_ASYNC_OVERRIDE(void, MultiGet,
+                                  const ReadOptions& _read_options,
+                                  const size_t num_keys,
+                                  ColumnFamilyHandle** column_families,
+                                  const Slice* keys, PinnableSlice* values,
+                                  std::string* timestamps, Status* statuses,
+                                  const bool sorted_input);
+  using DB::MultiGetAsync;
+
+  using DB::MultiGetWithMetadata;
+  void MultiGetWithMetadata(const ReadOptions& options, const size_t num_keys,
+                            ColumnFamilyHandle* const* column_families,
+                            const Slice* keys, PinnableSlice* values,
+                            Status* statuses,
+                            MultiGetOutputMetadata* output_metadata,
+                            const bool sorted_input) override;
+
+  using DB::MultiGetEntityWithMetadata;
+  void MultiGetEntityWithMetadata(const ReadOptions& options, size_t num_keys,
+                                  ColumnFamilyHandle* const* column_families,
+                                  const Slice* keys,
+                                  PinnableWideColumns* results,
+                                  Status* statuses,
+                                  MultiGetOutputMetadata* output_metadata,
+                                  bool sorted_input) override;
+  void MultiGetEntityWithMetadata(
+      const ReadOptions& options, size_t num_keys, const Slice* keys,
+      PinnableAttributeGroups* results,
+      MultiGetOutputMetadata* output_metadata) override;
 
   using DB::NewIterator;
   Iterator* NewIterator(const ReadOptions& _read_options,
@@ -99,6 +191,9 @@ class WritePreparedTxnDB : public PessimisticTransactionDB {
 
   using DB::NewIterators;
   Status NewIterators(const ReadOptions& _read_options,
+                      const std::vector<ColumnFamilyHandle*>& column_families,
+                      std::vector<Iterator*>* iterators) override;
+  Status NewIterators(const std::vector<ReadOptions>& read_options,
                       const std::vector<ColumnFamilyHandle*>& column_families,
                       std::vector<Iterator*>* iterators) override;
 
@@ -169,7 +264,8 @@ class WritePreparedTxnDB : public PessimisticTransactionDB {
     // commit cache, ii) delayed prepared, commit cache again. In this way if
     // the first query to commit cache missed the commit, the 2nd will catch it.
     bool was_empty;
-    SequenceNumber max_evicted_seq_lb, max_evicted_seq_ub;
+    SequenceNumber max_evicted_seq_lb;
+    SequenceNumber max_evicted_seq_ub;
     CommitEntry64b dont_care;
     auto indexed_seq = prep_seq % COMMIT_CACHE_SIZE;
     size_t repeats = 0;
@@ -512,6 +608,8 @@ class WritePreparedTxnDB : public PessimisticTransactionDB {
   friend class WritePreparedTransactionTest_IsInSnapshotReleased_Test;
   friend class WritePreparedTransactionTest_IsInSnapshot_Test;
   friend class WritePreparedTransactionTest_NewSnapshotLargerThanMax_Test;
+  friend class
+      WritePreparedTransactionTest_MultiGetEvictionRaceReturnsTryAgain_Test;
   friend class WritePreparedTransactionTest_MaxCatchupWithNewSnapshot_Test;
   friend class WritePreparedTransactionTest_MaxCatchupWithUnbackedSnapshot_Test;
   friend class
@@ -524,8 +622,45 @@ class WritePreparedTxnDB : public PessimisticTransactionDB {
   friend class WritePreparedTransactionTest_SmallestUnCommittedSeq_Test;
   friend class WriteUnpreparedTxn;
   friend class WriteUnpreparedTxnDB;
-  friend class WriteUnpreparedTransactionTest_RecoveryTest_Test;
+  friend class WriteUnpreparedTransactionTest;
   friend class MultiOpsTxnsStressTest;
+
+  // The implementation of GetSnapshotInternal(for_ww_conflict_check), which
+  // passes a null read_only_status and ignored_by_ingestion=false. In that
+  // mode the function may write, through AdvanceSeqByOne(). A non-null
+  // read_only_status selects a read-only mode for reads that must never write
+  // to the DB, such as the implicit snapshot of a MultiGet batch. When
+  // read_only_status is not null and the snapshot is taken, the function
+  // returns the snapshot and leaves *read_only_status unchanged, so the caller
+  // should pass an OK status. In two cases it instead returns nullptr and sets
+  // *read_only_status, rather than failing an assert or writing:
+  // - NotSupported: a memtable of this DB does not support snapshots.
+  // - TryAgain: the new snapshot is not above future_max_evicted_seq_ after a
+  //   concurrent commit-cache eviction. With a null read_only_status, the
+  //   function would then call AdvanceSeqByOne, which prepares and commits an
+  //   empty transaction to move the sequence number forward.
+  // If ignored_by_ingestion is true, the snapshot is also marked
+  // SnapshotImpl::ignored_by_ingestion_, so a concurrent ingestion can add
+  // files with sequence number 0 that this snapshot sees. Only a caller that
+  // reads again when DBImpl's ingestion_state_counter_ changes, as MultiGet()
+  // does, may pass true; it also requires a non-null read_only_status.
+  SnapshotImpl* GetSnapshotInternal(bool for_ww_conflict_check,
+                                    Status* read_only_status,
+                                    bool ignored_by_ingestion);
+
+  // A MultiGet batch without ReadOptions::snapshot reads again when an
+  // ingestion was installed during the batch (DBImpl's
+  // ingestion_state_counter_ changed). Before each new attempt it waits for
+  // the install in progress to end, so running out of attempts needs each of
+  // them to overlap an ingestion install (the first can already be in progress
+  // when the call starts). The value 3 is a small bound for that rare case;
+  // after it the batch returns TryAgain for every key.
+  static constexpr int kMaxBatchReadAttempts = 3;
+
+  // Takes the DB mutex and waits on bg_cv_ until DBImpl's
+  // ingestion_state_counter_ is even, that is, until no ingestion is installing
+  // files. It does not check ReadOptions::deadline.
+  void WaitForIngestionInstall();
 
   void Init(const TransactionDBOptions& txn_db_opts);
 
@@ -545,8 +680,9 @@ class WritePreparedTxnDB : public PessimisticTransactionDB {
     return s;
   }
 
-  Status GetImpl(const ReadOptions& options, ColumnFamilyHandle* column_family,
-                 const Slice& key, PinnableSlice* value);
+  DECLARE_SYNC_AND_ASYNC(Status, GetImpl, const ReadOptions& options,
+                         ColumnFamilyHandle* column_family, const Slice& key,
+                         PinnableSlice* value);
 
   // A heap with the amortized O(1) complexity for erase. It uses one extra heap
   // to keep track of erased entries that are not yet on top of the main heap.
@@ -563,6 +699,13 @@ class WritePreparedTxnDB : public PessimisticTransactionDB {
     friend class WritePreparedTxnDB;
 
    public:
+    PreparedHeap() = default;
+    // No copying allowed
+    PreparedHeap(const PreparedHeap&) = delete;
+    PreparedHeap& operator=(const PreparedHeap&) = delete;
+    PreparedHeap(PreparedHeap&&) = delete;
+    PreparedHeap& operator=(PreparedHeap&&) = delete;
+
     ~PreparedHeap() {
       if (!TEST_CRASH_) {
         assert(heap_.empty());
@@ -851,7 +994,15 @@ class WritePreparedTxnReadCallback : public ReadCallback {
     (void)backed_by_snapshot_;  // to silence unused private field warning
   }
 
-  virtual ~WritePreparedTxnReadCallback() {
+  // No copying allowed
+  WritePreparedTxnReadCallback(const WritePreparedTxnReadCallback&) = delete;
+  WritePreparedTxnReadCallback& operator=(const WritePreparedTxnReadCallback&) =
+      delete;
+  WritePreparedTxnReadCallback(WritePreparedTxnReadCallback&&) = delete;
+  WritePreparedTxnReadCallback& operator=(WritePreparedTxnReadCallback&&) =
+      delete;
+
+  ~WritePreparedTxnReadCallback() override {
     // If it is not backed by snapshot, the caller must check validity
     assert(valid_checked_ || backed_by_snapshot_ == kBackedByDBSnapshot);
   }

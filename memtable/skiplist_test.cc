@@ -9,9 +9,14 @@
 
 #include "memtable/skiplist.h"
 
+#include <atomic>
+#include <cstdio>
 #include <set>
+#include <string>
+#include <utility>
 
 #include "memory/arena.h"
+#include "port/port.h"
 #include "rocksdb/env.h"
 #include "test_util/testharness.h"
 #include "util/hash.h"

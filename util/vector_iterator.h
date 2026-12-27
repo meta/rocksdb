@@ -2,13 +2,18 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
+#include <cstddef>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "db/dbformat.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/iterator.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #include "table/internal_iterator.h"
 
 namespace ROCKSDB_NAMESPACE {

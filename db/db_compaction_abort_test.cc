@@ -3,24 +3,47 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <condition_variable>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
-#include <set>
+#include <optional>
+#include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
-#include "db/compaction/compaction_job.h"
-#include "db/db_impl/db_impl_secondary.h"
+#include "db/column_family.h"
+#include "db/db_impl/db_impl.h"
 #include "db/db_test_util.h"
+#include "file/file_util.h"
+#include "gtest/gtest.h"
 #include "options/options_helper.h"
+#include "port/port.h"
 #include "port/stack_trace.h"
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/db.h"
+#include "rocksdb/env.h"
 #include "rocksdb/listener.h"
+#include "rocksdb/metadata.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/sst_file_writer.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/universal_compaction.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
+#include "util/mutexlock.h"
+#include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -188,8 +211,11 @@ class SyncPointAbortHelper {
 
   // Clean up sync points and wait for abort completion in one call
   void CleanupAndWait() {
-    CleanupSyncPoints();
+    // We hold no DB mutex, and the wait releases abort_mutex_. Keeping sync
+    // points enabled lets the worker observe the abort and exit, so the abort
+    // thread can finish before cleanup.
     WaitForAbortCompletion();
+    CleanupSyncPoints();
   }
 
  private:
@@ -358,6 +384,7 @@ class DBCompactionAbortStyleTest
         options.compaction_options_fifo.allow_compaction = true;
         options.max_open_files = -1;  // Required for FIFO compaction
         break;
+      case kCompactionStyleNone:
       default:
         break;
     }
@@ -691,6 +718,71 @@ TEST_F(DBCompactionAbortTest, ResumeRestoresParkedAutomaticCompaction) {
   CleanupSyncPoints();
   ASSERT_OK(dbfull()->TEST_WaitForCompact());
   ASSERT_LT(NumTableFilesAtLevel(0, 1), l0_files_before_resume);
+}
+
+// An automatic compaction aborted after it was picked releases its input
+// files. ResumeAllCompactions() must schedule the column family again without
+// a new flush, and WaitForCompact() must not wait for it while aborted.
+TEST_F(DBCompactionAbortTest, ResumeAllCompactionsRequeuesAbortedCompaction) {
+  constexpr int kCompactionTrigger = 4;
+  Options options = CurrentOptions();
+  options.level0_file_num_compaction_trigger = kCompactionTrigger;
+  options.disable_auto_compactions = false;
+  Reopen(options);
+
+  SyncPointAbortHelper helper("CompactionJob::ProcessKeyValueCompaction:Start");
+  helper.Setup(dbfull());
+
+  PopulateData(/*num_files=*/kCompactionTrigger, /*keys_per_file=*/100,
+               /*value_size=*/1000);
+  helper.CleanupAndWait();
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_EQ(kCompactionTrigger, NumTableFilesAtLevel(0));
+
+  dbfull()->ResumeAllCompactions();
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_EQ(0, NumTableFilesAtLevel(0));
+  VerifyDataIntegrity(/*num_keys=*/100);
+}
+
+// Same as above with AbortCompactions() and ResumeCompactions() on one column
+// family.
+TEST_F(DBCompactionAbortTest, ResumeCompactionsRequeuesAbortedCompaction) {
+  constexpr int kCompactionTrigger = 4;
+  Options options = CurrentOptions();
+  options.level0_file_num_compaction_trigger = kCompactionTrigger;
+  options.disable_auto_compactions = false;
+  CreateAndReopenWithCF({"target"}, options);
+
+  AbortSynchronizer abort_sync;
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency({
+      {"DBImpl::AbortCompactions:FlagSet",
+       "DBCompactionAbortTest::ResumeCompactionsRequeues:WaitForAbort"},
+  });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::ProcessKeyValueCompaction:Start", [&](void* /*arg*/) {
+        abort_sync.TriggerAbort(dbfull(), handles_[1]);
+        TEST_SYNC_POINT_CALLBACK(
+            "DBCompactionAbortTest::ResumeCompactionsRequeues:WaitForAbort",
+            nullptr);
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  Random rnd(301);
+  for (int file = 0; file < kCompactionTrigger; ++file) {
+    for (int key = 0; key < 100; ++key) {
+      ASSERT_OK(Put(1, Key(key), rnd.RandomString(1000)));
+    }
+    ASSERT_OK(Flush(1));
+  }
+  abort_sync.WaitForAbortCompletion();
+  CleanupSyncPoints();
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_EQ(kCompactionTrigger, NumTableFilesAtLevel(0, 1));
+
+  dbfull()->ResumeCompactions(handles_[1]);
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_EQ(0, NumTableFilesAtLevel(0, 1));
 }
 
 TEST_F(DBCompactionAbortTest, DropColumnFamilyReleasesParkedCompaction) {
@@ -1247,6 +1339,7 @@ TEST_F(DBCompactionAbortTest, AbortWithInProgressFileCleanup) {
     std::vector<uint64_t> blob_file_numbers;
     ColumnFamilyMetaData cf_meta;
     dbfull()->GetColumnFamilyMetaData(db_->DefaultColumnFamily(), &cf_meta);
+    blob_file_numbers.reserve(cf_meta.blob_files.size());
     for (const auto& blob_meta : cf_meta.blob_files) {
       blob_file_numbers.push_back(blob_meta.blob_file_number);
     }

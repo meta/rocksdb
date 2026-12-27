@@ -548,6 +548,25 @@ public interface ColumnFamilyOptionsInterface<T extends ColumnFamilyOptionsInter
   int minTombstonesForRangeConversion();
 
   /**
+   * Sets the range tombstone count at which read-path conversions stop invalidating the
+   * active memtable's range tombstone cache. Applies when read-path conversion is enabled.
+   * The count includes user-issued and converted range tombstones. The default is 300.
+   *
+   * @param threshold the range tombstone count, represented as an unsigned int, or 0 to disable
+   * @return the reference to the current options
+   */
+  @Experimental("Caution: the range tombstone conversion cache threshold is experimental")
+  T setRangeTombstoneConversionCacheInvalidationThreshold(int threshold);
+
+  /**
+   * Returns the range tombstone count at which read-path conversions stop invalidating the cache.
+   *
+   * @return the threshold as an unsigned int, or 0 if disabled
+   */
+  @Experimental("Caution: the range tombstone conversion cache threshold is experimental")
+  int rangeTombstoneConversionCacheInvalidationThreshold();
+
+  /**
    * Compaction concurrent thread limiter for the column family.
    * If non-nullptr, use given concurrent thread limiter to control
    * the max outstanding compaction tasks. Limiter can be shared with

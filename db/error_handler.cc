@@ -5,11 +5,15 @@
 //
 #include "db/error_handler.h"
 
+#include <cinttypes>
+
 #include "db/db_impl/db_impl.h"
 #include "db/event_helpers.h"
+#include "db/job_context.h"
 #include "file/sst_file_manager_impl.h"
 #include "logging/logging.h"
 #include "port/lang.h"
+#include "util/hash_containers.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -293,7 +297,9 @@ void ErrorHandler::CancelErrorRecoveryForShutDown() {
 // also track the error separately in recovery_error_ so we can tell in the
 // end whether recovery succeeded or not
 void ErrorHandler::HandleKnownErrors(const Status& bg_err,
-                                     BackgroundErrorReason reason) {
+                                     BackgroundErrorReason reason,
+                                     const DBRecoverContext& context,
+                                     bool allow_auto_recovery) {
   db_mutex_->AssertHeld();
   if (bg_err.ok()) {
     return;
@@ -302,7 +308,6 @@ void ErrorHandler::HandleKnownErrors(const Status& bg_err,
   bool paranoid = db_options_.paranoid_checks;
   Status::Severity sev = Status::Severity::kFatalError;
   Status new_bg_err;
-  DBRecoverContext context;
   bool found = false;
 
   {
@@ -332,13 +337,7 @@ void ErrorHandler::HandleKnownErrors(const Status& bg_err,
 
   new_bg_err = Status(bg_err, sev);
 
-  // Check if recovery is currently in progress. If it is, we will save this
-  // error so we can check it at the end to see if recovery succeeded or not
-  if (recovery_in_prog_ && recovery_error_.ok()) {
-    recovery_error_ = status_to_io_status(Status(new_bg_err));
-  }
-
-  bool auto_recovery = auto_recovery_;
+  bool auto_recovery = allow_auto_recovery && auto_recovery_;
   if (new_bg_err.severity() >= Status::Severity::kFatalError && auto_recovery) {
     auto_recovery = false;
   }
@@ -350,12 +349,42 @@ void ErrorHandler::HandleKnownErrors(const Status& bg_err,
   }
 
   if (!new_bg_err.ok()) {
+    uint64_t recorded_recovery_error_gen = 0;
+    if (recovery_in_prog_ && recovery_error_.ok()) {
+      // Record immediately under db_mutex_ before NotifyOnBackgroundError()
+      // unlocks it, so a concurrent ClearBGError() cannot observe OK and a
+      // listener clearing *bg_error to OK cannot leave WaitForFlushMemTables()
+      // hanging. Start with kNoError severity until the listener finalizes s.
+      recovery_error_ =
+          status_to_io_status(Status(new_bg_err, Status::Severity::kNoError));
+      recorded_recovery_error_gen = ++recovery_error_generation_;
+    }
     Status s = new_bg_err;
     EventHelpers::NotifyOnBackgroundError(db_options_.listeners, reason, &s,
                                           db_mutex_, &auto_recovery);
-    if (!s.ok() && (s.severity() > bg_error_.severity())) {
+    if (recorded_recovery_error_gen != 0 && recovery_in_prog_ &&
+        recovery_error_generation_ == recorded_recovery_error_gen && !s.ok()) {
+      // Apply the listener-adjusted severity to recovery_error_ only when:
+      // 1. this call recorded the provisional step-1 entry
+      //    (recorded_recovery_error_gen != 0),
+      // 2. recovery is still active (recovery_in_prog_),
+      // 3. no reset or newer recovery attempt replaced recovery_error_ while
+      //    db_mutex_ was unlocked (generation still matches), and
+      // 4. the listener did not clear *bg_error to OK (!s.ok(); clearing keeps
+      //    the step-1 non-OK kNoError entry so the attempt still fails).
+      // Build from new_bg_err rather than s to preserve new_bg_err's I/O
+      // metadata (retryable, data_loss, scope, subcode) even if a listener
+      // rebuilt s.
+      recovery_error_ = status_to_io_status(Status(new_bg_err, s.severity()));
+      ++recovery_error_generation_;
+    }
+    if (!s.ok() && s.severity() > bg_error_.severity()) {
       bg_error_ = s;
+      UpdateRecoveryContext(context, /*replace_existing_context=*/true);
     } else {
+      if (!s.ok()) {
+        UpdateRecoveryContext(context, /*replace_existing_context=*/false);
+      }
       ROCKS_LOG_INFO(db_options_.info_log,
                      "ErrorHandler: Hit less severe background error\n");
 
@@ -371,7 +400,6 @@ void ErrorHandler::HandleKnownErrors(const Status& bg_err,
       "ErrorHandler: Set regular background error, auto_recovery=%d, stop=%d\n",
       int{auto_recovery}, int{stop});
 
-  recover_context_ = context;
   if (auto_recovery) {
     recovery_in_prog_ = true;
 
@@ -407,11 +435,34 @@ void ErrorHandler::HandleKnownErrors(const Status& bg_err,
 //       to a soft error. Note that, it includes the case that IO error happens
 //       in SST or manifest write during flush. Auto resume will be called.
 //    c) all other errors are mapped to hard error. Auto resume will be called.
+//    If auto resume is disabled (max_bgerror_resume_count <= 0), all of the
+//    above are mapped to hard error and wait for a manual DB::Resume().
 // 3) for other cases, HandleKnownErrors(const Status& bg_err,
 //    BackgroundErrorReason reason) will be called to handle other error cases
 //    such as delegating to SstFileManager to handle no space error.
 void ErrorHandler::SetBGError(const Status& bg_status,
                               BackgroundErrorReason reason, bool wal_related) {
+  SetBGErrorImpl(bg_status, reason, wal_related, DBRecoverContext(),
+                 /*allow_auto_recovery=*/true);
+}
+
+void ErrorHandler::SetBGError(const Status& bg_status,
+                              BackgroundErrorReason reason, bool wal_related,
+                              DBRecoverContext context) {
+  SetBGErrorImpl(bg_status, reason, wal_related, std::move(context),
+                 /*allow_auto_recovery=*/true);
+}
+
+void ErrorHandler::SetBGErrorNoAutoRecovery(const Status& bg_status,
+                                            BackgroundErrorReason reason) {
+  SetBGErrorImpl(bg_status, reason, /*wal_related=*/false, DBRecoverContext(),
+                 /*allow_auto_recovery=*/false);
+}
+
+void ErrorHandler::SetBGErrorImpl(const Status& bg_status,
+                                  BackgroundErrorReason reason,
+                                  bool wal_related, DBRecoverContext context,
+                                  bool allow_auto_recovery) {
   db_mutex_->AssertHeld();
   Status tmp_status = bg_status;
   IOStatus bg_io_err = status_to_io_status(std::move(tmp_status));
@@ -421,25 +472,40 @@ void ErrorHandler::SetBGError(const Status& bg_status,
   }
   ROCKS_LOG_WARN(db_options_.info_log, "Background IO error %s, reason %d",
                  bg_io_err.ToString().c_str(), static_cast<int>(reason));
+  if (context.failed_wal_number != 0) {
+    ROCKS_LOG_WARN(
+        db_options_.info_log,
+        "[WAL recovery] Quarantined WALs through #%" PRIu64
+        " after a file-scoped error; indeterminate sequence range=[%" PRIu64
+        ", %" PRIu64 "], status=%s",
+        context.failed_wal_number, context.failed_wal_sequence_start,
+        context.failed_wal_sequence, bg_io_err.ToString().c_str());
+  }
 
   RecordStats({ERROR_HANDLER_BG_ERROR_COUNT, ERROR_HANDLER_BG_IO_ERROR_COUNT},
               {} /* int_histograms */);
 
   Status new_bg_io_err = bg_io_err;
-  DBRecoverContext context;
   if (bg_io_err.GetScope() != IOStatus::IOErrorScope::kIOErrorScopeFile &&
       bg_io_err.GetDataLoss()) {
     // First, data loss (non file scope) is treated as unrecoverable error. So
     // it can directly overwrite any existing bg_error_.
     bool auto_recovery = false;
     Status bg_err(new_bg_io_err, Status::Severity::kUnrecoverableError);
-    CheckAndSetRecoveryAndBGError(bg_err);
+    if (!allow_auto_recovery) {
+      EventHelpers::NotifyOnBackgroundError(db_options_.listeners, reason,
+                                            &bg_err, db_mutex_, &auto_recovery);
+      if (!bg_err.ok()) {
+        CheckAndSetRecoveryAndBGError(bg_err, context);
+      }
+      return;
+    }
+    CheckAndSetRecoveryAndBGError(bg_err, context);
     ROCKS_LOG_INFO(
         db_options_.info_log,
         "ErrorHandler: Set background IO error as unrecoverable error\n");
     EventHelpers::NotifyOnBackgroundError(db_options_.listeners, reason,
                                           &bg_err, db_mutex_, &auto_recovery);
-    recover_context_ = context;
     return;
   }
   if (wal_related) {
@@ -449,21 +515,19 @@ void ErrorHandler::SetBGError(const Status& bg_status,
   }
   if (db_options_.manual_wal_flush && wal_related && bg_io_err.IsIOError()) {
     // With manual_wal_flush, a WAL write failure can drop buffered WAL writes.
-    // Memtables and WAL then become inconsistent. A successful memtable flush
-    // on one CF can cause CFs to be inconsistent upon restart. Before we fix
-    // the bug in auto recovery from WAL write failures that can flush one CF
-    // at a time, we set the error severity to fatal to disallow auto recovery.
-    // TODO: remove parameter `wal_related` once we can automatically recover
-    //  from WAL write failures.
+    // Memtables and WAL can then become inconsistent. Full error recovery now
+    // flushes all CFs atomically, but automatically recovering this case still
+    // needs dedicated analysis and testing. Keep the error fatal until then.
+    // TODO: Re-evaluate `wal_related` and automatic recovery for
+    //  manual_wal_flush WAL failures.
     bool auto_recovery = false;
     Status bg_err(new_bg_io_err, Status::Severity::kFatalError);
-    CheckAndSetRecoveryAndBGError(bg_err);
+    CheckAndSetRecoveryAndBGError(bg_err, context);
     ROCKS_LOG_WARN(db_options_.info_log,
                    "ErrorHandler: A potentially WAL error happened, set "
                    "background IO error as fatal error\n");
     EventHelpers::NotifyOnBackgroundError(db_options_.listeners, reason,
                                           &bg_err, db_mutex_, &auto_recovery);
-    recover_context_ = context;
     return;
   }
 
@@ -483,7 +547,8 @@ void ErrorHandler::SetBGError(const Status& bg_status,
                 {} /* int_histograms */);
     ROCKS_LOG_INFO(db_options_.info_log,
                    "ErrorHandler: Set background retryable IO error\n");
-    if (BackgroundErrorReason::kCompaction == reason) {
+    const bool auto_resume_enabled = db_options_.max_bgerror_resume_count > 0;
+    if (BackgroundErrorReason::kCompaction == reason && auto_resume_enabled) {
       // We map the retryable IO error during compaction to soft error. Since
       // compaction can reschedule by itself. We will not set the BG error in
       // this case
@@ -503,8 +568,14 @@ void ErrorHandler::SetBGError(const Status& bg_status,
     }
 
     Status::Severity severity;
-    if (BackgroundErrorReason::kFlushNoWAL == reason ||
-        BackgroundErrorReason::kManifestWriteNoWAL == reason) {
+    if (!auto_resume_enabled) {
+      // Without auto resume, nothing retries or recovers from the error on the
+      // user's behalf, so stop writes until the user calls DB::Resume(). This
+      // includes compaction and no-WAL flush errors, which would otherwise be
+      // retried by compaction or tolerated as soft errors.
+      severity = Status::Severity::kHardError;
+    } else if (BackgroundErrorReason::kFlushNoWAL == reason ||
+               BackgroundErrorReason::kManifestWriteNoWAL == reason) {
       // When the BG Retryable IO error reason is flush without WAL,
       // We map it to a soft error. At the same time, all the background work
       // should be stopped except the BG work from recovery. Therefore, we
@@ -519,30 +590,67 @@ void ErrorHandler::SetBGError(const Status& bg_status,
       severity = Status::Severity::kHardError;
     }
     Status bg_err(new_bg_io_err, severity);
-    CheckAndSetRecoveryAndBGError(bg_err);
-    recover_context_ = context;
-    bool auto_recovery = db_options_.max_bgerror_resume_count > 0;
+    if (!allow_auto_recovery) {
+      bool auto_recovery = false;
+      EventHelpers::NotifyOnBackgroundError(db_options_.listeners, reason,
+                                            &bg_err, db_mutex_, &auto_recovery);
+      if (!bg_err.ok()) {
+        CheckAndSetRecoveryAndBGError(bg_err, context);
+      }
+      return;
+    }
+    CheckAndSetRecoveryAndBGError(bg_err, context);
+    // A recovery that runs now owns this error: it sees this error, or an
+    // earlier one, as its recovery error. An automatic recovery decides whether
+    // to retry within max_bgerror_resume_count, and a manual DB::Resume()
+    // returns the error to its caller. When the DB has event listeners,
+    // NotifyOnBackgroundError() below releases the DB mutex while it calls
+    // them, so that recovery can end before
+    // StartRecoverFromRetryableBGIOError() runs. A new recovery would then
+    // handle the same error a second time.
+    const bool recovery_owns_error = recovery_in_prog_;
+    // StartRecoverFromRetryableBGIOError() below starts no recovery when
+    // bg_error_ is fatal, so do not tell the listeners that one begins.
+    bool auto_recovery = auto_resume_enabled &&
+                         bg_error_.severity() < Status::Severity::kFatalError;
     EventHelpers::NotifyOnBackgroundError(db_options_.listeners, reason,
                                           &new_bg_io_err, db_mutex_,
                                           &auto_recovery);
-    StartRecoverFromRetryableBGIOError(bg_io_err);
+    if (!recovery_owns_error) {
+      StartRecoverFromRetryableBGIOError(bg_io_err);
+    }
     return;
   }
-  HandleKnownErrors(new_bg_io_err, reason);
+  HandleKnownErrors(new_bg_io_err, reason, context, allow_auto_recovery);
 }
 
 void ErrorHandler::AddFilesToQuarantine(
-    autovector<const autovector<uint64_t>*> files_to_quarantine) {
+    const autovector<const autovector<uint64_t>*>& files_to_quarantine) {
   db_mutex_->AssertHeld();
   std::ostringstream quarantine_files_oss;
   bool is_first_one = true;
+  // Each failed MANIFEST write adds its files, and a retry can add the same
+  // file again (for example, the old MANIFEST). Each FindObsoleteFiles() copies
+  // this list, so keep each file number only once. A failed batch can have
+  // many files, for example a large ingestion or a refit of a whole level, and
+  // this runs under the DB mutex. So the lookup uses a hash set of the numbers
+  // in the list, which keeps the cost linear in the number of files.
+  UnorderedSet<uint64_t> quarantined(files_to_quarantine_.begin(),
+                                     files_to_quarantine_.end());
   for (const auto* files : files_to_quarantine) {
     assert(files);
     for (uint64_t file_number : *files) {
+      if (!quarantined.insert(file_number).second) {
+        continue;
+      }
       files_to_quarantine_.push_back(file_number);
       quarantine_files_oss << (is_first_one ? "" : ", ") << file_number;
       is_first_one = false;
     }
+  }
+  if (is_first_one) {
+    // No new file number was added.
+    return;
   }
   ROCKS_LOG_INFO(db_options_.info_log,
                  "ErrorHandler: added file numbers %s to quarantine.\n",
@@ -603,16 +711,27 @@ Status ErrorHandler::ClearBGError() {
 
   // Signal that recovery succeeded
   if (recovery_error_.ok()) {
-    // If this assertion fails, it means likely bg error is not set after a
-    // file is quarantined during MANIFEST write.
-    assert(files_to_quarantine_.empty());
+    // Files can stay quarantined while io_status() holds a MANIFEST write
+    // error. This is legal: a foreground MANIFEST write (for example, a
+    // failed PromoteL0()) can fail while a recovery has released the DB
+    // mutex. It sets no background error, and its files stay quarantined. A
+    // later new MANIFEST (the next flush or recovery) empties the
+    // quarantine. If this assertion fails, a file was likely quarantined
+    // without an error in io_status().
+    assert(files_to_quarantine_.empty() || !db_->versions_->io_status().ok());
     Status old_bg_error = bg_error_;
     // old_bg_error is only for notifying listeners, so may not be checked
     old_bg_error.PermitUncheckedError();
     // Clear and check the recovery IO and BG error
     is_db_stopped_.store(false, std::memory_order_release);
+    manual_wal_write_failed_.store(false, std::memory_order_release);
     bg_error_ = Status::OK();
     recovery_error_ = IOStatus::OK();
+    ++recovery_error_generation_;
+    // Recovery facts belong to one background-error episode. Keeping a
+    // retired WAL cutoff or reserved sequence here would attach it to a later,
+    // unrelated error when UpdateRecoveryContext() merges the next context.
+    recover_context_ = DBRecoverContext();
     bg_error_.PermitUncheckedError();
     recovery_error_.PermitUncheckedError();
     recovery_in_prog_ = false;
@@ -630,9 +749,81 @@ Status ErrorHandler::ClearBGError() {
   return recovery_error_;
 }
 
+// Background: a failed MANIFEST write may still be in the MANIFEST that CURRENT
+// names. So VersionSet::io_status() keeps the error, and the files of the
+// failed batch stay quarantined, until a new MANIFEST is written. A failed
+// MANIFEST write does not always set a background error (for example, a failed
+// DropColumnFamily() does not). So a later soft error, such as a compaction
+// NoSpace error, can be set while that old state is still there.
+// Clearing the soft error without a new MANIFEST would be safe: the files stay
+// quarantined and io_status() keeps the error until the next new MANIFEST.
+// This writes the new MANIFEST at once for two benefits. Files that were kept
+// only because of the quarantine are deleted by the purge below, and the
+// window in which a caller can report the old error as its own ends. A DB that
+// keeps flushing would soon write a new MANIFEST anyway, so this matters most
+// for an idle DB and for a DB with atomic flush. While a soft error is set, an
+// atomic flush that is not for recovery does not install its result, so it
+// writes no new MANIFEST. The write is the same as in
+// DBImpl::ResumeImpl(): an empty edit, which starts a new MANIFEST because the
+// failed write closed the old one. After the write succeeds, the quarantine is
+// empty, and this runs a full purge of obsolete files, which also deletes the
+// MANIFEST files older than the new one (see the comment at the purge).
+// If that write fails, this sets its own error as a background error with
+// reason kManifestWrite and returns it, and the soft error is not cleared. That
+// error is a hard error for a NoSpace or retryable error, so writes stop. The
+// later retry by the SstFileManager, or a DB::Resume() call, then runs the
+// full recovery of DBImpl::ResumeImpl(), which flushes all column families. A
+// non-retryable IOError is a fatal error, and only a reopen recovers from it.
+Status ErrorHandler::WriteNewManifestBeforeDirectClear() {
+  db_mutex_->AssertHeld();
+  VersionSet* const versions = db_->versions_.get();
+  if (files_to_quarantine_.empty() && versions->io_status().ok()) {
+    return Status::OK();
+  }
+  if (db_->shutdown_initiated_) {
+    // As in DBImpl::ResumeImpl(): the SstFileManager then stops this
+    // recovery, and the close does not wait for a MANIFEST write.
+    return Status::ShutdownInProgress();
+  }
+  const ReadOptions read_options(Env::IOActivity::kFlush);
+  const WriteOptions write_options(Env::IOActivity::kFlush);
+  VersionEdit edit;
+  // Commit alone, so the status is only the status of this write. Background
+  // work keeps committing while a soft error is set.
+  edit.MarkNoGroupCommit();
+  auto* cfh =
+      static_cast_with_check<ColumnFamilyHandleImpl>(db_->default_cf_handle_);
+  assert(cfh);
+  ColumnFamilyData* cfd = cfh->cfd();
+  // LogAndApply() releases and re-acquires the DB mutex while it writes.
+  Status s = versions->LogAndApply(cfd, read_options, write_options, &edit,
+                                   db_mutex_, db_->directories_.GetDbDir());
+  if (!s.ok()) {
+    // Set the status of this write, not versions->io_status(), which still
+    // holds the older error.
+    SetBGError(s, BackgroundErrorReason::kManifestWrite);
+    return s;
+  }
+  // The new MANIFEST emptied the quarantine. Delete the files that were kept
+  // only because of it with a full purge. The purge also deletes the
+  // MANIFEST files older than the new one, as the purge after a flush does:
+  // CURRENT names the new MANIFEST, so it cannot name an older one again.
+  JobContext job_context(0);
+  db_->FindObsoleteFiles(&job_context, /*force=*/true);
+  // A DB close waits for this recovery, because recovery_in_prog_ is set.
+  db_mutex_->Unlock();
+  if (job_context.HaveSomethingToDelete()) {
+    db_->PurgeObsoleteFiles(job_context);
+  }
+  job_context.Clean();
+  TEST_SYNC_POINT("ErrorHandler::WriteNewManifestBeforeDirectClear:AfterPurge");
+  db_mutex_->Lock();
+  return s;
+}
+
 Status ErrorHandler::RecoverFromBGError(bool is_manual) {
   InstrumentedMutexLock l(db_mutex_);
-  bool no_bg_work_original_flag = soft_error_no_bg_work_;
+  const bool soft_error_no_bg_work_on_entry = soft_error_no_bg_work_;
   if (is_manual) {
     // If its a manual recovery and there's a background recovery in progress
     // return busy status
@@ -640,39 +831,79 @@ Status ErrorHandler::RecoverFromBGError(bool is_manual) {
       return Status::Busy("Recovery already in progress");
     }
     recovery_in_prog_ = true;
-
-    // In manual resume, we allow the bg work to run. If it is a auto resume,
-    // the bg work should follow this tag.
-    soft_error_no_bg_work_ = false;
-
-    // In manual resume, if the bg error is a soft error and also requires
-    // no bg work, the error must be recovered by call the flush with
-    // flush reason: kErrorRecoveryRetryFlush. In other case, the flush
-    // reason is set to kErrorRecovery.
-    if (no_bg_work_original_flag) {
-      recover_context_.flush_reason = FlushReason::kErrorRecoveryRetryFlush;
-    } else {
-      recover_context_.flush_reason = FlushReason::kErrorRecovery;
-    }
   }
 
+  // kErrorRecovery can be the default context for a generic soft error that
+  // needs no flush. It can also remain from an earlier error after a later
+  // no-WAL soft error sets soft_error_no_bg_work_. Only the first case may be
+  // cleared directly.
   if (bg_error_.severity() == Status::Severity::kSoftError &&
-      recover_context_.flush_reason == FlushReason::kErrorRecovery) {
-    // Simply clear the background error and return
+      recover_context_.flush_reason == FlushReason::kErrorRecovery &&
+      !soft_error_no_bg_work_on_entry) {
     recovery_error_ = IOStatus::OK();
-    return ClearBGError();
+    ++recovery_error_generation_;
+    Status s = WriteNewManifestBeforeDirectClear();
+    if (s.ok()) {
+      s = ClearBGError();
+    }
+    if (!s.ok() && db_->shutdown_initiated_) {
+      // As in DBImpl::ResumeImpl(): a close started while this path released
+      // the DB mutex (in the MANIFEST write or in the purge). The close waits
+      // until no recovery runs, so end this recovery instead of leaving it to
+      // a later retry by the SstFileManager, which can take long on a full
+      // disk.
+      s = Status::ShutdownInProgress();
+    }
+    if (!s.ok() && (is_manual || s.IsShutdownInProgress() ||
+                    bg_error_.severity() >= Status::Severity::kFatalError)) {
+      // Same rule as at the end of this function.
+      recovery_in_prog_ = false;
+    }
+    // DBImpl::CloseHelper() waits on bg_cv_ until ReadyForShutdown(). This
+    // path can change recovery_in_prog_ (here or in ClearBGError()), and a
+    // close can start waiting while WriteNewManifestBeforeDirectClear()
+    // releases the DB mutex. DBImpl::ResumeImpl() signals in the same way.
+    db_->bg_cv_.SignalAll();
+    if (!s.ok() && !s.IsShutdownInProgress()) {
+      if (bg_error_.severity() >= Status::Severity::kFatalError) {
+        // The SstFileManager stops retrying only for a status with a fatal
+        // severity. The status of the failed MANIFEST write can lack fatal
+        // severity, so return the fatal background error instead.
+        return bg_error_;
+      }
+      if (!is_manual && recovery_in_prog_ &&
+          s.severity() >= Status::Severity::kFatalError) {
+        // Recovery stays in progress for SstFileManagerImpl to retry. Cap the
+        // returned severity to bg_error_.severity() so SstFileManagerImpl does
+        // not drop this DB on a raw fatal status downgraded by a listener.
+        s = Status(s, bg_error_.severity());
+      }
+    }
+    return s;
   }
 
   // Reset recovery_error_. We will use this to record any errors that happen
   // during the recovery process. While recovering, the only operations that
   // can generate background errors should be the flush operations
   recovery_error_ = IOStatus::OK();
+  ++recovery_error_generation_;
   recovery_error_.PermitUncheckedError();
-  Status s = db_->ResumeImpl(recover_context_, Env::IOActivity::kFlush);
+  DBRecoverContext context = recover_context_;
+  context.flush_after_recovery = true;
+  TEST_SYNC_POINT_CALLBACK("ErrorHandler::RecoverFromBGError:Context",
+                           &context);
+  if (context.failed_wal_number != 0 || context.failed_wal_sequence != 0) {
+    ROCKS_LOG_INFO(db_options_.info_log,
+                   "[WAL recovery] Starting requested recovery: cutoff=%" PRIu64
+                   ", indeterminate sequence range=[%" PRIu64 ", %" PRIu64 "]",
+                   context.failed_wal_number, context.failed_wal_sequence_start,
+                   context.failed_wal_sequence);
+  }
+  Status s = db_->ResumeImpl(context, Env::IOActivity::kFlush);
   if (s.ok()) {
     soft_error_no_bg_work_ = false;
   } else {
-    soft_error_no_bg_work_ = no_bg_work_original_flag;
+    soft_error_no_bg_work_ = soft_error_no_bg_work_on_entry;
   }
 
   // For manual recover, shutdown, and fatal error  cases, set
@@ -682,6 +913,20 @@ Status ErrorHandler::RecoverFromBGError(bool is_manual) {
       bg_error_.severity() >= Status::Severity::kFatalError) {
     recovery_in_prog_ = false;
   }
+  if (!is_manual && !s.ok() && !s.IsShutdownInProgress()) {
+    if (bg_error_.severity() >= Status::Severity::kFatalError) {
+      // SstFileManagerImpl stops retrying only for a status with fatal
+      // severity. Return bg_error_ so a raw failure without fatal severity
+      // (e.g., from a replacement MANIFEST write) still stops retries.
+      return bg_error_;
+    }
+    if (recovery_in_prog_ && s.severity() >= Status::Severity::kFatalError) {
+      // Recovery stays in progress for SstFileManagerImpl to retry. Cap the
+      // returned severity to bg_error_.severity() so SstFileManagerImpl does
+      // not drop this DB on a raw fatal status downgraded by a listener.
+      s = Status(s, bg_error_.severity());
+    }
+  }
   return s;
 }
 
@@ -689,6 +934,13 @@ void ErrorHandler::StartRecoverFromRetryableBGIOError(
     const IOStatus& io_error) {
   db_mutex_->AssertHeld();
   if (bg_error_.ok() || io_error.ok()) {
+    return;
+  }
+  if (bg_error_.severity() >= Status::Severity::kFatalError) {
+    // A retryable error can come after a fatal or unrecoverable error. Its
+    // severity is lower, so bg_error_ keeps the fatal error. No recovery can
+    // clear that error: RecoverFromRetryableBGIOError() stops after its first
+    // ResumeImpl() call. So no recovery thread starts here.
     return;
   }
   if (db_options_.max_bgerror_resume_count <= 0 || recovery_in_prog_) {
@@ -710,6 +962,12 @@ void ErrorHandler::StartRecoverFromRetryableBGIOError(
   // Needs to be set in the same lock hold as setting BG error, otherwise
   // intervening writes could see a BG error without a recovery and bail out.
   recovery_in_prog_ = true;
+  // This sync point runs with the DB mutex held. So a test callback here must
+  // not take the DB mutex (for example, through TEST_IsRecoveryInProgress()
+  // or TEST_GetBGError()), and a test must not make this point wait for
+  // another point in a dependency. Use it only as the point that others wait
+  // for.
+  TEST_SYNC_POINT("StartRecoverFromRetryableBGIOError:RecoveryInProgress");
 
   if (recovery_thread_) {
     // Ensure only one thread can execute the join().
@@ -746,8 +1004,6 @@ void ErrorHandler::RecoverFromRetryableBGIOError() {
     recovery_in_prog_ = false;
     return;
   }
-  DBRecoverContext context = recover_context_;
-  context.flush_after_recovery = true;
   int resume_count = db_options_.max_bgerror_resume_count;
   uint64_t wait_interval = db_options_.bgerror_resume_retry_interval;
   uint64_t retry_count = 0;
@@ -763,7 +1019,20 @@ void ErrorHandler::RecoverFromRetryableBGIOError() {
     TEST_SYNC_POINT("RecoverFromRetryableBGIOError:BeforeResume0");
     TEST_SYNC_POINT("RecoverFromRetryableBGIOError:BeforeResume1");
     recovery_error_ = IOStatus::OK();
+    ++recovery_error_generation_;
+    // An error during the previous attempt can require stronger recovery.
+    DBRecoverContext context = recover_context_;
+    context.flush_after_recovery = true;
     retry_count++;
+    if (context.failed_wal_number != 0 || context.failed_wal_sequence != 0) {
+      ROCKS_LOG_INFO(
+          db_options_.info_log,
+          "[WAL recovery] Starting automatic recovery attempt #%" PRIu64
+          ": cutoff=%" PRIu64 ", indeterminate sequence range=[%" PRIu64
+          ", %" PRIu64 "]",
+          retry_count, context.failed_wal_number,
+          context.failed_wal_sequence_start, context.failed_wal_sequence);
+    }
     Status s = db_->ResumeImpl(context, Env::IOActivity::kFlush);
     RecordStats({ERROR_HANDLER_AUTORESUME_RETRY_TOTAL_COUNT},
                 {} /* int_histograms */);
@@ -822,16 +1091,46 @@ void ErrorHandler::RecoverFromRetryableBGIOError() {
               {{ERROR_HANDLER_AUTORESUME_RETRY_COUNT, retry_count}});
 }
 
-void ErrorHandler::CheckAndSetRecoveryAndBGError(const Status& bg_err) {
+void ErrorHandler::CheckAndSetRecoveryAndBGError(
+    const Status& bg_err, const DBRecoverContext& context) {
+  assert(context.flush_reason != FlushReason::kErrorRecoveryRetryFlush ||
+         bg_err.severity() == Status::Severity::kSoftError);
   if (recovery_in_prog_ && recovery_error_.ok()) {
     recovery_error_ = status_to_io_status(Status(bg_err));
+    ++recovery_error_generation_;
   }
-  if (bg_err.severity() > bg_error_.severity()) {
+  if (!bg_err.ok() && bg_err.severity() > bg_error_.severity()) {
     bg_error_ = bg_err;
+    UpdateRecoveryContext(context, /*replace_existing_context=*/true);
+  } else {
+    UpdateRecoveryContext(context, /*replace_existing_context=*/false);
   }
   if (bg_error_.severity() >= Status::Severity::kHardError) {
     is_db_stopped_.store(true, std::memory_order_release);
   }
+}
+
+void ErrorHandler::UpdateRecoveryContext(const DBRecoverContext& context,
+                                         bool replace_existing_context) {
+  db_mutex_->AssertHeld();
+  const uint64_t failed_wal_number =
+      std::max(recover_context_.failed_wal_number, context.failed_wal_number);
+  uint64_t failed_wal_sequence = recover_context_.failed_wal_sequence;
+  uint64_t failed_wal_sequence_start =
+      recover_context_.failed_wal_sequence_start;
+  if (context.failed_wal_sequence > failed_wal_sequence) {
+    failed_wal_sequence = context.failed_wal_sequence;
+    failed_wal_sequence_start = context.failed_wal_sequence_start;
+  }
+  if (replace_existing_context) {
+    recover_context_ = context;
+  }
+  // WAL failures can race or be classified through different severity paths.
+  // Preserve the broadest failed-file cutoff and highest sequence assigned to
+  // an indeterminate write group independently of the winning Status.
+  recover_context_.failed_wal_number = failed_wal_number;
+  recover_context_.failed_wal_sequence = failed_wal_sequence;
+  recover_context_.failed_wal_sequence_start = failed_wal_sequence_start;
 }
 
 void ErrorHandler::EndAutoRecovery() {

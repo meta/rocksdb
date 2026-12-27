@@ -21,11 +21,11 @@
 #include <intrin.h>
 #include <malloc.h>
 #include <process.h>
-#include <stdint.h>
-#include <string.h>
 
 #include <cassert>
 #include <condition_variable>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -64,7 +64,7 @@ using ssize_t = SSIZE_T;
 
 namespace ROCKSDB_NAMESPACE {
 
-#define PREFETCH(addr, rw, locality)
+#define PREFETCH(addr, rw, locality) ((void)sizeof(addr))
 
 extern const bool kDefaultToAdaptiveMutex;
 

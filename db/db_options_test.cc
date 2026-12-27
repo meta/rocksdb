@@ -6,10 +6,16 @@
 // Copyright (c) 2011 The LevelDB Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
@@ -19,16 +25,33 @@
 #include "port/stack_trace.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/filter_policy.h"
 #include "rocksdb/rate_limiter.h"
 #include "rocksdb/stats_history.h"
+#include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/options_util.h"
 #include "test_util/mock_time_env.h"
 #include "test_util/sync_point.h"
 #include "test_util/testutil.h"
+#include "util/cast_util.h"
+#include "util/defer.h"
 #include "util/random.h"
 #include "utilities/fault_injection_fs.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+class SlowRecordCallbackLogger : public Logger {
+ public:
+  using Logger::Logv;
+  void Logv(const char* format, va_list /*ap*/) override {
+    if (std::strstr(format, "SLOW_GLOBAL_MUTEX") != nullptr &&
+        !seen.exchange(true)) {
+      on_slow_record();
+    }
+  }
+  std::atomic<bool> seen{false};
+  std::function<void()> on_slow_record;
+};
 
 class DBOptionsTest : public DBTestBase {
  public:
@@ -86,7 +109,184 @@ class DBOptionsTest : public DBTestBase {
     auto sanitized_options = SanitizeOptions(dbname_, db_options);
     return GetMutableDBOptionsMap(sanitized_options);
   }
+
+  std::string LatestOptionsFileName() {
+    std::string file_name;
+    EXPECT_OK(GetLatestOptionsFileName(dbname_, env_, &file_name));
+    return file_name;
+  }
+
+  // Returns the options of column family cf_name in the latest OPTIONS file.
+  ColumnFamilyOptions PersistedCFOptions(const std::string& cf_name) {
+    DBOptions db_options;
+    std::vector<ColumnFamilyDescriptor> cf_descs;
+    ConfigOptions config_options;
+    config_options.env = env_;
+    EXPECT_OK(
+        LoadLatestOptions(config_options, dbname_, &db_options, &cf_descs));
+    for (const auto& cf_desc : cf_descs) {
+      if (cf_desc.name == cf_name) {
+        return cf_desc.options;
+      }
+    }
+    ADD_FAILURE() << "Column family " << cf_name
+                  << " is not in the OPTIONS file";
+    return ColumnFamilyOptions();
+  }
+
+  // Returns the sorted column family names in the latest OPTIONS file. Unlike
+  // LoadLatestOptions(), this keeps the names that MANIFEST does not list.
+  std::vector<std::string> PersistedCFNames() {
+    DBOptions db_options;
+    std::vector<ColumnFamilyDescriptor> cf_descs;
+    ConfigOptions config_options;
+    config_options.env = env_;
+    EXPECT_OK(LoadOptionsFromFile(config_options,
+                                  dbname_ + "/" + LatestOptionsFileName(),
+                                  &db_options, &cf_descs));
+    std::vector<std::string> names;
+    names.reserve(cf_descs.size());
+    for (const auto& cf_desc : cf_descs) {
+      names.push_back(cf_desc.name);
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+  }
+
+  // Returns true if fn() succeeds and writes a new OPTIONS file.
+  bool WritesOptionsFile(const std::function<Status()>& fn) {
+    const std::string file_before = LatestOptionsFileName();
+    const Status s = fn();
+    EXPECT_OK(s);
+    return s.ok() && LatestOptionsFileName() != file_before;
+  }
+
+  // SetOptions() writes a new OPTIONS file exactly when it applies the request
+  // instead of skipping it.
+  bool SetOptionsWritesOptionsFile(
+      ColumnFamilyHandle* cfh,
+      const std::unordered_map<std::string, std::string>& opts) {
+    return WritesOptionsFile([&]() { return db_->SetOptions(cfh, opts); });
+  }
+
+  // Runs fn() while OPTIONS file writes on fs fail, and returns its status.
+  static Status FailOptionsFileWrites(FaultInjectionTestFS* fs,
+                                      const std::function<Status()>& fn) {
+    SyncPoint::GetInstance()->SetCallBack(
+        "PersistRocksDBOptions:create",
+        [fs](void* /*arg*/) { fs->SetFilesystemActive(false); });
+    SyncPoint::GetInstance()->SetCallBack(
+        "PersistRocksDBOptions:written",
+        [fs](void* /*arg*/) { fs->SetFilesystemActive(true); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    const Status s = fn();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    return s;
+  }
+
+  // Runs fn() while the second and later MANIFEST writes on this thread fail,
+  // and returns its status.
+  static Status FailSecondManifestWrite(FaultInjectionTestFS* fs,
+                                        const std::function<Status()>& fn) {
+    std::atomic<int> manifest_writes{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WriteManifest", [&](void* /*arg*/) {
+          if (manifest_writes.fetch_add(1, std::memory_order_relaxed) == 1) {
+            fs->SetThreadLocalErrorContext(
+                FaultInjectionIOType::kWrite, /*seed=*/0, /*one_in=*/1,
+                /*retryable=*/false, /*has_data_loss=*/false);
+            fs->EnableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
+          }
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    const Status s = fn();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    fs->DisableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
+    return s;
+  }
 };
+
+TEST_F(DBOptionsTest, MutableMutexHoldLogThreshold) {
+  Options options = CurrentOptions();
+  ASSERT_EQ(options.mutex_hold_log_threshold_us, 0);
+  options.mutex_hold_log_threshold_us = 25000;
+  Reopen(options);
+  ASSERT_EQ(dbfull()->GetDBOptions().mutex_hold_log_threshold_us, 25000);
+  ASSERT_EQ(dbfull()->GetMutexHoldLogThreshold()->load(), 25000);
+  for (uint64_t threshold : {uint64_t{500000}, uint64_t{0}, uint64_t{100000}}) {
+    ASSERT_OK(dbfull()->SetDBOptions(
+        {{"mutex_hold_log_threshold_us", std::to_string(threshold)}}));
+    ASSERT_EQ(dbfull()->GetDBOptions().mutex_hold_log_threshold_us, threshold);
+    ASSERT_EQ(dbfull()->GetMutexHoldLogThreshold()->load(), threshold);
+  }
+  ASSERT_FALSE(
+      dbfull()
+          ->SetDBOptions({{"mutex_hold_log_threshold_us", "not-an-integer"}})
+          .ok());
+  ASSERT_EQ(dbfull()->GetMutexHoldLogThreshold()->load(), 100000);
+  DBOptions parsed;
+  ASSERT_OK(GetDBOptionsFromString(ConfigOptions(), DBOptions(),
+                                   "mutex_hold_log_threshold_us=50000",
+                                   &parsed));
+  ASSERT_EQ(parsed.mutex_hold_log_threshold_us, 50000);
+}
+
+TEST_F(DBOptionsTest, SlowSetOptionsRecordCanReenterDBOptions) {
+  Options options = CurrentOptions();
+  options.mutex_hold_log_threshold_us = 100000;
+  options.statistics = CreateDBStatistics();
+  options.statistics->set_stats_level(StatsLevel::kExceptTimeForMutex);
+  std::shared_ptr<SlowRecordCallbackLogger> logger =
+      std::make_shared<SlowRecordCallbackLogger>();
+  options.info_log = logger;
+  Reopen(options);
+  env_->SetMockSleep(true);
+  options.statistics->set_stats_level(StatsLevel::kAll);
+  std::shared_ptr<Status> nested_status = std::make_shared<Status>();
+  logger->on_slow_record = [&, nested_status] {
+    *nested_status =
+        db_->SetDBOptions({{"mutex_hold_log_threshold_us", "500000"}});
+  };
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SetOptions:dummy_edit",
+      [&](void*) { env_->MockSleepForMicroseconds(200000); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Status status = db_->SetOptions({{"write_buffer_size", "1048576"}});
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(status);
+  ASSERT_TRUE(logger->seen.load());
+  ASSERT_OK(*nested_status);
+  ASSERT_EQ(db_->GetDBOptions().mutex_hold_log_threshold_us, 500000);
+  options.statistics->set_stats_level(StatsLevel::kExceptTimeForMutex);
+  logger->on_slow_record = [] {};
+}
+
+TEST_F(DBOptionsTest, CloseDropsDeferredOwnedLoggerRecord) {
+  Options options = CurrentOptions();
+  options.mutex_hold_log_threshold_us = 100000;
+  options.info_log.reset();
+  options.statistics = CreateDBStatistics();
+  options.statistics->set_stats_level(StatsLevel::kExceptTimeForMutex);
+  Reopen(options);
+  env_->SetMockSleep(true);
+  options.statistics->set_stats_level(StatsLevel::kAll);
+  std::shared_ptr<SlowMutexLoggingContext> context =
+      dbfull()->GetSlowMutexLogging();
+  ASSERT_NE(context, nullptr);
+  {
+    SlowMutexLogScope defer_logs(true);
+    dbfull()->mutex()->Lock();
+    env_->MockSleepForMicroseconds(200000);
+    dbfull()->mutex()->Unlock();
+    ASSERT_OK(db_->Close());
+    ASSERT_TRUE(context->stopped.load());
+  }
+  ASSERT_EQ(options.statistics->get_stats_level(), StatsLevel::kAll);
+  ASSERT_EQ(context->threshold_us->load(), 100000);
+}
 
 TEST_F(DBOptionsTest, ImmutableTrackAndVerifyWalsInManifest) {
   Options options;
@@ -136,6 +336,28 @@ TEST_F(DBOptionsTest, SanitizeAsyncWalPrecreateWithWalRecycle) {
   options.recycle_log_file_num = 0;
   sanitized_options = SanitizeOptions(dbname_, options);
   ASSERT_TRUE(sanitized_options.async_wal_precreate);
+}
+
+TEST_F(DBOptionsTest, PipelinedWriteIncompatibleOptions) {
+  // Each option opens on its own but is rejected at open together with
+  // enable_pipelined_write, rather than failing every write after open.
+  const std::vector<std::pair<std::string, std::function<void(Options*)>>>
+      cases = {
+          {"unordered_write", [](Options* o) { o->unordered_write = true; }},
+          {"atomic_flush", [](Options* o) { o->atomic_flush = true; }},
+          {"two_write_queues", [](Options* o) { o->two_write_queues = true; }},
+      };
+  for (const auto& [name, set_option] : cases) {
+    SCOPED_TRACE(name);
+    Options options;
+    options.env = env_;
+    set_option(&options);
+    Reopen(options);
+    ASSERT_OK(Put("key", "value"));
+
+    options.enable_pipelined_write = true;
+    ASSERT_EQ(TryReopen(options).code(), Status::Code::kInvalidArgument);
+  }
 }
 
 TEST_F(DBOptionsTest, ImmutableVerifySstUniqueIdInManifest) {
@@ -316,9 +538,16 @@ TEST_F(DBOptionsTest, SetMutableTableOptions) {
   ASSERT_EQ(c_bbto->block_size, 16384);
   ASSERT_EQ(c_bbto->block_restart_interval, 11);
 
-  // Trying to change the table factory fails
+  // Trying to change the table factory fails while ttl or periodic compaction
+  // is on
   ASSERT_NOK(dbfull()->SetOptions(
       cfh, {{"table_factory", TableFactory::kPlainTableName()}}));
+  ASSERT_OK(dbfull()->SetOptions(
+      cfh, {{"ttl", "0"}, {"periodic_compaction_seconds", "172800"}}));
+  ASSERT_TRUE(dbfull()
+                  ->SetOptions(
+                      cfh, {{"table_factory", TableFactory::kPlainTableName()}})
+                  .IsNotSupported());
 
   // Set some on the table and some on the Column Family
   ASSERT_OK(dbfull()->SetOptions(
@@ -361,7 +590,7 @@ TEST_F(DBOptionsTest, SetWithCustomMemTableFactory) {
   options.env = env_;
   options.disable_auto_compactions = false;
 
-  options.memtable_factory.reset(new DummySkipListFactory());
+  options.memtable_factory = std::make_shared<DummySkipListFactory>();
   Reopen(options);
 
   ColumnFamilyHandle* cfh = dbfull()->DefaultColumnFamily();
@@ -564,6 +793,25 @@ TEST_F(DBOptionsTest, SetOptionsAndReopen) {
   Options options;
   options.env = env_;
   ASSERT_OK(TryReopen(options));
+}
+
+TEST_F(DBOptionsTest, SetBlobFileWritableFileMaxBufferSize) {
+  constexpr uint64_t kBlobWriterBufferSize = 128 * 1024;
+
+  Options options;
+  options.env = env_;
+  options.create_if_missing = true;
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  Reopen(options);
+
+  ASSERT_EQ(db_->GetOptions().blob_file_writable_file_max_buffer_size, 0U);
+
+  ASSERT_OK(db_->SetOptions({{"blob_file_writable_file_max_buffer_size",
+                              std::to_string(kBlobWriterBufferSize)}}));
+
+  ASSERT_EQ(db_->GetOptions().blob_file_writable_file_max_buffer_size,
+            kBlobWriterBufferSize);
 }
 
 TEST_F(DBOptionsTest, EnableAutoCompactionAndTriggerStall) {
@@ -821,8 +1069,9 @@ TEST_F(DBOptionsTest, SetStatsDumpPeriodSec) {
   Reopen(options);
   ASSERT_EQ(5u, dbfull()->GetDBOptions().stats_dump_period_sec);
 
+  Random rnd(301);
   for (int i = 0; i < 20; i++) {
-    unsigned int num = rand() % 5000 + 1;
+    unsigned int num = rnd.Uniform(5000) + 1;
     ASSERT_OK(dbfull()->SetDBOptions(
         {{"stats_dump_period_sec", std::to_string(num)}}));
     ASSERT_EQ(num, dbfull()->GetDBOptions().stats_dump_period_sec);
@@ -835,6 +1084,7 @@ TEST_F(DBOptionsTest, SetStatsDumpPeriodSecRace) {
   // state of the option and the behavior in effect for the DB, after the last
   // modification to that option (indefinite inconsistency).
   std::vector<std::thread> threads;
+  threads.reserve(12);
   for (int i = 0; i < 12; i++) {
     threads.emplace_back([this, i]() {
       ASSERT_OK(dbfull()->SetDBOptions(
@@ -858,6 +1108,7 @@ TEST_F(DBOptionsTest, SetOptionsAndFileRace) {
   // state of the option and what is persisted in the options file, after the
   // last modification to that option (indefinite inconsistency).
   std::vector<std::thread> threads;
+  threads.reserve(12);
   for (int i = 0; i < 12; i++) {
     threads.emplace_back([this, i]() {
       ASSERT_OK(dbfull()->SetOptions({{"ttl", std::to_string(i * 100)}}));
@@ -1633,7 +1884,7 @@ TEST_F(DBOptionsTest, TempOptionsFailTest) {
   std::shared_ptr<FaultInjectionTestFS> fs;
   std::unique_ptr<Env> env;
 
-  fs.reset(new FaultInjectionTestFS(env_->GetFileSystem()));
+  fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
   env = NewCompositeEnv(fs);
   Options options = CurrentOptions();
   options.env = env.get();
@@ -1763,6 +2014,644 @@ TEST_F(DBOptionsTest, SetOptionsMultipleColumnFamilies) {
   ASSERT_FALSE(dbfull()->GetOptions(handles_[0]).disable_auto_compactions);
   ASSERT_TRUE(dbfull()->GetOptions(handles_[1]).disable_auto_compactions);
   ASSERT_TRUE(dbfull()->GetOptions(handles_[2]).disable_auto_compactions);
+}
+
+TEST_F(DBOptionsTest, SetOptionsSkipsUnchangedValues) {
+  ColumnFamilyHandle* const cfh = db_->DefaultColumnFamily();
+  const std::unordered_map<std::string, std::string> opts = {
+      {"periodic_compaction_seconds", "4800"},
+      {"memtable_prefix_bloom_size_ratio", "0.1"},
+      {"compaction_options_universal", "{min_merge_width=4}"}};
+  ASSERT_TRUE(SetOptionsWritesOptionsFile(cfh, opts));
+  ASSERT_FALSE(SetOptionsWritesOptionsFile(cfh, opts));
+
+  // A request that does not parse changes nothing, so the next request that
+  // changes nothing is still skipped.
+  ASSERT_EQ(db_->SetOptions(cfh, {{"no_such_option", "1"}}).code(),
+            Status::Code::kInvalidArgument);
+  ASSERT_FALSE(SetOptionsWritesOptionsFile(cfh, opts));
+
+  ASSERT_TRUE(SetOptionsWritesOptionsFile(
+      cfh, {{"periodic_compaction_seconds", "9600"}}));
+  ASSERT_EQ(db_->GetOptions(cfh).periodic_compaction_seconds, 9600);
+
+  // A very small change to a double value is still a change.
+  ASSERT_TRUE(SetOptionsWritesOptionsFile(
+      cfh, {{"memtable_prefix_bloom_size_ratio", "0"}}));
+  ASSERT_TRUE(SetOptionsWritesOptionsFile(
+      cfh, {{"memtable_prefix_bloom_size_ratio", "0.0000001"}}));
+}
+
+TEST_F(DBOptionsTest, SetOptionsAlwaysAppliesTableFactoryFields) {
+  Options options = CurrentOptions();
+  BlockBasedTableOptions table_options;
+  table_options.filter_policy.reset(
+      NewRibbonFilterPolicy(10, /*bloom_before_level=*/1));
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  Reopen(options);
+
+  // SetOptions() changes this field in place on the live filter policy, so the
+  // MutableCFOptions from before and after compare equal.
+  const std::unordered_map<std::string, std::string> opts = {
+      {"table_factory.filter_policy.bloom_before_level", "2"}};
+  ASSERT_TRUE(SetOptionsWritesOptionsFile(db_->DefaultColumnFamily(), opts));
+  ASSERT_TRUE(SetOptionsWritesOptionsFile(db_->DefaultColumnFamily(), opts));
+}
+
+TEST_F(DBOptionsTest, SetOptionsRewritesOptionsFileAfterWriteFailure) {
+  auto fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> env = NewCompositeEnv(fs);
+  // Close the DB before env is destroyed, also when an assertion fails.
+  Defer close_db([this]() { Close(); });
+  Options options = CurrentOptions();
+  options.env = env.get();
+  Reopen(options);
+
+  const std::unordered_map<std::string, std::string> opts = {
+      {"write_buffer_size", "1048576"}};
+  ASSERT_EQ(
+      FailOptionsFileWrites(fs.get(), [&]() { return db_->SetOptions(opts); })
+          .code(),
+      Status::Code::kIOError);
+  ASSERT_EQ(db_->GetOptions().write_buffer_size, 1048576);
+
+  // Only the OPTIONS file has the old value, so the same request is applied
+  // again before it is skipped.
+  ASSERT_TRUE(SetOptionsWritesOptionsFile(db_->DefaultColumnFamily(), opts));
+  ASSERT_EQ(PersistedCFOptions(kDefaultColumnFamilyName).write_buffer_size,
+            1048576);
+  ASSERT_FALSE(SetOptionsWritesOptionsFile(db_->DefaultColumnFamily(), opts));
+}
+
+// FileSystem that fails one step of writing an OPTIONS file with an IOError.
+// The steps are "open", "append", "fsync" and "close" of the temp file,
+// "read back" (opening the temp file to verify it), "rename" of the temp file
+// and "dir sync" (the directory sync for the new OPTIONS file). Separately, it
+// can fail each delete of an OPTIONS temp file.
+class OptionsFileFailFS : public FileSystemWrapper {
+ public:
+  explicit OptionsFileFailFS(const std::shared_ptr<FileSystem>& base)
+      : FileSystemWrapper(base) {}
+  const char* Name() const override { return "OptionsFileFailFS"; }
+
+  void SetFailStep(const std::string& step) { fail_step_ = step; }
+  void SetFailTempDelete(bool fail) { fail_temp_delete_ = fail; }
+
+  IOStatus MaybeFail(const std::string& step) const {
+    if (step == fail_step_) {
+      return IOStatus::IOError("injected OPTIONS failure: " + step);
+    }
+    return IOStatus::OK();
+  }
+
+  IOStatus NewWritableFile(const std::string& fname,
+                           const FileOptions& file_opts,
+                           std::unique_ptr<FSWritableFile>* result,
+                           IODebugContext* dbg) override {
+    if (!IsOptionsTempFile(fname)) {
+      return target()->NewWritableFile(fname, file_opts, result, dbg);
+    }
+    IOStatus s = MaybeFail("open");
+    if (s.ok()) {
+      s = target()->NewWritableFile(fname, file_opts, result, dbg);
+    }
+    if (s.ok()) {
+      result->reset(new FailFile(this, std::move(*result)));
+    }
+    return s;
+  }
+
+  IOStatus NewSequentialFile(const std::string& fname,
+                             const FileOptions& file_opts,
+                             std::unique_ptr<FSSequentialFile>* result,
+                             IODebugContext* dbg) override {
+    if (IsOptionsTempFile(fname)) {
+      IOStatus s = MaybeFail("read back");
+      if (!s.ok()) {
+        return s;
+      }
+    }
+    return target()->NewSequentialFile(fname, file_opts, result, dbg);
+  }
+
+  IOStatus RenameFile(const std::string& src, const std::string& dst,
+                      const IOOptions& options, IODebugContext* dbg) override {
+    if (IsOptionsTempFile(src)) {
+      IOStatus s = MaybeFail("rename");
+      if (!s.ok()) {
+        return s;
+      }
+    }
+    return target()->RenameFile(src, dst, options, dbg);
+  }
+
+  IOStatus DeleteFile(const std::string& fname, const IOOptions& options,
+                      IODebugContext* dbg) override {
+    if (fail_temp_delete_ && IsOptionsTempFile(fname)) {
+      return IOStatus::IOError("injected OPTIONS temp file delete failure");
+    }
+    return target()->DeleteFile(fname, options, dbg);
+  }
+
+  IOStatus NewDirectory(const std::string& name, const IOOptions& io_opts,
+                        std::unique_ptr<FSDirectory>* result,
+                        IODebugContext* dbg) override {
+    IOStatus s = target()->NewDirectory(name, io_opts, result, dbg);
+    if (s.ok()) {
+      result->reset(new FailDirectory(this, std::move(*result)));
+    }
+    return s;
+  }
+
+ private:
+  static bool IsOptionsTempFile(const std::string& fname) {
+    return fname.find("/OPTIONS-") != std::string::npos &&
+           Slice(fname).ends_with(".dbtmp");
+  }
+
+  class FailFile : public FSWritableFileOwnerWrapper {
+   public:
+    FailFile(const OptionsFileFailFS* fs, std::unique_ptr<FSWritableFile>&& f)
+        : FSWritableFileOwnerWrapper(std::move(f)), fs_(fs) {}
+    using FSWritableFileOwnerWrapper::Append;
+    IOStatus Append(const Slice& data, const IOOptions& options,
+                    IODebugContext* dbg) override {
+      IOStatus s = fs_->MaybeFail("append");
+      if (!s.ok()) {
+        return s;
+      }
+      return target()->Append(data, options, dbg);
+    }
+    IOStatus Fsync(const IOOptions& options, IODebugContext* dbg) override {
+      IOStatus s = fs_->MaybeFail("fsync");
+      if (!s.ok()) {
+        return s;
+      }
+      return target()->Fsync(options, dbg);
+    }
+    IOStatus Close(const IOOptions& options, IODebugContext* dbg) override {
+      IOStatus s = fs_->MaybeFail("close");
+      if (!s.ok()) {
+        return s;
+      }
+      return target()->Close(options, dbg);
+    }
+
+   private:
+    const OptionsFileFailFS* fs_;
+  };
+
+  class FailDirectory : public FSDirectoryWrapper {
+   public:
+    FailDirectory(const OptionsFileFailFS* fs, std::unique_ptr<FSDirectory>&& d)
+        : FSDirectoryWrapper(std::move(d)), fs_(fs) {}
+    IOStatus FsyncWithDirOptions(
+        const IOOptions& options, IODebugContext* dbg,
+        const DirFsyncOptions& dir_fsync_options) override {
+      if (dir_fsync_options.renamed_new_name.find("/OPTIONS-") !=
+          std::string::npos) {
+        IOStatus s = fs_->MaybeFail("dir sync");
+        if (!s.ok()) {
+          return s;
+        }
+      }
+      return FSDirectoryWrapper::FsyncWithDirOptions(options, dbg,
+                                                     dir_fsync_options);
+    }
+
+   private:
+    const OptionsFileFailFS* fs_;
+  };
+
+  std::string fail_step_;
+  bool fail_temp_delete_ = false;
+};
+
+// A failure at any step of an OPTIONS file write fails SetOptions() and leaves
+// no temp file. A failure before the rename keeps the previous OPTIONS file as
+// the latest one. A directory sync failure comes after the rename, so the new
+// OPTIONS file exists. The next SetOptions() writes a new OPTIONS file.
+TEST_F(DBOptionsTest, OptionsFileWriteFailureAtEachStep) {
+  auto fs = std::make_shared<OptionsFileFailFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> env = NewCompositeEnv(fs);
+  // Close the DB before env is destroyed, also when an assertion fails.
+  Defer close_db([this]() { Close(); });
+  Options options = CurrentOptions();
+  options.env = env.get();
+  Reopen(options);
+
+  struct Case {
+    std::string step;
+    bool renamed;
+  };
+  const std::vector<Case> cases = {
+      {"open", false},    {"append", false},    {"fsync", false},
+      {"close", false},   {"read back", false}, {"rename", false},
+      {"dir sync", true},
+  };
+  // Start at 1 MB and add 1 KB before each SetOptions() call, so that every
+  // call changes the value and must write a new OPTIONS file.
+  size_t write_buffer_size = 1 << 20;
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.step);
+    const std::string file_before = LatestOptionsFileName();
+    write_buffer_size += 1024;
+    const std::unordered_map<std::string, std::string> opts = {
+        {"write_buffer_size", std::to_string(write_buffer_size)}};
+    fs->SetFailStep(c.step);
+    const Status s = db_->SetOptions(opts);
+    fs->SetFailStep("");
+    ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+
+    ASSERT_EQ(c.renamed, LatestOptionsFileName() != file_before);
+    std::vector<std::string> children;
+    ASSERT_OK(env_->GetChildren(dbname_, &children));
+    for (const std::string& child : children) {
+      ASSERT_FALSE(Slice(child).ends_with(".dbtmp")) << child;
+    }
+
+    write_buffer_size += 1024;
+    ASSERT_TRUE(SetOptionsWritesOptionsFile(
+        db_->DefaultColumnFamily(),
+        {{"write_buffer_size", std::to_string(write_buffer_size)}}));
+    ASSERT_EQ(PersistedCFOptions(kDefaultColumnFamilyName).write_buffer_size,
+              write_buffer_size);
+  }
+}
+
+// When an OPTIONS write fails and the delete of its temp file fails too, the
+// DB logs a warning to its info log, because the obsolete file cleanup does
+// not remove an OPTIONS temp file.
+TEST_F(DBOptionsTest, OptionsTempFileDeleteFailureIsLogged) {
+  auto fs = std::make_shared<OptionsFileFailFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> env = NewCompositeEnv(fs);
+  // Close the DB before env is destroyed, also when an assertion fails.
+  Defer close_db([this]() { Close(); });
+  auto logger = std::make_shared<test::MessageCollectingLogger>();
+  Options options = CurrentOptions();
+  options.env = env.get();
+  options.info_log = logger;
+  Reopen(options);
+
+  fs->SetFailStep("close");
+  fs->SetFailTempDelete(true);
+  const Status s = db_->SetOptions({{"write_buffer_size", "2097152"}});
+  fs->SetFailStep("");
+  fs->SetFailTempDelete(false);
+  ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+  ASSERT_EQ(1, logger->CountMessagesWith("Unable to delete temp file"));
+
+  // Remove the temp file that the failed delete left.
+  std::vector<std::string> children;
+  ASSERT_OK(env_->GetChildren(dbname_, &children));
+  int temp_files = 0;
+  for (const std::string& child : children) {
+    if (Slice(child).ends_with(".dbtmp")) {
+      ++temp_files;
+      ASSERT_OK(env_->DeleteFile(dbname_ + "/" + child));
+    }
+  }
+  ASSERT_EQ(1, temp_files);
+}
+
+TEST_F(DBOptionsTest, SetDBOptionsRewritesStaleOptionsFile) {
+  auto fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> env = NewCompositeEnv(fs);
+  // Close the DB before env is destroyed, also when an assertion fails.
+  Defer close_db([this]() { Close(); });
+  Options options = CurrentOptions();
+  options.env = env.get();
+  // SetDBOptions() changes a bytes_per_sync of 0 to 1MB. Start with 1MB, so a
+  // request with the current values changes nothing.
+  options.bytes_per_sync = 1024 * 1024;
+  Reopen(options);
+
+  const std::unordered_map<std::string, std::string> db_opts = {
+      {"max_background_jobs",
+       std::to_string(db_->GetDBOptions().max_background_jobs)}};
+  ASSERT_FALSE(WritesOptionsFile([&]() { return db_->SetDBOptions(db_opts); }));
+
+  const std::unordered_map<std::string, std::string> cf_opts = {
+      {"write_buffer_size", "1048576"}};
+  ASSERT_EQ(FailOptionsFileWrites(fs.get(),
+                                  [&]() { return db_->SetOptions(cf_opts); })
+                .code(),
+            Status::Code::kIOError);
+
+  // The same SetDBOptions() request now writes the stale OPTIONS file again,
+  // and then it is skipped.
+  ASSERT_TRUE(WritesOptionsFile([&]() { return db_->SetDBOptions(db_opts); }));
+  ASSERT_EQ(PersistedCFOptions(kDefaultColumnFamilyName).write_buffer_size,
+            1048576);
+  ASSERT_FALSE(WritesOptionsFile([&]() { return db_->SetDBOptions(db_opts); }));
+
+  // The OPTIONS file is up to date, so SetOptions() skips the same request.
+  ASSERT_FALSE(
+      SetOptionsWritesOptionsFile(db_->DefaultColumnFamily(), cf_opts));
+}
+
+TEST_F(DBOptionsTest, SetOptionsFinishesUpdateLeftIncompleteByFailure) {
+  Options options = CurrentOptions();
+  CreateAndReopenWithCF({"one", "two"}, options);
+
+  // DB::SetOptions() changes the column families in the iteration order of
+  // the map and stops at the first error.
+  std::unordered_map<ColumnFamilyHandle*,
+                     std::unordered_map<std::string, std::string>>
+      opts_map = {{handles_[1], {}}, {handles_[2], {}}};
+  auto it = opts_map.begin();
+  ColumnFamilyHandle* const changed_cfh = it->first;
+  it->second = {{"preserve_internal_time_seconds", "3600"}};
+  (++it)->second = {{"no_such_option", "1"}};
+  ASSERT_EQ(db_->SetOptions(opts_map).code(), Status::Code::kInvalidArgument);
+
+  // The first column family has the new value, but its SuperVersion, the
+  // OPTIONS file and the seqno-to-time worker do not.
+  ColumnFamilyData* const changed_cfd =
+      static_cast_with_check<ColumnFamilyHandleImpl>(changed_cfh)->cfd();
+  ASSERT_EQ(db_->GetOptions(changed_cfh).preserve_internal_time_seconds, 3600);
+  {
+    InstrumentedMutexLock l(dbfull()->mutex());
+    ASSERT_EQ(changed_cfd->GetCurrentMutableCFOptions()
+                  .preserve_internal_time_seconds,
+              0);
+  }
+  ASSERT_EQ(
+      PersistedCFOptions(changed_cfh->GetName()).preserve_internal_time_seconds,
+      0);
+  const PeriodicTaskScheduler& scheduler =
+      dbfull()->TEST_GetPeriodicTaskScheduler();
+  ASSERT_FALSE(scheduler.TEST_HasTask(PeriodicTaskType::kRecordSeqnoTime));
+
+  // A request on another column family that changes nothing is applied, and
+  // it updates the OPTIONS file and the worker.
+  ASSERT_TRUE(SetOptionsWritesOptionsFile(
+      handles_[0],
+      {{"write_buffer_size", std::to_string(options.write_buffer_size)}}));
+  ASSERT_EQ(
+      PersistedCFOptions(changed_cfh->GetName()).preserve_internal_time_seconds,
+      3600);
+  ASSERT_TRUE(scheduler.TEST_HasTask(PeriodicTaskType::kRecordSeqnoTime));
+
+  // The changed column family still needs a new SuperVersion, so the same
+  // request on it is applied once more before it is skipped.
+  const std::unordered_map<std::string, std::string> opts = {
+      {"preserve_internal_time_seconds", "3600"}};
+  ASSERT_TRUE(SetOptionsWritesOptionsFile(changed_cfh, opts));
+  {
+    InstrumentedMutexLock l(dbfull()->mutex());
+    ASSERT_EQ(changed_cfd->GetCurrentMutableCFOptions()
+                  .preserve_internal_time_seconds,
+              3600);
+  }
+  ASSERT_FALSE(SetOptionsWritesOptionsFile(changed_cfh, opts));
+}
+
+TEST_F(DBOptionsTest, SetOptionsReportsDroppedColumnFamily) {
+  Options options = CurrentOptions();
+  CreateColumnFamilies({"one"}, options);
+  ASSERT_OK(db_->DropColumnFamily(handles_[0]));
+
+  // A request that changes nothing still fails on a dropped column family.
+  ASSERT_EQ(db_->SetOptions(handles_[0],
+                            {{"write_buffer_size",
+                              std::to_string(options.write_buffer_size)}})
+                .code(),
+            Status::Code::kColumnFamilyDropped);
+}
+
+TEST_F(DBOptionsTest, SetOptionsRewritesSnapshotAfterPartialTrackedBatch) {
+  auto fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> env = NewCompositeEnv(fs);
+  // Close the DB before env is destroyed, also when an assertion fails.
+  Defer close_db([this]() { Close(); });
+  Options options = CurrentOptions();
+  options.env = env.get();
+  options.track_options_file_number_in_manifest = true;
+  Reopen(options);
+  ColumnFamilyHandle* const default_cfh = db_->DefaultColumnFamily();
+  const std::unordered_map<std::string, std::string> opts = {
+      {"write_buffer_size",
+       std::to_string(db_->GetOptions().write_buffer_size)}};
+
+  // The first create commits a snapshot that lists both new column families,
+  // and then the second create fails.
+  std::vector<ColumnFamilyHandle*> created;
+  ASSERT_NOK(FailSecondManifestWrite(fs.get(), [&]() {
+    return db_->CreateColumnFamilies(ColumnFamilyOptions(), {"one", "two"},
+                                     &created);
+  }));
+  handles_.insert(handles_.end(), created.begin(), created.end());
+  ASSERT_EQ(created.size(), 1U);
+  ASSERT_EQ(PersistedCFNames(),
+            (std::vector<std::string>{kDefaultColumnFamilyName, "one", "two"}));
+
+  // So a request that changes no option writes a current snapshot, and then
+  // the same request is skipped.
+  ASSERT_TRUE(SetOptionsWritesOptionsFile(default_cfh, opts));
+  ASSERT_EQ(PersistedCFNames(),
+            (std::vector<std::string>{kDefaultColumnFamilyName, "one"}));
+  ASSERT_FALSE(SetOptionsWritesOptionsFile(default_cfh, opts));
+
+  // Only the last drop of a batch commits the new snapshot. Here the second
+  // drop fails, so the committed snapshot still lists the dropped column
+  // family.
+  ColumnFamilyHandle* two = nullptr;
+  ASSERT_OK(db_->CreateColumnFamily(ColumnFamilyOptions(), "two", &two));
+  handles_.push_back(two);
+  ASSERT_NOK(FailSecondManifestWrite(
+      fs.get(), [&]() { return db_->DropColumnFamilies({created[0], two}); }));
+  ASSERT_EQ(PersistedCFNames(),
+            (std::vector<std::string>{kDefaultColumnFamilyName, "one", "two"}));
+
+  ASSERT_TRUE(SetOptionsWritesOptionsFile(default_cfh, opts));
+  ASSERT_EQ(PersistedCFNames(),
+            (std::vector<std::string>{kDefaultColumnFamilyName, "two"}));
+  ASSERT_FALSE(SetOptionsWritesOptionsFile(default_cfh, opts));
+}
+
+TEST_F(DBOptionsTest, TrackedColumnFamilyChangeCommitsCurrentSnapshot) {
+  auto fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> env = NewCompositeEnv(fs);
+  // Close the DB before env is destroyed, also when an assertion fails.
+  Defer close_db([this]() { Close(); });
+  Options options = CurrentOptions();
+  options.env = env.get();
+  options.track_options_file_number_in_manifest = true;
+  Reopen(options);
+  ColumnFamilyHandle* const default_cfh = db_->DefaultColumnFamily();
+
+  // After a failed OPTIONS file write, each tracked column family change
+  // commits a snapshot of the options in effect. So the request that failed is
+  // then skipped.
+  std::vector<ColumnFamilyHandle*> created;
+  const std::vector<std::pair<size_t, std::function<Status()>>> changes = {
+      {1048576,
+       [&]() {
+         const Status s = db_->CreateColumnFamilies(ColumnFamilyOptions(),
+                                                    {"one", "two"}, &created);
+         handles_.insert(handles_.end(), created.begin(), created.end());
+         return s;
+       }},
+      {2097152, [&]() { return db_->DropColumnFamily(created[0]); }},
+      {3145728, [&]() { return db_->DropColumnFamilies({created[1]}); }},
+  };
+  for (const auto& [write_buffer_size, change] : changes) {
+    SCOPED_TRACE("write_buffer_size=" + std::to_string(write_buffer_size));
+    const std::unordered_map<std::string, std::string> opts = {
+        {"write_buffer_size", std::to_string(write_buffer_size)}};
+    ASSERT_EQ(
+        FailOptionsFileWrites(fs.get(), [&]() { return db_->SetOptions(opts); })
+            .code(),
+        Status::Code::kIOError);
+    ASSERT_OK(change());
+    ASSERT_EQ(PersistedCFOptions(kDefaultColumnFamilyName).write_buffer_size,
+              write_buffer_size);
+    ASSERT_FALSE(SetOptionsWritesOptionsFile(default_cfh, opts));
+  }
+}
+
+TEST_F(DBOptionsTest, ReadIoExecutorThreadsNotSavedInOptionsFile) {
+  // A positive value also checks that the OPTIONS file written at open still
+  // verifies against the options that opened the DB.
+  Options options = CurrentOptions();
+  options.read_io_executor_threads = 1;
+  Reopen(options);
+
+  std::string contents;
+  ASSERT_OK(ReadFileToString(env_, dbname_ + "/" + LatestOptionsFileName(),
+                             &contents));
+  ASSERT_EQ(contents.find("read_io_executor_threads"), std::string::npos);
+
+  ConfigOptions config_options;
+  config_options.env = env_;
+  DBOptions loaded;
+  std::vector<ColumnFamilyDescriptor> cf_descs;
+  ASSERT_OK(LoadLatestOptions(config_options, dbname_, &loaded, &cf_descs));
+  ASSERT_EQ(loaded.read_io_executor_threads,
+            DBOptions().read_io_executor_threads);
+}
+
+// An OPTIONS write that fails after the rename (here, in the directory open
+// that follows it) leaves the new OPTIONS file on disk, but the current
+// OPTIONS file (VersionSet::options_file_number()) does not change. The test
+// makes three such failures. Two failures put the current file below the two
+// highest OPTIONS numbers. The third failure also puts one failed file below
+// them, so the test checks that the purge still deletes it. A full-scan purge
+// must keep the current file, so that GetLiveFilesStorageInfo() and a
+// checkpoint can read it. Both values of track_options_file_number_in_manifest
+// are checked.
+TEST_F(DBOptionsTest, PurgeKeepsCurrentOptionsFileAfterFailedWrites) {
+  class FailNewDirectoryFS : public FileSystemWrapper {
+   public:
+    explicit FailNewDirectoryFS(const std::shared_ptr<FileSystem>& target)
+        : FileSystemWrapper(target) {}
+    static const char* kClassName() { return "FailNewDirectoryFS"; }
+    const char* Name() const override { return kClassName(); }
+    IOStatus NewDirectory(const std::string& name, const IOOptions& io_opts,
+                          std::unique_ptr<FSDirectory>* result,
+                          IODebugContext* dbg) override {
+      if (fail_next.exchange(false)) {
+        return IOStatus::IOError("injected directory open error");
+      }
+      return target()->NewDirectory(name, io_opts, result, dbg);
+    }
+    std::atomic<bool> fail_next{false};
+  };
+
+  // Create fs and env once, before the loop. DBTestBase keeps a copy of the
+  // last options, and DestroyAndReopen() in the second pass destroys the DB
+  // with that copy. So the env of the first pass must still be alive then.
+  auto fs = std::make_shared<FailNewDirectoryFS>(env_->GetFileSystem());
+  std::unique_ptr<Env> env = NewCompositeEnv(fs);
+  for (const bool track : {false, true}) {
+    SCOPED_TRACE("track_options_file_number_in_manifest=" +
+                 std::to_string(track));
+    // Close the DB before env is destroyed, also when an assertion fails.
+    Defer close_db([this]() { Close(); });
+    Options options = CurrentOptions();
+    options.env = env.get();
+    options.track_options_file_number_in_manifest = track;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", "va"));
+    ASSERT_OK(Flush());
+
+    auto options_files_on_disk = [&]() {
+      std::vector<std::string> children;
+      EXPECT_OK(env_->GetChildren(dbname_, &children));
+      std::vector<uint64_t> numbers;
+      for (const auto& child : children) {
+        uint64_t number = 0;
+        FileType type;
+        if (ParseFileName(child, &number, &type) && type == kOptionsFile) {
+          numbers.push_back(number);
+        }
+      }
+      std::sort(numbers.begin(), numbers.end());
+      return numbers;
+    };
+    // Returns the OPTIONS file that GetLiveFilesStorageInfo() reports.
+    auto live_options_file = [&](std::string* name) {
+      std::vector<LiveFileStorageInfo> live_files;
+      Status s = db_->GetLiveFilesStorageInfo(LiveFilesStorageInfoOptions(),
+                                              &live_files);
+      for (const auto& info : live_files) {
+        if (info.file_type == kOptionsFile) {
+          *name = info.relative_filename;
+        }
+      }
+      return s;
+    };
+    std::string current_name;
+    ASSERT_OK(live_options_file(&current_name));
+    uint64_t current = 0;
+    FileType type;
+    ASSERT_TRUE(ParseFileName(current_name, &current, &type));
+    ASSERT_EQ(type, kOptionsFile);
+
+    // Fail the directory open in RenameTempFileToOptionsFile(), which runs
+    // after the rename.
+    SyncPoint::GetInstance()->SetCallBack("DBImpl::WriteOptionsFile:1",
+                                          [&](void*) { fs->fail_next = true; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_EQ(
+          db_->SetOptions({{"max_write_buffer_number", std::to_string(5 + i)}})
+              .code(),
+          Status::Code::kIOError);
+    }
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    // The three failed writes are the three highest OPTIONS files on disk.
+    // Read the list now, before the purge below. GetLiveFilesStorageInfo()
+    // cannot be used to list the files, because it also ends with a full-scan
+    // purge.
+    const std::vector<uint64_t> before_purge = options_files_on_disk();
+    ASSERT_GE(before_purge.size(), 4U);
+    const size_t n = before_purge.size();
+    ASSERT_GT(before_purge[n - 3], current);
+
+    // EnableFileDeletions() runs a full-scan purge. It keeps the two highest
+    // OPTIONS files and the current one, and deletes the others, including the
+    // lowest failed write.
+    ASSERT_OK(db_->DisableFileDeletions());
+    ASSERT_OK(db_->EnableFileDeletions());
+    ASSERT_EQ(options_files_on_disk(),
+              (std::vector<uint64_t>{current, before_purge[n - 2],
+                                     before_purge[n - 1]}));
+
+    // GetLiveFilesStorageInfo() still reports the same current OPTIONS file.
+    std::string name;
+    ASSERT_OK(live_options_file(&name));
+    ASSERT_EQ(name, current_name);
+
+    Checkpoint* checkpoint = nullptr;
+    ASSERT_OK(Checkpoint::Create(db_.get(), &checkpoint));
+    std::unique_ptr<Checkpoint> checkpoint_guard(checkpoint);
+    const std::string checkpoint_dir = dbname_ + "_checkpoint";
+    ASSERT_OK(checkpoint->CreateCheckpoint(checkpoint_dir));
+    ASSERT_OK(DestroyDB(checkpoint_dir, options));
+  }
 }
 
 // Confirms the default value and serialization/parse round-trip of the new
@@ -1928,6 +2817,33 @@ TEST_F(DBOptionsTest, OptimizeForCompactionTableReadUsesGlobalDirectReadsOnly) {
                                                               immutable_both);
     EXPECT_TRUE(sst_read_both.use_direct_reads);
   }
+}
+
+// min_tombstones_for_range_conversion accepts 0 (off) and values of at least
+// 2. A value of 1 is rejected at DB open and by SetOptions(), because a run of
+// one point tombstone gains nothing from a conversion.
+TEST_F(DBOptionsTest, MinTombstonesForRangeConversionValidation) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.min_tombstones_for_range_conversion = 1;
+  Status s = TryReopen(options);
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+
+  for (uint32_t threshold : {0u, 2u}) {
+    SCOPED_TRACE("open with threshold " + std::to_string(threshold));
+    options.min_tombstones_for_range_conversion = threshold;
+    ASSERT_OK(TryReopen(options));
+  }
+
+  s = dbfull()->SetOptions({{"min_tombstones_for_range_conversion", "1"}});
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  ASSERT_EQ(dbfull()->GetOptions().min_tombstones_for_range_conversion, 2u);
+  ASSERT_OK(
+      dbfull()->SetOptions({{"min_tombstones_for_range_conversion", "0"}}));
+  ASSERT_EQ(dbfull()->GetOptions().min_tombstones_for_range_conversion, 0u);
+  ASSERT_OK(
+      dbfull()->SetOptions({{"min_tombstones_for_range_conversion", "2"}}));
+  ASSERT_EQ(dbfull()->GetOptions().min_tombstones_for_range_conversion, 2u);
 }
 
 }  // namespace ROCKSDB_NAMESPACE

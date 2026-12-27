@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -13,9 +14,11 @@
 #include "db/db_test_util.h"
 #include "db/write_batch_internal.h"
 #include "db/write_thread.h"
+#include "file/file_util.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "test_util/sync_point.h"
+#include "util/defer.h"
 #include "util/random.h"
 #include "util/string_util.h"
 #include "utilities/fault_injection_env.h"
@@ -336,6 +339,7 @@ TEST_P(DBWriteTest, IOErrorOnWALWritePropagateToWriteThreadFollower) {
         }
       });
   SyncPoint::GetInstance()->EnableProcessing();
+  threads.reserve(kNumThreads);
   for (int i = 0; i < kNumThreads; i++) {
     threads.emplace_back(
         [&](int index) {
@@ -722,6 +726,41 @@ TEST_P(DBWriteTest, LockWALInEffect) {
   Close();
 }
 
+// Changing wal_bytes_per_sync switches the WAL, except while the WAL is
+// locked, whichever thread holds the lock
+TEST_P(DBWriteTest, SetDBOptionsDoesNotSwitchLockedWal) {
+  Options options = GetOptions();
+  Reopen(options);
+  ASSERT_OK(Put("k0", "v0"));
+  const uint64_t wal_num = dbfull()->TEST_GetCurrentLogNumber();
+
+  ASSERT_OK(db_->LockWAL());
+  ASSERT_OK(dbfull()->SetDBOptions({{"wal_bytes_per_sync", "1048576"}}));
+  ASSERT_EQ(wal_num, dbfull()->TEST_GetCurrentLogNumber());
+  ASSERT_EQ(1048576, db_->GetDBOptions().wal_bytes_per_sync);
+  ASSERT_OK(db_->UnlockWAL());
+
+  std::promise<void> locked;
+  std::promise<void> unlock;
+  port::Thread locker([&] {
+    ASSERT_OK(db_->LockWAL());
+    locked.set_value();
+    unlock.get_future().wait();
+    ASSERT_OK(db_->UnlockWAL());
+  });
+  locked.get_future().wait();
+  ASSERT_OK(dbfull()->SetDBOptions({{"wal_bytes_per_sync", "2097152"}}));
+  ASSERT_EQ(wal_num, dbfull()->TEST_GetCurrentLogNumber());
+  unlock.set_value();
+  locker.join();
+
+  ASSERT_OK(dbfull()->SetDBOptions({{"wal_bytes_per_sync", "4194304"}}));
+  ASSERT_GT(dbfull()->TEST_GetCurrentLogNumber(), wal_num);
+  ASSERT_OK(Put("k1", "v1"));
+  ASSERT_EQ(Get("k0"), "v0");
+  ASSERT_EQ(Get("k1"), "v1");
+}
+
 TEST_P(DBWriteTest, LockWALConcurrentRecursive) {
   // This is a micro-stress test of LockWAL and concurrency handling.
   // It is considered the most convenient way to balance functional
@@ -881,7 +920,7 @@ TEST_P(DBWriteTest, ConcurrentlyDisabledWAL) {
   ASSERT_LE(bytes_num, 1024 * 100);
 }
 
-void CorruptLogFile(Env* env, Options& options, std::string log_path,
+void CorruptLogFile(Env* env, Options& options, const std::string& log_path,
                     uint64_t log_num, int record_num) {
   std::shared_ptr<FileSystem> fs = env->GetFileSystem();
   std::unique_ptr<SequentialFileReader> file_reader;
@@ -1070,10 +1109,263 @@ TEST_P(DBWriteTest, IngestWriteBatchWithIndex) {
   ASSERT_NOK(db_->IngestWriteBatchWithIndex(wo, wbwi2));
 }
 
+// With unordered_write, a write group allocates its sequence numbers before its
+// WAL write and moves LastSequence() only when it succeeds, so a failed WAL
+// write leaves LastSequence() behind LastAllocatedSequence(). File ingestion
+// and import take sequence numbers relative to LastSequence() while writes are
+// stopped; they must not reuse or go below the failed write's sequence numbers.
+TEST_F(DBWriteTestUnparameterized, IngestAndImportAfterFailedUnorderedWrite) {
+  std::shared_ptr<FaultInjectionTestFS> fault_fs(
+      new FaultInjectionTestFS(env_->GetFileSystem()));
+  std::unique_ptr<Env> fault_fs_env(NewCompositeEnv(fault_fs));
+  Options options = CurrentOptions();
+  options.env = fault_fs_env.get();
+  options.unordered_write = true;
+  // A failed WAL write then sets no background error, so the DB keeps running
+  // without DB::Resume().
+  options.paranoid_checks = false;
+  DestroyAndReopen(options);
+  // Close before fault_fs_env goes away, even when an assertion fails.
+  Defer close_db([this]() { Close(); });
+  VersionSet* versions = dbfull()->GetVersionSet();
+
+  // Fails the WAL write of a batch that allocates two sequence numbers.
+  auto fail_wal_write = [&]() {
+    WriteBatch batch;
+    ASSERT_OK(batch.Put("failed_key1", "value"));
+    ASSERT_OK(batch.Put("failed_key2", "value"));
+    fault_fs->SetFilesystemActive(
+        false, IOStatus::IOError("Injected WAL write error"));
+    const Status s = db_->Write(WriteOptions(), &batch);
+    fault_fs->SetFilesystemActive(true);
+    ASSERT_EQ(s.code(), Status::Code::kIOError);
+    ASSERT_GE(versions->LastAllocatedSequence(), versions->LastSequence() + 2);
+  };
+  ASSERT_OK(Put("key0", "value0"));
+
+  // Ingestion with a live snapshot assigns a global sequence number.
+  const std::string sst_file =
+      test::PerThreadDBPath("db_write_test_ingest.sst");
+  {
+    SstFileWriter sst_file_writer(EnvOptions(), options);
+    ASSERT_OK(sst_file_writer.Open(sst_file));
+    ASSERT_OK(sst_file_writer.Put("key1", "value1"));
+    ASSERT_OK(sst_file_writer.Finish());
+  }
+  ASSERT_NO_FATAL_FAILURE(fail_wal_write());
+  SequenceNumber allocated_before = versions->LastAllocatedSequence();
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(db_->IngestExternalFile({sst_file}, IngestExternalFileOptions()));
+  db_->ReleaseSnapshot(snapshot);
+  ASSERT_OK(env_->DeleteFile(sst_file));
+  ASSERT_GT(versions->LastAllocatedSequence(), allocated_before);
+  ASSERT_EQ(versions->LastSequence(), versions->LastAllocatedSequence());
+  ASSERT_EQ("value1", Get("key1"));
+
+  // Import a column family whose largest sequence number lies strictly between
+  // LastSequence() and LastAllocatedSequence().
+  ASSERT_NO_FATAL_FAILURE(fail_wal_write());
+  allocated_before = versions->LastAllocatedSequence();
+  const SequenceNumber import_seqno = versions->LastSequence() + 1;
+  const std::string source_dbname =
+      test::PerThreadDBPath("db_write_test_export_source");
+  const std::string export_dir = test::PerThreadDBPath("db_write_test_export");
+  Options source_options = CurrentOptions();
+  ASSERT_OK(DestroyDB(source_dbname, source_options));
+  if (env_->FileExists(export_dir).ok()) {
+    ASSERT_OK(DestroyDir(env_, export_dir));
+  }
+  ExportImportFilesMetaData* metadata = nullptr;
+  {
+    std::unique_ptr<DB> source_db;
+    ASSERT_OK(DB::Open(source_options, source_dbname, &source_db));
+    for (SequenceNumber i = 1; i <= import_seqno; ++i) {
+      ASSERT_OK(source_db->Put(WriteOptions(), "import" + std::to_string(i),
+                               "value"));
+    }
+    Checkpoint* checkpoint = nullptr;
+    ASSERT_OK(Checkpoint::Create(source_db.get(), &checkpoint));
+    std::unique_ptr<Checkpoint> checkpoint_guard(checkpoint);
+    ASSERT_OK(checkpoint->ExportColumnFamily(source_db->DefaultColumnFamily(),
+                                             export_dir, &metadata));
+  }
+  ASSERT_NE(metadata, nullptr);
+  std::unique_ptr<ExportImportFilesMetaData> metadata_guard(metadata);
+  ASSERT_EQ(metadata->files.size(), 1U);
+  ASSERT_EQ(metadata->files[0].largest_seqno, import_seqno);
+  ColumnFamilyHandle* import_cf = nullptr;
+  ASSERT_OK(db_->CreateColumnFamilyWithImport(
+      options, "imported", ImportColumnFamilyOptions(), *metadata, &import_cf));
+  ASSERT_EQ(versions->LastAllocatedSequence(), allocated_before);
+  ASSERT_EQ(versions->LastSequence(), allocated_before);
+  std::string value;
+  ASSERT_OK(db_->Get(ReadOptions(), import_cf, "import1", &value));
+  ASSERT_EQ(value, "value");
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(import_cf));
+
+  ASSERT_OK(DestroyDB(source_dbname, source_options));
+  ASSERT_OK(DestroyDir(env_, export_dir));
+}
+
 INSTANTIATE_TEST_CASE_P(DBWriteTestInstance, DBWriteTest,
                         testing::Values(DBTestBase::kDefault,
                                         DBTestBase::kConcurrentWALWrites,
                                         DBTestBase::kPipelinedWrite));
+
+// A non-blocking unbatched join must refuse an active write stall.
+TEST(WriteThreadTest, EnterUnbatchedNonBlockingRefusesDuringStall) {
+  Options options;
+  ImmutableDBOptions db_options(options);
+  WriteThread write_thread(db_options);
+  InstrumentedMutex mu;
+
+  // No stall: joining succeeds and must be paired with ExitUnbatched().
+  {
+    WriteThread::Writer w;
+    InstrumentedMutexLock l(&mu);
+    ASSERT_TRUE(write_thread.EnterUnbatchedNonBlocking(&w, &mu));
+    ASSERT_OK(w.status);
+    EXPECT_FALSE(w.no_slowdown);
+    EXPECT_FALSE(w.non_blocking_join);
+    write_thread.ExitUnbatched(&w);
+  }
+
+  // Stalled: refuses rather than parking on stall_cv_. Reaching the assertion
+  // at all is the point -- EnterUnbatched() would never have returned.
+  {
+    InstrumentedMutexLock l(&mu);
+    write_thread.BeginWriteStall();
+    ASSERT_NE(0, write_thread.GetBegunCountOfOutstandingStall());
+
+    WriteThread::Writer w;
+    ASSERT_FALSE(write_thread.EnterUnbatchedNonBlocking(&w, &mu));
+    ASSERT_TRUE(w.status.IsIncomplete());
+    EXPECT_FALSE(w.no_slowdown);
+    EXPECT_FALSE(w.non_blocking_join);
+
+    // Not linked, so ExitUnbatched() must not be called; ending the stall is
+    // enough to leave the queue clean.
+    write_thread.EndWriteStall();
+    ASSERT_EQ(0, write_thread.GetBegunCountOfOutstandingStall());
+  }
+
+  {
+    WriteThread::Writer w;
+    InstrumentedMutexLock l(&mu);
+    ASSERT_TRUE(write_thread.EnterUnbatchedNonBlocking(&w, &mu));
+    write_thread.ExitUnbatched(&w);
+  }
+}
+
+TEST(WriteThreadTest, EnterUnbatchedNonBlockingFinishesAfterLeadershipStall) {
+  Options options;
+  ImmutableDBOptions db_options(options);
+  WriteThread write_thread(db_options);
+  InstrumentedMutex mu;
+  InstrumentedMutex signal_mu;
+  InstrumentedCondVar signal_cv(&signal_mu);
+  bool before_lock = false;
+  bool release_joiner = false;
+  bool entered = true;
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "WriteThread::EnterUnbatchedNonBlocking:BeforeLock", [&](void*) {
+        InstrumentedMutexLock l(&signal_mu);
+        before_lock = true;
+        signal_cv.SignalAll();
+        while (!release_joiner) {
+          signal_cv.Wait();
+        }
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+  Defer cleanup_sync_points([] {
+    ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+    ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  });
+
+  port::Thread joiner([&] {
+    WriteThread::Writer w;
+    InstrumentedMutexLock l(&mu);
+    entered = write_thread.EnterUnbatchedNonBlocking(&w, &mu);
+    if (entered) {
+      write_thread.ExitUnbatched(&w);
+    }
+  });
+
+  {
+    InstrumentedMutexLock l(&signal_mu);
+    while (!before_lock) {
+      signal_cv.Wait();
+    }
+  }
+  {
+    InstrumentedMutexLock l(&mu);
+    write_thread.BeginWriteStall();
+  }
+  {
+    InstrumentedMutexLock l(&signal_mu);
+    release_joiner = true;
+    signal_cv.SignalAll();
+  }
+
+  joiner.join();
+  EXPECT_TRUE(entered);
+  {
+    InstrumentedMutexLock l(&mu);
+    write_thread.EndWriteStall();
+  }
+}
+
+// A WBM join queues behind an ordinary leader so sustained write traffic
+// cannot starve the memtable switch.
+TEST(WriteThreadTest, EnterUnbatchedNonBlockingQueuesBehindOrdinaryLeader) {
+  Options options;
+  ImmutableDBOptions db_options(options);
+  WriteThread write_thread(db_options);
+  InstrumentedMutex mu;
+  InstrumentedMutex signal_mu;
+  InstrumentedCondVar signal_cv(&signal_mu);
+  bool queued = false;
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "WriteThread::EnterUnbatched:Wait", [&](void*) {
+        InstrumentedMutexLock l(&signal_mu);
+        queued = true;
+        signal_cv.SignalAll();
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+  Defer cleanup_sync_points([] {
+    ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+    ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  });
+
+  WriteThread::Writer leader;
+  mu.Lock();
+  write_thread.EnterUnbatched(&leader, &mu);
+  mu.Unlock();
+
+  bool entered = false;
+  port::Thread joiner([&] {
+    WriteThread::Writer follower;
+    InstrumentedMutexLock l(&mu);
+    entered = write_thread.EnterUnbatchedNonBlocking(&follower, &mu);
+    if (entered) {
+      write_thread.ExitUnbatched(&follower);
+    }
+  });
+
+  {
+    InstrumentedMutexLock l(&signal_mu);
+    while (!queued) {
+      signal_cv.Wait();
+    }
+  }
+  mu.Lock();
+  write_thread.ExitUnbatched(&leader);
+  mu.Unlock();
+  joiner.join();
+  EXPECT_TRUE(entered);
+}
 
 }  // namespace ROCKSDB_NAMESPACE
 

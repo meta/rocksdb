@@ -352,6 +352,10 @@ class InternalStats {
       return *this;
     }
 
+    CompactionStats(CompactionStats&&) = default;
+    CompactionStats& operator=(CompactionStats&&) = default;
+    ~CompactionStats() = default;
+
     void Clear() {
       this->micros = 0;
       this->cpu_micros = 0;
@@ -513,8 +517,8 @@ class InternalStats {
     size_t table_size = 0;
     size_t occupancy = 0;
     std::string cache_id;
-    std::array<uint64_t, kNumCacheEntryRoles> total_charges;
-    std::array<size_t, kNumCacheEntryRoles> entry_counts;
+    std::array<uint64_t, kNumCacheEntryRoles> total_charges{};
+    std::array<size_t, kNumCacheEntryRoles> entry_counts{};
     uint32_t collection_count = 0;
     uint32_t copies_of_last_collection = 0;
     uint64_t last_start_time_micros_ = 0;
@@ -850,10 +854,18 @@ class InternalStats {
   bool HandleCompactionPending(uint64_t* value, DBImpl* db, Version* version);
   bool HandleNumRunningCompactions(uint64_t* value, DBImpl* db,
                                    Version* version);
+  bool HandleNumRunningRemoteCompactions(uint64_t* value, DBImpl* db,
+                                         Version* version);
+  bool HandleNumRemoteCompactionPoolThreads(uint64_t* value, DBImpl* db,
+                                            Version* version);
+  bool HandleNumRunningBottomCompactions(uint64_t* value, DBImpl* db,
+                                         Version* version);
   bool HandleNumRunningCompactionSortedRuns(uint64_t* value, DBImpl* db,
                                             Version* version);
   bool HandleCompactionAbortCount(uint64_t* value, DBImpl* db,
                                   Version* version);
+  bool HandleNumUnscheduledCompactions(uint64_t* value, DBImpl* db,
+                                       Version* version);
   bool HandleBackgroundErrors(uint64_t* value, DBImpl* db, Version* version);
   bool HandleCurSizeActiveMemTable(uint64_t* value, DBImpl* db,
                                    Version* version);
@@ -894,6 +906,8 @@ class InternalStats {
   bool HandleActualDelayedWriteRate(uint64_t* value, DBImpl* db,
                                     Version* version);
   bool HandleIsWriteStopped(uint64_t* value, DBImpl* db, Version* version);
+  bool HandleSecondaryHasMissingFiles(uint64_t* value, DBImpl* db,
+                                      Version* version);
   bool HandleEstimateOldestKeyTime(uint64_t* value, DBImpl* db,
                                    Version* version);
   bool HandleBlockCacheCapacity(uint64_t* value, DBImpl* db, Version* version);
@@ -949,6 +963,8 @@ class IntPropertyAggregator {
 
   IntPropertyAggregator(const IntPropertyAggregator&) = delete;
   void operator=(const IntPropertyAggregator&) = delete;
+  IntPropertyAggregator(IntPropertyAggregator&&) = delete;
+  void operator=(IntPropertyAggregator&&) = delete;
 
   // Add a column family's property value to the aggregator.
   virtual void Add(ColumnFamilyData* cfd, uint64_t value) = 0;

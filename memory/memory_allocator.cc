@@ -5,8 +5,12 @@
 
 #include "rocksdb/memory_allocator.h"
 
+#include <mutex>
+#include <unordered_map>
+
 #include "memory/jemalloc_nodump_allocator.h"
 #include "memory/memkind_kmem_allocator.h"
+#include "rocksdb/convenience.h"
 #include "rocksdb/utilities/customizable_util.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"

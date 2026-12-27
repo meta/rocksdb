@@ -35,6 +35,7 @@
 #include "file/filename.h"
 #include "port/lang.h"
 #include "rocksdb/file_system.h"
+#include "util/hash_containers.h"
 #include "util/mutexlock.h"
 #include "util/random.h"
 #include "util/thread_local.h"
@@ -44,6 +45,8 @@ namespace ROCKSDB_NAMESPACE {
 // A binary log that records injected errors directly to a file.
 // Thread-safe for concurrent writes. The log file can be flushed on exit or
 // from a signal handler so records survive clean exits and crash paths.
+// Disabled on big-endian platforms because the decoder expects little-endian
+// fields in the native Entry layout.
 class InjectedErrorLog {
  public:
   static constexpr size_t kMaxOpNameLen = 32;
@@ -76,27 +79,30 @@ class InjectedErrorLog {
   };
 
   struct Entry {
-    uint64_t timestamp_us;
-    uint64_t thread_id;
+    uint64_t timestamp_us = 0;
+    uint64_t thread_id = 0;
     EntryDetail detail;
-    uint8_t detail_kind;
-    uint8_t detail_payload_size;
-    uint8_t retryable;
-    uint8_t data_loss;
-    char op_name[kMaxOpNameLen];
-    char file_name[kMaxFileNameLen];
-    char status_message[kMaxStatusMessageLen];
+    uint8_t detail_kind = kDetailNone;
+    uint8_t detail_payload_size = 0;
+    uint8_t retryable = 0;
+    uint8_t data_loss = 0;
+    char op_name[kMaxOpNameLen] = {};
+    char file_name[kMaxFileNameLen] = {};
+    char status_message[kMaxStatusMessageLen] = {};
+    // Explicit tail padding so the size does not depend on the alignment of
+    // uint64_t (4 bytes on i386, 8 bytes on most other targets).
+    uint8_t padding[4] = {};
   };
 
   static_assert(sizeof(Entry) == 256,
                 "Injected error log entry size must stay stable");
-  static_assert(port::kLittleEndian,
-                "Injected error log requires little-endian platforms");
 
   explicit InjectedErrorLog(const std::string& path);
   ~InjectedErrorLog();
   InjectedErrorLog(const InjectedErrorLog&) = delete;
   InjectedErrorLog& operator=(const InjectedErrorLog&) = delete;
+  InjectedErrorLog(InjectedErrorLog&&) = delete;
+  InjectedErrorLog& operator=(InjectedErrorLog&&) = delete;
 
   void Record(const Slice& op_name, const Slice& file_name,
               const TaggedEntryDetail& detail, const IOStatus& status);
@@ -248,8 +254,9 @@ class TestFSWritableFile : public FSWritableFile {
                               const FileOptions& file_opts,
                               std::unique_ptr<FSWritableFile>&& f,
                               FaultInjectionTestFS* fs,
-                              bool reopened_for_write = false);
-  virtual ~TestFSWritableFile();
+                              bool reopened_for_write = false,
+                              const std::string& atomic_temp_name = {});
+  ~TestFSWritableFile() override;
   IOStatus Append(const Slice& data, const IOOptions&,
                   IODebugContext*) override;
   IOStatus Append(const Slice& data, const IOOptions& options,
@@ -277,12 +284,25 @@ class TestFSWritableFile : public FSWritableFile {
 
   uint64_t GetFileSize(const IOOptions& options, IODebugContext* dbg) override {
     MutexLock l(&mutex_);
+    if (IsAtomicReplace()) {
+      return state_.pos_at_last_append_;
+    }
     return target_->GetFileSize(options, dbg);
   }
 
  private:
   IOStatus CloseImpl(const IOOptions& options, IODebugContext* dbg);
   IOStatus ValidateWrite(const char* op_name);
+  // Whether this file was opened with FileOpenContract::kAtomicReplaceOnClose
+  // in the atomic-replace mode.
+  bool IsAtomicReplace() const { return !atomic_temp_name_.empty(); }
+  // Atomic-replace files only. Writes the buffered content to the hidden temp
+  // file, syncs and closes it, and renames it over the final name.
+  IOStatus PublishAtomicFile(const IOOptions& options, IODebugContext* dbg);
+  // Atomic-replace files only. Closes target_ if it is still open and deletes
+  // the hidden temp file, so that nothing is published. Both calls use
+  // `options` and `dbg`.
+  void DiscardAtomicFile(const IOOptions& options, IODebugContext* dbg);
 
   FSFileState state_;  // Need protection by mutex_
   FileOptions file_opts_;
@@ -290,12 +310,21 @@ class TestFSWritableFile : public FSWritableFile {
   // Whether this wrapper may still forward Close() to target_. The
   // FSWritableFile contract treats the file as closed after the first Close()
   // attempt regardless of returned status, so later Close() calls are
-  // wrapper-level no-ops here.
+  // wrapper-level no-ops here. For an atomic-replace file, this flag is about
+  // the Close() of this wrapper; target_open_ tracks the Close() of target_.
   bool should_forward_close_;
   FaultInjectionTestFS* fs_;
   port::Mutex mutex_;
   const bool unsync_data_loss_;
   const bool reopened_for_write_;
+  // The hidden temp file that target_ writes, for an atomic-replace file (see
+  // FaultInjectionTestFS::SetAtomicReplaceOnClose()). Empty for other files.
+  // For an atomic-replace file, all appended data stays in state_.buffer_
+  // until Close(), and the file is not tracked for simulated crashes.
+  const std::string atomic_temp_name_;
+  // Atomic-replace files only. True while no Close() of target_ (the hidden
+  // temp file) has been tried, so that target_ is closed at most once.
+  bool target_open_ = true;
 };
 
 // A per-file fault-injection wrapper around FSRandomRWFile that reports
@@ -305,7 +334,7 @@ class TestFSRandomRWFile : public FSRandomRWFile {
   explicit TestFSRandomRWFile(const std::string& fname,
                               std::unique_ptr<FSRandomRWFile>&& f,
                               FaultInjectionTestFS* fs);
-  virtual ~TestFSRandomRWFile();
+  ~TestFSRandomRWFile() override;
   IOStatus Write(uint64_t offset, const Slice& data, const IOOptions& options,
                  IODebugContext* dbg) override;
   IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
@@ -333,7 +362,7 @@ class TestFSRandomAccessFile : public FSRandomAccessFile {
   explicit TestFSRandomAccessFile(const std::string& fname,
                                   std::unique_ptr<FSRandomAccessFile>&& f,
                                   FaultInjectionTestFS* fs);
-  ~TestFSRandomAccessFile() override {}
+  ~TestFSRandomAccessFile() override = default;
   IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
                 Slice* result, char* scratch,
                 IODebugContext* dbg) const override;
@@ -389,7 +418,7 @@ class TestFSDirectory : public FSDirectory {
   explicit TestFSDirectory(FaultInjectionTestFS* fs, std::string dirname,
                            FSDirectory* dir)
       : fs_(fs), dirname_(std::move(dirname)), dir_(dir) {}
-  ~TestFSDirectory() {}
+  ~TestFSDirectory() override = default;
 
   IOStatus Fsync(const IOOptions& options, IODebugContext* dbg) override;
 
@@ -422,10 +451,113 @@ class FaultInjectionTestFS : public FileSystemWrapper {
             DeleteThreadLocalErrorContext),
         injected_thread_local_metadata_write_error_(
             DeleteThreadLocalErrorContext),
+        inject_file_scope_on_wal_write_error_(false),
+        inject_write_faults_only_on_wal_(false),
         ingest_data_corruption_before_write_(false),
         checksum_handoff_func_type_(kCRC32c),
         injected_error_log_(injected_error_log_path) {}
-  virtual ~FaultInjectionTestFS() override { fs_error_.PermitUncheckedError(); }
+  // No copying allowed
+  FaultInjectionTestFS(const FaultInjectionTestFS&) = delete;
+  FaultInjectionTestFS& operator=(const FaultInjectionTestFS&) = delete;
+  FaultInjectionTestFS(FaultInjectionTestFS&&) = delete;
+  FaultInjectionTestFS& operator=(FaultInjectionTestFS&&) = delete;
+  ~FaultInjectionTestFS() override { fs_error_.PermitUncheckedError(); }
+
+  // Returns true only in the atomic-replace mode (see
+  // SetAtomicReplaceOnClose()). Outside that mode, written content of every
+  // file is visible before Close(), a writable file closes itself when it is
+  // destroyed, and a simulated crash drops unsynced data. So this file system
+  // does not honor FileOpenContract::kAtomicReplaceOnClose then, even if its
+  // target does.
+  bool SupportsAtomicReplaceOnClose() const override {
+    return AtomicReplaceOnClose();
+  }
+
+  // Atomic-replace mode. Crash tests use it to run RocksDB on a file system
+  // that honors FileOpenContract::kAtomicReplaceOnClose
+  // (include/rocksdb/file_system.h). Call it before the DB is opened, and keep
+  // the mode for the life of the file system.
+  //
+  // Two file systems take part. RocksDB opens a file with the contract
+  // through this file system, under its final name. This file system then
+  // writes to its target file system (for example the POSIX file system),
+  // which does not support the contract. For example, RocksDB opens db/CURRENT
+  // with the contract. This file system creates
+  // db/.fault_injection_atomic_tmp.CURRENT on the target and keeps the
+  // appended data in memory. A successful Close() writes, syncs and closes the
+  // hidden file, then renames it over db/CURRENT on the target. So RocksDB
+  // still runs its direct-write path. In this mode, a file that
+  // NewWritableFile() opens with the contract behaves like this:
+  // 1. The open creates an empty hidden temp file on the target,
+  //    `<dir>/.fault_injection_atomic_tmp.<name>`, and leaves the final name
+  //    alone: until the publish, readers of the final name see the old file,
+  //    if there is one. All appended data stays in memory. Sync() and Fsync()
+  //    write nothing. RocksDB cannot parse the hidden name, so it ignores the
+  //    file. While one handle of a name is open, a second open of the same
+  //    name fails with an IOError, because both would use the same hidden temp
+  //    file. The names are compared as strings. RocksDB never opens one of
+  //    these names twice at a time.
+  // 2. A successful Close() publishes the file: it writes the data to the
+  //    hidden temp file, syncs and closes it, and renames it over the final
+  //    name on the target. A POSIX rename is atomic, so a process kill shows
+  //    the old or the new file, never a part. A kill at any time between the
+  //    open and the rename can leave the hidden temp file, empty or complete.
+  //    RocksDB ignores it, and the next write of the same name truncates it.
+  //    For CURRENT that is the next write of the file. IDENTITY is written
+  //    again only when it is missing or does not match the DB ID, and a
+  //    leftover OPTIONS temp file usually stays until the DB directory is
+  //    removed. At open, RocksDB moves its next file number past the numbers
+  //    of the DB files it finds, but it cannot parse the hidden name. So after
+  //    a restart, RocksDB can write an OPTIONS file with the same number
+  //    again, and that write truncates the leftover file.
+  // 3. A file that is destroyed without Close(), or whose Close() stops before
+  //    the publish (the file system is inactive, or an injected error comes
+  //    first), publishes nothing: the buffered data is dropped, and the
+  //    wrapper tries to delete the hidden temp file. An injected Close() error
+  //    comes before the publish about half of the time. Otherwise the wrapper
+  //    publishes the file and then returns the injected error, like a Close()
+  //    whose result is lost (contract property 4). The random generator of
+  //    the thread's metadata write error context makes this choice. Without
+  //    that context, the error always comes before the publish. If the publish
+  //    itself fails, Close() returns that failure, and nothing is published.
+  //    All deletes of the hidden temp file are best effort.
+  // 4. These files are not tracked for simulated crashes. A published file is
+  //    durable: DropUnsyncedFileData(), DropRandomUnsyncedFileData() and
+  //    DeleteFilesCreatedAfterLastDirSync() do not change it. Until the rename
+  //    succeeds, the new content is not under the final name. It is only in
+  //    memory or in the hidden temp file. So a write that fails before the
+  //    rename keeps the crash state of an older, closed file with the same
+  //    name. A successful rename removes that crash state.
+  // SetFilesystemDirectWritable(true) makes this file system pass the writes
+  // of other files straight to the target. NewWritableFile() checks for the
+  // contract first, so the mode still applies to these files then, and so do
+  // the injected Append() and Close() errors of this wrapper. In db_stress,
+  // this is how injected Close() errors reach CURRENT and OPTIONS during
+  // DB::Open(). Files opened without the contract, including MANIFEST, WAL
+  // and SST files and the temp files of other writers, keep the normal
+  // behavior of this file system. An open that requests the contract outside
+  // the mode fails with InvalidArgument.
+  void SetAtomicReplaceOnClose(bool atomic_replace_on_close) {
+    atomic_replace_on_close_.store(atomic_replace_on_close);
+  }
+
+  bool AtomicReplaceOnClose() const { return atomic_replace_on_close_.load(); }
+
+  // Atomic-replace mode only. After an injected Close() error, returns true
+  // about half of the time, to inject the error after the file is published.
+  // It uses the random generator of the thread's metadata write error
+  // context, so the choice follows the seed of that context.
+  bool InjectCloseErrorAfterPublish();
+
+  // Atomic-replace mode only. Called when the handle of the atomic-replace
+  // file `fname` no longer uses its hidden temp file: after the publish, or
+  // when the file is discarded. A new open of `fname` is then allowed.
+  void ReleaseAtomicFile(const std::string& fname);
+
+  // Prefix of the hidden temp file of an atomic-replace file. See
+  // SetAtomicReplaceOnClose().
+  static constexpr const char* kAtomicTempFilePrefix =
+      ".fault_injection_atomic_tmp.";
 
   static const char* kClassName() { return "FaultInjectionTestFS"; }
   const char* Name() const override { return kClassName(); }
@@ -608,7 +740,7 @@ class FaultInjectionTestFS : public FileSystemWrapper {
     return filesystem_writable_;
   }
   void SetFilesystemActiveNoLock(
-      bool active, IOStatus error = IOStatus::Corruption("Not active")) {
+      bool active, const IOStatus& error = IOStatus::Corruption("Not active")) {
     error.PermitUncheckedError();
     filesystem_active_ = active;
     if (!active) {
@@ -616,7 +748,7 @@ class FaultInjectionTestFS : public FileSystemWrapper {
     }
   }
   void SetFilesystemActive(
-      bool active, IOStatus error = IOStatus::Corruption("Not active")) {
+      bool active, const IOStatus& error = IOStatus::Corruption("Not active")) {
     MutexLock l(&mutex_);
     error.PermitUncheckedError();
     SetFilesystemActiveNoLock(active, error);
@@ -675,7 +807,7 @@ class FaultInjectionTestFS : public FileSystemWrapper {
     return fs_error_;
   }
 
-  void SetFileSystemIOError(IOStatus io_error) {
+  void SetFileSystemIOError(const IOStatus& io_error) {
     MutexLock l(&mutex_);
     io_error.PermitUncheckedError();
     fs_error_ = io_error;
@@ -801,6 +933,28 @@ class FaultInjectionTestFS : public FileSystemWrapper {
     file_types_excluded_from_fault_injection_ = types;
   }
 
+  // Marks injected WAL write errors as file-scoped so stress tests can
+  // exercise recovery that replaces an unusable WAL handle. Other injected
+  // write errors keep the default file-system scope.
+  void SetInjectFileScopeOnWALWriteError(bool enabled) {
+    inject_file_scope_on_wal_write_error_.store(enabled,
+                                                std::memory_order_relaxed);
+  }
+
+  // Restricts write fault injection to parsed WAL file names. This keeps the
+  // recovery flush and MANIFEST writes healthy in the dedicated stress mode.
+  void SetInjectWriteFaultsOnlyOnWAL(bool enabled) {
+    MutexLock l(&mutex_);
+    inject_write_faults_only_on_wal_ = enabled;
+  }
+
+  // Returns this thread's on/off switch for injecting errors of `type`, or
+  // false if the thread has no error context for `type`.
+  bool IsThreadLocalErrorInjectionEnabled(FaultInjectionIOType type) {
+    ErrorContext* ctx = GetErrorContextFromFaultInjectionIOType(type);
+    return ctx != nullptr && ctx->enable_error_injection;
+  }
+
   void EnableThreadLocalErrorInjection(FaultInjectionIOType type) {
     ErrorContext* ctx = GetErrorContextFromFaultInjectionIOType(type);
     if (ctx) {
@@ -854,6 +1008,12 @@ class FaultInjectionTestFS : public FileSystemWrapper {
                                     const char* op_name,
                                     bool allow_missing_file);
 
+  // Opens an atomic-replace file. See SetAtomicReplaceOnClose().
+  IOStatus NewAtomicReplaceFile(const std::string& fname,
+                                const FileOptions& file_opts,
+                                std::unique_ptr<FSWritableFile>* result,
+                                IODebugContext* dbg);
+
   inline static const std::string kInjectedReadError = "injected read error";
   inline static const std::string kInjectedEmptyResult =
       "injected empty result";
@@ -884,6 +1044,11 @@ class FaultInjectionTestFS : public FileSystemWrapper {
   bool inject_unsynced_data_loss_;  // See InjectUnsyncedDataLoss()
   bool read_unsynced_data_;         // See SetReadUnsyncedData()
   bool allow_link_open_file_;       // See SetAllowLinkOpenFile()
+  // See SetAtomicReplaceOnClose().
+  std::atomic<bool> atomic_replace_on_close_{false};
+  // Final names of the atomic-replace files that have an open handle. See
+  // item 1 of SetAtomicReplaceOnClose().
+  UnorderedSet<std::string> open_atomic_files_;
   IOStatus fs_error_;
 
   enum ErrorType : int {
@@ -895,13 +1060,13 @@ class FaultInjectionTestFS : public FileSystemWrapper {
 
   struct ErrorContext {
     Random rand;
-    int one_in;
-    int count;
+    int one_in = 0;
+    int count = 0;
     bool enable_error_injection;
     void* callstack;
     std::string message;
     int frames;
-    ErrorType type;
+    ErrorType type = kErrorTypeStatus;
     bool retryable;
     bool has_data_loss;
 
@@ -912,6 +1077,11 @@ class FaultInjectionTestFS : public FileSystemWrapper {
           frames(0),
           retryable(false),
           has_data_loss(false) {}
+    // No copying allowed
+    ErrorContext(const ErrorContext&) = delete;
+    ErrorContext& operator=(const ErrorContext&) = delete;
+    ErrorContext(ErrorContext&&) = delete;
+    ErrorContext& operator=(ErrorContext&&) = delete;
     ~ErrorContext() {
       if (callstack) {
         free(callstack);
@@ -926,6 +1096,8 @@ class FaultInjectionTestFS : public FileSystemWrapper {
   ThreadLocalPtr injected_thread_local_write_error_;
   ThreadLocalPtr injected_thread_local_metadata_read_error_;
   ThreadLocalPtr injected_thread_local_metadata_write_error_;
+  std::atomic<bool> inject_file_scope_on_wal_write_error_;
+  bool inject_write_faults_only_on_wal_;
   bool ingest_data_corruption_before_write_;
   ChecksumType checksum_handoff_func_type_;
   bool fail_get_file_unique_id_ = false;
@@ -952,13 +1124,18 @@ class FaultInjectionTestFS : public FileSystemWrapper {
     FileType file_type = kTempFile;
     uint64_t file_number = 0;
     if (!TryParseFileName(file_name, &file_number, &file_type)) {
-      return false;
+      return type == FaultInjectionIOType::kWrite &&
+             inject_write_faults_only_on_wal_;
     }
     if (file_types_excluded_from_fault_injection_.count(file_type) > 0) {
       return true;
     }
     switch (type) {
       case FaultInjectionIOType::kWrite:
+        if (inject_write_faults_only_on_wal_ &&
+            file_type != FileType::kWalFile) {
+          return true;
+        }
         return file_types_excluded_from_write_fault_injection_.count(
                    file_type) > 0;
       case FaultInjectionIOType::kRead:

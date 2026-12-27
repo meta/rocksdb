@@ -7,18 +7,28 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <climits>
+#include <cstdio>
+#include <cstring>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "db/dbformat.h"
 #include "db/snapshot_impl.h"
 #include "logging/logging.h"
+#include "port/port.h"
 #include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/snapshot.h"
 #include "rocksdb/utilities/optimistic_transaction_db.h"
 #include "rocksdb/utilities/transaction.h"
 #include "rocksdb/utilities/transaction_db.h"
+#include "rocksdb/write_batch.h"
 #include "util/random.h"
 #include "util/string_util.h"
 

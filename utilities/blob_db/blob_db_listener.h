@@ -6,8 +6,13 @@
 #pragma once
 
 #include <atomic>
+#include <cassert>
 
+#include "rocksdb/env.h"
 #include "rocksdb/listener.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
 #include "util/mutexlock.h"
 #include "utilities/blob_db/blob_db_impl.h"
 

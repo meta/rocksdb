@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -38,6 +39,7 @@ struct ThreadStatus {
     LOW_PRIORITY,       // RocksDB BG thread in low-pri thread pool
     USER,               // User thread (Non-RocksDB BG thread)
     BOTTOM_PRIORITY,    // RocksDB BG thread in bottom-pri thread pool
+    READ_PRIORITY,      // RocksDB BG thread in read thread pool
     NUM_THREAD_TYPES
   };
 
@@ -57,6 +59,7 @@ struct ThreadStatus {
     OP_GETENTITY,
     OP_MULTIGETENTITY,
     OP_GET_FILE_CHECKSUMS_FROM_CURRENT_MANIFEST,
+    OP_LAZY_RESOLVE,
     NUM_OP_TYPES
   };
 
@@ -128,8 +131,7 @@ struct ThreadStatus {
   // An unique ID for the thread.
   const uint64_t thread_id;
 
-  // The type of the thread, it could be HIGH_PRIORITY,
-  // LOW_PRIORITY, and USER
+  // The type of the thread.
   const ThreadType thread_type;
 
   // The name of the DB instance where the thread is currently
@@ -155,7 +157,7 @@ struct ThreadStatus {
   // A list of properties that describe some details about the current
   // operation.  Same field in op_properties[] might have different
   // meanings for different operations.
-  uint64_t op_properties[kNumOperationProperties];
+  uint64_t op_properties[kNumOperationProperties] = {};
 
   // The state (lower-level action) that the current thread is involved.
   const StateType state_type;

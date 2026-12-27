@@ -5,27 +5,45 @@
 
 #include "cache/lru_cache.h"
 
+#include <algorithm>
+#include <array>
+#include <initializer_list>
 #include <memory>
+#include <new>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "cache/cache_key.h"
 #include "cache/clock_cache.h"
+#include "cache/typed_cache.h"
 #include "cache_helpers.h"
+#include "db/db_impl/db_impl.h"
 #include "db/db_test_util.h"
+#include "env/composite_env_wrapper.h"
 #include "file/sst_file_manager_impl.h"
-#include "port/port.h"
 #include "port/stack_trace.h"
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/cache.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
 #include "rocksdb/io_status.h"
+#include "rocksdb/options.h"
+#include "rocksdb/perf_context.h"
+#include "rocksdb/secondary_cache.h"
 #include "rocksdb/sst_file_manager.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/table.h"
 #include "rocksdb/utilities/cache_dump_load.h"
+#include "table/unique_id_impl.h"
 #include "test_util/secondary_cache_test_util.h"
+#include "test_util/sync_point.h"
 #include "test_util/testharness.h"
-#include "typed_cache.h"
-#include "util/coding.h"
+#include "util/coding_lean.h"
 #include "util/random.h"
-#include "utilities/cache_dump_load_impl.h"
 #include "utilities/fault_injection_fs.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -82,7 +100,7 @@ class LRUCacheTest : public testing::Test {
 
   void Erase(const std::string& key) { cache_->Erase(key, 0 /*hash*/); }
 
-  void ValidateLRUList(std::vector<std::string> keys,
+  void ValidateLRUList(const std::vector<std::string>& keys,
                        size_t num_high_pri_pool_keys = 0,
                        size_t num_low_pri_pool_keys = 0,
                        size_t num_bottom_pri_pool_keys = 0) {
@@ -1227,7 +1245,7 @@ class DBSecondaryCacheTest : public DBTestBase, public WithCacheTypeParam {
  public:
   DBSecondaryCacheTest()
       : DBTestBase("db_secondary_cache_test", /*env_do_fsync=*/true) {
-    fault_fs_.reset(new FaultInjectionTestFS(env_->GetFileSystem()));
+    fault_fs_ = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
     fault_env_.reset(new CompositeEnvWrapper(env_, fault_fs_));
   }
 
@@ -1366,7 +1384,8 @@ TEST_P(BasicSecondaryCacheTest, BasicFailTest) {
   //                           str1.length()).IsInvalidArgument());
   ASSERT_OK(
       cache->Insert(k1.AsSlice(), item1.get(), GetHelper(), str1.length()));
-  item1.release();  // Appease clang-analyze "potential memory leak"
+  // Appease clang-analyze "potential memory leak"
+  [[maybe_unused]] TestItem* released_item1 = item1.release();
 
   Cache::Handle* handle;
   handle = cache->Lookup(k2.AsSlice(), nullptr, /*context*/ this,
@@ -1473,68 +1492,81 @@ TEST_P(BasicSecondaryCacheTest, CreateFailTest) {
 }
 
 TEST_P(BasicSecondaryCacheTest, FullCapacityTest) {
-  for (bool strict_capacity_limit : {false, true}) {
-    std::shared_ptr<TestSecondaryCache> secondary_cache =
-        std::make_shared<TestSecondaryCache>(2048, true);
-    std::shared_ptr<Cache> cache =
-        NewCache(1024 /* capacity */, 0 /* num_shard_bits */,
-                 strict_capacity_limit, secondary_cache);
-    CacheKey k1 = CacheKey::CreateUniqueForCacheLifetime(cache.get());
-    CacheKey k2 = CacheKey::CreateUniqueForCacheLifetime(cache.get());
+  const size_t kValueSize = 700;
+  estimated_value_size_ = kValueSize;
+  for (CacheMetadataChargePolicy charge_policy :
+       {kDontChargeCacheMetadata, kFullChargeCacheMetadata}) {
+    SCOPED_TRACE(charge_policy);
+    for (bool strict_capacity_limit : {false, true}) {
+      SCOPED_TRACE(strict_capacity_limit);
+      std::shared_ptr<TestSecondaryCache> secondary_cache =
+          std::make_shared<TestSecondaryCache>(2048, true);
+      std::shared_ptr<Cache> cache =
+          NewCache(1024, [&](ShardedCacheOptions& opts) {
+            opts.num_shard_bits = 0;
+            opts.strict_capacity_limit = strict_capacity_limit;
+            opts.metadata_charge_policy = charge_policy;
+            opts.secondary_cache = secondary_cache;
+          });
+      CacheKey k1 = CacheKey::CreateUniqueForCacheLifetime(cache.get());
+      CacheKey k2 = CacheKey::CreateUniqueForCacheLifetime(cache.get());
 
-    Random rnd(301);
-    std::string str1 = rnd.RandomString(1020);
-    TestItem* item1 = new TestItem(str1.data(), str1.length());
-    ASSERT_OK(cache->Insert(k1.AsSlice(), item1, GetHelper(), str1.length()));
-    std::string str2 = rnd.RandomString(1020);
-    TestItem* item2 = new TestItem(str2.data(), str2.length());
-    // k1 should be demoted to NVM
-    ASSERT_OK(cache->Insert(k2.AsSlice(), item2, GetHelper(), str2.length()));
+      Random rnd(301);
+      std::string str1 = rnd.RandomString(kValueSize);
+      TestItem* item1 = new TestItem(str1.data(), str1.length());
+      ASSERT_OK(cache->Insert(k1.AsSlice(), item1, GetHelper(), str1.length()));
+      std::string str2 = rnd.RandomString(kValueSize);
+      TestItem* item2 = new TestItem(str2.data(), str2.length());
+      // k1 should be demoted to NVM
+      ASSERT_OK(cache->Insert(k2.AsSlice(), item2, GetHelper(), str2.length()));
 
-    Cache::Handle* handle2;
-    handle2 = cache->Lookup(k2.AsSlice(), GetHelper(),
-                            /*context*/ this, Cache::Priority::LOW);
-    ASSERT_NE(handle2, nullptr);
-    // k1 lookup fails without secondary cache support
-    Cache::Handle* handle1;
-    handle1 = cache->Lookup(
-        k1.AsSlice(),
-        GetHelper(CacheEntryRole::kDataBlock, /*secondary_compatible=*/false),
-        /*context*/ this, Cache::Priority::LOW);
-    ASSERT_EQ(handle1, nullptr);
-
-    // k1 promotion can fail with strict_capacity_limit=true, but Lookup still
-    // succeeds using a standalone handle
-    handle1 = cache->Lookup(k1.AsSlice(), GetHelper(),
-                            /*context*/ this, Cache::Priority::LOW);
-    ASSERT_NE(handle1, nullptr);
-
-    ASSERT_EQ(secondary_cache->num_inserts(), 1u);
-    ASSERT_EQ(secondary_cache->num_lookups(), 1u);
-
-    // Releasing k2's handle first, k2 is evicted from primary iff k1 promotion
-    // was charged to the cache (except HCC doesn't erase in Release() over
-    // capacity)
-    // FIXME: Insert to secondary from Release disabled
-    cache->Release(handle2);
-    cache->Release(handle1);
-    handle2 = cache->Lookup(
-        k2.AsSlice(),
-        GetHelper(CacheEntryRole::kDataBlock, /*secondary_compatible=*/false),
-        /*context*/ this, Cache::Priority::LOW);
-    if (strict_capacity_limit || IsHyperClock()) {
+      Cache::Handle* handle2;
+      handle2 = cache->Lookup(k2.AsSlice(), GetHelper(),
+                              /*context*/ this, Cache::Priority::LOW);
       ASSERT_NE(handle2, nullptr);
-      cache->Release(handle2);
-      ASSERT_EQ(secondary_cache->num_inserts(), 1u);
-    } else {
-      ASSERT_EQ(handle2, nullptr);
-      // FIXME: Insert to secondary from Release disabled
-      // ASSERT_EQ(secondary_cache->num_inserts(), 2u);
-      ASSERT_EQ(secondary_cache->num_inserts(), 1u);
-    }
+      // k1 lookup fails without secondary cache support
+      Cache::Handle* handle1;
+      handle1 = cache->Lookup(
+          k1.AsSlice(),
+          GetHelper(CacheEntryRole::kDataBlock, /*secondary_compatible=*/false),
+          /*context*/ this, Cache::Priority::LOW);
+      ASSERT_EQ(handle1, nullptr);
 
-    cache.reset();
-    secondary_cache.reset();
+      // k1 promotion can fail with strict_capacity_limit=true, but Lookup still
+      // succeeds using a standalone handle
+      handle1 = cache->Lookup(k1.AsSlice(), GetHelper(),
+                              /*context*/ this, Cache::Priority::LOW);
+      ASSERT_NE(handle1, nullptr);
+      ASSERT_EQ(strict_capacity_limit ? 0 : str1.size(),
+                cache->GetUsage(handle1));
+
+      ASSERT_EQ(secondary_cache->num_inserts(), 1u);
+      ASSERT_EQ(secondary_cache->num_lookups(), 1u);
+
+      // Releasing k2's handle first, k2 is evicted from primary iff k1
+      // promotion was charged to the cache (except HCC and S3FifoCache don't
+      // erase in Release() over capacity)
+      // FIXME: Insert to secondary from Release disabled
+      cache->Release(handle2);
+      cache->Release(handle1);
+      handle2 = cache->Lookup(
+          k2.AsSlice(),
+          GetHelper(CacheEntryRole::kDataBlock, /*secondary_compatible=*/false),
+          /*context*/ this, Cache::Priority::LOW);
+      if (strict_capacity_limit || !ReleaseErasesOverCapacity()) {
+        ASSERT_NE(handle2, nullptr);
+        cache->Release(handle2);
+        ASSERT_EQ(secondary_cache->num_inserts(), 1u);
+      } else {
+        ASSERT_EQ(handle2, nullptr);
+        // FIXME: Insert to secondary from Release disabled
+        // ASSERT_EQ(secondary_cache->num_inserts(), 2u);
+        ASSERT_EQ(secondary_cache->num_inserts(), 1u);
+      }
+
+      cache.reset();
+      secondary_cache.reset();
+    }
   }
 }
 
@@ -1552,7 +1584,7 @@ TEST_P(BasicSecondaryCacheTest, FullCapacityTest) {
 // intend to add support for demotion in Release, but that currently causes too
 // much unit test churn.
 TEST_P(DBSecondaryCacheTest, TestSecondaryCacheCorrectness1) {
-  if (IsHyperClock()) {
+  if (!ReleaseErasesOverCapacity()) {
     // See CORRECTION above
     ROCKSDB_GTEST_BYPASS("Test depends on LRUCache-specific behaviors");
     return;
@@ -1838,7 +1870,7 @@ TEST_P(DBSecondaryCacheTest, SecondaryCacheIntensiveTesting) {
 // if we try to insert block_1 to the block cache, it will always fails. Only
 // block_2 will be successfully inserted into the block cache.
 TEST_P(DBSecondaryCacheTest, SecondaryCacheFailureTest) {
-  if (IsHyperClock()) {
+  if (!ReleaseErasesOverCapacity()) {
     ROCKSDB_GTEST_BYPASS("Test depends on LRUCache-specific behaviors");
     return;
   }
@@ -2069,6 +2101,7 @@ TEST_P(DBSecondaryCacheTest, TestSecondaryCacheMultiGet) {
   std::vector<PinnableSlice> values(mget_keys.size());
   std::vector<Status> s(keys.size());
   std::vector<Slice> key_slices;
+  key_slices.reserve(mget_keys.size());
   for (const std::string& key : mget_keys) {
     key_slices.emplace_back(key);
   }
@@ -2505,7 +2538,7 @@ TEST_P(DBSecondaryCacheTest, TestSecondaryCacheOptionBasic) {
 // with new options, which set the lowest_used_cache_tier to
 // kNonVolatileBlockTier. So secondary cache will be used.
 TEST_P(DBSecondaryCacheTest, TestSecondaryCacheOptionChange) {
-  if (IsHyperClock()) {
+  if (!ReleaseErasesOverCapacity()) {
     ROCKSDB_GTEST_BYPASS("Test depends on LRUCache-specific behaviors");
     return;
   }
@@ -2600,7 +2633,7 @@ TEST_P(DBSecondaryCacheTest, TestSecondaryCacheOptionChange) {
 // Two DB test. We create 2 DBs sharing the same block cache and secondary
 // cache. We disable the secondary cache option for DB2.
 TEST_P(DBSecondaryCacheTest, TestSecondaryCacheOptionTwoDB) {
-  if (IsHyperClock()) {
+  if (!ReleaseErasesOverCapacity()) {
     ROCKSDB_GTEST_BYPASS("Test depends on LRUCache-specific behaviors");
     return;
   }

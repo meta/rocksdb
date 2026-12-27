@@ -8,6 +8,10 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #include "table/block_based/partitioned_index_iterator.h"
 
+#include <functional>
+
+#include "table/block_based/block_type.h"
+
 namespace ROCKSDB_NAMESPACE {
 void PartitionedIndexIterator::Seek(const Slice& target) { SeekImpl(&target); }
 

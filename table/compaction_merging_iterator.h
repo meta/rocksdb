@@ -6,7 +6,13 @@
 
 #pragma once
 
+#include <memory>
+#include <vector>
+
+#include "db/dbformat.h"
 #include "db/range_del_aggregator.h"
+#include "memory/arena.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/types.h"
 #include "table/merging_iterator.h"

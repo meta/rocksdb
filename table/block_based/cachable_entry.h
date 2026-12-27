@@ -10,11 +10,13 @@
 #pragma once
 
 #include <cassert>
+#include <memory>
 #include <type_traits>
 
 #include "port/likely.h"
 #include "rocksdb/advanced_cache.h"
 #include "rocksdb/cleanable.h"
+#include "rocksdb/rocksdb_namespace.h"
 
 namespace ROCKSDB_NAMESPACE {
 

@@ -9,20 +9,40 @@
 
 #include "db/compaction/compaction_picker_universal.h"
 
+#include <algorithm>
+#include <cassert>
+#include <cinttypes>
+#include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <map>
+#include <optional>
 #include <queue>
+#include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "db/column_family.h"
+#include "db/compaction/compaction.h"
+#include "db/snapshot_checker.h"
+#include "db/version_edit.h"
+#include "db/version_set.h"
 #include "file/filename.h"
 #include "logging/log_buffer.h"
 #include "logging/logging.h"
 #include "monitoring/statistics_impl.h"
+#include "options/db_options.h"
+#include "port/port.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/options.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/universal_compaction.h"
 #include "test_util/sync_point.h"
-#include "util/random.h"
-#include "util/string_util.h"
+#include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
@@ -453,9 +473,9 @@ class UniversalCompactionBuilder {
 
   const ImmutableOptions& ioptions_;
   const InternalKeyComparator* icmp_;
-  double score_;
+  double score_ = 0;
   std::vector<SortedRun> sorted_runs_;
-  uint64_t max_run_size_;
+  uint64_t max_run_size_ = 0;
   const std::string& cf_name_;
   const MutableCFOptions& mutable_cf_options_;
   const MutableDBOptions& mutable_db_options_;
@@ -467,7 +487,7 @@ class UniversalCompactionBuilder {
   // And this information is only passed to `Compaction` picked by deletion
   // triggered compaction for possible optimizations.
   std::optional<SequenceNumber> earliest_snapshot_;
-  const SnapshotChecker* snapshot_checker_;
+  const SnapshotChecker* snapshot_checker_ = nullptr;
   // Mapping from file id to its index in the sorted run for the files that are
   // marked for compaction. This is only populated when snapshot info is
   // populated.
@@ -573,7 +593,8 @@ bool UniversalCompactionBuilder::IsInputFilesNonOverlapping(Compaction* c) {
   auto comparator = icmp_->user_comparator();
   int first_iter = 1;
 
-  InputFileInfo prev, curr;
+  InputFileInfo prev;
+  InputFileInfo curr;
 
   SmallestKeyHeap smallest_key_priority_q =
       create_level_heap(c, icmp_->user_comparator());
@@ -794,7 +815,7 @@ Compaction* UniversalCompactionBuilder::PickCompaction() {
     return nullptr;
   }
 
-  VersionStorageInfo::LevelSummaryStorage tmp;
+  VersionStorageInfo::LevelSummaryStorage tmp{};
   ROCKS_LOG_BUFFER_MAX_SZ(
       log_buffer_, 3072,
       "[%s] Universal: sorted runs: %" ROCKSDB_PRIszt " files: %s\n",
@@ -944,14 +965,16 @@ Compaction* UniversalCompactionBuilder::PickCompactionToReduceSortedRuns(
       if (sr->being_compacted) {
         ROCKS_LOG_BUFFER(log_buffer_,
                          "[%s] Universal: %s"
-                         "[%d] being compacted, skipping for compaction to "
+                         "[%" ROCKSDB_PRIszt
+                         "] being compacted, skipping for compaction to "
                          "reduce sorted runs",
                          cf_name_.c_str(), file_num_buf, loop);
       } else if (sr->level_has_marked_standalone_rangedel) {
         ROCKS_LOG_BUFFER(
             log_buffer_,
             "[%s] Universal: %s"
-            "[%d] has standalone range tombstone files marked for "
+            "[%" ROCKSDB_PRIszt
+            "] has standalone range tombstone files marked for "
             "compaction, skipping for compaction to reduce sorted runs",
             cf_name_.c_str(), file_num_buf, loop);
       }
@@ -967,7 +990,7 @@ Compaction* UniversalCompactionBuilder::PickCompactionToReduceSortedRuns(
       sr->Dump(file_num_buf, sizeof(file_num_buf), true);
       ROCKS_LOG_BUFFER(log_buffer_,
                        "[%s] Universal: Possible candidate for compaction to "
-                       "reduce sorted runs %s[%d].",
+                       "reduce sorted runs %s[%" ROCKSDB_PRIszt "].",
                        cf_name_.c_str(), file_num_buf, loop);
     }
 
@@ -1421,7 +1444,8 @@ Compaction* UniversalCompactionBuilder::PickIncrementalForReduceSizeAmp(
   // Since we need to go from lower level up and this is in the reverse
   // order, compared to level order, we first write to an reversed
   // data structure and finally copy them to compaction inputs.
-  InternalKey smallest, largest;
+  InternalKey smallest;
+  InternalKey largest;
   picker_->GetRange(second_last_level_inputs, &smallest, &largest);
   std::vector<CompactionInputFiles> inputs_reverse;
   for (auto it = ++(++sorted_runs_.rbegin()); it != sorted_runs_.rend(); it++) {

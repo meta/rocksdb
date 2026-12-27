@@ -24,20 +24,23 @@
 
 #pragma once
 
-#include <stdint.h>
-
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
 
+#include "rocksdb/attribute_groups.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/status.h"
+#include "rocksdb/wide_columns.h"
 #include "rocksdb/write_batch_base.h"
 
 namespace ROCKSDB_NAMESPACE {
 
-class Slice;
 class ColumnFamilyHandle;
 struct SavePoints;
 struct SliceParts;
@@ -480,7 +483,7 @@ class WriteBatch : public WriteBatchBase {
   WriteBatch(const WriteBatch& src);
   WriteBatch(WriteBatch&& src) noexcept;
   WriteBatch& operator=(const WriteBatch& src);
-  WriteBatch& operator=(WriteBatch&& src);
+  WriteBatch& operator=(WriteBatch&& src) noexcept;
 
   // marks this point in the WriteBatch as the last record to
   // be inserted into the WAL, provided the WAL is enabled

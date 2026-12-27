@@ -5,19 +5,30 @@
 //
 #pragma once
 
+#include <atomic>
+#include <cassert>
+#include <cstdint>
 #include <deque>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "db/compaction/compaction_iteration_stats.h"
+#include "db/dbformat.h"
 #include "db/merge_context.h"
 #include "db/range_del_aggregator.h"
 #include "db/snapshot_checker.h"
 #include "db/wide/wide_column_serialization.h"
 #include "rocksdb/compaction_filter.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/env.h"
 #include "rocksdb/merge_operator.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/types.h"
 #include "rocksdb/wide_columns.h"
+#include "table/internal_iterator.h"
 #include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -36,7 +47,8 @@ class MergeHelper {
  public:
   MergeHelper(Env* env, const Comparator* user_comparator,
               const MergeOperator* user_merge_operator,
-              const CompactionFilter* compaction_filter, Logger* logger,
+              const CompactionFilter* compaction_filter,
+              CompactionFilter::MergeOrder merge_order, Logger* logger,
               bool assert_valid_internal_key, SequenceNumber latest_snapshot,
               const SnapshotChecker* snapshot_checker = nullptr, int level = 0,
               Statistics* stats = nullptr,
@@ -100,8 +112,8 @@ class MergeHelper {
     Slice entity_copy(entity);
     WideColumns existing_columns;
 
-    const Status s = WideColumnSerialization::DeserializeSimple(
-        entity_copy, existing_columns);
+    Status s = WideColumnSerialization::DeserializeSimple(entity_copy,
+                                                          existing_columns);
     if (!s.ok()) {
       return s;
     }
@@ -133,6 +145,9 @@ class MergeHelper {
   //     - a corrupted key
   //     - a Put/Delete,
   //     - a different user key,
+  //     - with user-defined timestamps, an older timestamp of the same user key
+  //       when the newest version seen is not eligible for GC (its timestamp
+  //       is not below full_history_ts_low),
   //     - a specific sequence number (snapshot boundary),
   //     - REMOVE_AND_SKIP_UNTIL returned from compaction filter,
   //  or - the end of iteration
@@ -152,6 +167,9 @@ class MergeHelper {
   // allow_data_in_errors: (IN) if true, data details will be displayed in
   //                   error/log messages.
   // blob_fetcher: (IN) blob fetcher object for the compaction's input version.
+  // full_history_ts_low: (IN) with user-defined timestamps, the oldest
+  //                   timestamp that reads may use. Versions below it are
+  //                   eligible for GC. nullptr means no version is eligible.
   // prefetch_buffers: (IN/OUT) a collection of blob file prefetch buffers
   //                            used for compaction readahead.
   // c_iter_stats: (OUT) compaction iteration statistics.
@@ -208,6 +226,14 @@ class MergeHelper {
   //                So keys().back() was the first key seen by iterator.
   // TODO: Re-style this comment to be like the first one
   const std::deque<std::string>& keys() const { return keys_; }
+
+  enum class Outcome { kUncombined, kFull, kPartial };
+  Outcome outcome() const { return outcome_; }
+  bool aggregate_eligible() const { return aggregate_eligible_; }
+  CompactionFilter::MergeOrder merge_order() const { return merge_order_; }
+  bool OperandEligible(SequenceNumber seq) const {
+    return seq > latest_snapshot_;
+  }
   const std::vector<Slice>& values() const {
     return merge_context_.GetOperands();
   }
@@ -234,6 +260,9 @@ class MergeHelper {
   const Comparator* user_comparator_;
   const MergeOperator* user_merge_operator_;
   const CompactionFilter* compaction_filter_;
+  const CompactionFilter::MergeOrder merge_order_;
+  Outcome outcome_ = Outcome::kUncombined;
+  bool aggregate_eligible_ = true;
   const std::atomic<bool>* shutting_down_;
   Logger* logger_;
   bool assert_valid_internal_key_;  // enforce no internal key corruption?
@@ -304,6 +333,10 @@ class MergeOutputIterator {
   void SeekToFirst();
   // Advances to the next record in the output.
   void Next();
+  void Invalidate() {
+    it_keys_ = merge_helper_->keys().rend();
+    it_values_ = merge_helper_->values().rend();
+  }
 
   Slice key() { return Slice(*it_keys_); }
   Slice value() { return Slice(*it_values_); }

@@ -7,29 +7,47 @@
 #include "utilities/blob_db/blob_db_impl.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cinttypes>
+#include <functional>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <sstream>
+#include <unordered_set>
 
+#include "db/blob/blob_constants.h"
 #include "db/blob/blob_index.h"
+#include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
+#include "db/db_impl/db_impl_metadata.h"
+#include "db/dbformat.h"
+#include "db/snapshot_impl.h"
 #include "db/write_batch_internal.h"
+#include "file/delete_scheduler.h"
 #include "file/file_util.h"
 #include "file/filename.h"
 #include "file/random_access_file_reader.h"
 #include "file/sst_file_manager_impl.h"
 #include "file/writable_file_writer.h"
 #include "logging/logging.h"
-#include "monitoring/instrumented_mutex.h"
 #include "monitoring/statistics_impl.h"
 #include "monitoring/thread_status_util.h"
+#include "options/cf_options.h"
+#include "options/db_options.h"
+#include "options/options_helper.h"
+#include "rocksdb/compaction_filter.h"
+#include "rocksdb/compression_type.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/env.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/iterator.h"
-#include "rocksdb/utilities/stackable_db.h"
+#include "rocksdb/snapshot.h"
+#include "rocksdb/thread_status.h"
 #include "test_util/sync_point.h"
+#include "util/aligned_buffer.h"
 #include "util/cast_util.h"
+#include "util/coding.h"
 #include "util/crc32c.h"
 #include "util/mutexlock.h"
 #include "util/stop_watch.h"
@@ -91,8 +109,12 @@ BlobDBImpl::BlobDBImpl(const std::string& dbname,
 BlobDBImpl::~BlobDBImpl() {
   tqueue_.shutdown();
   // CancelAllBackgroundWork(db_, true);
-  Status s __attribute__((__unused__)) = Close();
-  assert(s.ok());
+  Status s __attribute__((__unused__)) = BlobDBImpl::Close();
+  if (s.IsAborted()) {
+    // The base DB's shutdown flush calls back into this object.
+    FreeBaseDB();
+  }
+  assert(s.ok() || s.IsAborted());
 }
 
 Status BlobDBImpl::Close() {
@@ -113,10 +135,11 @@ Status BlobDBImpl::CloseImpl() {
   // Close base DB before BlobDBImpl destructs to stop event listener and
   // compaction filter call.
   Status s = db_->Close();
-  // Reset ownership to free the underlying DB.
-  shared_db_ptr_.reset();
-  db_ = nullptr;
-  db_impl_ = nullptr;
+  if (s.IsAborted()) {
+    closed_ = false;
+    return s;
+  }
+  FreeBaseDB();
   if (!s.ok()) {
     return s;
   }
@@ -124,6 +147,12 @@ Status BlobDBImpl::CloseImpl() {
   // TODO: plumb Env::IOActivity, Env::IOPriority
   s = SyncBlobFiles(WriteOptions());
   return s;
+}
+
+void BlobDBImpl::FreeBaseDB() {
+  shared_db_ptr_.reset();
+  db_ = nullptr;
+  db_impl_ = nullptr;
 }
 
 Status BlobDBImpl::Open(std::vector<ColumnFamilyHandle*>* handles) {
@@ -134,6 +163,26 @@ Status BlobDBImpl::Open(std::vector<ColumnFamilyHandle*>* handles) {
     return Status::NotSupported("No blob directory in options");
   }
 
+  // Validate the user declarations before the internal wrappers hide them.
+  Status s = ValidateCompactionFilterOptions(cf_options_);
+  if (!s.ok()) {
+    return s;
+  }
+  CompactionFilter::MergeOrder order;
+  s = GetCompactionFilterMergeOrder(
+      cf_options_.compaction_filter,
+      cf_options_.compaction_filter
+          ? nullptr
+          : cf_options_.compaction_filter_factory.get(),
+      TableFileCreationReason::kCompaction, &order);
+  if (!s.ok()) {
+    return s;
+  }
+  if (order == CompactionFilter::MergeOrder::kMergeBeforeFilter) {
+    return Status::NotSupported(
+        "Merge-before-filter is not supported by stacked BlobDB");
+  }
+
   // Temporarily disable compactions in the base DB during open; save the user
   // defined value beforehand so we can restore it once BlobDB is initialized.
   // Note: this is only needed if garbage collection is enabled.
@@ -142,8 +191,6 @@ Status BlobDBImpl::Open(std::vector<ColumnFamilyHandle*>* handles) {
   if (bdb_options_.enable_garbage_collection) {
     cf_options_.disable_auto_compactions = true;
   }
-
-  Status s;
 
   // Create info log.
   if (db_options_.info_log == nullptr) {
@@ -1261,6 +1308,37 @@ void BlobDBImpl::MultiGet(const ReadOptions& _read_options, size_t num_keys,
                           const Slice* keys, PinnableSlice* values,
                           std::string* timestamps, Status* statuses,
                           const bool /*sorted_input*/) {
+  MultiGetImpl(_read_options, num_keys, column_families, keys, values,
+               timestamps, statuses);
+}
+
+void BlobDBImpl::MultiGetWithMetadata(
+    const ReadOptions& _read_options, size_t num_keys,
+    ColumnFamilyHandle* const* column_families, const Slice* keys,
+    PinnableSlice* values, Status* statuses,
+    MultiGetOutputMetadata* output_metadata, const bool /*sorted_input*/) {
+  std::vector<std::string>* timestamps = GetOutputTimestamps(output_metadata);
+  if (timestamps != nullptr) {
+    timestamps->resize(num_keys);
+  }
+  std::vector<uint8_t>* newer_version_present =
+      GetOutputNewerVersionPresent(output_metadata);
+  const bool newer_version_present_requested =
+      newer_version_present != nullptr && _read_options.snapshot != nullptr;
+  if (newer_version_present != nullptr) {
+    newer_version_present->assign(num_keys, false);
+  }
+  MultiGetImpl(
+      _read_options, num_keys, column_families, keys, values,
+      timestamps != nullptr ? timestamps->data() : nullptr, statuses,
+      newer_version_present_requested ? newer_version_present : nullptr);
+}
+
+void BlobDBImpl::MultiGetImpl(const ReadOptions& _read_options, size_t num_keys,
+                              ColumnFamilyHandle* const* column_families,
+                              const Slice* keys, PinnableSlice* values,
+                              std::string* timestamps, Status* statuses,
+                              std::vector<uint8_t>* newer_version_present) {
   StopWatch multiget_sw(clock_, statistics_, BLOB_DB_MULTIGET_MICROS);
   RecordTick(statistics_, BLOB_DB_NUM_MULTIGET);
   // Get a snapshot to avoid blob file get deleted between we
@@ -1299,11 +1377,29 @@ void BlobDBImpl::MultiGet(const ReadOptions& _read_options, size_t num_keys,
   if (read_options.io_activity == Env::IOActivity::kUnknown) {
     read_options.io_activity = Env::IOActivity::kMultiGet;
   }
+  if (newer_version_present != nullptr && _read_options.snapshot != nullptr &&
+      read_options.read_tier == kPersistedTier) {
+    const Status not_supported = Status::NotSupported(
+        "MultiGetWithMetadata is not supported with kPersistedTier");
+    for (size_t i = 0; i < num_keys; ++i) {
+      statuses[i] = not_supported;
+    }
+    return;
+  }
   bool snapshot_created = SetSnapshotIfNeeded(&read_options);
 
   for (size_t i = 0; i < num_keys; i++) {
     PinnableSlice& value = values[i];
-    statuses[i] = GetImpl(read_options, DefaultColumnFamily(), keys[i], &value);
+    bool key_newer_version_present = false;
+    statuses[i] = GetImpl(
+        read_options, DefaultColumnFamily(), keys[i], &value,
+        /*expiration=*/nullptr,
+        _read_options.snapshot != nullptr && newer_version_present != nullptr
+            ? &key_newer_version_present
+            : nullptr);
+    if (newer_version_present != nullptr) {
+      (*newer_version_present)[i] = key_newer_version_present;
+    }
   }
   if (snapshot_created) {
     db_->ReleaseSnapshot(read_options.snapshot);
@@ -1398,17 +1494,20 @@ Status BlobDBImpl::GetRawBlobFromFile(const Slice& key, uint64_t file_number,
   {
     StopWatch read_sw(clock_, statistics_, BLOB_DB_BLOB_FILE_READ_MICROS);
     // TODO: rate limit old blob DB file reads.
+    FSReadRequest read_req;
+    read_req.offset = record_offset;
+    read_req.len = static_cast<size_t>(record_size);
     if (reader->use_direct_io()) {
+      read_req.scratch = nullptr;
       AlignedBufferAllocationContext direct_io_context{&direct_io_buffer};
-      s = reader->Read(IOOptions(), record_offset,
-                       static_cast<size_t>(record_size), &blob_record, nullptr,
-                       &direct_io_context);
+      reader->Read(IOOptions(), &read_req, &direct_io_context);
     } else {
       buf.reserve(static_cast<size_t>(record_size));
-      s = reader->Read(IOOptions(), record_offset,
-                       static_cast<size_t>(record_size), &blob_record,
-                       buf.data());
+      read_req.scratch = buf.data();
+      reader->Read(IOOptions(), &read_req);
     }
+    s = std::move(read_req.status);
+    blob_record = read_req.result;
     RecordTick(statistics_, BLOB_DB_BLOB_FILE_BYTES_READ, blob_record.size());
   }
 
@@ -1476,7 +1575,47 @@ Status BlobDBImpl::Get(const ReadOptions& _read_options,
   if (read_options.io_activity == Env::IOActivity::kUnknown) {
     read_options.io_activity = Env::IOActivity::kGet;
   }
-  return GetImpl(read_options, column_family, key, value);
+  return GetImpl(read_options, column_family, key, value,
+                 /*expiration=*/nullptr, /*newer_version_present=*/nullptr);
+}
+
+Status BlobDBImpl::GetWithMetadata(const ReadOptions& _read_options,
+                                   ColumnFamilyHandle* column_family,
+                                   const Slice& key, PinnableSlice* value,
+                                   OutputMetadata* output_metadata) {
+  std::string* timestamp = GetOutputTimestamp(output_metadata);
+  bool* newer_version_present = GetOutputNewerVersionPresent(output_metadata);
+  if (newer_version_present != nullptr) {
+    *newer_version_present = false;
+  }
+  if (value == nullptr) {
+    return Status::InvalidArgument(
+        "Cannot call GetWithMetadata with a null value");
+  }
+  if (_read_options.io_activity != Env::IOActivity::kUnknown &&
+      _read_options.io_activity != Env::IOActivity::kGet) {
+    return Status::InvalidArgument(
+        "Can only call Get with `ReadOptions::io_activity` is "
+        "`Env::IOActivity::kUnknown` or `Env::IOActivity::kGet`");
+  }
+  if (timestamp) {
+    return Status::NotSupported(
+        "Get() that returns timestamp is not implemented.");
+  }
+
+  ReadOptions read_options(_read_options);
+  if (read_options.io_activity == Env::IOActivity::kUnknown) {
+    read_options.io_activity = Env::IOActivity::kGet;
+  }
+  if (newer_version_present != nullptr && read_options.snapshot != nullptr &&
+      read_options.read_tier == kPersistedTier) {
+    return Status::NotSupported(
+        "GetWithMetadata is not supported with kPersistedTier");
+  }
+  return GetImpl(
+      read_options, column_family, key, value,
+      /*expiration=*/nullptr,
+      read_options.snapshot != nullptr ? newer_version_present : nullptr);
 }
 
 Status BlobDBImpl::Get(const ReadOptions& _read_options,
@@ -1500,7 +1639,8 @@ Status BlobDBImpl::Get(const ReadOptions& _read_options,
 
 Status BlobDBImpl::GetImpl(const ReadOptions& read_options,
                            ColumnFamilyHandle* column_family, const Slice& key,
-                           PinnableSlice* value, uint64_t* expiration) {
+                           PinnableSlice* value, uint64_t* expiration,
+                           bool* newer_version_present) {
   if (column_family->GetID() != DefaultColumnFamily()->GetID()) {
     return Status::NotSupported(
         "Blob DB doesn't support non-default column family.");
@@ -1518,6 +1658,9 @@ Status BlobDBImpl::GetImpl(const ReadOptions& read_options,
   get_impl_options.column_family = column_family;
   get_impl_options.value = &index_entry;
   get_impl_options.is_blob_index = &is_blob_index;
+  if (newer_version_present != nullptr && read_options.snapshot != nullptr) {
+    get_impl_options.newer_version_present = newer_version_present;
+  }
   s = db_impl_->GetImpl(ro, key, get_impl_options);
   if (expiration != nullptr) {
     *expiration = kNoExpiration;
@@ -1694,15 +1837,8 @@ bool BlobDBImpl::VisibleToActiveSnapshot(
   // [earliest_sequence, obsolete_sequence). But doing so will make the
   // implementation more complicated.
   SequenceNumber obsolete_sequence = bfile->GetObsoleteSequence();
-  SequenceNumber oldest_snapshot = kMaxSequenceNumber;
-  {
-    // Need to lock DBImpl mutex before access snapshot list.
-    InstrumentedMutexLock l(db_impl_->mutex());
-    auto& snapshots = db_impl_->snapshots();
-    if (!snapshots.empty()) {
-      oldest_snapshot = snapshots.oldest()->GetSequenceNumber();
-    }
-  }
+  const SequenceNumber oldest_snapshot = db_impl_->snapshots().OldestOr(
+      []() { return kMaxSequenceNumber; }, nullptr);
   bool visible = oldest_snapshot < obsolete_sequence;
   if (visible) {
     ROCKS_LOG_INFO(db_options_.info_log,
@@ -1951,7 +2087,9 @@ Status DestroyBlobDB(const std::string& dbname, const Options& options,
       uint64_t number;
       FileType type;
       if (ParseFileName(f, &number, &type) && type == kBlobFile) {
-        Status del = DeleteDBFile(&soptions, blobdir + "/" + f, blobdir, true,
+        std::string path = blobdir;
+        path.append("/").append(f);
+        Status del = DeleteDBFile(&soptions, path, blobdir, true,
                                   /*force_fg=*/false);
         if (status.ok() && !del.ok()) {
           status = del;
@@ -1988,6 +2126,7 @@ void BlobDBImpl::TEST_AddDummyBlobFile(uint64_t blob_file_number,
 std::vector<std::shared_ptr<BlobFile>> BlobDBImpl::TEST_GetBlobFiles() const {
   ReadLock l(&mutex_);
   std::vector<std::shared_ptr<BlobFile>> blob_files;
+  blob_files.reserve(blob_files_.size());
   for (auto& p : blob_files_) {
     blob_files.emplace_back(p.second);
   }
@@ -1998,6 +2137,7 @@ std::vector<std::shared_ptr<BlobFile>> BlobDBImpl::TEST_GetLiveImmNonTTLFiles()
     const {
   ReadLock l(&mutex_);
   std::vector<std::shared_ptr<BlobFile>> live_imm_non_ttl_files;
+  live_imm_non_ttl_files.reserve(live_imm_non_ttl_blob_files_.size());
   for (const auto& pair : live_imm_non_ttl_blob_files_) {
     live_imm_non_ttl_files.emplace_back(pair.second);
   }

@@ -12,7 +12,7 @@ KillPoint* KillPoint::GetInstance() {
   return &kp;
 }
 
-void KillPoint::TestKillRandom(std::string kill_point, int odds_weight,
+void KillPoint::TestKillRandom(const std::string& kill_point, int odds_weight,
                                const std::string& srcfile, int srcline) {
   if (rocksdb_kill_odds <= 0) {
     return;
@@ -25,11 +25,6 @@ void KillPoint::TestKillRandom(std::string kill_point, int odds_weight,
   }
 
   assert(odds > 0);
-  if (odds % 7 == 0) {
-    // class Random uses multiplier 16807, which is 7^5. If odds are
-    // multiplier of 7, there might be limited values generated.
-    odds++;
-  }
   auto* r = Random::GetTLSInstance();
   bool crash = r->OneIn(odds);
   if (crash) {

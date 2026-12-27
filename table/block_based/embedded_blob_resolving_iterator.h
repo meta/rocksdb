@@ -9,13 +9,21 @@
 //  (found in the LICENSE.Apache file in the root directory).
 #pragma once
 
+#include <cassert>
+#include <cstdint>
 #include <limits>
 #include <string>
+#include <utility>
 
 #include "db/blob/blob_index.h"
 #include "db/dbformat.h"
 #include "db/pinned_iterators_manager.h"
+#include "rocksdb/advanced_iterator.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/types.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/internal_iterator.h"
 
@@ -86,6 +94,9 @@ class EmbeddedBlobResolvingIterator : public InternalIterator {
   EmbeddedBlobResolvingIterator(const EmbeddedBlobResolvingIterator&) = delete;
   EmbeddedBlobResolvingIterator& operator=(
       const EmbeddedBlobResolvingIterator&) = delete;
+  EmbeddedBlobResolvingIterator(EmbeddedBlobResolvingIterator&&) = delete;
+  EmbeddedBlobResolvingIterator& operator=(EmbeddedBlobResolvingIterator&&) =
+      delete;
 
   bool Valid() const override { return iter_->Valid() && status_.ok(); }
 
@@ -378,9 +389,9 @@ class EmbeddedBlobResolvingIterator : public InternalIterator {
     if (!value_pinned) {
       // Built (wide-column) value: move it into a heap buffer and pin it into
       // resolved_pinned_value_ so the value is pinnable like a whole-value
-      // blob. DBIter requires a pinned value to back up over an entry
-      // (Prev/SeekForPrev); the buffer's cleanup is handed to the
-      // PinnedIteratorsManager across repositioning (see ResetState).
+      // blob. DBIter keeps a pinned value instead of copying it when it backs
+      // up over an entry (Prev/SeekForPrev); the buffer's cleanup is handed to
+      // the PinnedIteratorsManager across repositioning (see ResetState).
       auto* owned_value = new std::string(std::move(resolved_value));
       resolved_pinned_value_.PinSlice(Slice(*owned_value),
                                       &ReleaseResolvedValueBuffer, owned_value,

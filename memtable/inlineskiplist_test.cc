@@ -9,9 +9,11 @@
 
 #include "memtable/inlineskiplist.h"
 
+#include <algorithm>
 #include <set>
 #include <unordered_set>
 
+#include "memory/arena.h"
 #include "memory/concurrent_arena.h"
 #include "rocksdb/env.h"
 #include "test_util/testharness.h"
@@ -212,7 +214,7 @@ TEST_F(InlineSkipTest, InsertAndLookup) {
   }
 }
 
-TEST_F(InlineSkipTest, InsertWithHint_Sequential) {
+TEST_F(InlineSkipTest, InsertWithHintSequential) {
   const int N = 100000;
   Arena arena;
   TestComparator cmp;
@@ -225,7 +227,7 @@ TEST_F(InlineSkipTest, InsertWithHint_Sequential) {
   Validate(&list);
 }
 
-TEST_F(InlineSkipTest, InsertWithHint_MultipleHints) {
+TEST_F(InlineSkipTest, InsertWithHintMultipleHints) {
   const int N = 100000;
   const int S = 100;
   Random rnd(534);
@@ -246,7 +248,7 @@ TEST_F(InlineSkipTest, InsertWithHint_MultipleHints) {
   Validate(&list);
 }
 
-TEST_F(InlineSkipTest, InsertWithHint_MultipleHintsRandom) {
+TEST_F(InlineSkipTest, InsertWithHintMultipleHintsRandom) {
   const int N = 100000;
   const int S = 100;
   Random rnd(534);
@@ -265,7 +267,7 @@ TEST_F(InlineSkipTest, InsertWithHint_MultipleHintsRandom) {
   Validate(&list);
 }
 
-TEST_F(InlineSkipTest, InsertWithHint_CompatibleWithInsertWithoutHint) {
+TEST_F(InlineSkipTest, InsertWithHintCompatibleWithInsertWithoutHint) {
   const int N = 100000;
   const int S1 = 100;
   const int S2 = 100;
@@ -816,7 +818,7 @@ TEST_F(InlineSkipTest, ConcurrentInsertWithoutThreads) {
 class TestState {
  public:
   ConcurrentTest t_;
-  bool use_hint_;
+  bool use_hint_ = false;
   int seed_;
   std::atomic<bool> quit_flag_;
   std::atomic<uint32_t> next_writer_;

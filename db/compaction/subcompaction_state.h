@@ -10,16 +10,33 @@
 
 #pragma once
 
+#include <cassert>
+#include <cstdint>
+#include <memory>
 #include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "db/blob/blob_file_addition.h"
 #include "db/blob/blob_garbage_meter.h"
+#include "db/column_family.h"
 #include "db/compaction/compaction.h"
 #include "db/compaction/compaction_iterator.h"
 #include "db/compaction/compaction_outputs.h"
+#include "db/dbformat.h"
 #include "db/internal_stats.h"
 #include "db/output_validator.h"
 #include "db/range_del_aggregator.h"
+#include "db/version_edit.h"
+#include "options/cf_options.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/compaction_job_stats.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -163,11 +180,15 @@ class SubcompactionState {
         sub_job_id(state.sub_job_id),
         compaction_outputs_(std::move(state.compaction_outputs_)),
         proximal_level_outputs_(std::move(state.proximal_level_outputs_)),
-        range_del_agg_(std::move(state.range_del_agg_)) {
+        range_del_agg_(std::move(state.range_del_agg_)),
+        blob_garbage_checkpoint_(std::move(state.blob_garbage_checkpoint_)) {
     current_outputs_ = state.current_outputs_ == &state.proximal_level_outputs_
                            ? &proximal_level_outputs_
                            : &compaction_outputs_;
   }
+  SubcompactionState& operator=(SubcompactionState&&) = delete;
+
+  ~SubcompactionState() = default;
 
   // Add all the new files from this compaction to version_edit
   void AddOutputsEdit(VersionEdit* out_edit) const {
@@ -187,6 +208,12 @@ class SubcompactionState {
   CompactionOutputs& Current() const {
     assert(current_outputs_);
     return *current_outputs_;
+  }
+
+  // Returns true if either output level still has an open output file.
+  bool HasUnfinishedOutputFile() const {
+    return compaction_outputs_.HasUnfinishedOutput() ||
+           proximal_level_outputs_.HasUnfinishedOutput();
   }
 
   CompactionOutputs* Outputs(bool is_proximal_level) {
@@ -235,10 +262,15 @@ class SubcompactionState {
   }
 
   // Add compaction_iterator key/value to the `Current` output group.
-  Status AddToOutput(const CompactionIterator& iter, bool use_proximal_output,
+  Status AddToOutput(CompactionIterator& iter, bool use_proximal_output,
                      const CompactionFileOpenFunc& open_file_func,
                      const CompactionFileCloseFunc& close_file_func,
                      const ParsedInternalKey& prev_iter_output_internal_key);
+
+  Status UpdateBlobGarbageCheckpoint(const BlobGarbageMeter* next_key_inflow);
+  const BlobGarbageMeter* GetBlobGarbageCheckpoint() const {
+    return blob_garbage_checkpoint_.get();
+  }
 
   // Close all compaction output files, both output_to_proximal_level outputs
   // and normal outputs.
@@ -268,6 +300,7 @@ class SubcompactionState {
   CompactionOutputs proximal_level_outputs_;
   CompactionOutputs* current_outputs_ = &compaction_outputs_;
   std::unique_ptr<CompactionRangeDelAggregator> range_del_agg_;
+  std::unique_ptr<BlobGarbageMeter> blob_garbage_checkpoint_;
 
   SubcompactionProgress subcompaction_progress_;
 };

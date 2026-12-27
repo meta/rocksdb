@@ -5,20 +5,40 @@
 
 #include "table/block_based/data_block_hash_index.h"
 
+#include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
+#include <iostream>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
+#include "db/dbformat.h"
 #include "db/table_properties_collector.h"
+#include "db/version_edit.h"
+#include "file/random_access_file_reader.h"
+#include "file/writable_file_writer.h"
+#include "options/cf_options.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/options.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
 #include "table/block_based/block.h"
-#include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_builder.h"
+#include "table/format.h"
 #include "table/get_context.h"
 #include "table/table_builder.h"
+#include "table/table_reader.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
-#include "util/coding.h"
+#include "util/cast_util.h"
+#include "util/coding_lean.h"
 #include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -85,7 +105,8 @@ TEST(DataBlockHashIndex, DataBlockHashTestSmall) {
 
     size_t estimated_size = builder.EstimateSize();
 
-    std::string buffer("fake"), buffer2;
+    std::string buffer("fake");
+    std::string buffer2;
     size_t original_size = buffer.size();
     estimated_size += original_size;
     builder.Finish(buffer);
@@ -124,7 +145,8 @@ TEST(DataBlockHashIndex, DataBlockHashTest) {
 
   size_t estimated_size = builder.EstimateSize();
 
-  std::string buffer("fake content"), buffer2;
+  std::string buffer("fake content");
+  std::string buffer2;
   size_t original_size = buffer.size();
   estimated_size += original_size;
   builder.Finish(buffer);
@@ -212,7 +234,8 @@ TEST(DataBlockHashIndex, DataBlockHashTestCollision) {
 
   size_t estimated_size = builder.EstimateSize();
 
-  std::string buffer("some other fake content to take up space"), buffer2;
+  std::string buffer("some other fake content to take up space");
+  std::string buffer2;
   size_t original_size = buffer.size();
   estimated_size += original_size;
   builder.Finish(buffer);
@@ -253,7 +276,8 @@ TEST(DataBlockHashIndex, DataBlockHashTestLarge) {
 
   size_t estimated_size = builder.EstimateSize();
 
-  std::string buffer("filling stuff"), buffer2;
+  std::string buffer("filling stuff");
+  std::string buffer2;
   size_t original_size = buffer.size();
   estimated_size += original_size;
   builder.Finish(buffer);
@@ -313,10 +337,14 @@ TEST(DataBlockHashIndex, RestartIndexExceedMax) {
 TEST(DataBlockHashIndex, BlockRestartIndexExceedMax) {
   Options options = Options();
 
-  BlockBuilder builder(1 /* block_restart_interval */,
-                       true /* use_delta_encoding */,
-                       false /* use_value_delta_encoding */,
-                       BlockBasedTableOptions::kDataBlockBinaryAndHash);
+  BlockBuilder builder(
+      1 /* block_restart_interval */, true /* use_delta_encoding */,
+      false /* use_value_delta_encoding */,
+      BlockBasedTableOptions::kDataBlockBinaryAndHash,
+      0.75 /* data_block_hash_table_util_ratio */, 0 /* ts_sz */,
+      true /* persist_user_defined_timestamps */, false /* is_user_key */,
+      false /* use_separated_kv_storage */, nullptr /* statistics */,
+      -1.0 /* uniform_cv_threshold */, false /* use_common_prefix */);
 
   // #restarts <= 253. HashIndex is valid
   for (int i = 0; i <= 253; i++) {
@@ -366,10 +394,14 @@ TEST(DataBlockHashIndex, BlockSizeExceedMax) {
   std::string ukey(10, 'k');
   InternalKey ikey(ukey, 0, kTypeValue);
 
-  BlockBuilder builder(1 /* block_restart_interval */,
-                       false /* use_delta_encoding */,
-                       false /* use_value_delta_encoding */,
-                       BlockBasedTableOptions::kDataBlockBinaryAndHash);
+  BlockBuilder builder(
+      1 /* block_restart_interval */, false /* use_delta_encoding */,
+      false /* use_value_delta_encoding */,
+      BlockBasedTableOptions::kDataBlockBinaryAndHash,
+      0.75 /* data_block_hash_table_util_ratio */, 0 /* ts_sz */,
+      true /* persist_user_defined_timestamps */, false /* is_user_key */,
+      false /* use_separated_kv_storage */, nullptr /* statistics */,
+      -1.0 /* uniform_cv_threshold */, false /* use_common_prefix */);
 
   {
     // insert a large value. The block size plus HashIndex is 65536.
@@ -420,10 +452,14 @@ TEST(DataBlockHashIndex, BlockSizeExceedMax) {
 TEST(DataBlockHashIndex, BlockTestSingleKey) {
   Options options = Options();
 
-  BlockBuilder builder(16 /* block_restart_interval */,
-                       true /* use_delta_encoding */,
-                       false /* use_value_delta_encoding */,
-                       BlockBasedTableOptions::kDataBlockBinaryAndHash);
+  BlockBuilder builder(
+      16 /* block_restart_interval */, true /* use_delta_encoding */,
+      false /* use_value_delta_encoding */,
+      BlockBasedTableOptions::kDataBlockBinaryAndHash,
+      0.75 /* data_block_hash_table_util_ratio */, 0 /* ts_sz */,
+      true /* persist_user_defined_timestamps */, false /* is_user_key */,
+      false /* use_separated_kv_storage */, nullptr /* statistics */,
+      -1.0 /* uniform_cv_threshold */, false /* use_common_prefix */);
 
   std::string ukey("gopher");
   std::string value("gold");
@@ -495,10 +531,14 @@ TEST(DataBlockHashIndex, BlockTestLarge) {
   std::vector<std::string> keys;
   std::vector<std::string> values;
 
-  BlockBuilder builder(16 /* block_restart_interval */,
-                       true /* use_delta_encoding */,
-                       false /* use_value_delta_encoding */,
-                       BlockBasedTableOptions::kDataBlockBinaryAndHash);
+  BlockBuilder builder(
+      16 /* block_restart_interval */, true /* use_delta_encoding */,
+      false /* use_value_delta_encoding */,
+      BlockBasedTableOptions::kDataBlockBinaryAndHash,
+      0.75 /* data_block_hash_table_util_ratio */, 0 /* ts_sz */,
+      true /* persist_user_defined_timestamps */, false /* is_user_key */,
+      false /* use_separated_kv_storage */, nullptr /* statistics */,
+      -1.0 /* uniform_cv_threshold */, false /* use_common_prefix */);
   int num_records = 500;
 
   GenerateRandomKVs(&keys, &values, 0, num_records);

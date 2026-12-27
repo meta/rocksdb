@@ -4,13 +4,27 @@
 //  (found in the LICENSE.Apache file in the root directory).
 //
 
+#include <algorithm>
 #include <atomic>
+#include <cassert>
+#include <cinttypes>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <new>
+#include <string>
+#include <unordered_map>
 
+#include "db/dbformat.h"
+#include "db/lookup_key.h"
 #include "db/memtable.h"
+#include "logging/logging.h"
+#include "memory/allocator.h"
 #include "memory/arena.h"
 #include "memtable/skiplist.h"
-#include "port/port.h"
 #include "rocksdb/memtablerep.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
 #include "rocksdb/utilities/options_type.h"
@@ -81,6 +95,11 @@ class HashSkipListRep : public MemTableRep {
     explicit Iterator(Bucket* list, bool own_list = true,
                       Arena* arena = nullptr)
         : list_(list), iter_(list), own_list_(own_list), arena_(arena) {}
+    // No copying allowed
+    Iterator(const Iterator&) = delete;
+    Iterator& operator=(const Iterator&) = delete;
+    Iterator(Iterator&&) = delete;
+    Iterator& operator=(Iterator&&) = delete;
 
     ~Iterator() override {
       // if we own the list, we should also delete it
@@ -202,28 +221,6 @@ class HashSkipListRep : public MemTableRep {
    private:
     // the underlying memtable
     const HashSkipListRep& memtable_rep_;
-  };
-
-  class EmptyIterator : public MemTableRep::Iterator {
-    // This is used when there wasn't a bucket. It is cheaper than
-    // instantiating an empty bucket over which to iterate.
-   public:
-    EmptyIterator() = default;
-    bool Valid() const override { return false; }
-    const char* key() const override {
-      assert(false);
-      return nullptr;
-    }
-    void Next() override {}
-    void Prev() override {}
-    void Seek(const Slice& /*internal_key*/,
-              const char* /*memtable_key*/) override {}
-    void SeekForPrev(const Slice& /*internal_key*/,
-                     const char* /*memtable_key*/) override {}
-    void SeekToFirst() override {}
-    void SeekToLast() override {}
-
-   private:
   };
 };
 
@@ -369,17 +366,40 @@ class HashSkipListRepFactory : public MemTableRepFactory {
   const char* NickName() const override { return kNickName(); }
 
  private:
-  HashSkipListRepOptions options_;
+  HashSkipListRepOptions options_{};
 };
+
+// Returns value limited to [min_value, max_value], with a warning in the log
+// if that changes it
+int32_t ClampOption(Logger* logger, const char* name, int32_t value,
+                    int32_t min_value, int32_t max_value) {
+  const int32_t clamped = std::clamp(value, min_value, max_value);
+  if (clamped != value) {
+    ROCKS_LOG_WARN(logger,
+                   "HashSkipListRepFactory: using %s %" PRIi32
+                   " instead of unsupported value %" PRIi32,
+                   name, clamped, value);
+  }
+  return clamped;
+}
 
 }  // namespace
 
 MemTableRep* HashSkipListRepFactory::CreateMemTableRep(
     const MemTableRep::KeyComparator& compare, Allocator* allocator,
-    const SliceTransform* transform, Logger* /*logger*/) {
+    const SliceTransform* transform, Logger* logger) {
+  // SkipList requires a height of at least 1 and a branching factor of at
+  // least 2, each fitting in uint16_t. Heights above 32 would only use more
+  // memory, because even with a branching factor of 2, a bucket needs about
+  // 2^32 entries before a 33rd level is used. (InlineSkipList has the same
+  // limit.) Replace any other value with the nearest supported one.
+  const int32_t height =
+      ClampOption(logger, "skiplist_height", options_.skiplist_height, 1, 32);
+  const int32_t branching_factor = ClampOption(
+      logger, "skiplist_branching_factor", options_.skiplist_branching_factor,
+      2, std::numeric_limits<uint16_t>::max());
   return new HashSkipListRep(compare, allocator, transform,
-                             options_.bucket_count, options_.skiplist_height,
-                             options_.skiplist_branching_factor);
+                             options_.bucket_count, height, branching_factor);
 }
 
 MemTableRepFactory* NewHashSkipListRepFactory(

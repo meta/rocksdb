@@ -11,22 +11,29 @@
 //      for low query latency on pure-memory or really low-latency media.
 //
 // A tutorial of rocksdb table formats is available here:
-//   https://github.com/facebook/rocksdb/wiki/A-Tutorial-of-RocksDB-SST-formats
+//   https://github.com/meta/rocksdb/wiki/A-Tutorial-of-RocksDB-SST-formats
 //
 // Example code is also available
-//   https://github.com/facebook/rocksdb/wiki/A-Tutorial-of-RocksDB-SST-formats#wiki-examples
+//   https://github.com/meta/rocksdb/wiki/A-Tutorial-of-RocksDB-SST-formats#wiki-examples
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/cleanable.h"
+#include "rocksdb/configurable.h"
 #include "rocksdb/customizable.h"
 #include "rocksdb/env.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -37,6 +44,8 @@ class FilterPolicy;
 class FlushBlockPolicyFactory;
 class PersistentCache;
 class RandomAccessFile;
+class FSRandomAccessFile;
+struct IOOptions;
 struct TableReaderOptions;
 struct TableBuilderOptions;
 class TableBuilder;
@@ -45,7 +54,7 @@ class TableReader;
 class WritableFileWriter;
 struct ConfigOptions;
 struct EnvOptions;
-class UserDefinedIndexFactory;
+class IndexFactory;
 
 // Hook for providing read-scoped storage for data blocks read from SST files.
 // This is configured through C++ options rather than OPTIONS files.
@@ -68,8 +77,10 @@ class UserDefinedIndexFactory;
 // preserve provider-backed block ownership.
 //
 // Requirements:
-// - If the same provider instance is shared by multiple concurrently active
-//   readers, `Allocate()` must be safe to call concurrently.
+// - `Allocate()` must be safe to call concurrently if the same provider is
+//   shared by multiple active readers or if parallel block decompression is
+//   enabled. Parallel decompression may call `Allocate()` concurrently from
+//   multiple block-materialization workers for one reader.
 // - `Lease::data` must point to at least `size` bytes of writable contiguous
 //   memory that remains valid until every copy of `Lease::cleanup` is reset.
 // - `Lease::data` must be aligned to `alignment` bytes, where `alignment` is a
@@ -500,7 +511,32 @@ struct BlockBasedTableOptions {
   // (iii) Compatible existing behavior:
   // Same as kDisabled.
   //
-  // (e) Other CacheEntryRole
+  // (e) CacheEntryRole::kReadaheadBuffer
+  // (i) If kEnabled:
+  // Charge memory usage of the readahead (prefetch) buffers that RocksDB
+  // allocates when reading block-based table files, e.g. for iterator and
+  // compaction readahead. Readahead done by the file system instead (e.g.
+  // compaction readahead with buffered reads on a file system that supports
+  // prefetch) allocates no such buffer and is not charged.
+  // Charging is best effort: if such memory exceeds the available space left in
+  // the block cache at some point (i.e, causing a cache full under
+  // `LRUCacheOptions::strict_capacity_limit` = true), that memory is not
+  // charged and the read continues.
+  // To keep charging cheap when many threads allocate and free buffers, the
+  // charge is not exact: it can be up to about 4/3 of the buffer memory, or
+  // the buffer memory plus 256KB, and after it grows it is not reduced for
+  // about 1 second, and after that only when a buffer is freed. So if
+  // readahead stops (e.g. a burst of scans followed by only point lookups),
+  // the charge can stay at its recent peak.
+  // Like other charged memory, charged space is not available for other cache
+  // entries, so with `strict_capacity_limit` = true it can make other block
+  // cache insertions fail with Status::MemoryLimit().
+  // (ii) If kDisabled:
+  // Does not charge the memory usage mentioned above.
+  // (iii) Compatible existing behavior:
+  // Same as kDisabled.
+  //
+  // (f) Other CacheEntryRole
   // Not supported.
   // `Status::kNotSupported` will be returned if
   // `CacheEntryRoleOptions::charged` is set to {`kEnabled`, `kDisabled`}.
@@ -591,71 +627,145 @@ struct BlockBasedTableOptions {
 
   // EXPERIMENTAL
   //
-  // If non-nullptr, use the specified factory to build user-defined index.
-  // This allows users to define their own index format and build the index
-  // during table building.
-  //
-  // NOTE: UserDefinedIndexFactory currently disables parallel compression
-  // (CompressionOptions::parallel_threads sanitized to 1).
-  std::shared_ptr<UserDefinedIndexFactory> user_defined_index_factory = nullptr;
+  // If non-nullptr, build a custom index using this factory in addition to
+  // (or instead of) the standard index, controlled by index_mode below.
+  // Parallel compression is supported per-builder: see
+  // IndexFactoryBuilder::SupportsParallelAddEntry. If any configured
+  // builder doesn't opt in, the table builder falls back to single-
+  // threaded compression for the SST.
+  std::shared_ptr<IndexFactory> user_defined_index_factory = nullptr;
 
   // EXPERIMENTAL
   //
-  // When true and user_defined_index_factory is set, the UDI becomes the
-  // primary index for reads. All reads (including internal operations like
-  // compaction and VerifyChecksum) automatically route through the UDI
-  // without needing ReadOptions::table_index_factory.
+  // Controls how the custom IndexFactory interacts with the standard
+  // index (the index selected by index_type -- binary search by default,
+  // hash search, or partitioned). kCustomDefault and kCustomOnly require
+  // user_defined_index_factory to be set because reads route through the
+  // custom index by default or exclusively.
   //
-  // Both the standard binary search index and the UDI are always fully
-  // built. The standard index serves as a safety fallback (e.g., for
-  // backup/restore or rollback to a non-UDI configuration). A future
-  // refactor will extract the index abstraction to allow skipping the
-  // standard index build when the UDI is primary.
+  //   kStandardOnly:
+  //     Only the standard index is used.
+  //     user_defined_index_factory is ignored if set. Use this mode to
+  //     explicitly suppress UDI building while leaving a factory pointer
+  //     configured.
   //
-  // When the UDI is primary:
-  // - All reads automatically use the UDI (ReadOptions::table_index_factory
-  //   does not need to be set)
-  // - Partitioned index (kTwoLevelIndexSearch) and partitioned filters are
-  //   incompatible with this option
-  // - fail_if_no_udi_on_open is automatically enforced to prevent silent
-  //   data loss if these SSTs are opened without UDI support
+  //   kStandardDefault:
+  //     Both indexes are built. Reads use the standard index by default.
+  //     The custom index is accessible via ReadOptions::read_index
+  //     for per-read override. When opening SSTs that lack the custom
+  //     index block, falls back to the standard index with a warning
+  //     (not a hard error).
   //
-  // Recommended migration path:
+  //   kStandardRequired:
+  //     Same read routing as kStandardDefault, but opening an SST that
+  //     lacks the custom index block is a hard error when a factory is
+  //     configured. For compatibility with legacy UDI SSTs, a present zero-size
+  //     custom index block is treated as "no UDI" and read through the
+  //     populated standard index. This preserves the legacy
+  //     fail_if_no_udi_on_open=true behavior without changing default reads to
+  //     the custom index. If no factory is configured, this behaves like
+  //     kStandardDefault/no factory so OPTIONS files from older binaries remain
+  //     readable when the non-serialized factory pointer is not restored.
   //
-  // 1. Deploy with user_defined_index_factory set but
-  //    use_udi_as_primary_index=false (secondary mode). New SSTs are written
-  //    with both indexes. Reads use the standard index by default.
+  //   kCustomDefault:
+  //     Both indexes are built. All reads (including internal operations
+  //     like compaction and VerifyChecksum) route through the custom
+  //     index. The standard index serves as a safety fallback for
+  //     backup/restore and rollback. A present zero-size legacy custom index
+  //     block also falls back to the standard index for upgrade compatibility.
   //
-  // 2. Validate reads through the UDI by setting
-  //    ReadOptions::table_index_factory on a subset of reads.
+  //   kCustomOnly:
+  //     Only the custom index is built. The standard index is not
+  //     populated (a minimal stub satisfies the SST footer format).
+  //     Requires format_version >= 6 so the footer can mark the SST as
+  //     requiring a custom index. Older readers reject that marker rather
+  //     than treating the standard-index stub as an empty table.
+  //     Maximum efficiency but no fallback -- rollback requires
+  //     compacting with a mode that builds the standard index.
   //
-  // 3. Compact the entire DB to rewrite all pre-existing SSTs with both
-  //    indexes. All SSTs must have a UDI block before proceeding.
+  // Default: kStandardDefault. With no user_defined_index_factory, this
+  // behaves exactly like kStandardOnly. With a factory, it preserves the
+  // legacy behavior where setting only user_defined_index_factory builds a
+  // secondary UDI while reads continue to use the standard index by default.
   //
-  // 4. Enable use_udi_as_primary_index=true. All reads use the UDI.
+  // Recommended migration path (each step yields SSTs readable by the
+  // next): kStandardDefault -> kStandardRequired -> kCustomDefault ->
+  // kCustomOnly
   //
-  // Rollback: set use_udi_as_primary_index=false. Since the standard index
-  // is always fully populated, SSTs are immediately readable through the
-  // standard index. No compaction is required. All reads immediately
-  // revert to the standard index path.
+  // Rollback:
+  //   From kCustomDefault: switch to kStandardDefault or kStandardOnly.
+  //     The standard index is fully populated, so SSTs are immediately
+  //     readable. kStandardOnly silently ignores any factory pointer that
+  //     remains set in the config.
+  //   From kCustomOnly: switch to kCustomDefault and compact to rewrite
+  //     all SSTs with both indexes before downgrading further.
   //
-  // Backup/restore: the user_defined_index_factory is a shared_ptr that
-  // cannot survive Options serialization (e.g., GetStringFromDBOptions).
-  // Since the standard index is always fully populated, a restored DB can
-  // be opened and read without the factory (reads fall back to the standard
-  // index). Set the factory when opening the restored DB to resume using
-  // the UDI.
+  // Backup/restore and other Options-serialization reopen paths:
+  //   user_defined_index_factory (shared_ptr) does not survive Options
+  //   serialization unless reconstructed through the object registry. If a
+  //   factory is lost in kStandardDefault or kStandardRequired, RocksDB opens
+  //   through the standard index. For kCustomDefault/kCustomOnly, callers must
+  //   explicitly reattach the same factory before opening the DB, or change
+  //   index_mode to kStandardOnly for a standard-index-only restore.
   //
-  // Default: false (UDI is built alongside the standard index as a secondary)
+  // Incompatible with:
+  //   - Partitioned index (kTwoLevelIndexSearch) in kCustomDefault/kCustomOnly
+  //   - Partitioned filters in kCustomDefault/kCustomOnly
+  //   - User-defined timestamps with a factory in any mode except kStandardOnly
+  //
+  // OPTIONS file compatibility: the legacy boolean names
+  // use_udi_as_primary_index, skip_standard_index, and
+  // fail_if_no_udi_on_open are accepted as parse aliases when index_mode is
+  // absent, or when an unmarked legacy encoding contains kStandardDefault.
+  // New OPTIONS files also serialize index_mode_explicit=true,
+  // making their mode authoritative regardless of legacy flags or parse order.
+  // They also serialize equivalent legacy booleans for kStandardDefault,
+  // kStandardRequired, and kCustomDefault so older binaries retain routing when
+  // loading newer OPTIONS files with ignore_unknown_options=true. The other
+  // modes have no legacy equivalent; custom-only SSTs reject older readers.
+  // When constructing a factory from this C++ options struct, the default
+  // kStandardDefault value is indistinguishable from an unset mode, so legacy
+  // bools still apply. Using ConfigureOption() on the factory to set
+  // index_mode=kStandardDefault selects it explicitly, overriding legacy bools.
+  enum class IndexMode {
+    kStandardOnly = 0,
+    kStandardDefault = 1,
+    kCustomDefault = 2,
+    kCustomOnly = 3,
+    // Keep the original numeric values for kCustomDefault/kCustomOnly so
+    // existing numeric flags and old binaries do not silently change meaning.
+    kStandardRequired = 4,
+  };
+  IndexMode index_mode = IndexMode::kStandardDefault;
+
+  // EXPERIMENTAL
+  //
+  // Deprecated compatibility input for old UDI callers. Prefer index_mode.
+  // GetEffectiveIndexMode() resolves this to kCustomDefault when
+  // index_mode is still kStandardDefault.
   bool use_udi_as_primary_index = false;
 
   // EXPERIMENTAL
   //
-  // Return an error Status if a user_defined_index_factory is configured,
-  // but there's no corresponding UDI block in the SST file being opened.
-  // When use_udi_as_primary_index is true, this check is automatically
-  // enforced (a missing UDI block is always an error in primary mode).
+  // Deprecated compatibility input for old UDI callers. Prefer index_mode.
+  // GetEffectiveIndexMode() resolves this to kStandardRequired when
+  // index_mode is still kStandardDefault and use_udi_as_primary_index is false.
   bool fail_if_no_udi_on_open = false;
+
+  // Resolves deprecated inputs without changing index_mode. GetOptions()
+  // preserves those inputs so copying the options and clearing a legacy bool
+  // can still roll back its policy. Explicit modes configured through the
+  // factory clear ignored legacy inputs, including for kStandardDefault.
+  IndexMode GetEffectiveIndexMode() const {
+    if (index_mode != IndexMode::kStandardDefault) {
+      return index_mode;
+    }
+    if (use_udi_as_primary_index) {
+      return IndexMode::kCustomDefault;
+    }
+    return fail_if_no_udi_on_open ? IndexMode::kStandardRequired
+                                  : IndexMode::kStandardDefault;
+  }
 
   // If true, place whole keys in the filter (not just prefixes).
   // This must generally be true for gets to be efficient.
@@ -729,6 +839,10 @@ struct BlockBasedTableOptions {
   // using a non-built-in CompatibilityName(). See `compression_manager` in
   // ColumnFamilyOptions. Also changes the format of TableProperties field
   // `compression_name`. Can be read by RocksDB versions >= 10.4.0.
+  // 8 -- Support for optimize_key_common_prefix, cleaner support for some
+  // features like super_block_alignment_size that impact index encoding, and
+  // more future-proofing that might guard future opt-in features. Can be read
+  // by RocksDB versions >= 11.10.0
   //
   // Using the default setting of format_version is strongly recommended, so
   // that available enhancements are adopted eventually and automatically. The
@@ -737,6 +851,11 @@ struct BlockBasedTableOptions {
   // (6 months recommended) to ensure a clean downgrade/revert path for users
   // who might only upgrade a few times per year.
   uint32_t format_version = 7;
+
+  // Latest format_version supported by this version of RocksDB for both
+  // reading and writing SST files. Setting format_version higher than this is
+  // rejected as InvalidArgument (e.g. by DB::Open() or SetOptions()).
+  static constexpr uint32_t kLatestSupportedFormatVersion = 8;
 
   // When true, data blocks store keys and values separately. Keys are stored
   // at the beginning of the block, followed by values at the end. This can
@@ -762,6 +881,39 @@ struct BlockBasedTableOptions {
   // NOTE: Currently only supports index blocks. May update to include data
   // blocks in the future.
   double uniform_cv_threshold = -1;
+
+  // Controls the conditions under which the format_version >= 8 "common
+  // user-key prefix" data-block optimization is enabled: the common prefix
+  // shared by all keys in a data block is stored once at the start of the block
+  // instead of at every restart point. This shrinks the block (and its
+  // block-cache footprint) for prefix-heavy data and, for bytewise-ordered
+  // keys, speeds up Seek by comparing prefix-stripped suffixes.
+  //
+  // Only takes effect at format_version >= 8, and requires use_delta_encoding
+  // (it builds on delta encoding). When use_delta_encoding is false -- e.g. to
+  // preserve zero-copy key pinning for ReadOptions::pin_data -- this is a
+  // no-op.
+  //
+  // The Seek speedup ("fast seek") is only correct for the built-in bytewise
+  // and reverse-bytewise comparators. Other comparators can still get the space
+  // savings (the reader reconstructs full keys) at a small read-CPU cost.
+  //
+  // Expressed as a criteria so it need not be toggled per column family based
+  // on the comparator (which can vary by CF).
+  enum class OptimizeKeyCommonPrefix : char {
+    // Never use the optimization.
+    kDisabled = 0,
+    // Use it only where it also enables the Seek speedup: format_version >= 8
+    // with a (reverse-)bytewise comparator. Left off for other comparators.
+    // This is the default.
+    kIfFastSeek = 1,
+    // Use it for all comparators at format_version >= 8. (Reverse-)bytewise get
+    // space savings + fast seek; other comparators get the space savings only,
+    // read via full-key reconstruction.
+    kEnabled = 2,
+  };
+  OptimizeKeyCommonPrefix optimize_key_common_prefix =
+      OptimizeKeyCommonPrefix::kIfFastSeek;
 
   // Store index blocks on disk in compressed format. Changing this option to
   // false  will avoid the overhead of decompression if index blocks are evicted
@@ -1105,11 +1257,12 @@ TableFactory* NewCuckooTableFactory(
 
 class RandomAccessFileReader;
 
+// Returns a non-owning public view of the file passed to NewTableReader().
+FSRandomAccessFile* AsFSRandomAccessFile(RandomAccessFileReader* reader);
+
 // A base class for table factories.
 class TableFactory : public Customizable {
  public:
-  ~TableFactory() override {}
-
   static const char* kBlockCacheOpts() { return "BlockCache"; }
   static const char* kBlockBasedTableName() { return "BlockBasedTable"; }
   static const char* kPlainTableName() { return "PlainTable"; }
@@ -1121,6 +1274,15 @@ class TableFactory : public Customizable {
                                  std::shared_ptr<TableFactory>* factory);
 
   static const char* Type() { return "TableFactory"; }
+
+  // Recognizes this factory's table format without taking ownership of file.
+  // On OK, matches reports recognition. I/O failures are returned as Status.
+  virtual Status FileIsValidTable(const IOOptions& /*io_options*/,
+                                  FSRandomAccessFile& /*file*/,
+                                  uint64_t /*file_size*/,
+                                  bool* /*matches*/) const {
+    return Status::NotSupported("Table format probing is unsupported");
+  }
 
   // Returns a Table object table that can fetch data from file specified
   // in parameter file. It's the caller's responsibility to make sure
@@ -1186,6 +1348,18 @@ class TableFactory : public Customizable {
 
   // Return is delete range supported
   virtual bool IsDeleteRangeSupported() const { return false; }
+
+  // Returns whether NewTableBuilder() can write tables. A column family whose
+  // table factory returns false holds only ingested or imported files: it must
+  // set disallow_memtable_writes, automatic compactions are not scheduled for
+  // it, and CompactRange() and CompactFiles() on it return NotSupported.
+  virtual bool IsTableBuilderSupported() const { return true; }
+
+  // Returns whether builders report accurate logical record counts in
+  // TableProperties::num_entries and num_range_deletions, so flush, recovery,
+  // and compaction can verify output counts. num_entries includes range
+  // deletions. Custom table factories can opt in by overriding this method.
+  virtual bool IsRecordCountSupported() const { return false; }
 };
 
 // Create a special table factory that can open either of the supported

@@ -28,7 +28,9 @@
 #include "table/block_based/block.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/persistent_cache_helper.h"
+#include "test_util/sync_point.h"
 #include "unique_id_impl.h"
+#include "util/aligned_buffer.h"
 #include "util/cast_util.h"
 #include "util/coding.h"
 #include "util/compression.h"
@@ -40,11 +42,47 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-const char* kHostnameForDbHostId = "__hostname__";
+const char* const kHostnameForDbHostId = "__hostname__";
 
 bool ShouldReportDetailedTime(Env* env, Statistics* stats) {
   return env != nullptr && stats != nullptr &&
          stats->get_stats_level() > kExceptDetailedTimers;
+}
+
+Status ReadTableMagicNumber(const IOOptions& io_options,
+                            FSRandomAccessFile& file, uint64_t file_size,
+                            uint64_t* magic_number) {
+  *magic_number = 0;
+  if (file_size < kMagicNumberLengthByte) {
+    return Status::OK();
+  }
+  char scratch[kMagicNumberLengthByte];
+  char* read_scratch = scratch;
+  uint64_t read_offset = file_size - kMagicNumberLengthByte;
+  size_t prefix_size = 0;
+  size_t read_size = kMagicNumberLengthByte;
+  AlignedBuffer aligned_buffer;
+  if (file.use_direct_io()) {
+    const size_t alignment = file.GetRequiredBufferAlignment();
+    const uint64_t aligned_offset = read_offset & ~(uint64_t{alignment} - 1);
+    prefix_size = static_cast<size_t>(read_offset - aligned_offset);
+    read_offset = aligned_offset;
+    read_size = Roundup(prefix_size + kMagicNumberLengthByte, alignment);
+    aligned_buffer.Alignment(alignment);
+    aligned_buffer.AllocateNewBuffer(read_size);
+    read_scratch = aligned_buffer.BufferStart();
+  }
+  Slice result;
+  Status status = file.Read(read_offset, read_size, io_options, &result,
+                            read_scratch, nullptr);
+  if (!status.ok()) {
+    return status;
+  }
+  if (result.size() < prefix_size + kMagicNumberLengthByte) {
+    return Status::Corruption("Truncated table format signature");
+  }
+  *magic_number = DecodeFixed64(result.data() + prefix_size);
+  return Status::OK();
 }
 
 void BlockHandle::EncodeTo(std::string* dst) const {
@@ -100,13 +138,35 @@ std::string BlockHandle::ToString(bool hex) const {
 const BlockHandle BlockHandle::kNullBlockHandle(0, 0);
 
 void IndexValue::EncodeTo(std::string* dst, bool have_first_key,
-                          const BlockHandle* previous_handle) const {
+                          const BlockHandle* previous_handle,
+                          bool use_value_delta_escape) const {
   if (previous_handle) {
     // WART: this is specific to Block-based table
-    assert(handle.offset() == previous_handle->offset() +
-                                  previous_handle->size() +
-                                  BlockBasedTable::kBlockTrailerSize);
-    PutVarsignedint64(dst, handle.size() - previous_handle->size());
+    const uint64_t contiguous_offset = previous_handle->offset() +
+                                       previous_handle->size() +
+                                       BlockBasedTable::kBlockTrailerSize;
+    if (use_value_delta_escape) {
+      // format_version >= 8: reserve varint 0 as an escape so a non-contiguous
+      // handle can still be a (key-delta-encoded) non-restart entry. Genuine
+      // size deltas are remapped to zigzag(delta)+1 (always >= 1) to keep 0
+      // free.
+      if (handle.offset() == contiguous_offset) {
+        int64_t size_delta = static_cast<int64_t>(handle.size()) -
+                             static_cast<int64_t>(previous_handle->size());
+        // +1 could only overflow for |size_delta| ~ 2^63, which is impossible
+        // for block-size deltas (block size is 32-bit).
+        assert(i64ToZigzag(size_delta) != ~uint64_t{0});
+        PutVarint64(dst, i64ToZigzag(size_delta) + 1);
+      } else {
+        // Escape: a full BlockHandle (offset + size) follows.
+        TEST_SYNC_POINT("IndexValue::EncodeTo:ValueDeltaEscape");
+        PutVarint64(dst, 0);
+        handle.EncodeTo(dst);
+      }
+    } else {
+      assert(handle.offset() == contiguous_offset);
+      PutVarsignedint64(dst, handle.size() - previous_handle->size());
+    }
   } else {
     handle.EncodeTo(dst);
   }
@@ -118,16 +178,36 @@ void IndexValue::EncodeTo(std::string* dst, bool have_first_key,
 }
 
 Status IndexValue::DecodeFrom(Slice* input, bool have_first_key,
-                              const BlockHandle* previous_handle) {
+                              const BlockHandle* previous_handle,
+                              bool use_value_delta_escape) {
   if (previous_handle) {
-    int64_t delta;
-    if (!GetVarsignedint64(input, &delta)) {
-      return Status::Corruption("bad delta-encoded index value");
-    }
     // WART: this is specific to Block-based table
-    handle = BlockHandle(previous_handle->offset() + previous_handle->size() +
-                             BlockBasedTable::kBlockTrailerSize,
-                         previous_handle->size() + delta);
+    const uint64_t contiguous_offset = previous_handle->offset() +
+                                       previous_handle->size() +
+                                       BlockBasedTable::kBlockTrailerSize;
+    if (use_value_delta_escape) {
+      uint64_t u;
+      if (!GetVarint64(input, &u)) {
+        return Status::Corruption("bad delta-encoded index value");
+      }
+      if (u == 0) {
+        // Escape: a full BlockHandle (offset + size) follows.
+        Status s = handle.DecodeFrom(input);
+        if (!s.ok()) {
+          return s;
+        }
+      } else {
+        int64_t delta = zigzagToI64(u - 1);
+        handle =
+            BlockHandle(contiguous_offset, previous_handle->size() + delta);
+      }
+    } else {
+      int64_t delta;
+      if (!GetVarsignedint64(input, &delta)) {
+        return Status::Corruption("bad delta-encoded index value");
+      }
+      handle = BlockHandle(contiguous_offset, previous_handle->size() + delta);
+    }
   } else {
     Status s = handle.DecodeFrom(input);
     if (!s.ok()) {
@@ -208,12 +288,16 @@ inline uint8_t BlockTrailerSizeForMagicNumber(uint64_t magic_number) {
 //        - Checksum of above checksum type of whole footer, with this field
 //          set to all zeros.
 //      base_context_checksum (uint32LE, 4 bytes)
-//      metaindex block size (uint32LE, 4 bytes)
-//        - Assumed to be immediately before footer, < 4GB
-//      <zero padding> (24 bytes, reserved for future use)
+//      metaindex block size (& offset from footer) (uint32LE, 4 bytes)
+//        -> format_version < 8
+//           - Assumed to be immediately before footer, < 4GB
+//        -> format_version >= 8
+//           - Top 16 bits are number of bytes gap between start of footer and
+//             end of metaindex block (space for future file checksum data)
+//      <zero padding> (16 bytes, reserved for future use)
+//      incompatible feature flags (uint64LE, 8 bytes)
 //        - Brings part2 size also to 40 bytes
-//        - Checked that last eight bytes == 0, so reserved for a future
-//          incompatible feature (but under format_version=6)
+//        - Unknown non-zero bits are rejected by readers
 // * Part3
 //   -> format_version == 0 (inferred from legacy magic number)
 //      legacy magic number (8 bytes)
@@ -228,10 +312,20 @@ Status FooterBuilder::Build(uint64_t magic_number, uint32_t format_version,
                             uint64_t footer_offset, ChecksumType checksum_type,
                             const BlockHandle& metaindex_handle,
                             const BlockHandle& index_handle,
-                            uint32_t base_context_checksum) {
+                            uint32_t base_context_checksum,
+                            uint64_t incompatible_features) {
   assert(magic_number != Footer::kNullTableMagicNumber);
   assert(IsSupportedFormatVersionForWrite(magic_number, format_version) ||
          TEST_AllowUnsupportedFormatVersion());
+  if (format_version < 6 && incompatible_features != 0) {
+    return Status::InvalidArgument(
+        "incompatible footer features require format_version >= 6");
+  }
+  if ((incompatible_features & ~kKnownFooterFeatures) != 0) {
+    return Status::InvalidArgument(
+        "unsupported incompatible footer features: " +
+        std::to_string(incompatible_features & ~kKnownFooterFeatures));
+  }
 
   char* part2;
   char* part3;
@@ -289,21 +383,46 @@ Status FooterBuilder::Build(uint64_t magic_number, uint32_t format_version,
     // Save base context checksum
     EncodeFixed32(cur, base_context_checksum);
     cur += 4;
-    // Compute and save metaindex size
-    uint32_t metaindex_size = static_cast<uint32_t>(metaindex_handle.size());
-    if (metaindex_size != metaindex_handle.size()) {
-      return Status::NotSupported("Metaindex block size > 4GB");
+    // Compute and save the metaindex block size, and (format_version >= 8) the
+    // gap between the end of the metaindex block and the start of the footer.
+    const uint64_t metaindex_block_end =
+        metaindex_handle.offset() + metaindex_handle.size() +
+        BlockTrailerSizeForMagicNumber(magic_number);
+    if (FormatVersionUsesMetaindexGap(format_version)) {
+      // Low 16 bits: metaindex block size. High 16 bits: gap in bytes.
+      if (metaindex_handle.size() > 0xFFFF) {
+        return Status::NotSupported(
+            "Metaindex block size > 64KB with format_version >= 8");
+      }
+      uint32_t metaindex_size = static_cast<uint32_t>(metaindex_handle.size());
+      uint64_t gap = 0;
+      if (metaindex_size != 0) {
+        assert(metaindex_block_end <= footer_offset);
+        gap = footer_offset - metaindex_block_end;
+      }
+      if (gap > 0xFFFF) {
+        return Status::NotSupported(
+            "Gap between metaindex block and footer > 64KB");
+      }
+      EncodeFixed32(cur, (static_cast<uint32_t>(gap) << 16) | metaindex_size);
+    } else {
+      uint32_t metaindex_size = static_cast<uint32_t>(metaindex_handle.size());
+      if (metaindex_size != metaindex_handle.size()) {
+        return Status::NotSupported("Metaindex block size > 4GB");
+      }
+      // Metaindex must be adjacent to footer
+      assert(metaindex_size == 0 || metaindex_block_end == footer_offset);
+      EncodeFixed32(cur, metaindex_size);
     }
-    // Metaindex must be adjacent to footer
-    assert(metaindex_size == 0 ||
-           metaindex_handle.offset() + metaindex_handle.size() ==
-               footer_offset - BlockTrailerSizeForMagicNumber(magic_number));
-    EncodeFixed32(cur, metaindex_size);
     cur += 4;
 
-    // Zero pad remainder (for future use)
-    std::fill_n(cur, 24U, char{0});
-    assert(cur + 24 == part3);
+    // Zero pad reserved bytes, then write incompatible feature flags. Older
+    // readers reject any non-zero flags.
+    std::fill_n(cur, 16U, char{0});
+    cur += 16;
+    EncodeFixed64(cur, incompatible_features);
+    cur += sizeof(uint64_t);
+    assert(cur == part3);
 
     // Compute checksum, add context
     uint32_t checksum = ComputeBuiltinChecksum(
@@ -398,7 +517,7 @@ Status Footer::DecodeFrom(Slice input, uint64_t input_offset,
     }
     // This is the most convenient place to compute the checksum
     if (checksum_type_ != kNoChecksum && format_version_ >= 6) {
-      std::array<char, kNewVersionsEncodedLength> copy_without_checksum;
+      std::array<char, kNewVersionsEncodedLength> copy_without_checksum{};
       std::copy_n(input.data(), kNewVersionsEncodedLength,
                   copy_without_checksum.data());
       EncodeFixed32(&copy_without_checksum[5], 0);  // Clear embedded checksum
@@ -419,7 +538,8 @@ Status Footer::DecodeFrom(Slice input, uint64_t input_offset,
                                 ext_magic.ToString(/*hex*/ true));
     }
     input.remove_prefix(4);
-    uint32_t stored_checksum = 0, metaindex_size = 0;
+    uint32_t stored_checksum = 0;
+    uint32_t metaindex_size = 0;
     bool success;
     success = GetFixed32(&input, &stored_checksum);
     assert(success);
@@ -437,7 +557,18 @@ Status Footer::DecodeFrom(Slice input, uint64_t input_offset,
     success = GetFixed32(&input, &metaindex_size);
     assert(success);
     (void)success;
-    uint64_t metaindex_end = footer_offset - GetBlockTrailerSize();
+    // For format_version >= 8, the high 16 bits are the gap (in bytes) between
+    // the end of the metaindex block and the start of the footer (reserved for
+    // future file checksum data), and the low 16 bits are the metaindex block
+    // size. For older versions the whole field is the metaindex block size and
+    // the metaindex is adjacent to the footer.
+    uint64_t metaindex_gap = 0;
+    if (FormatVersionUsesMetaindexGap(format_version_)) {
+      metaindex_gap = metaindex_size >> 16;
+      metaindex_size &= 0xFFFF;
+    }
+    uint64_t metaindex_end =
+        footer_offset - GetBlockTrailerSize() - metaindex_gap;
     metaindex_handle_ =
         BlockHandle(metaindex_end - metaindex_size, metaindex_size);
 
@@ -447,14 +578,14 @@ Status Footer::DecodeFrom(Slice input, uint64_t input_offset,
     // 16 bytes of unchecked reserved padding
     input.remove_prefix(16U);
 
-    // 8 bytes of checked reserved padding (expected to be zero unless using a
-    // future feature).
-    uint64_t reserved = 0;
-    success = GetFixed64(&input, &reserved);
+    success = GetFixed64(&input, &incompatible_features_);
     assert(success);
-    if (UNLIKELY(reserved != 0)) {
+    const uint64_t unknown_features =
+        incompatible_features_ & ~kKnownFooterFeatures;
+    if (UNLIKELY(unknown_features != 0)) {
       return Status::NotSupported(
-          "File uses a future feature not supported in this version");
+          "File uses unsupported incompatible footer features: " +
+          std::to_string(unknown_features));
     }
     // End of part 2
     assert(input.data() == part3_ptr);
@@ -486,6 +617,10 @@ std::string Footer::ToString() const {
                 "\n  ");
   if (!IsLegacyFooterFormat(table_magic_number_)) {
     result.append("format version: " + std::to_string(format_version_) + "\n");
+    if (incompatible_features_ != 0) {
+      result.append("  incompatible features: " +
+                    std::to_string(incompatible_features_) + "\n");
+    }
   }
   return result;
 }
@@ -525,7 +660,7 @@ static Status ReadFooterFromFileInternal(
                               file->file_name());
   }
 
-  std::array<char, Footer::kMaxEncodedLength + 1> footer_buf;
+  std::array<char, Footer::kMaxEncodedLength + 1> footer_buf{};
   AlignedBuffer direct_io_buffer;
   Slice footer_input;
   uint64_t read_offset = (expected_file_size > Footer::kMaxEncodedLength)
@@ -541,17 +676,22 @@ static Status ReadFooterFromFileInternal(
       !prefetch_buffer->TryReadFromCache(opts, file, read_offset,
                                          Footer::kMaxEncodedLength,
                                          &footer_input, nullptr)) {
+    FSReadRequest read_req;
+    read_req.offset = read_offset;
+    read_req.len = Footer::kMaxEncodedLength;
     if (file->use_direct_io()) {
+      read_req.scratch = nullptr;
       AlignedBufferAllocationContext direct_io_context{&direct_io_buffer};
-      s = file->Read(opts, read_offset, Footer::kMaxEncodedLength,
-                     &footer_input, nullptr, &direct_io_context);
+      file->Read(opts, &read_req, &direct_io_context);
     } else {
-      s = file->Read(opts, read_offset, Footer::kMaxEncodedLength,
-                     &footer_input, footer_buf.data());
+      read_req.scratch = footer_buf.data();
+      file->Read(opts, &read_req);
     }
+    s = std::move(read_req.status);
     if (!s.ok()) {
       return s;
     }
+    footer_input = read_req.result;
   }
 
   TEST_SYNC_POINT_CALLBACK("ReadFooterFromFileInternal:0", &footer_input);
@@ -633,7 +773,8 @@ uint32_t ComputeBuiltinChecksum(ChecksumType type, const char* data,
         return ModifyChecksumForLastByte(v, data[data_size - 1]);
       }
     }
-    default:  // including kNoChecksum
+    case kNoChecksum:
+    default:
       return 0;
   }
 }
@@ -676,7 +817,8 @@ uint32_t ComputeBuiltinChecksumWithLastByte(ChecksumType type, const char* data,
       uint32_t v = Lower32of64(XXH3_64bits(data, data_size));
       return ModifyChecksumForLastByte(v, last_byte);
     }
-    default:  // including kNoChecksum
+    case kNoChecksum:
+    default:
       return 0;
   }
 }

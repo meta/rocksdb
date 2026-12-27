@@ -6,10 +6,16 @@
 #include "rocksdb/db_dump_tool.h"
 
 #include <cinttypes>
+#include <cstdio>
+#include <cstring>
 #include <iostream>
+#include <memory>
 
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #include "util/coding.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -191,7 +197,8 @@ bool DbUndumpTool::Run(const UndumpOptions& undump_options,
   std::unique_ptr<char[]> valscratch(new char[last_valsize]);
 
   while (true) {
-    uint32_t keysize, valsize;
+    uint32_t keysize;
+    uint32_t valsize;
     ROCKSDB_NAMESPACE::Slice keyslice;
     ROCKSDB_NAMESPACE::Slice valslice;
 

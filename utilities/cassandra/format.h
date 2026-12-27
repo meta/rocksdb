@@ -56,10 +56,14 @@
 
 #pragma once
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "rocksdb/merge_operator.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -154,6 +158,7 @@ class RowValue {
   RowValue(RowValue&& /*that*/) noexcept = default;
   RowValue& operator=(const RowValue& /*that*/) = delete;
   RowValue& operator=(RowValue&& /*that*/) = default;
+  ~RowValue() = default;
 
   std::size_t Size() const;
   bool IsTombstone() const;

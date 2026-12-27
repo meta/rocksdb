@@ -5,17 +5,33 @@
 
 #pragma once
 
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "db/db_impl/db_impl.h"
 #include "rocksdb/compaction_filter.h"
 #include "rocksdb/db.h"
+#include "rocksdb/iterator.h"
 #include "rocksdb/merge_operator.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #include "rocksdb/system_clock.h"
 #include "rocksdb/utilities/db_ttl.h"
+#include "rocksdb/utilities/stackable_db.h"
+#include "util/coding_lean.h"
+#include "util/coro_utils.h"
 #include "utilities/compaction_filters/layered_compaction_filter_base.h"
+
+#if USE_COROUTINES
+#include "rocksdb/utilities/coro_stackable_db.h"
+#endif
 
 #ifdef _WIN32
 // Windows API macro interference
@@ -26,7 +42,12 @@ namespace ROCKSDB_NAMESPACE {
 struct ConfigOptions;
 class ObjectLibrary;
 class ObjectRegistry;
-class DBWithTTLImpl : public DBWithTTL {
+#if USE_COROUTINES
+using DBWithTTLImplBase = CoroStackableDBBase<DBWithTTL>;
+#else
+using DBWithTTLImplBase = DBWithTTL;
+#endif
+class DBWithTTLImpl : public DBWithTTLImplBase {
  public:
   static void SanitizeOptions(int32_t ttl, ColumnFamilyOptions* options,
                               SystemClock* clock);
@@ -34,7 +55,7 @@ class DBWithTTLImpl : public DBWithTTL {
   static void RegisterTtlClasses();
   explicit DBWithTTLImpl(std::unique_ptr<DB>&& db);
 
-  virtual ~DBWithTTLImpl();
+  ~DBWithTTLImpl() override;
 
   Status Close() override;
 
@@ -52,15 +73,32 @@ class DBWithTTLImpl : public DBWithTTL {
              const Slice& key, const Slice& val) override;
 
   using StackableDB::Get;
-  Status Get(const ReadOptions& options, ColumnFamilyHandle* column_family,
-             const Slice& key, PinnableSlice* value,
-             std::string* timestamp) override;
+  DECLARE_SYNC_AND_ASYNC_OVERRIDE(Status, Get, const ReadOptions& options,
+                                  ColumnFamilyHandle* column_family,
+                                  const Slice& key, PinnableSlice* value,
+                                  std::string* timestamp);
+
+  using StackableDB::GetWithMetadata;
+  Status GetWithMetadata(const ReadOptions& options,
+                         ColumnFamilyHandle* column_family, const Slice& key,
+                         PinnableSlice* value,
+                         OutputMetadata* output_metadata) override;
 
   using StackableDB::MultiGet;
-  void MultiGet(const ReadOptions& options, const size_t num_keys,
-                ColumnFamilyHandle** column_families, const Slice* keys,
-                PinnableSlice* values, std::string* timestamps,
-                Status* statuses, const bool sorted_input) override;
+  DECLARE_SYNC_AND_ASYNC_OVERRIDE(void, MultiGet, const ReadOptions& options,
+                                  const size_t num_keys,
+                                  ColumnFamilyHandle** column_families,
+                                  const Slice* keys, PinnableSlice* values,
+                                  std::string* timestamps, Status* statuses,
+                                  const bool sorted_input);
+
+  using StackableDB::MultiGetWithMetadata;
+  void MultiGetWithMetadata(const ReadOptions& options, const size_t num_keys,
+                            ColumnFamilyHandle* const* column_families,
+                            const Slice* keys, PinnableSlice* values,
+                            Status* statuses,
+                            MultiGetOutputMetadata* output_metadata,
+                            const bool sorted_input) override;
 
   using StackableDB::KeyMayExist;
   bool KeyMayExist(const ReadOptions& options,
@@ -76,6 +114,14 @@ class DBWithTTLImpl : public DBWithTTL {
   using StackableDB::NewIterator;
   Iterator* NewIterator(const ReadOptions& _read_options,
                         ColumnFamilyHandle* column_family) override;
+
+  using StackableDB::NewIterators;
+  Status NewIterators(const ReadOptions& read_options,
+                      const std::vector<ColumnFamilyHandle*>& column_families,
+                      std::vector<Iterator*>* iterators) override;
+  Status NewIterators(const std::vector<ReadOptions>& read_options,
+                      const std::vector<ColumnFamilyHandle*>& column_families,
+                      std::vector<Iterator*>* iterators) override;
 
   DB* GetBaseDB() override { return db_; }
 
@@ -103,6 +149,14 @@ class DBWithTTLImpl : public DBWithTTL {
   Status GetTtl(ColumnFamilyHandle* h, int32_t* ttl) override;
 
  private:
+  void MultiGetInternal(const ReadOptions& options, const size_t num_keys,
+                        ColumnFamilyHandle* const* column_families,
+                        const Slice* keys, PinnableSlice* values,
+                        std::string* timestamps, Status* statuses,
+                        MultiGetOutputMetadata* output_metadata,
+                        std::vector<uint8_t>* newer_version_present,
+                        const bool sorted_input);
+
   // remember whether the Close completes or not
   bool closed_;
 };
@@ -111,7 +165,13 @@ class TtlIterator : public Iterator {
  public:
   explicit TtlIterator(Iterator* iter) : iter_(iter) { assert(iter_); }
 
-  ~TtlIterator() { delete iter_; }
+  // No copying allowed
+  TtlIterator(const TtlIterator&) = delete;
+  TtlIterator& operator=(const TtlIterator&) = delete;
+  TtlIterator(TtlIterator&&) = delete;
+  TtlIterator& operator=(TtlIterator&&) = delete;
+
+  ~TtlIterator() override { delete iter_; }
 
   bool Valid() const override { return iter_->Valid(); }
 

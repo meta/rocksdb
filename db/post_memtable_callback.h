@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 #include "rocksdb/types.h"
 
@@ -17,7 +18,7 @@ namespace ROCKSDB_NAMESPACE {
 // sequence numbers to readers.
 class PostMemTableCallback {
  public:
-  virtual ~PostMemTableCallback() {}
+  virtual ~PostMemTableCallback() = default;
 
   virtual Status operator()(SequenceNumber seq, bool disable_memtable) = 0;
 };

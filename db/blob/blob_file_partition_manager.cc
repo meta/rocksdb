@@ -7,10 +7,13 @@
 
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cinttypes>
+#include <cstddef>
 #include <memory>
 #include <utility>
 
+#include "cache/cache_helpers.h"
 #include "cache/cache_key.h"
 #include "cache/typed_cache.h"
 #include "db/blob/blob_contents.h"
@@ -18,15 +21,27 @@
 #include "db/blob/blob_file_completion_callback.h"
 #include "db/blob/blob_file_reader.h"
 #include "db/blob/blob_index.h"
+#include "db/blob/blob_log_format.h"
 #include "db/blob/blob_log_writer.h"
+#include "db/blob/blob_read_request.h"
 #include "db/version_set.h"
+#include "file/file_prefetch_buffer.h"
 #include "file/filename.h"
 #include "file/read_write_util.h"
 #include "file/writable_file_writer.h"
 #include "logging/logging.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/advanced_compression.h"
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/types.h"
+#include "trace_replay/io_tracer.h"
 #include "util/aligned_buffer.h"
 #include "util/compression.h"
+#include "util/defer.h"
 #include "util/mutexlock.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -100,7 +115,8 @@ BlobFilePartitionManager::BlobFilePartitionManager(
     FileNumberAllocator file_number_allocator, FileSystem* fs,
     SystemClock* clock, Statistics* statistics, const FileOptions& file_options,
     std::string db_path, std::string column_family_name,
-    uint64_t blob_file_size, bool use_fsync, BlobFileCache* blob_file_cache,
+    uint64_t blob_file_size, bool use_fsync,
+    uint64_t blob_writer_max_buffer_size, BlobFileCache* blob_file_cache,
     BlobFileCompletionCallback* blob_callback,
     const std::vector<std::shared_ptr<EventListener>>& listeners,
     FileChecksumGenFactory* file_checksum_gen_factory,
@@ -120,6 +136,7 @@ BlobFilePartitionManager::BlobFilePartitionManager(
       column_family_name_(std::move(column_family_name)),
       blob_file_size_(blob_file_size),
       use_fsync_(use_fsync),
+      blob_writer_max_buffer_size_(blob_writer_max_buffer_size),
       blob_file_cache_(blob_file_cache),
       blob_callback_(blob_callback),
       listeners_(listeners),
@@ -156,6 +173,12 @@ BlobFilePartitionManager::~BlobFilePartitionManager() {
   }
 }
 
+BlobFilePartitionManager::DeferredFile::~DeferredFile() {
+  // Only a later flush of the generation reads `seal_status`, and the DB may
+  // close before one runs.
+  seal_status.PermitUncheckedError();
+}
+
 void BlobFilePartitionManager::ResetPartitionState(Partition* partition) {
   partition->writer.reset();
   partition->file_number = 0;
@@ -167,6 +190,19 @@ void BlobFilePartitionManager::ResetPartitionState(Partition* partition) {
   partition->column_family_id = 0;
   partition->compression = kNoCompression;
   partition->sync_required = false;
+}
+
+BlobFilePartitionManager::DeferredFile
+BlobFilePartitionManager::DetachPartitionFile(Partition* partition) {
+  DeferredFile deferred;
+  deferred.writer = std::move(partition->writer);
+  deferred.file_number = partition->file_number;
+  deferred.blob_count = partition->blob_count;
+  deferred.total_blob_bytes = partition->total_blob_bytes;
+  deferred.garbage_blob_count = partition->garbage_blob_count;
+  deferred.garbage_blob_bytes = partition->garbage_blob_bytes;
+  ResetPartitionState(partition);
+  return deferred;
 }
 
 void BlobFilePartitionManager::AddFilePartitionMapping(uint64_t file_number,
@@ -202,6 +238,11 @@ Status BlobFilePartitionManager::OpenNewBlobFile(Partition* partition,
   std::unique_ptr<FSWritableFile> file;
   FileOptions writer_file_options = file_options_;
   writer_file_options.open_contract = FileOpenContract::kNoReopenForWrite;
+  const uint64_t max_buffer_size =
+      blob_writer_max_buffer_size_.load(std::memory_order_relaxed);
+  if (max_buffer_size > 0) {
+    writer_file_options.writable_file_max_buffer_size = max_buffer_size;
+  }
   Status s = NewWritableFile(fs_, blob_file_path, &file, writer_file_options);
   if (!s.ok()) {
     RemoveFilePartitionMapping(blob_file_number);
@@ -248,7 +289,7 @@ Status BlobFilePartitionManager::OpenNewBlobFile(Partition* partition,
 
 Status BlobFilePartitionManager::SealActiveBlobFile(
     const WriteOptions& write_options, Partition* partition,
-    SealedFile* sealed_file) {
+    SealedFile* sealed_file, bool* space_limit_reached) {
   assert(partition != nullptr);
   assert(partition->writer);
   assert(sealed_file != nullptr);
@@ -257,10 +298,8 @@ Status BlobFilePartitionManager::SealActiveBlobFile(
   Status s =
       FinalizeBlobFile(write_options, partition->writer.get(), file_number,
                        partition->blob_count, partition->total_blob_bytes,
-                       &sealed_file->addition);
+                       &sealed_file->addition, space_limit_reached);
   if (!s.ok()) {
-    RemoveFilePartitionMapping(file_number);
-    ResetPartitionState(partition);
     return s;
   }
 
@@ -277,11 +316,15 @@ Status BlobFilePartitionManager::SealDeferredFile(
   assert(deferred->writer);
   assert(sealed_file != nullptr);
 
-  Status s = FinalizeBlobFile(
-      write_options, deferred->writer.get(), deferred->file_number,
-      deferred->blob_count, deferred->total_blob_bytes, &sealed_file->addition);
+  // As for its SST file, the flush sets a reached space limit as the
+  // background error after it commits. An error set earlier would make the
+  // flush roll back instead.
+  bool space_limit_reached = false;
+  Status s = FinalizeBlobFile(write_options, deferred->writer.get(),
+                              deferred->file_number, deferred->blob_count,
+                              deferred->total_blob_bytes,
+                              &sealed_file->addition, &space_limit_reached);
   if (!s.ok()) {
-    RemoveFilePartitionMapping(deferred->file_number);
     return s;
   }
 
@@ -294,9 +337,10 @@ Status BlobFilePartitionManager::SealDeferredFile(
 Status BlobFilePartitionManager::FinalizeBlobFile(
     const WriteOptions& write_options, BlobLogWriter* writer,
     uint64_t file_number, uint64_t blob_count, uint64_t total_blob_bytes,
-    BlobFileAddition* addition) {
+    BlobFileAddition* addition, bool* space_limit_reached) {
   assert(writer != nullptr);
   assert(addition != nullptr);
+  assert(space_limit_reached != nullptr);
 
   BlobLogFooter footer;
   footer.blob_count = blob_count;
@@ -310,19 +354,24 @@ Status BlobFilePartitionManager::FinalizeBlobFile(
   }
 
   if (blob_callback_ != nullptr) {
+    // `mutex_` is held, and the DB mutex must not be acquired under it.
     const std::string blob_file_path = BlobFileName(db_path_, file_number);
-    s = blob_callback_->OnBlobFileCompleted(
-        blob_file_path, column_family_name_, /*job_id=*/0, file_number,
-        BlobFileCreationReason::kFlush, s, checksum_value, checksum_method,
-        blob_count, total_blob_bytes);
-    if (!s.ok()) {
-      return s;
+    if (blob_callback_->OnKeptBlobFileCompleted(
+            blob_file_path, column_family_name_, /*job_id=*/0, file_number,
+            BlobFileCreationReason::kFlush, checksum_value, checksum_method,
+            blob_count, total_blob_bytes, writer->get_file_size())) {
+      *space_limit_reached = true;
     }
   }
 
   *addition =
       BlobFileAddition(file_number, blob_count, total_blob_bytes,
                        std::move(checksum_method), std::move(checksum_value));
+  if (blob_file_cache_ != nullptr) {
+    const BlobFileOpenInfo blob_file{file_number, addition->GetChecksumValue(),
+                                     addition->GetChecksumMethod()};
+    blob_file_cache_->RegisterBlobFileChecksum(blob_file);
+  }
   return Status::OK();
 }
 
@@ -465,6 +514,15 @@ Status BlobFilePartitionManager::WriteBlob(
                                         value) %
              num_partitions_);
 
+  bool space_limit_reached = false;
+  // Setting the background error takes the DB mutex, so it must run after
+  // `mutex_` is released.
+  Defer set_space_limit_error([&]() {
+    if (space_limit_reached) {
+      blob_callback_->SetBGError(
+          Status::SpaceLimit("Max allowed space was reached"));
+    }
+  });
   {
     MutexLock lock(&mutex_);
     Partition* partition = partitions_[selected_partition_idx].get();
@@ -474,11 +532,16 @@ Status BlobFilePartitionManager::WriteBlob(
         return Status::OK();
       }
       SealedFile sealed_file;
-      Status s = SealActiveBlobFile(write_options, partition, &sealed_file);
-      if (s.ok()) {
-        current_generation_sealed_files_.push_back(std::move(sealed_file));
+      Status s = SealActiveBlobFile(write_options, partition, &sealed_file,
+                                    &space_limit_reached);
+      if (!s.ok()) {
+        DeferredFile failed = DetachPartitionFile(partition);
+        failed.seal_status = s;
+        current_generation_failed_files_.push_back(std::move(failed));
+        return s;
       }
-      return s;
+      current_generation_sealed_files_.push_back(std::move(sealed_file));
+      return Status::OK();
     };
 
     const uint64_t record_size =
@@ -531,34 +594,41 @@ Status BlobFilePartitionManager::WriteBlob(
   return Status::OK();
 }
 
-void BlobFilePartitionManager::RotateCurrentGeneration() {
+void BlobFilePartitionManager::RotateCurrentGeneration(uint64_t memtable_id) {
   MutexLock lock(&mutex_);
 
   GenerationBatch batch;
+  batch.memtable_id = memtable_id;
   batch.sealed_files = std::move(current_generation_sealed_files_);
   current_generation_sealed_files_.clear();
+  for (auto& failed : current_generation_failed_files_) {
+    batch.deferred_files.emplace_back(std::move(failed));
+  }
+  current_generation_failed_files_.clear();
 
   for (auto& partition : partitions_) {
     if (!partition->writer) {
       continue;
     }
-
-    DeferredFile deferred;
-    deferred.writer = std::move(partition->writer);
-    deferred.file_number = partition->file_number;
-    deferred.blob_count = partition->blob_count;
-    deferred.total_blob_bytes = partition->total_blob_bytes;
-    deferred.garbage_blob_count = partition->garbage_blob_count;
-    deferred.garbage_blob_bytes = partition->garbage_blob_bytes;
-    ResetPartitionState(partition.get());
-    batch.deferred_files.emplace_back(std::move(deferred));
+    batch.deferred_files.emplace_back(DetachPartitionFile(partition.get()));
   }
 
   pending_generations_.emplace_back(std::move(batch));
 }
 
+BlobFilePartitionManager::GenerationBatch*
+BlobFilePartitionManager::FindPendingGeneration(uint64_t memtable_id) {
+  for (auto& batch : pending_generations_) {
+    if (batch.memtable_id == memtable_id) {
+      return &batch;
+    }
+  }
+  return nullptr;
+}
+
 Status BlobFilePartitionManager::PrepareFlushAdditions(
-    const WriteOptions& write_options, size_t num_generations,
+    const WriteOptions& write_options,
+    const std::vector<uint64_t>& memtable_ids,
     std::vector<BlobFileAddition>* additions,
     std::vector<BlobFileGarbage>* garbages,
     std::vector<std::vector<uint64_t>>* generation_blob_file_numbers) {
@@ -571,22 +641,26 @@ Status BlobFilePartitionManager::PrepareFlushAdditions(
   }
 
   MutexLock lock(&mutex_);
-  if (num_generations > pending_generations_.size()) {
-    return Status::Corruption(
-        "Missing blob direct write generation metadata for flush");
-  }
-
-  for (size_t i = 0; i < num_generations; ++i) {
-    GenerationBatch& batch = pending_generations_[i];
+  for (const uint64_t memtable_id : memtable_ids) {
+    GenerationBatch* const batch_ptr = FindPendingGeneration(memtable_id);
+    if (batch_ptr == nullptr) {
+      return Status::Corruption(
+          "Missing blob direct write generation metadata for flush");
+    }
+    GenerationBatch& batch = *batch_ptr;
     while (!batch.deferred_files.empty()) {
-      DeferredFile deferred = std::move(batch.deferred_files.front());
-      batch.deferred_files.pop_front();
+      DeferredFile& deferred = batch.deferred_files.front();
+      if (!deferred.seal_status.ok()) {
+        return deferred.seal_status;
+      }
 
       SealedFile sealed_file;
       Status s = SealDeferredFile(write_options, &deferred, &sealed_file);
       if (!s.ok()) {
+        deferred.seal_status = s;
         return s;
       }
+      batch.deferred_files.pop_front();
       // Keep each successfully sealed file attached to the generation
       // immediately. If a later seal or the flush job itself fails, retry must
       // reuse these exact on-disk files instead of finalizing replacements.
@@ -634,6 +708,12 @@ Status BlobFilePartitionManager::MarkBlobWriteAsGarbage(uint64_t file_number,
     return Status::OK();
   }
 
+  for (auto& failed : current_generation_failed_files_) {
+    if (MarkDeferredFileGarbage(&failed, file_number, blob_count, blob_bytes)) {
+      return Status::OK();
+    }
+  }
+
   for (auto& batch : pending_generations_) {
     for (auto& deferred : batch.deferred_files) {
       if (MarkDeferredFileGarbage(&deferred, file_number, blob_count,
@@ -656,12 +736,22 @@ Status BlobFilePartitionManager::MarkBlobWriteAsGarbage(uint64_t file_number,
   return Status::Corruption(message);
 }
 
-void BlobFilePartitionManager::CommitPreparedGenerations(
-    size_t num_generations) {
-  MutexLock lock(&mutex_);
-  while (num_generations-- > 0 && !pending_generations_.empty()) {
-    pending_generations_.pop_front();
+void BlobFilePartitionManager::CommitFlushedGenerations(
+    uint64_t earliest_unflushed_memtable_id) {
+  std::vector<uint64_t> sealed_file_numbers;
+  {
+    MutexLock lock(&mutex_);
+    while (!pending_generations_.empty() &&
+           pending_generations_.front().memtable_id <
+               earliest_unflushed_memtable_id) {
+      for (const auto& sealed_file :
+           pending_generations_.front().sealed_files) {
+        sealed_file_numbers.push_back(sealed_file.addition.GetBlobFileNumber());
+      }
+      pending_generations_.pop_front();
+    }
   }
+  RemoveFilePartitionMappings(sealed_file_numbers);
 }
 
 Status BlobFilePartitionManager::SyncAllOpenFiles(
@@ -746,6 +836,9 @@ void BlobFilePartitionManager::UnprotectSealedBlobFileNumbers(
         // manifest-visible path. Evict it here so delayed protection does not
         // leave an obsolete blob reader behind until DB close.
         blob_file_cache_->Evict(file_number);
+        if (file_to_partition_.find(file_number) == file_to_partition_.end()) {
+          blob_file_cache_->UnregisterBlobFileChecksum(file_number);
+        }
       }
     }
   }
@@ -765,6 +858,10 @@ void BlobFilePartitionManager::RemoveFilePartitionMappings(
       // this file before it was sealed. Drop it now so future manifest-visible
       // reads reopen against the finalized on-disk size and footer state.
       blob_file_cache_->Evict(file_number);
+      if (protected_blob_file_refs_.find(file_number) ==
+          protected_blob_file_refs_.end()) {
+        blob_file_cache_->UnregisterBlobFileChecksum(file_number);
+      }
     }
   }
 }
@@ -780,10 +877,13 @@ Status BlobFilePartitionManager::ResolveBlobDirectWriteIndex(
     // Only fall back when the blob file is still owned exclusively by the
     // write path and therefore absent from Version metadata. Once Version
     // knows the file number, every result from Version::GetBlob(), including
-    // corruption, must propagate directly.
+    // corruption, must propagate directly. A dropped blob file is never owned
+    // by the write path, since new files are numbered above every recovered
+    // one, so Version::GetBlob() reports it.
+    const VersionStorageInfo* const storage_info = version->storage_info();
     if (blob_idx.HasTTL() || blob_idx.IsInlined() ||
-        version->storage_info()->GetBlobFileMetaData(blob_idx.file_number()) !=
-            nullptr) {
+        storage_info->GetBlobFileMetaData(blob_idx.file_number()) != nullptr ||
+        storage_info->IsDroppedBlobFile(blob_idx.file_number())) {
       return version->GetBlob(read_options, user_key, blob_idx, prefetch_buffer,
                               blob_value, bytes_read);
     }
@@ -802,9 +902,9 @@ Status BlobFilePartitionManager::ResolveBlobDirectWriteIndex(
   }
 
   Status s;
+  const BlobFileOpenInfo blob_file{blob_idx.file_number(), Slice(), Slice()};
   CacheHandleGuard<BlobFileReader> reader;
-  s = blob_file_cache->GetBlobFileReader(read_options, blob_idx.file_number(),
-                                         &reader,
+  s = blob_file_cache->GetBlobFileReader(read_options, blob_file, &reader,
                                          /*allow_footer_skip_retry=*/true);
   if (!s.ok()) {
     return s;
@@ -829,7 +929,7 @@ Status BlobFilePartitionManager::ResolveBlobDirectWriteIndex(
 
   std::unique_ptr<BlobFileReader> fresh_reader;
   s = blob_file_cache->OpenBlobFileReaderUncached(
-      read_options, blob_idx.file_number(), &fresh_reader,
+      read_options, blob_file, &fresh_reader,
       /*allow_footer_skip_retry=*/true);
   if (!s.ok()) {
     return s;
@@ -843,8 +943,7 @@ Status BlobFilePartitionManager::ResolveBlobDirectWriteIndex(
   if (s.ok()) {
     blob_value->PinSelf(fresh_contents->data());
     CacheHandleGuard<BlobFileReader> ignored;
-    blob_file_cache
-        ->RefreshBlobFileReader(blob_idx.file_number(), &fresh_reader, &ignored)
+    blob_file_cache->RefreshBlobFileReader(blob_file, &fresh_reader, &ignored)
         .PermitUncheckedError();
   }
 

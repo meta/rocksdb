@@ -5,29 +5,62 @@
 //
 
 #include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <map>
 #include <memory>
+#include <sstream>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include "db/blob/blob_file_meta.h"
+#include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
-#include "db/job_context.h"
+#include "db/version_edit.h"
 #include "db/version_set.h"
-#include "file/file_util.h"
+#include "db/wal_edit.h"
+#include "db/wal_manager.h"
+#include "env/file_system_tracer.h"
 #include "file/filename.h"
 #include "logging/logging.h"
+#include "monitoring/instrumented_mutex.h"
+#include "options/cf_options.h"
+#include "options/db_options.h"
+#include "options/options_helper.h"
+#include "options/options_parser.h"
 #include "port/port.h"
-#include "rocksdb/db.h"
+#include "rocksdb/cleanable.h"
 #include "rocksdb/env.h"
+#include "rocksdb/file_checksum.h"
+#include "rocksdb/listener.h"
 #include "rocksdb/metadata.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
 #include "rocksdb/types.h"
 #include "rocksdb/wal_iterator.h"
 #include "test_util/sync_point.h"
-#include "util/file_checksum_helper.h"
-#include "util/mutexlock.h"
+#include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+// Matching TableFileName() behavior
+const std::string& CfPathDir(const std::vector<DbPath>& cf_paths,
+                             size_t path_id) {
+  if (path_id >= cf_paths.size()) {
+    assert(false);
+    return cf_paths.back().path;
+  }
+  return cf_paths[path_id].path;
+}
+}  // namespace
 
 Status DBImpl::FlushForGetLiveFiles(bool force_atomic_flush) {
   FlushOptions flush_opts;
@@ -198,7 +231,8 @@ Status DBImpl::GetCurrentWalFile(std::unique_ptr<WalFile>* current_wal_file) {
 
 Status DBImpl::AppendColumnFamilyDropsToManifest(
     const std::string& manifest_path, uint64_t manifest_size,
-    const std::vector<uint32_t>& cf_ids) {
+    const std::vector<uint32_t>& cf_ids,
+    uint64_t committed_options_file_number) {
   const WriteOptions write_options;
   // Snapshot manifest_preallocation_size_ under the DB mutex per VersionSet's
   // contract (the field is mutated by SetDBOptions under this mutex).
@@ -208,21 +242,109 @@ Status DBImpl::AppendColumnFamilyDropsToManifest(
     preallocation_size = versions_->manifest_preallocation_size_;
   }
   return versions_->AppendColumnFamilyDropsToManifest(
-      manifest_path, manifest_size, cf_ids, write_options, preallocation_size);
+      manifest_path, manifest_size, cf_ids, write_options, preallocation_size,
+      committed_options_file_number);
+}
+
+Status DBImpl::CreateOptionsFileForSubsetCheckpoint(
+    const std::string& checkpoint_dir,
+    const SubsetCheckpointOptionsSnapshot& options_snapshot) {
+  if (options_snapshot.options_file_number == 0) {
+    return Status::OK();
+  }
+
+  // The snapshot's CF options are shallow copies that share live pointer
+  // sub-options (e.g. RibbonFilterPolicy, whose bloom_before_level is mutated
+  // in place by SetOptions). Hold options_mutex_, as WriteOptionsFile does, so
+  // SetOptions cannot change them between writing the file and verifying it.
+  InstrumentedMutexLock ol(&options_mutex_);
+
+  const std::string options_path =
+      OptionsFileName(checkpoint_dir, options_snapshot.options_file_number);
+  return PersistRocksDBOptions(
+      WriteOptions(), options_snapshot.db_options, options_snapshot.cf_names,
+      options_snapshot.cf_options, options_path, fs_.get());
+}
+
+thread_local LiveFilesPinRequest* LiveFilesPinRequest::current_ = nullptr;
+
+LiveFilesPinRequest::LiveFilesPinRequest(Cleanable* pin)
+    : previous_(current_), pin_(pin) {
+  assert(pin_ != nullptr);
+  assert(!pin_->HasCleanups());
+  current_ = this;
+}
+
+LiveFilesPinRequest::~LiveFilesPinRequest() {
+  assert(current_ == this);
+  current_ = previous_;
+}
+
+LiveFilesPinRequest* LiveFilesPinRequest::Take() {
+  if (current_ == nullptr || current_->taken_) {
+    return nullptr;
+  }
+  current_->taken_ = true;
+  return current_;
+}
+
+void LiveFilesPinRequest::Fulfill(Cleanable* pin,
+                                  std::unordered_set<std::string> files) {
+  pin->DelegateCleanupsTo(pin_);
+  pinned_ = true;
+  pinned_files_ = std::move(files);
 }
 
 Status DBImpl::GetLiveFilesStorageInfo(
     const LiveFilesStorageInfoOptions& opts,
     std::vector<LiveFileStorageInfo>* files) {
-  return GetLiveFilesStorageInfoImpl(opts, /*include_cf_ids=*/{}, files,
-                                     /*excluded_cf_ids=*/nullptr);
+  LiveFilesPinRequest* const pin_request = LiveFilesPinRequest::Take();
+  return GetLiveFilesStorageInfoImpl(
+      opts, /*include_cf_ids=*/{}, files,
+      /*excluded_cf_ids=*/nullptr,
+      /*options_snapshot=*/nullptr, OwnTablesAndLogs() ? pin_request : nullptr);
+}
+
+void DBImpl::PinVersionsWithLock(autovector<Version*> versions,
+                                 Cleanable* pin) {
+  mutex_.AssertHeld();
+  assert(!pin->HasCleanups());
+  // A Version ref, not a SuperVersion ref: a SuperVersion would also keep the
+  // memtables in memory for the whole backup.
+  for (Version* version : versions) {
+    // A dropped column family must outlive the Version, as it does for a
+    // SuperVersion.
+    version->cfd()->Ref();
+    version->Ref();
+  }
+  ++num_live_file_pins_;
+  pin->RegisterCleanup(&DBImpl::ReleasePinnedVersions, this,
+                       new autovector<Version*>(std::move(versions)));
+}
+
+void DBImpl::ReleasePinnedVersions(void* db, void* versions) {
+  auto* const db_impl = static_cast<DBImpl*>(db);
+  auto* const pinned = static_cast<autovector<Version*>*>(versions);
+  db_impl->mutex_.Lock();
+  for (Version* version : *pinned) {
+    ColumnFamilyData* const cfd = version->cfd();
+    version->Unref();
+    cfd->UnrefAndTryDelete();
+  }
+  assert(db_impl->num_live_file_pins_ > 0);
+  --db_impl->num_live_file_pins_;
+  db_impl->UnlockAndPurgeObsoleteFiles(
+      /*sv_to_free=*/nullptr,
+      db_impl->immutable_db_options_.avoid_unnecessary_blocking_io);
+  delete pinned;
 }
 
 Status DBImpl::GetLiveFilesStorageInfoForSubsetCheckpoint(
     const LiveFilesStorageInfoOptions& opts,
     const std::vector<uint32_t>& include_cf_ids,
     std::vector<LiveFileStorageInfo>* files,
-    std::vector<uint32_t>* excluded_cf_ids) {
+    std::vector<uint32_t>* excluded_cf_ids,
+    SubsetCheckpointOptionsSnapshot* options_snapshot) {
   // Internal contract: caller must coalesce ids and always include the default
   // CF (it cannot be dropped, so a subset checkpoint without it would produce
   // an unopenable DB). CheckpointImpl enforces this before calling here.
@@ -230,22 +352,67 @@ Status DBImpl::GetLiveFilesStorageInfoForSubsetCheckpoint(
   assert(std::find(include_cf_ids.begin(), include_cf_ids.end(),
                    default_cf_handle_->GetID()) != include_cf_ids.end());
   assert(excluded_cf_ids != nullptr);
+  assert(options_snapshot != nullptr);
   return GetLiveFilesStorageInfoImpl(opts, include_cf_ids, files,
-                                     excluded_cf_ids);
+                                     excluded_cf_ids, options_snapshot,
+                                     /*pin_request=*/nullptr);
+}
+
+Status DBImpl::CheckNeededWalsListed(
+    const std::vector<uint64_t>& needed_wal_numbers,
+    const VectorWalPtr& listed_wal_files) {
+  std::unordered_set<uint64_t> listed;
+  for (const auto& wal : listed_wal_files) {
+    if (wal->Type() == kAliveLogFile) {
+      listed.insert(wal->LogNumber());
+    }
+  }
+  std::vector<uint64_t> unlisted;
+  for (uint64_t number : needed_wal_numbers) {
+    if (listed.count(number) == 0) {
+      unlisted.push_back(number);
+    }
+  }
+  if (unlisted.empty()) {
+    return Status::OK();
+  }
+  // A WAL that has become obsolete since the state was captured can be gone
+  // legitimately if the caller did not disable file deletions, but a WAL is
+  // only deleted after it leaves alive_wal_files_.
+  InstrumentedMutexLock l(&mutex_);
+  for (uint64_t number : unlisted) {
+    for (const WalFileNumberSize& wal : alive_wal_files_) {
+      if (wal.number == number) {
+        return Status::Corruption(
+            "Missing WAL file needed by the DB",
+            LogFileName(immutable_db_options_.GetWalDir(), number));
+      }
+    }
+  }
+  return Status::OK();
 }
 
 Status DBImpl::GetLiveFilesStorageInfoImpl(
     const LiveFilesStorageInfoOptions& opts,
     const std::vector<uint32_t>& include_cf_ids,
     std::vector<LiveFileStorageInfo>* files,
-    std::vector<uint32_t>* excluded_cf_ids) {
+    std::vector<uint32_t>* excluded_cf_ids,
+    SubsetCheckpointOptionsSnapshot* options_snapshot,
+    LiveFilesPinRequest* pin_request) {
   // To avoid returning partial results, only move results to files on success.
   assert(files);
   files->clear();
   std::vector<LiveFileStorageInfo> results;
+  assert(include_cf_ids.empty() || pin_request == nullptr);
+  // Declared before any mutex_ hold, so a pin dropped on failure is released
+  // only after mutex_ is unlocked.
+  Cleanable pin_until_success;
+  autovector<Version*> pinned_versions;
+  std::unordered_set<std::string> pinned_files;
 
   const bool cf_subset = !include_cf_ids.empty();
   assert(!cf_subset || excluded_cf_ids != nullptr);
+  assert(!cf_subset || options_snapshot != nullptr);
   const std::unordered_set<uint32_t> include_cf_id_set(include_cf_ids.begin(),
                                                        include_cf_ids.end());
   // Tracks which requested ids remain to be observed as live under the DB
@@ -341,18 +508,14 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
     if (cf_subset) {
       unseen_include_cf_ids.erase(cfd->GetID());
     }
+    if (pin_request != nullptr) {
+      pinned_versions.push_back(cfd->current());
+    }
+    const size_t first_result_of_cf = results.size();
     VersionStorageInfo& vsi = *cfd->current()->storage_info();
     auto& cf_paths = cfd->ioptions().cf_paths;
 
-    auto GetDir = [&](size_t path_id) {
-      // Matching TableFileName() behavior
-      if (path_id >= cf_paths.size()) {
-        assert(false);
-        return cf_paths.back().path;
-      } else {
-        return cf_paths[path_id].path;
-      }
-    };
+    auto GetDir = [&](size_t path_id) { return CfPathDir(cf_paths, path_id); };
 
     for (int level = 0; level < vsi.num_levels(); ++level) {
       const auto& level_files = vsi.LevelFiles(level);
@@ -400,6 +563,12 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
       }
       // TODO?: info.temperature
     }
+    if (pin_request != nullptr) {
+      for (size_t i = first_result_of_cf; i < results.size(); ++i) {
+        pinned_files.insert(results[i].directory + "/" +
+                            results[i].relative_filename);
+      }
+    }
   }
 
   // Release-build validation: every id the subset-checkpoint caller asked for
@@ -413,16 +582,83 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
         "Requested column family id was not live at checkpoint time");
   }
 
+  if (cf_subset) {
+    assert(options_snapshot != nullptr);
+    assert(excluded_cf_ids != nullptr);
+    *options_snapshot = SubsetCheckpointOptionsSnapshot();
+    if (!excluded_cf_ids->empty()) {
+      options_snapshot->options_file_number = versions_->NewFileNumber();
+      options_snapshot->commit_options_file_number =
+          versions_->has_committed_options_file_number();
+      options_snapshot->db_options =
+          BuildDBOptions(immutable_db_options_, mutable_db_options_);
+      ColumnFamilySet* column_family_set = versions_->GetColumnFamilySet();
+      assert(column_family_set != nullptr);
+      for (auto* cfd : *column_family_set) {
+        assert(cfd != nullptr);
+        if (!cfd->IsDropped() &&
+            include_cf_id_set.find(cfd->GetID()) != include_cf_id_set.end()) {
+          options_snapshot->cf_names.push_back(cfd->GetName());
+          options_snapshot->cf_options.push_back(cfd->GetLatestCFOptions());
+        }
+      }
+    }
+  }
+
+  // Close() sets new_pins_blocked_ under mutex_ once it has seen no pins.
+  if (pin_request != nullptr && !new_pins_blocked_) {
+    PinVersionsWithLock(std::move(pinned_versions), &pin_until_success);
+  }
+
   // Capture some final info before releasing mutex
   const uint64_t manifest_number = versions_->manifest_file_number();
-  const uint64_t manifest_size = versions_->manifest_file_size();
+  uint64_t manifest_size = versions_->manifest_file_size();
+  if (cf_subset && !excluded_cf_ids->empty()) {
+    Status manifest_s = versions_->GetManifestAppendBoundary(&manifest_size);
+    if (!manifest_s.ok()) {
+      mutex_.Unlock();
+      return manifest_s;
+    }
+  }
   const uint64_t options_number = versions_->options_file_number();
-  const uint64_t options_size = versions_->options_file_size_;
   const uint64_t min_log_num = MinLogNumberToKeep();
   // Ensure consistency with manifest for track_and_verify_wals_in_manifest
   const uint64_t max_log_num = cur_wal_number_;
+  // The WALs that the state captured above still needs, which must all be in
+  // the WAL directory listing below
+  std::vector<uint64_t> needed_wal_numbers;
+  for (const WalFileNumberSize& wal : alive_wal_files_) {
+    if (wal.number >= min_log_num && wal.number <= max_log_num) {
+      needed_wal_numbers.push_back(wal.number);
+    }
+  }
 
+  if (options_number != 0) {
+    // A concurrent SetOptions() may otherwise delete this OPTIONS file before
+    // its size is read below, even when the caller has not disabled deletions.
+    DisableFileDeletionsWithLock().PermitUncheckedError();
+  }
   mutex_.Unlock();
+
+  uint64_t options_size = 0;
+  if (options_number != 0) {
+    // File deletions must be disabled by callers while they copy this snapshot.
+    // The number belongs to the MANIFEST/CF snapshot captured above, while the
+    // immutable file's size can be read without holding the DB mutex.
+    TEST_SYNC_POINT("DBImpl::GetLiveFilesStorageInfo:BeforeOptionsFileSize");
+    Status options_s = GetEnv()->GetFileSize(
+        OptionsFileName(GetName(), options_number), &options_size);
+    {
+      // Not EnableFileDeletions(): read-only DB implementations override it to
+      // return NotSupported without undoing DisableFileDeletionsWithLock().
+      InstrumentedMutexLock l(&mutex_);
+      assert(disable_delete_obsolete_files_ > 0);
+      --disable_delete_obsolete_files_;
+    }
+    if (!options_s.ok()) {
+      return options_s;
+    }
+  }
 
   std::string manifest_fname = DescriptorFileName(manifest_number);
   {  // MANIFEST
@@ -529,6 +765,9 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
     s = GetSortedWalFilesImpl(live_wal_files,
                               /* need_seqnos */ false);
   }
+  if (s.ok()) {
+    s = CheckNeededWalsListed(needed_wal_numbers, live_wal_files);
+  }
   if (!s.ok()) {
     return s;
   }
@@ -582,6 +821,9 @@ Status DBImpl::GetLiveFilesStorageInfoImpl(
   if (s.ok()) {
     // Only move results to output on success.
     *files = std::move(results);
+    if (pin_until_success.HasCleanups()) {
+      pin_request->Fulfill(&pin_until_success, std::move(pinned_files));
+    }
   }
   return s;
 }

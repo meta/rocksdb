@@ -7,6 +7,9 @@
 
 #include <atomic>
 #include <cinttypes>
+#include <cstring>
+#include <memory>
+#include <utility>
 
 #include "db/db_test_util.h"
 #include "db/dbformat.h"
@@ -17,6 +20,7 @@
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/listener.h"
 #include "rocksdb/sst_file_writer.h"
 #include "rocksdb/utilities/types_util.h"
 #include "rocksdb/wide_columns.h"
@@ -25,13 +29,20 @@
 #include "table/format.h"
 #include "table/internal_iterator.h"
 #include "table/meta_blocks.h"
+#include "table/multiget_context.h"
 #include "table/sst_file_writer_collectors.h"
 #include "table/table_reader.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "util/compression.h"
+#include "util/defer.h"
 #include "utilities/merge_operators.h"
+
+#if USE_COROUTINES
+#include "folly/coro/BlockingWait.h"
+#include "rocksdb/coro_db.h"
+#endif
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -59,9 +70,10 @@ class SstFileReaderTest : public testing::Test {
     EXPECT_NE(nullptr, base_env);
     env_ = base_env;
     options_.env = env_;
+    options_.read_io_executor_threads = 1;
   }
 
-  ~SstFileReaderTest() {
+  ~SstFileReaderTest() override {
     if (env_->FileExists(sst_name_).ok()) {
       EXPECT_OK(env_->DeleteFile(sst_name_));
     }
@@ -141,8 +153,8 @@ class SstFileReaderTest : public testing::Test {
 
     std::string scratch(size, '\0');
     Slice result;
-    ASSERT_OK(
-        file_reader->Read(IOOptions(), offset, size, &result, scratch.data()));
+    ASSERT_OK(file_reader->Read(offset, size, IOOptions(), &result,
+                                scratch.data(), nullptr));
     ASSERT_EQ(result.size(), size);
     bytes->assign(result.data(), result.size());
   }
@@ -154,6 +166,149 @@ class SstFileReaderTest : public testing::Test {
   std::shared_ptr<Env> env_guard_;
   Env* env_;
 };
+
+#if USE_COROUTINES
+TEST_F(SstFileReaderTest, CoroutinePointReads) {
+  const std::vector<std::string> keys = {"a", "b", "c", "d", "e", "f"};
+  CreateFile(sst_name_, keys);
+
+  SstFileReader reader(options_);
+  ASSERT_OK(reader.Open(sst_name_));
+
+  int coroutine_read_count = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "RandomAccessFileReader::ReadCoroutine:SubmitReadAsync",
+      [&](void*) { ++coroutine_read_count; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  ReadOptions read_options;
+  read_options.fill_cache = false;
+  std::string string_value;
+  ASSERT_OK(folly::coro::blockingWait(
+      CoroDB::CoGet(&reader, read_options, keys[0], &string_value)));
+  ASSERT_EQ(string_value, keys[0]);
+
+  PinnableSlice pinnable_value;
+  ASSERT_OK(folly::coro::blockingWait(
+      CoroDB::CoGet(&reader, read_options, keys[3], &pinnable_value)));
+  ASSERT_EQ(pinnable_value, keys[3]);
+
+  const std::vector<Slice> read_keys = {keys[0], keys[2], "missing"};
+  std::vector<std::string> string_values;
+  std::vector<Status> statuses = folly::coro::blockingWait(
+      CoroDB::CoMultiGet(&reader, read_options, read_keys, &string_values));
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(string_values[0], keys[0]);
+  ASSERT_TRUE(statuses[1].IsNotFound());
+  ASSERT_TRUE(statuses[2].IsNotFound());
+
+  std::vector<PinnableSlice> pinnable_values;
+  statuses = folly::coro::blockingWait(
+      CoroDB::CoMultiGet(&reader, read_options, read_keys, &pinnable_values));
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(pinnable_values[0], keys[0]);
+  ASSERT_TRUE(statuses[1].IsNotFound());
+  ASSERT_TRUE(statuses[2].IsNotFound());
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  if (options_.env->GetFileSystem()->GetReadExecutor() != nullptr) {
+    ASSERT_GT(coroutine_read_count, 0);
+  }
+}
+
+TEST_F(SstFileReaderTest, CoroutinePointReadFallback) {
+  class NoReadExecutorFileSystem final : public FileSystemWrapper {
+   public:
+    explicit NoReadExecutorFileSystem(const std::shared_ptr<FileSystem>& target)
+        : FileSystemWrapper(target) {}
+
+    const char* Name() const override { return "NoReadExecutorFileSystem"; }
+    folly::IOExecutor* GetReadExecutor() override { return nullptr; }
+    void SetReadIOExecutorThreads(int /*number*/) override {}
+  };
+
+  const std::vector<std::string> keys = {"a", "b", "c"};
+  CreateFile(sst_name_, keys);
+
+  auto file_system =
+      std::make_shared<NoReadExecutorFileSystem>(env_->GetFileSystem());
+  std::unique_ptr<Env> env = NewCompositeEnv(file_system);
+  Options options = options_;
+  options.env = env.get();
+  SstFileReader reader(options);
+  ASSERT_OK(reader.Open(sst_name_));
+
+  int coroutine_read_count = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "RandomAccessFileReader::ReadCoroutine:SubmitReadAsync",
+      [&](void*) { ++coroutine_read_count; });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  std::string value;
+  ASSERT_OK(folly::coro::blockingWait(
+      CoroDB::CoGet(&reader, ReadOptions(), keys[0], &value)));
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(value, keys[0]);
+  ASSERT_EQ(coroutine_read_count, 0);
+}
+#endif  // USE_COROUTINES
+
+TEST_F(SstFileReaderTest, MultiGetBatchBoundaries) {
+  constexpr size_t kNumKeys = MultiGetContext::MAX_BATCH_SIZE * 2 + 1;
+  std::vector<std::string> key_storage;
+  key_storage.reserve(kNumKeys);
+
+  SstFileWriter writer(soptions_, options_);
+  ASSERT_OK(writer.Open(sst_name_));
+  for (size_t i = 0; i < kNumKeys; ++i) {
+    key_storage.emplace_back(EncodeAsString(i));
+    ASSERT_OK(writer.Put(key_storage.back(), key_storage.back()));
+  }
+  ASSERT_OK(writer.Finish());
+
+  SstFileReader reader(options_);
+  ASSERT_OK(reader.Open(sst_name_));
+
+  std::vector<Slice> keys;
+  std::vector<std::string> expected_values;
+  keys.reserve(key_storage.size());
+  expected_values.reserve(key_storage.size());
+  for (size_t i = 0; i < kNumKeys; ++i) {
+    const size_t key_index = (i * 17) % kNumKeys;
+    keys.emplace_back(key_storage[key_index]);
+    expected_values.emplace_back(key_storage[key_index]);
+  }
+
+  std::vector<std::string> values;
+  std::vector<Status> statuses = reader.MultiGet(ReadOptions(), keys, &values);
+  ASSERT_EQ(statuses.size(), kNumKeys);
+  for (size_t i = 0; i < kNumKeys; ++i) {
+    ASSERT_OK(statuses[i]);
+  }
+  ASSERT_EQ(values, expected_values);
+
+  statuses = reader.MultiGet(ReadOptions(), {}, &values);
+  ASSERT_TRUE(statuses.empty());
+  ASSERT_TRUE(values.empty());
+
+#if USE_COROUTINES
+  statuses = folly::coro::blockingWait(
+      CoroDB::CoMultiGet(&reader, ReadOptions(), keys, &values));
+  ASSERT_EQ(statuses.size(), kNumKeys);
+  for (size_t i = 0; i < kNumKeys; ++i) {
+    ASSERT_OK(statuses[i]);
+  }
+  ASSERT_EQ(values, expected_values);
+
+  statuses = folly::coro::blockingWait(
+      CoroDB::CoMultiGet(&reader, ReadOptions(), {}, &values));
+  ASSERT_TRUE(statuses.empty());
+  ASSERT_TRUE(values.empty());
+#endif  // USE_COROUTINES
+}
 
 class FailingAppendWritableFile : public FSWritableFileOwnerWrapper {
  public:
@@ -213,10 +368,109 @@ const uint64_t kNumKeys = 100;
 
 TEST_F(SstFileReaderTest, Basic) {
   std::vector<std::string> keys;
+  keys.reserve(kNumKeys);
   for (uint64_t i = 0; i < kNumKeys; i++) {
     keys.emplace_back(EncodeAsString(i));
   }
   CreateFileAndCheck(keys);
+}
+
+TEST_F(SstFileReaderTest, ReportsFileReads) {
+  class CountingFileReadListener : public EventListener {
+   public:
+    bool ShouldBeNotifiedOnFileIO() override { return true; }
+
+    void OnFileReadFinish(const FileOperationInfo& info) override {
+      if (info.status.ok()) {
+        read_count_.fetch_add(1);
+        read_bytes_.fetch_add(info.length);
+      }
+    }
+
+    uint64_t read_count() const { return read_count_.load(); }
+    uint64_t read_bytes() const { return read_bytes_.load(); }
+
+   private:
+    std::atomic<uint64_t> read_count_{0};
+    std::atomic<uint64_t> read_bytes_{0};
+  };
+
+  CreateFile(sst_name_, {"a", "b", "c"});
+
+  options_.statistics = CreateDBStatistics();
+  options_.statistics->set_stats_level(StatsLevel::kAll);
+  auto listener = std::make_shared<CountingFileReadListener>();
+  options_.listeners.emplace_back(listener);
+
+  SstFileReader reader(options_);
+  ASSERT_OK(reader.Open(sst_name_));
+
+  EXPECT_GT(options_.statistics->getTickerCount(NON_LAST_LEVEL_READ_COUNT), 0);
+  EXPECT_GT(options_.statistics->getTickerCount(NON_LAST_LEVEL_READ_BYTES), 0);
+  HistogramData sst_read_micros;
+  options_.statistics->histogramData(SST_READ_MICROS, &sst_read_micros);
+  EXPECT_GT(sst_read_micros.count, 0);
+  EXPECT_GT(listener->read_count(), 0);
+  EXPECT_GT(listener->read_bytes(), 0);
+}
+
+TEST_F(SstFileReaderTest, MultiGetExceedingMaxBatchSize) {
+  // A MultiGetContext holds at most MAX_BATCH_SIZE keys, so a larger request
+  // has to be split into batches. Query the keys in descending order and mix
+  // in absent ones so that results have to survive the sort back into the
+  // caller's order.
+  const size_t num_keys = MultiGetContext::MAX_BATCH_SIZE * 2 + 5;
+
+  SstFileWriter writer(soptions_, options_);
+  ASSERT_OK(writer.Open(sst_name_));
+  for (size_t i = 0; i < num_keys; ++i) {
+    ASSERT_OK(writer.Put(EncodeAsString(i), "val" + std::to_string(i)));
+  }
+  ASSERT_OK(writer.Finish());
+
+  SstFileReader reader(options_);
+  ASSERT_OK(reader.Open(sst_name_));
+
+  std::vector<std::string> key_storage;
+  std::vector<std::string> expected_values;
+  std::vector<bool> expected_found;
+  for (size_t i = num_keys; i > 0; --i) {
+    key_storage.emplace_back(EncodeAsString(i - 1));
+    expected_values.emplace_back("val" + std::to_string(i - 1));
+    expected_found.push_back(true);
+
+    key_storage.emplace_back("absent" + std::to_string(i - 1));
+    // A key that is not in the file leaves its output slot untouched.
+    expected_values.emplace_back("");
+    expected_found.push_back(false);
+  }
+  std::vector<Slice> keys(key_storage.begin(), key_storage.end());
+
+  auto found_flags = [](const std::vector<Status>& statuses) {
+    std::vector<bool> found;
+    found.reserve(statuses.size());
+    for (const Status& s : statuses) {
+      EXPECT_TRUE(s.ok() || s.IsNotFound()) << s.ToString();
+      found.push_back(s.ok());
+    }
+    return found;
+  };
+
+  std::vector<std::string> values;
+  std::vector<Status> statuses = reader.MultiGet(ReadOptions(), keys, &values);
+  EXPECT_EQ(found_flags(statuses), expected_found);
+  EXPECT_EQ(values, expected_values);
+
+  std::vector<PinnableSlice> pinnable_values;
+  std::vector<Status> pinnable_statuses =
+      reader.MultiGet(ReadOptions(), keys, &pinnable_values);
+  std::vector<std::string> pinnable_as_strings;
+  pinnable_as_strings.reserve(pinnable_values.size());
+  for (const PinnableSlice& value : pinnable_values) {
+    pinnable_as_strings.emplace_back(value.data(), value.size());
+  }
+  EXPECT_EQ(found_flags(pinnable_statuses), expected_found);
+  EXPECT_EQ(pinnable_as_strings, expected_values);
 }
 
 TEST_F(SstFileReaderTest, EmbeddedBlobRoundTrip) {
@@ -288,6 +542,10 @@ TEST_F(SstFileReaderTest, EmbeddedBlobRoundTrip) {
   std::shared_ptr<const TableProperties> props = reader.GetTableProperties();
   ASSERT_NE(props, nullptr);
   EXPECT_EQ(props->index_value_is_delta_encoded, 0);
+  ASSERT_TRUE(props->referenced_blob_bytes.has_value());
+  // Embedded blob records live in the SST and do not consume external blob
+  // file space.
+  EXPECT_EQ(*props->referenced_blob_bytes, 0U);
 
   EmbeddedBlobStats stats;
   GetEmbeddedBlobStats(&reader, &stats);
@@ -606,6 +864,111 @@ TEST_F(SstFileReaderTest, EmbeddedBlobInterleavedLayout) {
   EXPECT_EQ(idx, expected.size());
 }
 
+// format_version >= 8 lets embedded-blob SSTs use index value-delta encoding:
+// the interleaved blob records make some data blocks non-contiguous, and those
+// index entries use the in-value escape (see IndexValue::EncodeTo) while the
+// rest are delta encoded. This verifies correct round-trip at fv8 and that fv8
+// (unlike fv7) marks the index as delta encoded, all with a > 1 index restart
+// interval so deltas (and the escape) are actually produced.
+TEST_F(SstFileReaderTest, EmbeddedBlobValueDeltaEscapeFv8) {
+  // Writing the unpublished draft format_version 8 requires this opt-in.
+  SaveAndRestore<bool> allow_draft(&TEST_AllowUnsupportedFormatVersion(), true);
+
+  SstFileWriterEmbeddedBlobOptions embedded_blob_options;
+  embedded_blob_options.min_blob_size = 64;
+
+  // Interleave small (inline) and large (embedded-blob) values so that some
+  // data blocks follow a blob record (non-contiguous -> escape) and some do
+  // not (contiguous -> delta).
+  std::vector<std::pair<std::string, std::string>> expected;
+  for (int i = 0; i < 200; ++i) {
+    char keybuf[16];
+    snprintf(keybuf, sizeof(keybuf), "%06d", i);
+    std::string key(keybuf);
+    std::string value =
+        (i % 2 == 0) ? std::string(4096, static_cast<char>('a' + (i % 26)))
+                     : ("tiny" + std::to_string(i));
+    expected.emplace_back(std::move(key), std::move(value));
+  }
+
+  auto build_and_read = [&](uint32_t format_version, bool* index_delta_encoded,
+                            int* escape_count, std::vector<std::string>* got) {
+    BlockBasedTableOptions bbto;
+    bbto.format_version = format_version;
+    bbto.block_size = 1;                    // one entry per data block
+    bbto.index_block_restart_interval = 4;  // > 1 so value delta encoding is on
+    options_.table_factory.reset(NewBlockBasedTableFactory(bbto));
+
+    // Count index entries actually written with the in-value escape, rather
+    // than inferring it from the layout.
+    *escape_count = 0;
+    SyncPoint::GetInstance()->SetCallBack(
+        "IndexValue::EncodeTo:ValueDeltaEscape",
+        [escape_count](void*) { ++*escape_count; });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    SstFileWriter writer(soptions_, options_);
+    ASSERT_OK(writer.OpenWithEmbeddedBlobs(sst_name_, embedded_blob_options));
+    for (const auto& kv : expected) {
+      ASSERT_OK(writer.Put(kv.first, kv.second));
+    }
+    ASSERT_OK(writer.Finish());
+
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    SstFileReader reader(options_);
+    ASSERT_OK(reader.Open(sst_name_));
+    ASSERT_OK(reader.VerifyChecksum());
+
+    std::shared_ptr<const TableProperties> props = reader.GetTableProperties();
+    ASSERT_NE(props, nullptr);
+    *index_delta_encoded = props->index_value_is_delta_encoded != 0;
+
+    got->clear();
+    std::unique_ptr<Iterator> iter(reader.NewIterator(ReadOptions()));
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      ASSERT_OK(iter->status());
+      got->push_back(iter->value().ToString());
+    }
+    ASSERT_OK(iter->status());
+
+    // Point lookups too (exercise index Seek + escape decode).
+    std::string value;
+    for (const auto& kv : expected) {
+      ASSERT_OK(reader.Get(ReadOptions(), kv.first, &value));
+      ASSERT_EQ(value, kv.second);
+    }
+  };
+
+  std::vector<std::string> got7;
+  std::vector<std::string> got8;
+  bool delta7 = false;
+  bool delta8 = false;
+  int escapes7 = 0;
+  int escapes8 = 0;
+  build_and_read(7, &delta7, &escapes7, &got7);
+  build_and_read(/*format_version=*/8, &delta8, &escapes8, &got8);
+
+  // Reads identical across versions.
+  ASSERT_EQ(static_cast<int>(got8.size()), static_cast<int>(expected.size()));
+  ASSERT_EQ(got7, got8);
+  std::vector<std::string> expected_values;
+  expected_values.reserve(expected.size());
+  for (const auto& kv : expected) {
+    expected_values.push_back(kv.second);
+  }
+  ASSERT_EQ(got8, expected_values);
+
+  // Escape entries were actually produced at fv8 (interleaved blob records
+  // make some data blocks non-contiguous), and never at fv7.
+  EXPECT_GT(escapes8, 0);
+  EXPECT_EQ(escapes7, 0);
+  // fv7 embedded blobs disable index value delta encoding; fv8 enables it.
+  EXPECT_FALSE(delta7);
+  EXPECT_TRUE(delta8);
+}
+
 TEST_F(SstFileReaderTest, EmbeddedBlobRecordCorruptionDetected) {
   SstFileWriterEmbeddedBlobOptions embedded_blob_options;
   embedded_blob_options.min_blob_size = 1;
@@ -788,6 +1151,7 @@ TEST_F(SstFileReaderTest, ParseTableIteratorKeyRejectsShortKey) {
 TEST_F(SstFileReaderTest, Uint64Comparator) {
   options_.comparator = test::Uint64Comparator();
   std::vector<std::string> keys;
+  keys.reserve(kNumKeys);
   for (uint64_t i = 0; i < kNumKeys; i++) {
     keys.emplace_back(EncodeAsUint64(i));
   }
@@ -799,6 +1163,7 @@ TEST_F(SstFileReaderTest, ReadOptionsOutOfScope) {
   // outliving it.
   options_.comparator = test::Uint64Comparator();
   std::vector<std::string> keys;
+  keys.reserve(kNumKeys);
   for (uint64_t i = 0; i < kNumKeys; i++) {
     keys.emplace_back(EncodeAsUint64(i));
   }
@@ -821,6 +1186,7 @@ TEST_F(SstFileReaderTest, ReadOptionsOutOfScope) {
 
 TEST_F(SstFileReaderTest, ReadFileWithGlobalSeqno) {
   std::vector<std::string> keys;
+  keys.reserve(kNumKeys);
   for (uint64_t i = 0; i < kNumKeys; i++) {
     keys.emplace_back(EncodeAsString(i));
   }
@@ -838,7 +1204,6 @@ TEST_F(SstFileReaderTest, ReadFileWithGlobalSeqno) {
   ASSERT_OK(db->Flush(FlushOptions()));
   // Ingest the file.
   IngestExternalFileOptions ingest_options;
-  ingest_options.write_global_seqno = true;
   ASSERT_OK(db->IngestExternalFile({sst_name_}, ingest_options));
   std::vector<std::string> live_files;
   uint64_t manifest_file_size = 0;
@@ -887,7 +1252,7 @@ class SstFileReaderTimestampTest : public testing::Test {
     sst_name_ = test::PerThreadDBPath("sst_file_ts");
   }
 
-  ~SstFileReaderTimestampTest() {
+  ~SstFileReaderTimestampTest() override {
     EXPECT_OK(options_.env->DeleteFile(sst_name_));
   }
 
@@ -913,7 +1278,7 @@ class SstFileReaderTimestampTest : public testing::Test {
 
   struct OutputKeyValueDesc : public KeyValueDesc {
     OutputKeyValueDesc(std::string k, std::string ts, std::string v)
-        : KeyValueDesc(std::move(k), std::string(ts), std::string(v)) {}
+        : KeyValueDesc(std::move(k), std::move(ts), std::move(v)) {}
   };
 
   void CreateFile(const std::vector<InputKeyValueDesc>& descs,
@@ -974,6 +1339,45 @@ class SstFileReaderTimestampTest : public testing::Test {
 
     ASSERT_FALSE(iter->Valid());
     ASSERT_OK(iter->status());
+  }
+
+  // Writes a file holding a single timestamped range tombstone. Each key gets
+  // its own exactly sized heap buffer so that reading past one is caught, and
+  // `timestamp` is placed right after whichever key `timestamp_follows_end_key`
+  // selects -- a lone timestamp can only ever be adjacent to one of the two.
+  void CreateFileWithDeleteRange(const std::string& begin_key,
+                                 const std::string& end_key,
+                                 const std::string& timestamp,
+                                 bool timestamp_follows_end_key,
+                                 ExternalSstFileInfo* file_info) {
+    const std::string& adjacent_key =
+        timestamp_follows_end_key ? end_key : begin_key;
+    const std::string& lone_key =
+        timestamp_follows_end_key ? begin_key : end_key;
+
+    std::unique_ptr<char[]> adjacent_buf(
+        new char[adjacent_key.size() + timestamp.size()]);
+    memcpy(adjacent_buf.get(), adjacent_key.data(), adjacent_key.size());
+    memcpy(adjacent_buf.get() + adjacent_key.size(), timestamp.data(),
+           timestamp.size());
+    std::unique_ptr<char[]> lone_buf(new char[lone_key.size()]);
+    memcpy(lone_buf.get(), lone_key.data(), lone_key.size());
+
+    const Slice adjacent_slice(adjacent_buf.get(), adjacent_key.size());
+    const Slice lone_slice(lone_buf.get(), lone_key.size());
+    const Slice timestamp_slice(adjacent_buf.get() + adjacent_key.size(),
+                                timestamp.size());
+
+    SstFileWriter writer(soptions_, options_);
+    ASSERT_OK(writer.Open(sst_name_));
+    if (timestamp_follows_end_key) {
+      ASSERT_OK(
+          writer.DeleteRange(lone_slice, adjacent_slice, timestamp_slice));
+    } else {
+      ASSERT_OK(
+          writer.DeleteRange(adjacent_slice, lone_slice, timestamp_slice));
+    }
+    ASSERT_OK(writer.Finish(file_info));
   }
 
  protected:
@@ -1054,6 +1458,31 @@ TEST_F(SstFileReaderTimestampTest, Basic) {
   }
 }
 
+TEST_F(SstFileReaderTimestampTest, DeleteRangeTimestampAdjacentToOneKey) {
+  const std::string timestamp = EncodeAsUint64(1);
+
+  {
+    // Only begin_key is followed in memory by the timestamp.
+    ExternalSstFileInfo file_info;
+    CreateFileWithDeleteRange("begin", "end", timestamp,
+                              /* timestamp_follows_end_key */ false,
+                              &file_info);
+    ASSERT_EQ(file_info.smallest_range_del_key, "begin" + timestamp);
+    ASSERT_EQ(file_info.largest_range_del_key, "end" + timestamp);
+  }
+
+  {
+    // Only end_key is followed in memory by the timestamp, and the two keys
+    // are the same length, so testing end_key's adjacency with begin_key's
+    // size would match here.
+    ExternalSstFileInfo file_info;
+    CreateFileWithDeleteRange("aaa", "bbb", timestamp,
+                              /* timestamp_follows_end_key */ true, &file_info);
+    ASSERT_EQ(file_info.smallest_range_del_key, "aaa" + timestamp);
+    ASSERT_EQ(file_info.largest_range_del_key, "bbb" + timestamp);
+  }
+}
+
 TEST_F(SstFileReaderTimestampTest, TimestampsOutOfOrder) {
   SstFileWriter writer(soptions_, options_);
 
@@ -1099,12 +1528,13 @@ class SstFileReaderTimestampNotPersistedTest
     sst_name_ = test::PerThreadDBPath("sst_file_ts_not_persisted");
   }
 
-  ~SstFileReaderTimestampNotPersistedTest() = default;
+  ~SstFileReaderTimestampNotPersistedTest() override = default;
 };
 
 TEST_F(SstFileReaderTimestampNotPersistedTest, Basic) {
   std::vector<InputKeyValueDesc> input_descs;
 
+  input_descs.reserve(kNumKeys);
   for (uint64_t k = 0; k < kNumKeys; k++) {
     input_descs.emplace_back(
         /* key */ EncodeAsString(k), /* timestamp */ EncodeAsUint64(0),
@@ -1117,6 +1547,7 @@ TEST_F(SstFileReaderTimestampNotPersistedTest, Basic) {
   CreateFile(input_descs, &external_sst_file_info);
   std::vector<OutputKeyValueDesc> output_descs;
 
+  output_descs.reserve(kNumKeys);
   for (uint64_t k = 0; k < kNumKeys; k++) {
     output_descs.emplace_back(/* key */ EncodeAsString(k),
                               /* timestamp */ EncodeAsUint64(0),
@@ -1197,6 +1628,7 @@ TEST_F(SstFileReaderTimestampNotPersistedTest, IncompatibleTimestampFormat) {
 
 TEST_F(SstFileReaderTest, VerifyNumEntriesBasic) {
   std::vector<std::string> keys;
+  keys.reserve(kNumKeys);
   for (uint64_t i = 0; i < kNumKeys; i++) {
     keys.emplace_back(EncodeAsUint64(i));
   }
@@ -1231,6 +1663,7 @@ TEST_F(SstFileReaderTest, VerifyNumEntriesCorruption) {
       });
   SyncPoint::GetInstance()->EnableProcessing();
   std::vector<std::string> keys;
+  keys.reserve(num_keys);
   for (uint64_t i = 0; i < num_keys; i++) {
     keys.emplace_back(EncodeAsUint64(i));
   }

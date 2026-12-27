@@ -8,12 +8,16 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
+#include <atomic>
 #include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/statistics.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -49,6 +53,8 @@ struct HistogramStat {
 
   HistogramStat(const HistogramStat&) = delete;
   HistogramStat& operator=(const HistogramStat&) = delete;
+  HistogramStat(HistogramStat&&) = delete;
+  HistogramStat& operator=(HistogramStat&&) = delete;
 
   void Clear();
   bool Empty() const;
@@ -88,7 +94,7 @@ struct HistogramStat {
 class Histogram {
  public:
   Histogram() {}
-  virtual ~Histogram() {}
+  virtual ~Histogram() = default;
 
   virtual void Clear() = 0;
   virtual bool Empty() const = 0;
@@ -109,10 +115,12 @@ class Histogram {
 
 class HistogramImpl : public Histogram {
  public:
-  HistogramImpl() { Clear(); }
+  HistogramImpl() { HistogramImpl::Clear(); }
 
   HistogramImpl(const HistogramImpl&) = delete;
   HistogramImpl& operator=(const HistogramImpl&) = delete;
+  HistogramImpl(HistogramImpl&&) = delete;
+  HistogramImpl& operator=(HistogramImpl&&) = delete;
 
   void Clear() override;
   bool Empty() const override;
@@ -131,7 +139,7 @@ class HistogramImpl : public Histogram {
   double StandardDeviation() const override;
   void Data(HistogramData* const data) const override;
 
-  virtual ~HistogramImpl() {}
+  ~HistogramImpl() override {}
 
   inline HistogramStat& TEST_GetStats() { return stats_; }
 

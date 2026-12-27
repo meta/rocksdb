@@ -5,11 +5,21 @@
 
 #pragma once
 
+#include <cassert>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "db/multi_cf_iterator_impl.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/options.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/wide_columns.h"
+#include "util/autovector.h"
+#include "util/heap.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -26,6 +36,8 @@ class CoalescingIterator : public Iterator {
   // No copy allowed
   CoalescingIterator(const CoalescingIterator&) = delete;
   CoalescingIterator& operator=(const CoalescingIterator&) = delete;
+  CoalescingIterator(CoalescingIterator&&) = delete;
+  CoalescingIterator& operator=(CoalescingIterator&&) = delete;
 
   bool Valid() const override { return impl_.Valid(); }
   void SeekToFirst() override { impl_.SeekToFirst(); }

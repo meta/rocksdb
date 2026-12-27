@@ -8,9 +8,8 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
-#include <stdio.h>
-
 #include <array>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <string>
@@ -130,6 +129,43 @@ static const SequenceNumber kMaxSequenceNumber = ((0x1ull << 56) - 1);
 
 static const SequenceNumber kDisableGlobalSequenceNumber =
     std::numeric_limits<uint64_t>::max();
+
+// Single source of truth for whether a bottommost entry's sequence number can
+// be zeroed out (the "seqno squashing" compaction optimization), for the two
+// conditions that gate it independently of snapshot visibility: the seqno->time
+// "preserve" window and the user-defined-timestamp (UDT) history cutoff.
+//
+// Callers still apply their own snapshot-visibility gate (which differs: the
+// compaction iterator is transaction/snapshot-checker aware, the version marker
+// only compares against the oldest snapshot). This shared predicate exists so
+// the entry-level decision in CompactionIterator::PrepareOutput and the
+// file-level decision in
+// VersionStorageInfo::ComputeBottommostFilesMarkedForCompaction cannot drift
+// apart -- a mismatch causes a bottommost file to be marked for a compaction
+// that can make no progress, i.e. an infinite compaction loop.
+//
+// - `seq`: the entry's sequence number (or a file's largest sequence number).
+// - `preserve_seqno_after`: max seqno that may be zeroed given the preserve
+//   window; a seqno above it is too recent to zero.
+// - `ts_sz`: user-defined timestamp size (0 means UDT disabled).
+// - `full_history_ts_low_set`: whether full_history_ts_low has ever been set.
+// - `ts_below_full_history_ts_low`: whether the entry's (or file's max) user
+//   timestamp is strictly below full_history_ts_low. Only consulted when UDT is
+//   enabled; callers pass false when the timestamp is unknown so an
+//   indeterminate file is treated as not-zeroable (conservative, no loop).
+inline bool BottommostSeqnoCanBeZeroed(SequenceNumber seq,
+                                       SequenceNumber preserve_seqno_after,
+                                       size_t ts_sz,
+                                       bool full_history_ts_low_set,
+                                       bool ts_below_full_history_ts_low) {
+  if (seq > preserve_seqno_after) {
+    return false;
+  }
+  if (ts_sz == 0) {
+    return true;
+  }
+  return full_history_ts_low_set && ts_below_full_history_ts_low;
+}
 
 constexpr uint64_t kNumInternalBytes = 8;
 
@@ -397,7 +433,6 @@ class InternalKeyComparator
   //    overhead, set `named` to false. In that case, `Name()` will return a
   //    generic name that is non-specific to the underlying comparator.
   explicit InternalKeyComparator(const Comparator* c) : user_comparator_(c) {}
-  virtual ~InternalKeyComparator() {}
 
   int Compare(const Slice& a, const Slice& b) const override;
 
@@ -584,6 +619,8 @@ class IterKey {
   // No copying allowed
   IterKey(const IterKey&) = delete;
   void operator=(const IterKey&) = delete;
+  IterKey(IterKey&&) = delete;
+  void operator=(IterKey&&) = delete;
 
   ~IterKey() {
     ResetBuffer();
@@ -645,6 +682,19 @@ class IterKey {
     }
 
     memcpy(buf_ + shared_len, non_shared_data, non_shared_len);
+    key_ = buf_;
+    key_size_ = total_size;
+  }
+
+  // Sets the key to `prefix` immediately followed by `suffix`, always copying
+  // into buf_. Used by the data-block common-prefix feature to reconstruct a
+  // restart-point key from the block's stored common user-key prefix plus the
+  // key's stored (prefix-stripped) bytes. is_user_key_ is left unchanged.
+  void SetKeyPrependingPrefix(const Slice& prefix, const Slice& suffix) {
+    const size_t total_size = prefix.size() + suffix.size();
+    EnlargeBufferIfNeeded(total_size);
+    memcpy(buf_, prefix.data(), prefix.size());
+    memcpy(buf_ + prefix.size(), suffix.data(), suffix.size());
     key_ = buf_;
     key_size_ = total_size;
   }
@@ -909,6 +959,49 @@ class IterKey {
     std::swap(key_slices_, other.key_slices_);
   }
 
+  // Makes this IterKey hold the key of `other`, in the same format (user key
+  // or internal key). A caller uses it when it is about to overwrite `other`
+  // and wants to keep the current key. A copy costs more for a long key, and
+  // Swap() costs more for every key, because it also exchanges the secondary
+  // buffers and key_slices_. This method moves a heap buffer instead of
+  // copying it:
+  // - A pinned key (one that points to external memory) is shared by pointer.
+  // - A key in a heap buffer of `other` moves with its buffer. `other` gets
+  //   this IterKey's heap buffer, or its own inline buffer, and an empty user
+  //   key.
+  // - A key in an inline or secondary buffer of `other` is copied. Such a key
+  //   is at most kInlineBufferSize bytes, except in the secondary buffer.
+  // In the pinned and copied cases `other` keeps its key. The secondary
+  // buffers and key_slices_ stay with their owners. The format is kept, so an
+  // empty key in internal format (for example, after Clear() on an internal
+  // key) stays an empty internal key, and its user key is never decoded.
+  void TakeKeyFrom(IterKey& other) {
+    const size_t size = other.key_size_;
+    is_user_key_ = other.is_user_key_;
+    if (other.IsKeyPinned()) {
+      key_ = other.key_;
+    } else if (other.key_ == other.buf_ && other.buf_ != other.space_) {
+      if (buf_ != space_) {
+        std::swap(buf_, other.buf_);
+        std::swap(buf_size_, other.buf_size_);
+      } else {
+        buf_ = other.buf_;
+        buf_size_ = other.buf_size_;
+        other.buf_ = other.space_;
+        other.buf_size_ = kInlineBufferSize;
+      }
+      key_ = buf_;
+      other.key_ = other.buf_;
+      other.key_size_ = 0;
+      other.is_user_key_ = true;
+    } else {
+      EnlargeBufferIfNeeded(size);
+      memcpy(buf_, other.key_, size);
+      key_ = buf_;
+    }
+    key_size_ = size;
+  }
+
  private:
   char* buf_;
   const char* key_;
@@ -1091,7 +1184,7 @@ Status ReadRecordFromWriteBatch(Slice* input, char* tag,
 struct RangeTombstone {
   Slice start_key_;
   Slice end_key_;
-  SequenceNumber seq_;
+  SequenceNumber seq_ = 0;
   // TODO: we should optimize the storage here when user-defined timestamp
   //  is NOT enabled: they currently take up (16 + 32 + 32) bytes per tombstone.
   Slice ts_;
@@ -1224,7 +1317,8 @@ inline int InternalKeyComparator::Compare(const Slice& a,
                                           SequenceNumber b_global_seqno) const {
   int r = user_comparator_.Compare(ExtractUserKey(a), ExtractUserKey(b));
   if (r == 0) {
-    uint64_t a_footer, b_footer;
+    uint64_t a_footer;
+    uint64_t b_footer;
     if (a_global_seqno == kDisableGlobalSequenceNumber) {
       a_footer = ExtractInternalKeyFooter(a);
     } else {

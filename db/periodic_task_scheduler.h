@@ -6,6 +6,15 @@
 
 #pragma once
 
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <string>
+#include <utility>
+
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
 #include "util/timer.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -36,6 +45,7 @@ enum class PeriodicTaskType : uint8_t {
 class PeriodicTaskScheduler {
  public:
   explicit PeriodicTaskScheduler() = default;
+  ~PeriodicTaskScheduler() = default;
 
   PeriodicTaskScheduler(const PeriodicTaskScheduler&) = delete;
   PeriodicTaskScheduler(PeriodicTaskScheduler&&) = delete;

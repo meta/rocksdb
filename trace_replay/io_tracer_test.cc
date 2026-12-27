@@ -5,13 +5,17 @@
 
 #include "trace_replay/io_tracer.h"
 
+#include <cassert>
+#include <utility>
+
+#include "gtest/gtest.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/status.h"
 #include "rocksdb/trace_reader_writer.h"
 #include "rocksdb/trace_record.h"
 #include "test_util/testharness.h"
-#include "test_util/testutil.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -160,7 +164,7 @@ TEST_F(IOTracerTest, MultipleRecordsWithDifferentIOOpOptions) {
     ASSERT_OK(NewFileTraceReader(env_, env_options_, trace_file_path_,
                                  &trace_reader));
     IOTraceReader reader(std::move(trace_reader));
-    IOTraceHeader header;
+    IOTraceHeader header{};
     ASSERT_OK(reader.ReadHeader(&header));
     ASSERT_EQ(kMajorVersion, static_cast<int>(header.rocksdb_major_version));
     ASSERT_EQ(kMinorVersion, static_cast<int>(header.rocksdb_minor_version));
@@ -233,7 +237,7 @@ TEST_F(IOTracerTest, AtomicWrite) {
     ASSERT_OK(NewFileTraceReader(env_, env_options_, trace_file_path_,
                                  &trace_reader));
     IOTraceReader reader(std::move(trace_reader));
-    IOTraceHeader header;
+    IOTraceHeader header{};
     ASSERT_OK(reader.ReadHeader(&header));
     ASSERT_EQ(kMajorVersion, static_cast<int>(header.rocksdb_major_version));
     ASSERT_EQ(kMinorVersion, static_cast<int>(header.rocksdb_minor_version));
@@ -268,7 +272,7 @@ TEST_F(IOTracerTest, AtomicWriteBeforeStartTrace) {
     ASSERT_OK(NewFileTraceReader(env_, env_options_, trace_file_path_,
                                  &trace_reader));
     IOTraceReader reader(std::move(trace_reader));
-    IOTraceHeader header;
+    IOTraceHeader header{};
     ASSERT_NOK(reader.ReadHeader(&header));
   }
 }
@@ -300,7 +304,7 @@ TEST_F(IOTracerTest, AtomicNoWriteAfterEndTrace) {
     ASSERT_OK(NewFileTraceReader(env_, env_options_, trace_file_path_,
                                  &trace_reader));
     IOTraceReader reader(std::move(trace_reader));
-    IOTraceHeader header;
+    IOTraceHeader header{};
     ASSERT_OK(reader.ReadHeader(&header));
     ASSERT_EQ(kMajorVersion, static_cast<int>(header.rocksdb_major_version));
     ASSERT_EQ(kMinorVersion, static_cast<int>(header.rocksdb_minor_version));
@@ -334,7 +338,7 @@ TEST_F(IOTracerTest, AtomicMultipleWrites) {
     ASSERT_OK(NewFileTraceReader(env_, env_options_, trace_file_path_,
                                  &trace_reader));
     IOTraceReader reader(std::move(trace_reader));
-    IOTraceHeader header;
+    IOTraceHeader header{};
     ASSERT_OK(reader.ReadHeader(&header));
     ASSERT_EQ(kMajorVersion, static_cast<int>(header.rocksdb_major_version));
     ASSERT_EQ(kMinorVersion, static_cast<int>(header.rocksdb_minor_version));

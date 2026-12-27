@@ -7,9 +7,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <unordered_map>
 
 #include "rocksdb/merge_operator.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/utilities/agg_merge.h"
 #include "utilities/cassandra/cassandra_options.h"

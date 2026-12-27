@@ -5,9 +5,24 @@
 
 // this is a simple micro-benchmark for compare ribbon filter vs. other filter
 // for more comprehensive, please check the dedicate util/filter_bench.
+
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <memory>
+#include <string>
+#include <vector>
+
 #include "benchmark/benchmark.h"
+#include "rocksdb/filter_policy.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "table/block_based/filter_policy_internal.h"
 #include "table/block_based/mock_block_based_table.h"
+#include "util/coding_lean.h"
+#include "util/fastrange.h"
+#include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -78,7 +93,7 @@ static void FilterBuild(benchmark::State& state) {
   auto rnd = Random32(12345);
   uint32_t filter_num = rnd.Next();
   // run the test
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto _ : state) {
     std::unique_ptr<FilterBitsBuilder> builder(tester->GetBuilder());
     for (uint32_t i = 0; i < kEntryNum; i++) {
       builder->AddKey(km.Get(filter_num, i));
@@ -109,7 +124,7 @@ static void FilterQueryPositive(benchmark::State& state) {
 
   // run test
   uint32_t i = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto _ : state) {
     i++;
     i = i % kEntryNum;
     reader->MayMatch(km.Get(filter_num, i));
@@ -138,7 +153,7 @@ static void FilterQueryNegative(benchmark::State& state) {
   // run test
   uint32_t i = 0;
   double fp_cnt = 0;
-  for (auto _ : state) {
+  for ([[maybe_unused]] auto _ : state) {
     i++;
     auto result = reader->MayMatch(km.Get(filter_num + 1, i));
     if (result) {

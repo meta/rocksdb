@@ -5,11 +5,12 @@
 
 #pragma once
 
-#include <stdint.h>
-
+#include <cstdint>
 #include <memory>
+#include <string>
 #include <unordered_map>
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -27,11 +28,12 @@ using TablePropertiesCollection =
 
 const SequenceNumber kMinUnCommittedSeq = 1;  // 0 is always committed
 
-enum class TableFileCreationReason {
+enum class TableFileCreationReason : uint8_t {
   kFlush,
   kCompaction,
   kRecovery,
   kMisc,
+  kSstFileWriter,
 };
 
 enum class BlobFileCreationReason {
@@ -79,8 +81,8 @@ enum EntryType {
 struct ParsedEntryInfo {
   Slice user_key;
   Slice timestamp;
-  SequenceNumber sequence;
-  EntryType type;
+  SequenceNumber sequence = 0;
+  EntryType type = kEntryPut;
 };
 
 enum class WriteStallCause {

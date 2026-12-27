@@ -161,28 +161,26 @@ void Java_org_rocksdb_IngestExternalFileOptions_setIngestBehind(
 
 /*
  * Class:     org_rocksdb_IngestExternalFileOptions
- * Method:    writeGlobalSeqno
+ * Method:    rejectTooOldFile
  * Signature: (J)Z
  */
-JNIEXPORT jboolean JNICALL
-Java_org_rocksdb_IngestExternalFileOptions_writeGlobalSeqno(JNIEnv*, jclass,
-                                                            jlong jhandle) {
+jboolean Java_org_rocksdb_IngestExternalFileOptions_rejectTooOldFile(
+    JNIEnv*, jclass, jlong jhandle) {
   auto* options =
       reinterpret_cast<ROCKSDB_NAMESPACE::IngestExternalFileOptions*>(jhandle);
-  return options->write_global_seqno == JNI_TRUE;
+  return static_cast<jboolean>(options->reject_too_old_file);
 }
 
 /*
  * Class:     org_rocksdb_IngestExternalFileOptions
- * Method:    setWriteGlobalSeqno
+ * Method:    setRejectTooOldFile
  * Signature: (JZ)V
  */
-JNIEXPORT void JNICALL
-Java_org_rocksdb_IngestExternalFileOptions_setWriteGlobalSeqno(
-    JNIEnv*, jclass, jlong jhandle, jboolean jwrite_global_seqno) {
+void Java_org_rocksdb_IngestExternalFileOptions_setRejectTooOldFile(
+    JNIEnv*, jclass, jlong jhandle, jboolean jreject_too_old_file) {
   auto* options =
       reinterpret_cast<ROCKSDB_NAMESPACE::IngestExternalFileOptions*>(jhandle);
-  options->write_global_seqno = jwrite_global_seqno == JNI_TRUE;
+  options->reject_too_old_file = static_cast<bool>(jreject_too_old_file);
 }
 
 /*

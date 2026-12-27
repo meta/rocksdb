@@ -9,14 +9,26 @@
 
 #include "db/compaction/compaction.h"
 
+#include <algorithm>
 #include <cinttypes>
+#include <cstdio>
+#include <limits>
+#include <set>
+#include <utility>
 #include <vector>
 
+#include "db/blob/blob_constants.h"
 #include "db/column_family.h"
+#include "db/compaction/compaction_picker.h"
 #include "db/dbformat.h"
+#include "db/version_set.h"
+#include "file/filename.h"
 #include "logging/logging.h"
 #include "rocksdb/compaction_filter.h"
+#include "rocksdb/env.h"
 #include "rocksdb/sst_partitioner.h"
+#include "rocksdb/table.h"
+#include "rocksdb/universal_compaction.h"
 #include "test_util/sync_point.h"
 #include "util/string_util.h"
 
@@ -214,7 +226,8 @@ bool Compaction::IsBottommostLevel(
   } else {
     output_l0_idx = -1;
   }
-  Slice smallest_key, largest_key;
+  Slice smallest_key;
+  Slice largest_key;
   GetBoundaryKeys(vstorage, inputs, &smallest_key, &largest_key);
   return !vstorage->RangeMightExistAfterSortedRun(smallest_key, largest_key,
                                                   output_level, output_l0_idx);
@@ -256,7 +269,8 @@ Status Compaction::InitInputTableProperties() {
       std::string file_name =
           TableFileName(immutable_options_.cf_paths, fmd->fd.GetNumber(),
                         fmd->fd.GetPathId());
-      s = input_version_->GetTableProperties(read_options, &tp, fmd,
+      s = input_version_->GetTableProperties(read_options, &tp, fmd, level(i),
+                                             /*allow_table_open=*/true,
                                              &file_name);
       if (s.ok()) {
         input_table_properties_[file_name] = tp;
@@ -383,6 +397,13 @@ Compaction::Compaction(
     }
   }
 
+#ifndef NDEBUG
+  for (size_t which = 0; which < num_input_levels(); which++) {
+    assert(inputs_[which].level == 0 ||
+           boundaries(which)->size() == input_levels_[which].num_files);
+  }
+#endif
+
   GetBoundaryKeys(vstorage, inputs_, &smallest_user_key_, &largest_user_key_);
 
   // Every compaction regardless of any compaction reason may respect the
@@ -491,7 +512,8 @@ int Compaction::GetProximalLevel() const { return proximal_level_; }
 // smallest_key and largest_key include timestamps if user-defined timestamp is
 // enabled.
 bool Compaction::OverlapProximalLevelOutputRange(
-    const Slice& smallest_key, const Slice& largest_key) const {
+    const Slice& smallest_key, const Slice& largest_key,
+    bool range_limit_exclusive) const {
   if (!SupportsPerKeyPlacement()) {
     return false;
   }
@@ -506,10 +528,11 @@ bool Compaction::OverlapProximalLevelOutputRange(
   const Comparator* ucmp =
       input_vstorage_->InternalComparator()->user_comparator();
 
+  const int largest_cmp = ucmp->CompareWithoutTimestamp(
+      largest_key, proximal_level_smallest_.user_key());
   return ucmp->CompareWithoutTimestamp(
              smallest_key, proximal_level_largest_.user_key()) <= 0 &&
-         ucmp->CompareWithoutTimestamp(
-             largest_key, proximal_level_smallest_.user_key()) >= 0;
+         (range_limit_exclusive ? largest_cmp > 0 : largest_cmp >= 0);
 }
 
 // key includes timestamp if user-defined timestamp is enabled.
@@ -552,6 +575,10 @@ bool Compaction::InputCompressionMatchesOutput() const {
 }
 
 bool Compaction::IsTrivialMove() const {
+  if (skip_missing_blob_files_) {
+    return false;
+  }
+
   // Avoid a move if there is lots of overlapping grandparent data.
   // Otherwise, the move could create a parent file that will require
   // a very expensive merge later on.
@@ -965,6 +992,38 @@ bool Compaction::DoesInputReferenceBlobFiles() const {
   return false;
 }
 
+bool Compaction::RepairsMissingBlobReferences() const {
+  if (skip_missing_blob_files_) {
+    return true;
+  }
+
+  assert(input_version_);
+  const VersionStorageInfo* storage_info = input_version_->storage_info();
+  assert(storage_info);
+
+  const std::vector<uint64_t>& dropped_blob_files =
+      storage_info->GetDroppedBlobFiles();
+  if (dropped_blob_files.empty()) {
+    return false;
+  }
+
+  // An SST file only references blob files at or above its oldest referenced
+  // blob file.
+  const uint64_t newest_dropped_blob_file = dropped_blob_files.back();
+  for (const CompactionInputFiles& level_inputs : inputs_) {
+    for (const FileMetaData* meta : level_inputs.files) {
+      assert(meta);
+
+      if (meta->oldest_blob_file_number != kInvalidBlobFileNumber &&
+          meta->oldest_blob_file_number <= newest_dropped_blob_file) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 uint64_t Compaction::MaxInputFileNewestKeyTime(const InternalKey* start,
                                                const InternalKey* end) const {
   uint64_t newest_key_time = kUnknownNewestKeyTime;
@@ -984,9 +1043,9 @@ uint64_t Compaction::MaxInputFileNewestKeyTime(const InternalKey* start,
   return newest_key_time;
 }
 
-uint64_t Compaction::MinInputFileOldestAncesterTime(
+uint64_t Compaction::MinInputFileOldestAncestorTime(
     const InternalKey* start, const InternalKey* end) const {
-  uint64_t min_oldest_ancester_time = std::numeric_limits<uint64_t>::max();
+  uint64_t min_oldest_ancestor_time = std::numeric_limits<uint64_t>::max();
   const InternalKeyComparator& icmp =
       column_family_data()->internal_comparator();
   for (const auto& level_files : inputs_) {
@@ -997,14 +1056,14 @@ uint64_t Compaction::MinInputFileOldestAncesterTime(
       if (end != nullptr && icmp.Compare(file->smallest, *end) > 0) {
         continue;
       }
-      uint64_t oldest_ancester_time = file->TryGetOldestAncesterTime();
-      if (oldest_ancester_time != 0) {
-        min_oldest_ancester_time =
-            std::min(min_oldest_ancester_time, oldest_ancester_time);
+      uint64_t oldest_ancestor_time = file->TryGetOldestAncestorTime();
+      if (oldest_ancestor_time != 0) {
+        min_oldest_ancestor_time =
+            std::min(min_oldest_ancestor_time, oldest_ancestor_time);
       }
     }
   }
-  return min_oldest_ancester_time;
+  return min_oldest_ancestor_time;
 }
 
 uint64_t Compaction::MinInputFileEpochNumber() const {
@@ -1100,10 +1159,19 @@ void Compaction::FilterInputsForCompactionIterator() {
   std::vector<std::vector<FileMetaData*>> non_start_level_input_files;
   non_start_level_input_files.reserve(num_input_levels - 1);
   non_start_level_input_files_filtered_.reserve(num_input_levels - 1);
+  // The start level keeps all its files, so it keeps all its boundaries.
+  kept_input_boundaries_.resize(num_input_levels);
+  kept_input_boundaries_[0] = inputs_[0].atomic_compaction_unit_boundaries;
   for (size_t level = 1; level < num_input_levels; level++) {
     non_start_level_input_files.emplace_back();
     non_start_level_input_files_filtered_.emplace_back();
-    for (FileMetaData* file : inputs_[level].files) {
+    const std::vector<AtomicCompactionUnitBoundary>& unit_boundaries =
+        inputs_[level].atomic_compaction_unit_boundaries;
+    assert(unit_boundaries.size() == inputs_[level].files.size());
+    std::vector<AtomicCompactionUnitBoundary>& kept_boundaries =
+        kept_input_boundaries_[level];
+    for (size_t i = 0; i < inputs_[level].files.size(); i++) {
+      FileMetaData* file = inputs_[level].files[i];
       non_start_level_input_files_filtered_.back().push_back(false);
       // When range data and point data has the same sequence number, point
       // data wins. Range deletion end key is exclusive, so check it's bigger
@@ -1117,6 +1185,7 @@ void Compaction::FilterInputsForCompactionIterator() {
         filtered_input_levels_[level].push_back(file);
       } else {
         non_start_level_input_files.back().push_back(file);
+        kept_boundaries.push_back(unit_boundaries[i]);
       }
     }
   }
@@ -1130,16 +1199,24 @@ void Compaction::FilterInputsForCompactionIterator() {
 }
 
 Temperature Compaction::GetOutputTemperature(bool is_proximal_level) const {
-  if (output_temperature_override_ != Temperature::kUnknown) {
-    return output_temperature_override_;
+  return ComputeOutputTemperature(mutable_cf_options_,
+                                  output_temperature_override_,
+                                  is_last_level() && !is_proximal_level);
+}
+
+Temperature Compaction::ComputeOutputTemperature(
+    const MutableCFOptions& mutable_cf_options,
+    Temperature output_temperature_override, bool last_level_output) {
+  if (output_temperature_override != Temperature::kUnknown) {
+    return output_temperature_override;
   }
 
-  if (is_last_level() && !is_proximal_level &&
-      mutable_cf_options_.last_level_temperature != Temperature::kUnknown) {
-    return mutable_cf_options_.last_level_temperature;
+  if (last_level_output &&
+      mutable_cf_options.last_level_temperature != Temperature::kUnknown) {
+    return mutable_cf_options.last_level_temperature;
   }
 
-  return mutable_cf_options_.default_write_temperature;
+  return mutable_cf_options.default_write_temperature;
 }
 
 }  // namespace ROCKSDB_NAMESPACE

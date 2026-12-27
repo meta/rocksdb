@@ -5,26 +5,33 @@
 //
 #pragma once
 
-#include <stdio.h>
-#include <stdlib.h>
-
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "rocksdb/comparator.h"
+#include "rocksdb/compression_type.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/db.h"
 #include "rocksdb/env.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/ldb_tool.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #include "rocksdb/utilities/db_ttl.h"
 #include "rocksdb/utilities/ldb_cmd_execute_result.h"
 #include "rocksdb/utilities/transaction_db.h"
+#include "rocksdb/wide_columns.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -113,7 +120,7 @@ class LDBCommand {
 
   virtual void OverrideBaseCFOptions(ColumnFamilyOptions* cf_opts);
 
-  virtual void SetDBOptions(Options options) { options_ = options; }
+  virtual void SetDBOptions(Options options) { options_ = std::move(options); }
 
   virtual void SetColumnFamilies(
       const std::vector<ColumnFamilyDescriptor>* column_families) {
@@ -135,6 +142,12 @@ class LDBCommand {
   const std::vector<std::string>& TEST_GetFlags() { return flags_; }
 
   virtual bool NoDBOpen() { return false; }
+
+  // No copying allowed
+  LDBCommand(const LDBCommand&) = delete;
+  LDBCommand& operator=(const LDBCommand&) = delete;
+  LDBCommand(LDBCommand&&) = delete;
+  LDBCommand& operator=(LDBCommand&&) = delete;
 
   virtual ~LDBCommand() { CloseDB(); }
 

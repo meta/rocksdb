@@ -10,6 +10,10 @@
 
 #include "db/blob/blob_write_batch_transformer.h"
 
+#include <cassert>
+#include <cstddef>
+#include <utility>
+
 #include "db/blob/blob_file_partition_manager.h"
 #include "db/blob/blob_index.h"
 #include "db/blob/blob_log_format.h"

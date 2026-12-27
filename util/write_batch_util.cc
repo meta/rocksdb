@@ -6,6 +6,8 @@
 
 #include "util/write_batch_util.h"
 
+#include <cassert>
+
 namespace ROCKSDB_NAMESPACE {
 
 Status CollectColumnFamilyIdsFromWriteBatch(

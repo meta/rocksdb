@@ -5,6 +5,9 @@
 //
 #include "rocksdb/file_system.h"
 
+#include <mutex>
+#include <utility>
+
 #include "env/composite_env_wrapper.h"
 #include "env/env_chroot.h"
 #include "env/env_encryption_ctr.h"
@@ -13,6 +16,8 @@
 #include "logging/env_logger.h"
 #include "options/db_options.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/env_encryption.h"
+#include "rocksdb/system_clock.h"
 #include "rocksdb/utilities/customizable_util.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
@@ -137,7 +142,7 @@ IOStatus FileSystem::NewLogger(const std::string& fname,
   // TODO: Tune the buffer size.
   options.writable_file_max_buffer_size = 1024 * 1024;
   std::unique_ptr<FSWritableFile> writable_file;
-  const IOStatus status = NewWritableFile(fname, options, &writable_file, dbg);
+  IOStatus status = NewWritableFile(fname, options, &writable_file, dbg);
   if (!status.ok()) {
     return status;
   }
@@ -221,7 +226,9 @@ IOStatus WriteStringToFile(FileSystem* fs, const Slice& data,
     s = file->Close(io_options, nullptr);
   }
   if (!s.ok()) {
-    fs->DeleteFile(fname, io_options, nullptr);
+    // Best-effort cleanup after an error. The original error is returned, so
+    // the status of the delete is ignored.
+    fs->DeleteFile(fname, io_options, nullptr).PermitUncheckedError();
   }
   return s;
 }
@@ -234,6 +241,7 @@ IOStatus ReadFileToString(FileSystem* fs, const std::string& fname,
 IOStatus ReadFileToString(FileSystem* fs, const std::string& fname,
                           const IOOptions& opts, std::string* data) {
   FileOptions soptions;
+  soptions.io_options.type = opts.type;
   data->clear();
   std::unique_ptr<FSSequentialFile> file;
   IOStatus s = status_to_io_status(
@@ -301,7 +309,7 @@ DirFsyncOptions::DirFsyncOptions() { reason = kDefault; }
 
 DirFsyncOptions::DirFsyncOptions(std::string file_renamed_new_name) {
   reason = kFileRenamed;
-  renamed_new_name = file_renamed_new_name;
+  renamed_new_name = std::move(file_renamed_new_name);
 }
 
 DirFsyncOptions::DirFsyncOptions(FsyncReason fsync_reason) {

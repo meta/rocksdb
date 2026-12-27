@@ -29,6 +29,8 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+class WalRecoverySequenceTracker;
+
 // WAL manager provides the abstraction for reading the WAL files as a single
 // unit. Internally, it opens and reads the files using Reader or Writer
 // abstraction.
@@ -37,16 +39,7 @@ class WalManager {
   WalManager(const ImmutableDBOptions& db_options,
              const FileOptions& file_options,
              const std::shared_ptr<IOTracer>& io_tracer,
-             const bool seq_per_batch = false)
-      : db_options_(db_options),
-        file_options_(file_options),
-        env_(db_options.env),
-        fs_(db_options.fs, io_tracer),
-        purge_wal_files_last_run_(0),
-        seq_per_batch_(seq_per_batch),
-        wal_dir_(db_options_.GetWalDir()),
-        wal_in_db_path_(db_options_.IsWalDirSameAsDBPath()),
-        io_tracer_(io_tracer) {}
+             const bool seq_per_batch = false);
 
   Status GetSortedWalFiles(VectorWalPtr& files, bool need_seqnos = true,
                            bool include_archived = true);
@@ -58,6 +51,14 @@ class WalManager {
                          const WalIterator::ReadOptions& read_options,
                          VersionSet* version_set);
 
+  // Record the end of a write group's sequence range when its WAL append has
+  // an indeterminate outcome. TransactionLogIterator uses this process-lifetime
+  // fence to avoid returning a physically complete record that successful
+  // in-process recovery deliberately abandoned.
+  void RecordIndeterminateWriteSequence(uint64_t wal_number,
+                                        SequenceNumber start_sequence,
+                                        SequenceNumber end_sequence);
+
   void PurgeObsoleteWALFiles();
 
   void ArchiveWALFile(const std::string& fname, uint64_t number);
@@ -68,12 +69,14 @@ class WalManager {
 
   Status TEST_ReadFirstRecord(const WalFileType type, const uint64_t number,
                               SequenceNumber* sequence) {
-    return ReadFirstRecord(type, number, sequence);
+    bool has_no_writes = false;
+    return ReadFirstRecord(type, number, sequence, &has_no_writes);
   }
 
   Status TEST_ReadFirstLine(const std::string& fname, const uint64_t number,
                             SequenceNumber* sequence) {
-    return ReadFirstLine(fname, number, sequence);
+    bool no_write_batch = false;
+    return ReadFirstLine(fname, number, sequence, &no_write_batch);
   }
 
  private:
@@ -90,11 +93,14 @@ class WalManager {
   // In case of wal_compression, WAL contains a `kSetCompressionType` record
   // which is not associated with any sequence number. So the sequence_number is
   // set to 1 if that WAL doesn't include any other record (basically empty) in
-  // order to include that WAL and is inserted in read_first_record_cache_.
-  // Therefore, sequence_number is used as boolean if WAL should be included or
-  // not and that sequence_number shouldn't be use for any other purpose.
+  // order to include that WAL. This placeholder 1 is not a real start
+  // sequence, so ReadFirstRecord() then sets *has_no_writes to true.
+  // RetainProbableWalFiles() uses it to tell a placeholder 1 from a real start
+  // sequence 1. Such a result is inserted in read_first_record_cache_ only if
+  // the WAL was read from the archive, because a live WAL can still get its
+  // first write.
   Status ReadFirstRecord(const WalFileType type, const uint64_t number,
-                         SequenceNumber* sequence);
+                         SequenceNumber* sequence, bool* has_no_writes);
 
   // In case of no wal_compression, ReadFirstLine returns status.ok() and
   // sequence == 0 if the file exists, but is empty.
@@ -103,9 +109,9 @@ class WalManager {
   // number if that WAL doesn't include any other record (basically empty). As
   // result for an empty file, GetSortedWalsOfType() will skip these WALs
   // causing the operations to fail. To avoid that, it sets sequence_number to
-  // 1 inorder to include that WAL.
+  // 1 inorder to include that WAL, and sets `no_write_batch` to true.
   Status ReadFirstLine(const std::string& fname, const uint64_t number,
-                       SequenceNumber* sequence);
+                       SequenceNumber* sequence, bool* no_write_batch);
 
   // ------- state from DBImpl ------
   const ImmutableDBOptions& db_options_;
@@ -114,8 +120,14 @@ class WalManager {
   const FileSystemPtr fs_;
 
   // ------- WalManager state -------
+  // The result of one ReadFirstRecord() call, kept in
+  // read_first_record_cache_.
+  struct FirstRecord {
+    SequenceNumber sequence;
+    bool has_no_writes;
+  };
   // cache for ReadFirstRecord() calls
-  std::unordered_map<uint64_t, SequenceNumber> read_first_record_cache_;
+  std::unordered_map<uint64_t, FirstRecord> read_first_record_cache_;
   port::Mutex read_first_record_cache_mutex_;
 
   // last time when PurgeObsoleteWALFiles ran.
@@ -132,6 +144,8 @@ class WalManager {
   static constexpr uint64_t kDefaultIntervalToDeleteObsoleteWAL = 600;
 
   std::shared_ptr<IOTracer> io_tracer_;
+
+  std::shared_ptr<WalRecoverySequenceTracker> recovery_sequence_tracker_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

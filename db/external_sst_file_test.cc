@@ -8,18 +8,29 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <set>
 #include <sstream>
+#include <thread>
+#include <unordered_map>
+#include <utility>
 
 #include "db/db_test_util.h"
 #include "db/dbformat.h"
+#include "db/job_context.h"
+#include "env/composite_env_wrapper.h"
 #include "file/filename.h"
 #include "options/options_helper.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/sst_file_reader.h"
 #include "rocksdb/sst_file_writer.h"
+#include "table/format.h"
 #include "table/prepared_file_info.h"
+#include "test_util/mock_time_env.h"
 #include "test_util/testutil.h"
+#include "util/coding.h"
+#include "util/crc32c.h"
+#include "util/defer.h"
 #include "util/random.h"
 #include "util/thread_guard.h"
 #include "utilities/fault_injection_env.h"
@@ -94,14 +105,14 @@ class ExternSSTFileLinkFailFallbackTest
 
 class ExternalSSTFileTest
     : public ExternalSSTFileTestBase,
-      public ::testing::WithParamInterface<std::tuple<bool, bool, bool>> {
+      public ::testing::WithParamInterface<std::tuple<bool, bool>> {
  public:
   ExternalSSTFileTest() = default;
 
   void SetUp() override {
     const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
     if (info != nullptr && info->value_param() != nullptr) {
-      two_phase_ingest_ = std::get<2>(GetParam());
+      two_phase_ingest_ = std::get<1>(GetParam());
     }
   }
 
@@ -157,7 +168,7 @@ class ExternalSSTFileTest
   Status GenerateAndAddExternalFile(
       const Options options,
       std::vector<std::pair<std::string, std::string>> data, int file_id = -1,
-      bool allow_global_seqno = false, bool write_global_seqno = false,
+      bool allow_global_seqno = false,
       bool verify_checksums_before_ingest = true, bool ingest_behind = false,
       bool sort_data = false,
       std::map<std::string, std::string>* true_data = nullptr,
@@ -208,7 +219,6 @@ class ExternalSSTFileTest
     if (s.ok()) {
       IngestExternalFileOptions ifo;
       ifo.allow_global_seqno = allow_global_seqno;
-      ifo.write_global_seqno = allow_global_seqno ? write_global_seqno : false;
       ifo.verify_checksums_before_ingest = verify_checksums_before_ingest;
       ifo.ingest_behind = ingest_behind;
       ifo.fill_cache = fill_cache;
@@ -284,50 +294,50 @@ class ExternalSSTFileTest
   }
 
   Status GenerateAndAddExternalFile(
-      const Options options, std::vector<std::pair<int, std::string>> data,
-      int file_id = -1, bool allow_global_seqno = false,
-      bool write_global_seqno = false,
+      const Options& options,
+      const std::vector<std::pair<int, std::string>>& data, int file_id = -1,
+      bool allow_global_seqno = false,
       bool verify_checksums_before_ingest = true, bool ingest_behind = false,
       bool sort_data = false,
       std::map<std::string, std::string>* true_data = nullptr,
       ColumnFamilyHandle* cfh = nullptr) {
     std::vector<std::pair<std::string, std::string>> file_data;
+    file_data.reserve(data.size());
     for (auto& entry : data) {
       file_data.emplace_back(Key(entry.first), entry.second);
     }
     return GenerateAndAddExternalFile(options, file_data, file_id,
-                                      allow_global_seqno, write_global_seqno,
+                                      allow_global_seqno,
                                       verify_checksums_before_ingest,
                                       ingest_behind, sort_data, true_data, cfh);
   }
 
   Status GenerateAndAddExternalFile(
-      const Options options, std::vector<int> keys, int file_id = -1,
-      bool allow_global_seqno = false, bool write_global_seqno = false,
+      const Options& options, const std::vector<int>& keys, int file_id = -1,
+      bool allow_global_seqno = false,
       bool verify_checksums_before_ingest = true, bool ingest_behind = false,
       bool sort_data = false,
       std::map<std::string, std::string>* true_data = nullptr,
       ColumnFamilyHandle* cfh = nullptr, bool fill_cache = false) {
     std::vector<std::pair<std::string, std::string>> file_data;
+    file_data.reserve(keys.size());
     for (auto& k : keys) {
       file_data.emplace_back(Key(k), Key(k) + std::to_string(file_id));
     }
     return GenerateAndAddExternalFile(
-        options, file_data, file_id, allow_global_seqno, write_global_seqno,
+        options, file_data, file_id, allow_global_seqno,
         verify_checksums_before_ingest, ingest_behind, sort_data, true_data,
         cfh, fill_cache);
   }
 
   Status DeprecatedAddFile(const std::vector<std::string>& files,
                            bool move_files = false,
-                           bool skip_snapshot_check = false,
-                           bool skip_write_global_seqno = false) {
+                           bool skip_snapshot_check = false) {
     IngestExternalFileOptions opts;
     opts.move_files = move_files;
     opts.snapshot_consistency = !skip_snapshot_check;
     opts.allow_global_seqno = false;
     opts.allow_blocking_flush = false;
-    opts.write_global_seqno = !skip_write_global_seqno;
     return db_->IngestExternalFile(files, opts);
   }
 
@@ -359,6 +369,21 @@ class ExternalSSTFileTest
     return sst_file_writer.Finish();
   }
 
+  Status GenerateAndPrepareExternalFile(
+      const Options& options,
+      std::vector<std::pair<std::string, std::string>> data,
+      std::unique_ptr<FileIngestionHandle>* handle) {
+    std::string external_file;
+    Status s =
+        GenerateExternalFileOnly(options, std::move(data), &external_file);
+    if (!s.ok()) {
+      return s;
+    }
+    return db_->PrepareFileIngestion(db_->DefaultColumnFamily(),
+                                     {external_file},
+                                     IngestExternalFileOptions(), handle);
+  }
+
  protected:
   int last_file_id_ = 0;
   bool two_phase_ingest_ = false;
@@ -372,8 +397,8 @@ TEST_F(ExternalSSTFileTest, IngestionTimingHistogram) {
 
   ASSERT_OK(GenerateAndAddExternalFile(
       options, {{"k1", "v1"}, {"k2", "v2"}, {"k3", "v3"}}, /*file_id=*/-1,
-      /*allow_global_seqno=*/true, /*write_global_seqno=*/false,
-      /*verify_checksums_before_ingest=*/true, /*ingest_behind=*/false,
+      /*allow_global_seqno=*/true, /*verify_checksums_before_ingest=*/true,
+      /*ingest_behind=*/false,
       /*sort_data=*/true));
 
   auto hist = [&](Histograms h) {
@@ -393,8 +418,8 @@ TEST_F(ExternalSSTFileTest, IngestionTimingHistogram) {
   // A second call adds exactly one more sample to each histogram.
   ASSERT_OK(GenerateAndAddExternalFile(
       options, {{"k4", "v4"}, {"k5", "v5"}}, /*file_id=*/-1,
-      /*allow_global_seqno=*/true, /*write_global_seqno=*/false,
-      /*verify_checksums_before_ingest=*/true, /*ingest_behind=*/false,
+      /*allow_global_seqno=*/true, /*verify_checksums_before_ingest=*/true,
+      /*ingest_behind=*/false,
       /*sort_data=*/true));
   ASSERT_EQ(2, hist(INGEST_EXTERNAL_FILE_PREPARE_TIME).count);
   ASSERT_EQ(2, hist(INGEST_EXTERNAL_FILE_RUN_TIME).count);
@@ -429,6 +454,266 @@ TEST_F(ExternalSSTFileTest, PrepareThenCommit) {
   ASSERT_EQ("v1", Get("k1"));
   ASSERT_EQ("v2", Get("k2"));
   ASSERT_EQ("v3", Get("k3"));
+}
+
+TEST_F(ExternalSSTFileTest, PreparedIngestionDoesNotKeepUnrelatedSsts) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.avoid_unnecessary_blocking_io = false;
+  options.delete_obsolete_files_period_micros = 0;
+  for (bool commit : {false, true}) {
+    SCOPED_TRACE(commit);
+    DestroyAndReopen(options);
+
+    std::unique_ptr<FileIngestionHandle> handle;
+    ASSERT_OK(
+        GenerateAndPrepareExternalFile(options, {{"z", "prepared"}}, &handle));
+    std::vector<std::string> staged_files;
+    GetSstFiles(env_, dbname_, &staged_files);
+    ASSERT_EQ(1, staged_files.size());
+    const std::string staged_file = dbname_ + "/" + staged_files[0];
+
+    ASSERT_OK(Put("a", "old"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put("a", "new"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(dbfull()->TEST_CompactRange(0, nullptr, nullptr, nullptr,
+                                          true /* disallow_trivial_move */));
+    ASSERT_OK(dbfull()->TEST_WaitForCompact());
+    dbfull()->TEST_DeleteObsoleteFiles();
+
+    ASSERT_EQ(1, CountLiveFiles());
+    EXPECT_EQ(2, GetSstFileCount(dbname_));
+    ASSERT_OK(env_->FileExists(staged_file));
+    ASSERT_EQ("NOT_FOUND", Get("z"));
+    ASSERT_EQ("new", Get("a"));
+
+    if (commit) {
+      ASSERT_OK(db_->CommitFileIngestionHandle(std::move(handle)));
+      CompactRangeOptions compact_options;
+      compact_options.bottommost_level_compaction =
+          BottommostLevelCompaction::kForce;
+      ASSERT_OK(db_->CompactRange(compact_options, nullptr, nullptr));
+      ASSERT_OK(dbfull()->TEST_WaitForCompact());
+    } else {
+      ASSERT_OK(handle->Abort());
+    }
+    dbfull()->TEST_DeleteObsoleteFiles();
+    EXPECT_TRUE(env_->FileExists(staged_file).IsNotFound());
+    ASSERT_EQ(commit ? "prepared" : "NOT_FOUND", Get("z"));
+    ASSERT_EQ(CountLiveFiles(), GetSstFileCount(dbname_));
+  }
+}
+
+TEST_F(ExternalSSTFileTest,
+       PreparedIngestionGroupedCommitDoesNotKeepObsoleteSsts) {
+  Options options = CurrentOptions();
+  options.num_levels = 2;
+  options.disable_auto_compactions = true;
+  options.avoid_unnecessary_blocking_io = false;
+  options.delete_obsolete_files_period_micros = 0;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(GenerateAndAddExternalFile(options, {{"k", "old"}}));
+  ASSERT_EQ(1, NumTableFilesAtLevel(1));
+  std::vector<std::string> old_files;
+  GetSstFiles(env_, dbname_, &old_files);
+  ASSERT_EQ(1, old_files.size());
+  std::unique_ptr<FileIngestionHandle> handle;
+  ASSERT_OK(GenerateAndPrepareExternalFile(options, {{"k", "new"}}, &handle));
+  std::vector<std::string> prepared_files;
+  GetSstFiles(env_, dbname_, &prepared_files);
+  ASSERT_EQ(2, prepared_files.size());
+  const std::string staged_file =
+      dbname_ + "/" +
+      (prepared_files[0] == old_files[0] ? prepared_files[1]
+                                         : prepared_files[0]);
+
+  SyncPoint* sync = SyncPoint::GetInstance();
+  bool first_writer = true;
+  sync->LoadDependency(
+      {{"GroupedIngestion:LeaderPaused", "GroupedIngestion:StartCommit"},
+       {"GroupedIngestion:Enqueued", "GroupedIngestion:ResumeLeader"},
+       {"GroupedIngestion:Installed", "GroupedIngestion:Compact"},
+       {"GroupedIngestion:Compacted", "GroupedIngestion:ResumeIngestion"}});
+  sync->SetCallBack("VersionSet::LogAndApply:WakeUpAndNotDone", [&](void* arg) {
+    if (first_writer) {
+      first_writer = false;
+      auto* mutex = static_cast<InstrumentedMutex*>(arg);
+      mutex->Unlock();
+      TEST_SYNC_POINT("GroupedIngestion:LeaderPaused");
+      TEST_SYNC_POINT("GroupedIngestion:ResumeLeader");
+      mutex->Lock();
+    }
+  });
+  sync->SetCallBack("VersionSet::LogAndApply:WakeUpAndDone", [&](void* arg) {
+    auto* mutex = static_cast<InstrumentedMutex*>(arg);
+    mutex->Unlock();
+    TEST_SYNC_POINT("GroupedIngestion:Installed");
+    TEST_SYNC_POINT("GroupedIngestion:ResumeIngestion");
+    mutex->Lock();
+  });
+  sync->EnableProcessing();
+
+  Status writer_status;
+  auto* cfd =
+      static_cast_with_check<ColumnFamilyHandleImpl>(db_->DefaultColumnFamily())
+          ->cfd();
+  port::Thread writer_thread([&] {
+    VersionEdit edit;
+    InstrumentedMutexLock lock(dbfull()->mutex());
+    writer_status = dbfull()->GetVersionSet()->LogAndApply(
+        cfd, ReadOptions(), WriteOptions(), &edit, dbfull()->mutex(), nullptr);
+  });
+  TEST_SYNC_POINT("GroupedIngestion:StartCommit");
+  sync->SetCallBack("VersionSet::LogAndApply:BeforeWriterWaiting", [&](void*) {
+    TEST_SYNC_POINT("GroupedIngestion:Enqueued");
+  });
+  Status ingestion_status;
+  port::Thread ingestion_thread([&] {
+    ingestion_status = db_->CommitFileIngestionHandle(std::move(handle));
+  });
+  TEST_SYNC_POINT("GroupedIngestion:Compact");
+  Status compaction_status = dbfull()->TEST_CompactRange(
+      0, nullptr, nullptr, nullptr, true /* disallow_trivial_move */);
+  dbfull()->TEST_DeleteObsoleteFiles();
+  TEST_SYNC_POINT("GroupedIngestion:Compacted");
+  ingestion_thread.join();
+  writer_thread.join();
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  sync->LoadDependency({});
+
+  ASSERT_OK(writer_status);
+  ASSERT_OK(ingestion_status);
+  ASSERT_OK(compaction_status);
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  dbfull()->TEST_DeleteObsoleteFiles();
+  EXPECT_TRUE(env_->FileExists(staged_file).IsNotFound());
+  ASSERT_EQ("new", Get("k"));
+  ASSERT_EQ(1, CountLiveFiles());
+  ASSERT_EQ(1, GetSstFileCount(dbname_));
+}
+
+TEST_F(ExternalSSTFileTest, PreparedIngestionsSurvivePurgeAcrossCommit) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  options.avoid_unnecessary_blocking_io = false;
+  DestroyAndReopen(options);
+
+  std::unique_ptr<FileIngestionHandle> first_handle;
+  std::unique_ptr<FileIngestionHandle> second_handle;
+  ASSERT_OK(
+      GenerateAndPrepareExternalFile(options, {{"b", "first"}}, &first_handle));
+  ASSERT_OK(GenerateAndPrepareExternalFile(options, {{"z", "second"}},
+                                           &second_handle));
+
+  JobContext purge_snapshot(0);
+  {
+    InstrumentedMutexLock lock(dbfull()->mutex());
+    dbfull()->FindObsoleteFiles(&purge_snapshot, true);
+  }
+  Status status = db_->CommitFileIngestionHandle(std::move(first_handle));
+  dbfull()->PurgeObsoleteFiles(purge_snapshot);
+  purge_snapshot.Clean();
+
+  ASSERT_OK(status);
+  dbfull()->TEST_DeleteObsoleteFiles();
+  ASSERT_EQ("first", Get("b"));
+  ASSERT_EQ("NOT_FOUND", Get("z"));
+  ASSERT_EQ(2, GetSstFileCount(dbname_));
+  ASSERT_EQ(1, CountLiveFiles());
+
+  second_handle.reset();
+  dbfull()->TEST_DeleteObsoleteFiles();
+  ASSERT_EQ(CountLiveFiles(), GetSstFileCount(dbname_));
+}
+
+TEST_F(ExternalSSTFileTest, PreparedIngestionProtectsGeneratedTombstone) {
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleUniversal;
+  options.disable_auto_compactions = true;
+  options.avoid_unnecessary_blocking_io = false;
+  options.wal_dir = alternative_wal_dir_;
+  options.db_paths.emplace_back(alternative_wal_dir_, 1024 * 1024);
+  DestroyAndReopen(options);
+
+  ASSERT_OK(GenerateAndAddExternalFile(
+      options, {{"a", "old-a"}, {"b", "old-b"}, {"f", "old-f"}}));
+  std::string replacement_file;
+  ASSERT_OK(
+      GenerateExternalFileOnly(options, {{"c", "new-c"}}, &replacement_file));
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.external_files = {replacement_file};
+  arg.options.snapshot_consistency = false;
+  arg.atomic_replace_range = {{"b", "e"}};
+  std::unique_ptr<FileIngestionHandle> handle;
+  SyncPoint* sync = SyncPoint::GetInstance();
+  bool purged_during_prepare = false;
+  sync->SetCallBack("ExternalSstFileIngestionJob::BeforeSyncDir", [&](void*) {
+    dbfull()->TEST_DeleteObsoleteFiles();
+    purged_during_prepare = true;
+  });
+  sync->EnableProcessing();
+  Status status = db_->PrepareFileIngestion({arg}, &handle);
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  ASSERT_OK(status);
+  ASSERT_TRUE(purged_during_prepare);
+
+  dbfull()->TEST_DeleteObsoleteFiles();
+  ASSERT_EQ(1, CountLiveFiles());
+  ASSERT_EQ(3, GetSstFileCount(alternative_wal_dir_));
+  ASSERT_EQ("old-b", Get("b"));
+  ASSERT_EQ("NOT_FOUND", Get("c"));
+
+  ASSERT_OK(db_->CommitFileIngestionHandle(std::move(handle)));
+  ASSERT_EQ("old-a", Get("a"));
+  ASSERT_EQ("NOT_FOUND", Get("b"));
+  ASSERT_EQ("new-c", Get("c"));
+  ASSERT_EQ("old-f", Get("f"));
+}
+
+TEST_F(ExternalSSTFileTest,
+       AtomicReplaceRangeRetriesIfPartialOverlapAppearsAfterPrepare) {
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleUniversal;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(
+      GenerateAndAddExternalFile(options, {{"c", "old-c"}, {"d", "old-d"}}));
+
+  std::string replacement_file;
+  ASSERT_OK(GenerateExternalFileOnly(options, {{"c", "new-c"}, {"d", "new-d"}},
+                                     &replacement_file));
+
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.external_files = {replacement_file};
+  arg.options.allow_global_seqno = true;
+  arg.options.snapshot_consistency = false;
+  arg.atomic_replace_range = {{"b", "e"}};
+
+  std::unique_ptr<FileIngestionHandle> handle;
+  ASSERT_OK(db_->PrepareFileIngestion({arg}, &handle));
+
+  ASSERT_OK(
+      GenerateAndAddExternalFile(options, {{"a", "old-a"}, {"b", "old-b"}}));
+
+  Status status = db_->CommitFileIngestionHandle(std::move(handle));
+  ASSERT_TRUE(status.IsTryAgain()) << status.ToString();
+  ASSERT_EQ("old-a", Get("a"));
+  ASSERT_EQ("old-b", Get("b"));
+  ASSERT_EQ("old-c", Get("c"));
+  ASSERT_EQ("old-d", Get("d"));
+
+  ASSERT_OK(db_->IngestExternalFiles({arg}));
+  ASSERT_EQ("old-a", Get("a"));
+  ASSERT_EQ("NOT_FOUND", Get("b"));
+  ASSERT_EQ("new-c", Get("c"));
+  ASSERT_EQ("new-d", Get("d"));
 }
 
 TEST_F(ExternalSSTFileTest, ParallelFileOpenWithFileOpeningThreads) {
@@ -568,6 +853,189 @@ TEST_F(ExternalSSTFileTest, AbortPreparedIngestion) {
   ASSERT_OK(db_->PrepareFileIngestion({arg}, &handle2));
   ASSERT_OK(db_->CommitFileIngestionHandle(std::move(handle2)));
   ASSERT_EQ("1", Get("x"));
+}
+
+static std::string DescribeFile(const SstFileMetaData& meta) {
+  return meta.directory + "/" + meta.relative_filename + " #" +
+         std::to_string(meta.file_number) + " " + std::to_string(meta.size) +
+         "B " + meta.file_checksum_func_name + ":" +
+         Slice(meta.file_checksum).ToString(/*hex=*/true) + " [" +
+         meta.smallestkey + ", " + meta.largestkey + "] temperature " +
+         std::to_string(static_cast<int>(meta.temperature));
+}
+
+static std::set<std::string> DescribeFiles(
+    const std::vector<SstFileMetaData>& files) {
+  std::set<std::string> described;
+  for (const auto& meta : files) {
+    described.insert(DescribeFile(meta));
+  }
+  return described;
+}
+
+static std::set<std::string> DescribeLiveFiles(DB* db) {
+  std::vector<LiveFileMetaData> live;
+  db->GetLiveFilesMetaData(&live);
+  return DescribeFiles({live.begin(), live.end()});
+}
+
+TEST_F(ExternalSSTFileTest, PreparedFilesAreTheFilesThatGoLive) {
+  Options options = CurrentOptions();
+  options.file_checksum_gen_factory = GetFileChecksumGenCrc32cFactory();
+  DestroyAndReopen(options);
+
+  std::string file_a;
+  ASSERT_OK(
+      GenerateExternalFileOnly(options, {{"a1", "1"}, {"a2", "2"}}, &file_a));
+  const std::string file_b = sst_files_dir_ + "put_and_delete.sst";
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file_b));
+  ASSERT_OK(writer.Put("b", "2"));
+  ASSERT_OK(writer.Delete("c"));
+  ASSERT_OK(writer.Finish());
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.external_files = {file_a, file_b};
+
+  std::unique_ptr<FileIngestionHandle> handle;
+  ASSERT_OK(db_->PrepareFileIngestion({arg}, &handle));
+  const std::vector<SstFileMetaData> prepared = handle->GetPreparedFiles();
+
+  ASSERT_EQ(2, prepared.size());
+  for (const auto& meta : prepared) {
+    const std::string path = meta.directory + "/" + meta.relative_filename;
+    uint64_t size_on_disk = 0;
+    ASSERT_OK(env_->GetFileSize(path, &size_on_disk));
+    ASSERT_EQ(size_on_disk, meta.size);
+    ASSERT_EQ("FileChecksumCrc32c", meta.file_checksum_func_name);
+    ASSERT_FALSE(meta.file_checksum.empty());
+  }
+  std::set<std::string> key_ranges;
+  for (const auto& meta : prepared) {
+    key_ranges.insert(meta.smallestkey + ".." + meta.largestkey + " " +
+                      std::to_string(meta.num_entries) + " entries " +
+                      std::to_string(meta.num_deletions) + " deletions");
+  }
+  ASSERT_EQ((std::set<std::string>{"a1..a2 2 entries 0 deletions",
+                                   "b..c 2 entries 1 deletions"}),
+            key_ranges);
+  ASSERT_EQ("NOT_FOUND", Get("a1"));
+
+  ASSERT_OK(db_->CommitFileIngestionHandle(std::move(handle)));
+
+  ASSERT_EQ(DescribeFiles(prepared), DescribeLiveFiles(db_.get()));
+}
+
+TEST_F(ExternalSSTFileTest, PreparedDbGeneratedFilesCarryTheirSeqnos) {
+  Options options = CurrentOptions();
+  DestroyAndReopen(options);
+
+  const std::string source_dbname = dbname_ + "_source";
+  ASSERT_OK(DestroyDB(source_dbname, options));
+  std::unique_ptr<DB> source_db;
+  ASSERT_OK(DB::Open(options, source_dbname, &source_db));
+  ASSERT_OK(source_db->Put(WriteOptions(), Key(1), "v1"));
+  ASSERT_OK(source_db->Put(WriteOptions(), Key(2), "v2"));
+  ASSERT_OK(source_db->Flush(FlushOptions()));
+  std::vector<LiveFileMetaData> source_meta;
+  source_db->GetLiveFilesMetaData(&source_meta);
+  ASSERT_EQ(1, source_meta.size());
+  ASSERT_LT(source_meta[0].smallest_seqno, source_meta[0].largest_seqno);
+
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.external_files = {source_meta[0].directory + "/" +
+                        source_meta[0].relative_filename};
+  arg.options.allow_db_generated_files = true;
+  arg.options.snapshot_consistency = false;
+
+  std::unique_ptr<FileIngestionHandle> handle;
+  ASSERT_OK(db_->PrepareFileIngestion({arg}, &handle));
+  const std::vector<SstFileMetaData> prepared = handle->GetPreparedFiles();
+  ASSERT_EQ(1, prepared.size());
+  ASSERT_EQ(source_meta[0].smallest_seqno, prepared[0].smallest_seqno);
+  ASSERT_EQ(source_meta[0].largest_seqno, prepared[0].largest_seqno);
+
+  ASSERT_OK(db_->CommitFileIngestionHandle(std::move(handle)));
+
+  std::vector<LiveFileMetaData> live;
+  db_->GetLiveFilesMetaData(&live);
+  ASSERT_EQ(1, live.size());
+  ASSERT_EQ(live[0].smallest_seqno, prepared[0].smallest_seqno);
+  ASSERT_EQ(live[0].largest_seqno, prepared[0].largest_seqno);
+  ASSERT_EQ(live[0].name, prepared[0].name);
+  ASSERT_EQ(live[0].db_path, prepared[0].db_path);
+
+  ASSERT_OK(source_db->Close());
+  source_db.reset();
+  ASSERT_OK(DestroyDB(source_dbname, options));
+}
+
+TEST_F(ExternalSSTFileTest, PreparedFilesAreGoneAfterAbort) {
+  Options options = CurrentOptions();
+  DestroyAndReopen(options);
+
+  std::string file_path;
+  ASSERT_OK(GenerateExternalFileOnly(options, {{"x", "1"}}, &file_path));
+  IngestExternalFileArg arg;
+  arg.column_family = db_->DefaultColumnFamily();
+  arg.external_files = {file_path};
+
+  std::unique_ptr<FileIngestionHandle> handle;
+  ASSERT_OK(db_->PrepareFileIngestion({arg}, &handle));
+  const std::vector<SstFileMetaData> prepared = handle->GetPreparedFiles();
+  ASSERT_EQ(1, prepared.size());
+  const std::string path =
+      prepared[0].directory + "/" + prepared[0].relative_filename;
+  ASSERT_OK(env_->FileExists(path));
+
+  ASSERT_OK(handle->Abort());
+
+  ASSERT_TRUE(handle->GetPreparedFiles().empty());
+  ASSERT_TRUE(env_->FileExists(path).IsNotFound());
+}
+
+TEST_F(ExternalSSTFileTest, PreparedFilesOfMergedHandlesGoLive) {
+  Options options = CurrentOptions();
+  CreateAndReopenWithCF({"cf1", "cf2", "cf3"}, options);
+
+  std::string f_cf1;
+  std::string f_cf2_h1;
+  std::string f_cf2_h2;
+  std::string f_cf3;
+  ASSERT_OK(GenerateExternalFileOnly(options, {{"a", "1"}}, &f_cf1));
+  ASSERT_OK(GenerateExternalFileOnly(options, {{"b", "h1"}}, &f_cf2_h1));
+  ASSERT_OK(GenerateExternalFileOnly(options, {{"b", "h2"}}, &f_cf2_h2));
+  ASSERT_OK(GenerateExternalFileOnly(options, {{"c", "3"}}, &f_cf3));
+
+  // Each handle spans two column families, and both write cf2, so commit
+  // merges the two cf2 jobs.
+  std::vector<IngestExternalFileArg> args1(2);
+  args1[0].column_family = handles_[1];
+  args1[0].external_files = {f_cf1};
+  args1[1].column_family = handles_[2];
+  args1[1].external_files = {f_cf2_h1};
+  std::vector<IngestExternalFileArg> args2(2);
+  args2[0].column_family = handles_[2];
+  args2[0].external_files = {f_cf2_h2};
+  args2[1].column_family = handles_[3];
+  args2[1].external_files = {f_cf3};
+
+  std::unique_ptr<FileIngestionHandle> h1;
+  std::unique_ptr<FileIngestionHandle> h2;
+  ASSERT_OK(db_->PrepareFileIngestion(args1, &h1));
+  ASSERT_OK(db_->PrepareFileIngestion(args2, &h2));
+  std::set<std::string> prepared = DescribeFiles(h1->GetPreparedFiles());
+  prepared.merge(DescribeFiles(h2->GetPreparedFiles()));
+  ASSERT_EQ(4, prepared.size());
+
+  std::vector<std::unique_ptr<FileIngestionHandle>> batch;
+  batch.push_back(std::move(h1));
+  batch.push_back(std::move(h2));
+  ASSERT_OK(db_->CommitFileIngestionHandles(std::move(batch)));
+
+  ASSERT_EQ("h2", Get(2, "b"));
+  ASSERT_EQ(prepared, DescribeLiveFiles(db_.get()));
 }
 
 TEST_F(ExternalSSTFileTest, MultiHandleAtomicCommit) {
@@ -713,8 +1181,8 @@ TEST_F(ExternalSSTFileTest, IngestWithFileInfo) {
   auto ingest_fi = [&](std::vector<std::pair<std::string, std::string>> data) {
     return GenerateAndAddExternalFile(
         options, std::move(data), /*file_id=*/-1, /*allow_global_seqno=*/true,
-        /*write_global_seqno=*/false, /*verify_checksums_before_ingest=*/true,
-        /*ingest_behind=*/false, /*sort_data=*/true, &true_data,
+        /*verify_checksums_before_ingest=*/true, /*ingest_behind=*/false,
+        /*sort_data=*/true, &true_data,
         /*cfh=*/nullptr, /*fill_cache=*/false, /*ingest_with_file_info=*/true);
   };
 
@@ -734,8 +1202,8 @@ TEST_F(ExternalSSTFileTest, IngestWithFileInfo) {
   // Control: ingesting the same way but WITHOUT file_infos does enter the scan.
   ASSERT_OK(GenerateAndAddExternalFile(
       options, {{Key(8), "c8"}}, /*file_id=*/-1, /*allow_global_seqno=*/true,
-      /*write_global_seqno=*/false, /*verify_checksums_before_ingest=*/true,
-      /*ingest_behind=*/false, /*sort_data=*/true, &true_data));
+      /*verify_checksums_before_ingest=*/true, /*ingest_behind=*/false,
+      /*sort_data=*/true, &true_data));
   ASSERT_GT(read_path_count.load(), 0);
 
   SyncPoint::GetInstance()->DisableProcessing();
@@ -802,25 +1270,157 @@ TEST_F(ExternalSSTFileTest, IngestWithFileInfoVerifiesChecksum) {
   ASSERT_TRUE(db_->IngestExternalFiles({arg}).IsCorruption());
 }
 
-// write_global_seqno is incompatible with file_infos: the file is not opened,
-// so the seqno cannot be written back into it.
-TEST_F(ExternalSSTFileTest, IngestWithFileInfoRejectsWriteGlobalSeqno) {
+TEST_F(ExternalSSTFileTest, IngestWithSerializedFileInfo) {
   Options options = CurrentOptions();
   DestroyAndReopen(options);
 
-  const std::string f = sst_files_dir_ + "wgs.sst";
-  SstFileWriter w(EnvOptions(), options);
-  ASSERT_OK(w.Open(f));
-  ASSERT_OK(w.Put(Key(1), "v1"));
+  const std::string file_path = sst_files_dir_ + "serialized_file_info.sst";
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file_path));
+  ASSERT_OK(writer.Put(Key(10), "v10"));
   ExternalSstFileInfo file_info;
-  ASSERT_OK(w.Finish(&file_info));
+  ASSERT_OK(writer.Finish(&file_info));
+
+  std::string serialized;
+  ASSERT_OK(
+      SerializePreparedFileInfo(*file_info.prepared_file_info, &serialized));
+  std::shared_ptr<const PreparedFileInfo> deserialized;
+  ASSERT_OK(DeserializePreparedFileInfo(serialized, &deserialized));
 
   IngestExternalFileArg arg;
   arg.column_family = db_->DefaultColumnFamily();
-  arg.external_files = {f};
-  arg.file_infos = {file_info.prepared_file_info.get()};
-  arg.options.write_global_seqno = true;
-  ASSERT_TRUE(db_->IngestExternalFiles({arg}).IsInvalidArgument());
+  arg.external_files = {file_path};
+  arg.file_infos = {deserialized.get()};
+  ASSERT_OK(db_->IngestExternalFiles({arg}));
+  ASSERT_EQ(Get(Key(10)), "v10");
+}
+
+TEST_F(ExternalSSTFileTest, PreparedFileInfoCompatibilityAndValidation) {
+  const std::string file_path = sst_files_dir_ + "compatible_file_info.sst";
+  SstFileWriter writer(EnvOptions(), CurrentOptions());
+  ASSERT_OK(writer.Open(file_path));
+  ASSERT_OK(writer.Put(Key(10), "v10"));
+  ExternalSstFileInfo file_info;
+  ASSERT_OK(writer.Finish(&file_info));
+
+  std::string serialized;
+  ASSERT_OK(
+      SerializePreparedFileInfo(*file_info.prepared_file_info, &serialized));
+  ASSERT_GE(serialized.size(), sizeof(uint32_t));
+  std::unordered_map<std::string, std::string> original_fields;
+  ASSERT_OK(
+      StringToMap(serialized.substr(0, serialized.size() - sizeof(uint32_t)),
+                  &original_fields));
+  std::string table_properties;
+  ASSERT_TRUE(Slice(original_fields.at("table_properties"))
+                  .DecodeHex(&table_properties));
+  std::unordered_map<std::string, std::string> original_properties;
+  ASSERT_OK(StringToMap(table_properties, &original_properties));
+
+  struct ParseCase {
+    const char* name;
+    const char* key;
+    const char* value;
+    bool nested;
+    Status::Code expected;
+  };
+  const ParseCase cases[] = {
+      {"unknown top-level", "future_optional_field", "future_value", false,
+       Status::Code::kOk},
+      {"unknown nested", "future_optional_field", "future_value", true,
+       Status::Code::kOk},
+      {"missing file size", "file_size", nullptr, false,
+       Status::Code::kCorruption},
+      {"missing smallest key", "smallest_internal_key", nullptr, false,
+       Status::Code::kCorruption},
+      {"missing largest key", "largest_internal_key", nullptr, false,
+       Status::Code::kCorruption},
+      {"missing properties", "table_properties", nullptr, false,
+       Status::Code::kCorruption},
+      {"invalid file size", "file_size", "not_a_number", false,
+       Status::Code::kInvalidArgument},
+      {"invalid nested number", "raw_value_size", "not_a_number", true,
+       Status::Code::kInvalidArgument},
+      {"invalid optional number", "referenced_blob_bytes", "not_a_number", true,
+       Status::Code::kInvalidArgument},
+      {"invalid property encoding", "table_properties", "not_hex", false,
+       Status::Code::kInvalidArgument},
+      {"invalid key encoding", "smallest_internal_key", "00", false,
+       Status::Code::kInvalidArgument},
+  };
+  std::function<std::string(
+      const std::unordered_map<std::string, std::string>&)>
+      encode_fields =
+          [](const std::unordered_map<std::string, std::string>& fields) {
+            std::string encoded;
+            for (const auto& field : fields) {
+              encoded.append(field.first)
+                  .append("=")
+                  .append(field.second)
+                  .append(";");
+            }
+            return encoded;
+          };
+  for (const ParseCase& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    std::unordered_map<std::string, std::string> fields = original_fields;
+    if (test_case.nested) {
+      std::unordered_map<std::string, std::string> properties =
+          original_properties;
+      properties[test_case.key] = test_case.value;
+      fields["table_properties"] =
+          Slice(encode_fields(properties)).ToString(true);
+    } else if (test_case.value == nullptr) {
+      fields.erase(test_case.key);
+    } else {
+      fields[test_case.key] = test_case.value;
+    }
+    std::string input = encode_fields(fields);
+    PutFixed32(&input, crc32c::Mask(crc32c::Value(input.data(), input.size())));
+    std::shared_ptr<const PreparedFileInfo> parsed =
+        file_info.prepared_file_info;
+    const Status s = DeserializePreparedFileInfo(input, &parsed);
+    ASSERT_EQ(s.code(), test_case.expected);
+    if (s.ok()) {
+      ASSERT_NE(parsed, nullptr);
+      ASSERT_EQ(parsed->file_size, file_info.file_size);
+      ASSERT_EQ(parsed->smallest.Encode(),
+                file_info.prepared_file_info->smallest.Encode());
+      ASSERT_EQ(parsed->largest.Encode(),
+                file_info.prepared_file_info->largest.Encode());
+    } else {
+      ASSERT_EQ(parsed, nullptr);
+    }
+  }
+  ASSERT_EQ(original_properties.count("referenced_blob_bytes"), 0U);
+}
+
+TEST_F(ExternalSSTFileTest, PreparedFileInfoRejectsInvalidSerialization) {
+  std::shared_ptr<const PreparedFileInfo> prepared_file_info;
+  ASSERT_TRUE(DeserializePreparedFileInfo("invalid", &prepared_file_info)
+                  .IsCorruption());
+  ASSERT_EQ(prepared_file_info, nullptr);
+}
+
+TEST_F(ExternalSSTFileTest, PreparedFileInfoDetectsSerializationCorruption) {
+  Options options = CurrentOptions();
+  const std::string file_path = sst_files_dir_ + "file_info_corruption.sst";
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file_path));
+  ASSERT_OK(writer.Put(Key(1), "v1"));
+  ExternalSstFileInfo file_info;
+  ASSERT_OK(writer.Finish(&file_info));
+
+  std::string serialized;
+  ASSERT_OK(
+      SerializePreparedFileInfo(*file_info.prepared_file_info, &serialized));
+  ASSERT_FALSE(serialized.empty());
+  serialized.back() ^= 1;
+
+  std::shared_ptr<const PreparedFileInfo> deserialized;
+  ASSERT_TRUE(
+      DeserializePreparedFileInfo(serialized, &deserialized).IsCorruption());
+  ASSERT_EQ(deserialized, nullptr);
 }
 
 TEST_F(ExternalSSTFileTest, GetPreparedFileInfoForExternalSstIngestion) {
@@ -863,10 +1463,15 @@ TEST_F(ExternalSSTFileTest, GetPreparedFileInfoForExternalSstIngestion) {
   ASSERT_EQ(prepared_file_info->table_properties.key_largest_seqno,
             live_meta[0].largest_seqno);
 
+  std::string serialized;
+  ASSERT_OK(SerializePreparedFileInfo(*prepared_file_info, &serialized));
+  std::shared_ptr<const PreparedFileInfo> deserialized;
+  ASSERT_OK(DeserializePreparedFileInfo(serialized, &deserialized));
+
   IngestExternalFileArg arg;
   arg.column_family = db_->DefaultColumnFamily();
   arg.external_files = {file_path};
-  arg.file_infos = {prepared_file_info.get()};
+  arg.file_infos = {deserialized.get()};
   arg.options.allow_db_generated_files = true;
   arg.options.snapshot_consistency = false;
 
@@ -978,8 +1583,8 @@ TEST_F(ExternalSSTFileTest, NoBlockCache) {
   size_t usage_before_ingestion = cache->GetUsage();
   std::map<std::string, std::string> true_data;
   // Ingest with fill_cache = true
-  ASSERT_OK(GenerateAndAddExternalFile(options, {1, 2}, -1, false, false, true,
-                                       false, false, &true_data, nullptr,
+  ASSERT_OK(GenerateAndAddExternalFile(options, {1, 2}, -1, false, true, false,
+                                       false, &true_data, nullptr,
                                        /*fill_cache=*/true));
   ASSERT_EQ(FilesPerLevel(), "0,0,0,0,0,0,1");
   EXPECT_GT(cache->GetUsage(), usage_before_ingestion);
@@ -993,8 +1598,8 @@ TEST_F(ExternalSSTFileTest, NoBlockCache) {
 
   usage_before_ingestion = cache->GetUsage();
   // Ingest with fill_cache = false
-  ASSERT_OK(GenerateAndAddExternalFile(options, {3, 4}, -1, false, false, true,
-                                       false, false, &true_data, nullptr,
+  ASSERT_OK(GenerateAndAddExternalFile(options, {3, 4}, -1, false, true, false,
+                                       false, &true_data, nullptr,
                                        /*fill_cache=*/false));
   EXPECT_EQ(usage_before_ingestion, cache->GetUsage());
 
@@ -1358,7 +1963,7 @@ TEST_F(ExternalSSTFileTest, BasicMixed) {
 
 class SstFileWriterCollector : public TablePropertiesCollector {
  public:
-  explicit SstFileWriterCollector(const std::string prefix) : prefix_(prefix) {
+  explicit SstFileWriterCollector(const std::string& prefix) : prefix_(prefix) {
     name_ = prefix_ + "_SstFileWriterCollector";
   }
 
@@ -1391,7 +1996,7 @@ class SstFileWriterCollector : public TablePropertiesCollector {
 class SstFileWriterCollectorFactory : public TablePropertiesCollectorFactory {
  public:
   explicit SstFileWriterCollectorFactory(std::string prefix)
-      : prefix_(prefix), num_created_(0) {}
+      : prefix_(std::move(prefix)), num_created_(0) {}
   TablePropertiesCollector* CreateTablePropertiesCollector(
       TablePropertiesCollectorFactory::Context /*context*/) override {
     num_created_++;
@@ -1808,6 +2413,7 @@ TEST_F(ExternalSSTFileTest, MultiThreaded) {
     };
     // Write num_files files in parallel
     std::vector<port::Thread> sst_writer_threads;
+    sst_writer_threads.reserve(num_files);
     for (int i = 0; i < num_files; ++i) {
       sst_writer_threads.emplace_back(write_file_func);
     }
@@ -1852,6 +2458,7 @@ TEST_F(ExternalSSTFileTest, MultiThreaded) {
     // Bulk load num_files files in parallel
     std::vector<port::Thread> add_file_threads;
     DestroyAndReopen(options);
+    add_file_threads.reserve(num_files);
     for (int i = 0; i < num_files; ++i) {
       add_file_threads.emplace_back(load_file_func);
     }
@@ -2030,13 +2637,13 @@ TEST_P(ExternalSSTFileTest, PickedLevel) {
   std::map<std::string, std::string> true_data;
 
   // File 0 will go to last level (L3)
-  ASSERT_OK(GenerateAndAddExternalFile(options, {1, 10}, -1, false, false, true,
-                                       false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, {1, 10}, -1, false, true, false,
+                                       false, &true_data));
   EXPECT_EQ(FilesPerLevel(), "0,0,0,1");
 
   // File 1 will go to level L2 (since it overlap with file 0 in L3)
-  ASSERT_OK(GenerateAndAddExternalFile(options, {2, 9}, -1, false, false, true,
-                                       false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, {2, 9}, -1, false, true, false,
+                                       false, &true_data));
   EXPECT_EQ(FilesPerLevel(), "0,0,1,1");
 
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency({
@@ -2066,13 +2673,13 @@ TEST_P(ExternalSSTFileTest, PickedLevel) {
   // This file overlaps with file 0 (L3), file 1 (L2) and the
   // output of compaction going to L1
   ASSERT_OK(GenerateAndAddExternalFile(options, {4, 7}, -1,
-                                       true /* allow_global_seqno */, false,
-                                       true, false, false, &true_data));
+                                       true /* allow_global_seqno */, true,
+                                       false, false, &true_data));
   EXPECT_EQ(FilesPerLevel(), "5,0,1,1");
 
   // This file does not overlap with any file or with the running compaction
   ASSERT_OK(GenerateAndAddExternalFile(options, {9000, 9001}, -1, false, false,
-                                       false, false, false, &true_data));
+                                       false, false, &true_data));
   EXPECT_EQ(FilesPerLevel(), "5,0,1,2");
 
   // Hold compaction from finishing
@@ -2222,13 +2829,13 @@ TEST_F(ExternalSSTFileTest, PickedLevelDynamic) {
   // This file overlaps with the output of the compaction (going to L3)
   // so the file will be added to L0 since L3 is the base level
   ASSERT_OK(GenerateAndAddExternalFile(options, {31, 32, 33, 34}, -1,
-                                       true /* allow_global_seqno */, false,
-                                       true, false, false, &true_data));
+                                       true /* allow_global_seqno */, true,
+                                       false, false, &true_data));
   EXPECT_EQ(FilesPerLevel(), "5");
 
   // This file does not overlap with the current running compactiong
-  ASSERT_OK(GenerateAndAddExternalFile(options, {9000, 9001}, -1, false, false,
-                                       true, false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, {9000, 9001}, -1, false, true,
+                                       false, false, &true_data));
   EXPECT_EQ(FilesPerLevel(), "5,0,0,1");
 
   // Hold compaction from finishing
@@ -2242,26 +2849,26 @@ TEST_F(ExternalSSTFileTest, PickedLevelDynamic) {
   options.disable_auto_compactions = true;
   Reopen(options);
 
-  ASSERT_OK(GenerateAndAddExternalFile(options, {1, 15, 19}, -1, false, false,
-                                       true, false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, {1, 15, 19}, -1, false, true,
+                                       false, false, &true_data));
   ASSERT_EQ(FilesPerLevel(), "1,0,0,3");
 
   ASSERT_OK(GenerateAndAddExternalFile(options, {1000, 1001, 1002}, -1, false,
-                                       false, true, false, false, &true_data));
+                                       true, false, false, &true_data));
   ASSERT_EQ(FilesPerLevel(), "1,0,0,4");
 
   ASSERT_OK(GenerateAndAddExternalFile(options, {500, 600, 700}, -1, false,
-                                       false, true, false, false, &true_data));
+                                       true, false, false, &true_data));
   ASSERT_EQ(FilesPerLevel(), "1,0,0,5");
 
   // File 5 overlaps with file 2 (L3 / base level)
-  ASSERT_OK(GenerateAndAddExternalFile(options, {2, 10}, -1, false, false, true,
-                                       false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, {2, 10}, -1, false, true, false,
+                                       false, &true_data));
   ASSERT_EQ(FilesPerLevel(), "2,0,0,5");
 
   // File 6 overlaps with file 2 (L3 / base level) and file 5 (L0)
-  ASSERT_OK(GenerateAndAddExternalFile(options, {3, 9}, -1, false, false, true,
-                                       false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, {3, 9}, -1, false, true, false,
+                                       false, &true_data));
   ASSERT_EQ(FilesPerLevel(), "3,0,0,5");
 
   // Verify data in files
@@ -2280,7 +2887,7 @@ TEST_F(ExternalSSTFileTest, PickedLevelDynamic) {
 
   // File 7 overlaps with file 4 (L3)
   ASSERT_OK(GenerateAndAddExternalFile(options, {650, 651, 652}, -1, false,
-                                       false, true, false, false, &true_data));
+                                       true, false, false, &true_data));
   ASSERT_EQ(FilesPerLevel(), "5,0,0,5");
 
   VerifyDBFromMap(true_data, &kcnt, false);
@@ -2415,6 +3022,253 @@ TEST_F(ExternalSSTFileTest, SstFileWriterNonSharedKeys) {
   ASSERT_OK(DeprecatedAddFile({file_path}));
 }
 
+TEST_F(ExternalSSTFileTest, IngestFlushRequestNotLostBehindQueuedFlush) {
+  // These waits only prevent broken test paths from hanging forever. Keep them
+  // large enough to avoid treating slow CI scheduling as a regression.
+  constexpr uint64_t kHangGuardMicros = 30 * 1000 * 1000;
+  constexpr uint64_t kSetupWaitMicros = kHangGuardMicros;
+  constexpr uint64_t kIngestWaitMicros = kHangGuardMicros;
+  constexpr uint64_t kPollMicros = 1000;
+
+  Options options = CurrentOptions();
+  options.atomic_flush = false;
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 1024;
+  options.max_write_buffer_number = 8;
+  options.min_write_buffer_number_to_merge = 2;
+  env_->SetBackgroundThreads(1, Env::HIGH);
+  Reopen(options);
+
+  std::string external_file_path;
+  std::vector<std::pair<std::string, std::string>> external_file_data = {
+      {"ingest_key", "ingested_value"}};
+  ASSERT_OK(GenerateOneExternalFile(options, nullptr, external_file_data, -1,
+                                    true /* sort_data */, &external_file_path,
+                                    nullptr /* true_data */));
+
+  auto sleeping_task = std::make_shared<test::SleepingBackgroundTask>();
+  env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask,
+                 sleeping_task.get(), Env::Priority::HIGH);
+  sleeping_task->WaitUntilSleeping();
+
+  std::atomic<int> atomic_flush_scheduled{0};
+  std::atomic<int> get_live_files_done{0};
+  std::atomic<bool> ingest_waiting_for_flush{false};
+  std::atomic<bool> ingest_done{false};
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::AtomicFlushMemTables:AfterScheduleFlush", [&](void*) {
+        atomic_flush_scheduled.fetch_add(1, std::memory_order_acq_rel);
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::FlushMemTable:BeforeWaitForBgFlush", [&](void*) {
+        ingest_waiting_for_flush.store(true, std::memory_order_release);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  auto wait_until = [&](const std::function<bool()>& predicate,
+                        uint64_t timeout_micros) {
+    for (uint64_t waited_micros = 0; waited_micros < timeout_micros;
+         waited_micros += kPollMicros) {
+      if (predicate()) {
+        return true;
+      }
+      env_->SleepForMicroseconds(kPollMicros);
+    }
+    return predicate();
+  };
+
+  auto wake_sleeping_task = [&] {
+    if (!sleeping_task->WokenUp()) {
+      sleeping_task->WakeUp();
+    }
+    return !sleeping_task->TimedWaitUntilDone(kSetupWaitMicros);
+  };
+
+  auto wait_or_cancel_background_work =
+      [&](const std::function<bool()>& predicate, uint64_t timeout_micros) {
+        if (wait_until(predicate, timeout_micros)) {
+          return true;
+        }
+        dbfull()->CancelAllBackgroundWork(false /* wait */);
+        if (wait_until(predicate, timeout_micros)) {
+          return true;
+        }
+        dbfull()->CancelAllBackgroundWork(true /* wait */);
+        return wait_until(predicate, timeout_micros);
+      };
+
+  ASSERT_OK(Put("atomic_flush_key", "value"));
+
+  Status get_live_files_status[2];
+  std::vector<LiveFileStorageInfo> live_files[2];
+  ThreadGuard get_live_files_thread_1(port::Thread([&] {
+    LiveFilesStorageInfoOptions lfsi_opts;
+    lfsi_opts.wal_size_for_flush = 0;
+    lfsi_opts.atomic_flush = true;
+    get_live_files_status[0] =
+        db_->GetLiveFilesStorageInfo(lfsi_opts, &live_files[0]);
+    get_live_files_done.fetch_add(1, std::memory_order_acq_rel);
+  }));
+  ThreadGuard get_live_files_thread_2(port::Thread([&] {
+    LiveFilesStorageInfoOptions lfsi_opts;
+    lfsi_opts.wal_size_for_flush = 0;
+    lfsi_opts.atomic_flush = true;
+    get_live_files_status[1] =
+        db_->GetLiveFilesStorageInfo(lfsi_opts, &live_files[1]);
+    get_live_files_done.fetch_add(1, std::memory_order_acq_rel);
+  }));
+  ThreadGuard ingest_thread;
+
+  auto get_live_files_finished = [&] {
+    return get_live_files_done.load(std::memory_order_acquire) == 2;
+  };
+  auto ingest_finished = [&] {
+    return ingest_done.load(std::memory_order_acquire);
+  };
+  auto wait_for_get_live_files_finished = [&] {
+    return wait_or_cancel_background_work(get_live_files_finished,
+                                          kSetupWaitMicros);
+  };
+  auto wait_for_ingest_finished = [&](uint64_t timeout_micros) {
+    return wait_or_cancel_background_work(ingest_finished, timeout_micros);
+  };
+  auto join_get_live_files_threads = [&] {
+    if (get_live_files_thread_1.GetThread().joinable()) {
+      get_live_files_thread_1.GetThread().join();
+    }
+    if (get_live_files_thread_2.GetThread().joinable()) {
+      get_live_files_thread_2.GetThread().join();
+    }
+  };
+  auto join_ingest_thread = [&] {
+    if (ingest_thread.GetThread().joinable()) {
+      ingest_thread.GetThread().join();
+    }
+  };
+
+  class CleanupGuard {
+   public:
+    explicit CleanupGuard(const std::function<void()>& cleanup)
+        : cleanup_(cleanup) {}
+
+    ~CleanupGuard() {
+      if (armed_) {
+        cleanup_();
+      }
+    }
+
+    void Disarm() { armed_ = false; }
+
+   private:
+    std::function<void()> cleanup_;
+    bool armed_ = true;
+  };
+
+  CleanupGuard cleanup_guard([&] {
+    wake_sleeping_task();
+    wait_for_get_live_files_finished();
+    if (ingest_thread.GetThread().joinable()) {
+      wait_for_ingest_finished(kSetupWaitMicros);
+    }
+    join_get_live_files_threads();
+    join_ingest_thread();
+  });
+
+  const bool saw_both_atomic_flushes = wait_until(
+      [&] {
+        return atomic_flush_scheduled.load(std::memory_order_acquire) >= 2;
+      },
+      kSetupWaitMicros);
+
+  if (!saw_both_atomic_flushes) {
+    const bool sleeping_task_done = wake_sleeping_task();
+    const bool get_live_files_finished_after_cleanup =
+        wait_for_get_live_files_finished();
+    join_get_live_files_threads();
+    EXPECT_OK(get_live_files_status[0]);
+    EXPECT_OK(get_live_files_status[1]);
+    EXPECT_TRUE(get_live_files_finished_after_cleanup);
+    ASSERT_TRUE(saw_both_atomic_flushes)
+        << "Timed out waiting for both GetLiveFilesStorageInfo calls to "
+           "schedule their flushes. scheduled="
+        << atomic_flush_scheduled.load(std::memory_order_acquire)
+        << " get_live_files_done="
+        << get_live_files_done.load(std::memory_order_acquire)
+        << " sleeping_task_done=" << sleeping_task_done;
+  }
+
+  ASSERT_OK(Put("ingest_key", "memtable_value"));
+
+  Status ingest_status;
+  ingest_thread = ThreadGuard(port::Thread([&] {
+    IngestExternalFileOptions ifo;
+    ingest_status = db_->IngestExternalFile({external_file_path}, ifo);
+    ingest_done.store(true, std::memory_order_release);
+  }));
+
+  const bool saw_ingest_wait = wait_until(
+      [&] {
+        return ingest_waiting_for_flush.load(std::memory_order_acquire) ||
+               ingest_done.load(std::memory_order_acquire);
+      },
+      kSetupWaitMicros);
+  const bool ingest_finished_before_wait =
+      ingest_done.load(std::memory_order_acquire);
+
+  if (!saw_ingest_wait || ingest_finished_before_wait) {
+    const bool sleeping_task_done = wake_sleeping_task();
+    const bool get_live_files_finished_after_cleanup =
+        wait_for_get_live_files_finished();
+    join_get_live_files_threads();
+    const bool ingest_finished_after_cleanup =
+        wait_for_ingest_finished(kSetupWaitMicros);
+    join_ingest_thread();
+    EXPECT_OK(get_live_files_status[0]);
+    EXPECT_OK(get_live_files_status[1]);
+    EXPECT_OK(ingest_status);
+    EXPECT_TRUE(get_live_files_finished_after_cleanup);
+    EXPECT_TRUE(ingest_finished_after_cleanup);
+    ASSERT_TRUE(sleeping_task_done);
+    ASSERT_TRUE(saw_ingest_wait)
+        << "Timed out waiting for IngestExternalFile to enter its flush wait";
+    ASSERT_FALSE(ingest_finished_before_wait)
+        << "IngestExternalFile finished before entering the expected flush "
+           "wait";
+  }
+
+  const bool sleeping_task_done = wake_sleeping_task();
+  join_get_live_files_threads();
+
+  const bool ingest_completed_without_unblock =
+      wait_until(ingest_finished, kIngestWaitMicros);
+
+  if (!ingest_completed_without_unblock) {
+    FlushOptions unblock_flush_options;
+    unblock_flush_options.wait = false;
+    const Status unblock_flush_status = db_->Flush(unblock_flush_options);
+    const bool ingest_finished_after_unblock =
+        wait_for_ingest_finished(kIngestWaitMicros);
+    join_ingest_thread();
+    ASSERT_TRUE(sleeping_task_done);
+    ASSERT_OK(get_live_files_status[0]);
+    ASSERT_OK(get_live_files_status[1]);
+    ASSERT_OK(unblock_flush_status);
+    ASSERT_TRUE(ingest_finished_after_unblock);
+    FAIL() << "IngestExternalFile remained blocked waiting for a flush that "
+              "was deduped behind an older queued flush request";
+  }
+
+  join_ingest_thread();
+  ASSERT_TRUE(sleeping_task_done);
+  ASSERT_OK(get_live_files_status[0]);
+  ASSERT_OK(get_live_files_status[1]);
+  ASSERT_OK(ingest_status);
+  ASSERT_EQ("ingested_value", Get("ingest_key"));
+  cleanup_guard.Disarm();
+}
+
 TEST_F(ExternalSSTFileTest, WithUnorderedWrite) {
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->LoadDependency(
@@ -2451,8 +3305,7 @@ TEST_P(ExternalSSTFileTest, IngestFileWithGlobalSeqnoRandomized) {
   options.level0_slowdown_writes_trigger = 256;
   options.level0_stop_writes_trigger = 256;
 
-  bool write_global_seqno = std::get<0>(GetParam());
-  bool verify_checksums_before_ingest = std::get<1>(GetParam());
+  bool verify_checksums_before_ingest = std::get<0>(GetParam());
   for (int iter = 0; iter < 2; iter++) {
     bool write_to_memtable = (iter == 0);
     DestroyAndReopen(options);
@@ -2475,9 +3328,9 @@ TEST_P(ExternalSSTFileTest, IngestFileWithGlobalSeqnoRandomized) {
           true_data[entry.first] = entry.second;
         }
       } else {
-        ASSERT_OK(GenerateAndAddExternalFile(
-            options, random_data, -1, true, write_global_seqno,
-            verify_checksums_before_ingest, false, true, &true_data));
+        ASSERT_OK(GenerateAndAddExternalFile(options, random_data, -1, true,
+                                             verify_checksums_before_ingest,
+                                             false, true, &true_data));
       }
     }
     size_t kcnt = 0;
@@ -2507,11 +3360,10 @@ TEST_P(ExternalSSTFileTest, IngestFileWithGlobalSeqnoAssignedLevel) {
   for (int i = 0; i <= 20; i++) {
     file_data.emplace_back(Key(i), "L4");
   }
-  bool write_global_seqno = std::get<0>(GetParam());
-  bool verify_checksums_before_ingest = std::get<1>(GetParam());
-  ASSERT_OK(GenerateAndAddExternalFile(
-      options, file_data, -1, true, write_global_seqno,
-      verify_checksums_before_ingest, false, false, &true_data));
+  bool verify_checksums_before_ingest = std::get<0>(GetParam());
+  ASSERT_OK(GenerateAndAddExternalFile(options, file_data, -1, true,
+                                       verify_checksums_before_ingest, false,
+                                       false, &true_data));
 
   // This file don't overlap with anything in the DB, will go to L4
   ASSERT_EQ("0,0,0,0,1", FilesPerLevel());
@@ -2521,9 +3373,9 @@ TEST_P(ExternalSSTFileTest, IngestFileWithGlobalSeqnoAssignedLevel) {
   for (int i = 80; i <= 130; i++) {
     file_data.emplace_back(Key(i), "L0");
   }
-  ASSERT_OK(GenerateAndAddExternalFile(
-      options, file_data, -1, true, write_global_seqno,
-      verify_checksums_before_ingest, false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, file_data, -1, true,
+                                       verify_checksums_before_ingest, false,
+                                       false, &true_data));
 
   // This file overlap with the memtable, so it will flush it and add
   // it self to L0
@@ -2534,9 +3386,9 @@ TEST_P(ExternalSSTFileTest, IngestFileWithGlobalSeqnoAssignedLevel) {
   for (int i = 30; i <= 50; i++) {
     file_data.emplace_back(Key(i), "L4");
   }
-  ASSERT_OK(GenerateAndAddExternalFile(
-      options, file_data, -1, true, write_global_seqno,
-      verify_checksums_before_ingest, false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, file_data, -1, true,
+                                       verify_checksums_before_ingest, false,
+                                       false, &true_data));
 
   // This file don't overlap with anything in the DB and fit in L4 as well
   ASSERT_EQ("2,0,0,0,2", FilesPerLevel());
@@ -2546,9 +3398,9 @@ TEST_P(ExternalSSTFileTest, IngestFileWithGlobalSeqnoAssignedLevel) {
   for (int i = 10; i <= 40; i++) {
     file_data.emplace_back(Key(i), "L3");
   }
-  ASSERT_OK(GenerateAndAddExternalFile(
-      options, file_data, -1, true, write_global_seqno,
-      verify_checksums_before_ingest, false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, file_data, -1, true,
+                                       verify_checksums_before_ingest, false,
+                                       false, &true_data));
 
   // This file overlap with files in L4, we will ingest it in L3
   ASSERT_EQ("2,0,0,1,2", FilesPerLevel());
@@ -2558,8 +3410,7 @@ TEST_P(ExternalSSTFileTest, IngestFileWithGlobalSeqnoAssignedLevel) {
 }
 
 TEST_P(ExternalSSTFileTest, IngestFileWithGlobalSeqnoAssignedUniversal) {
-  bool write_global_seqno = std::get<0>(GetParam());
-  bool verify_checksums_before_ingest = std::get<1>(GetParam());
+  bool verify_checksums_before_ingest = std::get<0>(GetParam());
   Options options = CurrentOptions();
   options.num_levels = 5;
   options.compaction_style = kCompactionStyleUniversal;
@@ -2593,9 +3444,9 @@ TEST_P(ExternalSSTFileTest, IngestFileWithGlobalSeqnoAssignedUniversal) {
     file_data.emplace_back(Key(i), "L4");
   }
 
-  ASSERT_OK(GenerateAndAddExternalFile(
-      options, file_data, -1, true, write_global_seqno,
-      verify_checksums_before_ingest, false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, file_data, -1, true,
+                                       verify_checksums_before_ingest, false,
+                                       false, &true_data));
 
   // This file don't overlap with anything in the DB, will go to L4
   ASSERT_EQ("0,0,0,0,2", FilesPerLevel());
@@ -2605,9 +3456,9 @@ TEST_P(ExternalSSTFileTest, IngestFileWithGlobalSeqnoAssignedUniversal) {
   for (int i = 80; i <= 130; i++) {
     file_data.emplace_back(Key(i), "L0");
   }
-  ASSERT_OK(GenerateAndAddExternalFile(
-      options, file_data, -1, true, write_global_seqno,
-      verify_checksums_before_ingest, false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, file_data, -1, true,
+                                       verify_checksums_before_ingest, false,
+                                       false, &true_data));
 
   // This file overlap with the memtable, so it will flush it and add
   // it self to L0
@@ -2618,9 +3469,9 @@ TEST_P(ExternalSSTFileTest, IngestFileWithGlobalSeqnoAssignedUniversal) {
   for (int i = 30; i <= 50; i++) {
     file_data.emplace_back(Key(i), "L4");
   }
-  ASSERT_OK(GenerateAndAddExternalFile(
-      options, file_data, -1, true, write_global_seqno,
-      verify_checksums_before_ingest, false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, file_data, -1, true,
+                                       verify_checksums_before_ingest, false,
+                                       false, &true_data));
 
   // This file don't overlap with anything in the DB and fit in L4 as well
   ASSERT_EQ("2,0,0,0,3", FilesPerLevel());
@@ -2630,9 +3481,9 @@ TEST_P(ExternalSSTFileTest, IngestFileWithGlobalSeqnoAssignedUniversal) {
   for (int i = 10; i <= 40; i++) {
     file_data.emplace_back(Key(i), "L3");
   }
-  ASSERT_OK(GenerateAndAddExternalFile(
-      options, file_data, -1, true, write_global_seqno,
-      verify_checksums_before_ingest, false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, file_data, -1, true,
+                                       verify_checksums_before_ingest, false,
+                                       false, &true_data));
 
   // This file overlap with files in L4, we will ingest it into the closest
   // non-overlapping level, in this case, it's L3.
@@ -2657,20 +3508,19 @@ TEST_P(ExternalSSTFileTest, IngestFileWithGlobalSeqnoMemtableFlush) {
                                   &entries_in_memtable));
   ASSERT_GE(entries_in_memtable, 1);
 
-  bool write_global_seqno = std::get<0>(GetParam());
-  bool verify_checksums_before_ingest = std::get<1>(GetParam());
+  bool verify_checksums_before_ingest = std::get<0>(GetParam());
   // No need for flush
-  ASSERT_OK(GenerateAndAddExternalFile(
-      options, {90, 100, 110}, -1, true, write_global_seqno,
-      verify_checksums_before_ingest, false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, {90, 100, 110}, -1, true,
+                                       verify_checksums_before_ingest, false,
+                                       false, &true_data));
   ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kNumEntriesActiveMemTable,
                                   &entries_in_memtable));
   ASSERT_GE(entries_in_memtable, 1);
 
   // This file will flush the memtable
-  ASSERT_OK(GenerateAndAddExternalFile(
-      options, {19, 20, 21}, -1, true, write_global_seqno,
-      verify_checksums_before_ingest, false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, {19, 20, 21}, -1, true,
+                                       verify_checksums_before_ingest, false,
+                                       false, &true_data));
   ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kNumEntriesActiveMemTable,
                                   &entries_in_memtable));
   ASSERT_EQ(entries_in_memtable, 0);
@@ -2684,17 +3534,17 @@ TEST_P(ExternalSSTFileTest, IngestFileWithGlobalSeqnoMemtableFlush) {
   ASSERT_GE(entries_in_memtable, 1);
 
   // No need for flush, this file keys fit between the memtable keys
-  ASSERT_OK(GenerateAndAddExternalFile(
-      options, {202, 203, 204}, -1, true, write_global_seqno,
-      verify_checksums_before_ingest, false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, {202, 203, 204}, -1, true,
+                                       verify_checksums_before_ingest, false,
+                                       false, &true_data));
   ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kNumEntriesActiveMemTable,
                                   &entries_in_memtable));
   ASSERT_GE(entries_in_memtable, 1);
 
   // This file will flush the memtable
-  ASSERT_OK(GenerateAndAddExternalFile(
-      options, {206, 207}, -1, true, write_global_seqno,
-      verify_checksums_before_ingest, false, false, &true_data));
+  ASSERT_OK(GenerateAndAddExternalFile(options, {206, 207}, -1, true,
+                                       verify_checksums_before_ingest, false,
+                                       false, &true_data));
   ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kNumEntriesActiveMemTable,
                                   &entries_in_memtable));
   ASSERT_EQ(entries_in_memtable, 0);
@@ -2712,16 +3562,13 @@ TEST_P(ExternalSSTFileTest, L0SortingIssue) {
   ASSERT_OK(Put(Key(1), "memtable"));
   ASSERT_OK(Put(Key(10), "memtable"));
 
-  bool write_global_seqno = std::get<0>(GetParam());
-  bool verify_checksums_before_ingest = std::get<1>(GetParam());
+  bool verify_checksums_before_ingest = std::get<0>(GetParam());
   // No Flush needed, No global seqno needed, Ingest in L1
-  ASSERT_OK(
-      GenerateAndAddExternalFile(options, {7, 8}, -1, true, write_global_seqno,
-                                 verify_checksums_before_ingest, false, false));
+  ASSERT_OK(GenerateAndAddExternalFile(
+      options, {7, 8}, -1, true, verify_checksums_before_ingest, false, false));
   // No Flush needed, but need a global seqno, Ingest in L0
-  ASSERT_OK(
-      GenerateAndAddExternalFile(options, {7, 8}, -1, true, write_global_seqno,
-                                 verify_checksums_before_ingest, false, false));
+  ASSERT_OK(GenerateAndAddExternalFile(
+      options, {7, 8}, -1, true, verify_checksums_before_ingest, false, false));
   printf("%s\n", FilesPerLevel().c_str());
 
   // Overwrite what we added using external files
@@ -2992,12 +3839,11 @@ TEST_P(ExternalSSTFileTest, IngestionListener) {
   options.listeners.emplace_back(listener);
   CreateAndReopenWithCF({"koko", "toto"}, options);
 
-  bool write_global_seqno = std::get<0>(GetParam());
-  bool verify_checksums_before_ingest = std::get<1>(GetParam());
+  bool verify_checksums_before_ingest = std::get<0>(GetParam());
   // Ingest into default cf
-  ASSERT_OK(GenerateAndAddExternalFile(
-      options, {1, 2}, -1, true, write_global_seqno,
-      verify_checksums_before_ingest, false, true, nullptr, handles_[0]));
+  ASSERT_OK(GenerateAndAddExternalFile(options, {1, 2}, -1, true,
+                                       verify_checksums_before_ingest, false,
+                                       true, nullptr, handles_[0]));
   ASSERT_EQ(listener->ingested_files.size(), 1);
   ASSERT_EQ(listener->ingested_files.back().cf_name, "default");
   ASSERT_EQ(listener->ingested_files.back().global_seqno, 0);
@@ -3007,9 +3853,9 @@ TEST_P(ExternalSSTFileTest, IngestionListener) {
             "default");
 
   // Ingest into cf1
-  ASSERT_OK(GenerateAndAddExternalFile(
-      options, {1, 2}, -1, true, write_global_seqno,
-      verify_checksums_before_ingest, false, true, nullptr, handles_[1]));
+  ASSERT_OK(GenerateAndAddExternalFile(options, {1, 2}, -1, true,
+                                       verify_checksums_before_ingest, false,
+                                       true, nullptr, handles_[1]));
   ASSERT_EQ(listener->ingested_files.size(), 2);
   ASSERT_EQ(listener->ingested_files.back().cf_name, "koko");
   ASSERT_EQ(listener->ingested_files.back().global_seqno, 0);
@@ -3019,9 +3865,9 @@ TEST_P(ExternalSSTFileTest, IngestionListener) {
             "koko");
 
   // Ingest into cf2
-  ASSERT_OK(GenerateAndAddExternalFile(
-      options, {1, 2}, -1, true, write_global_seqno,
-      verify_checksums_before_ingest, false, true, nullptr, handles_[2]));
+  ASSERT_OK(GenerateAndAddExternalFile(options, {1, 2}, -1, true,
+                                       verify_checksums_before_ingest, false,
+                                       true, nullptr, handles_[2]));
   ASSERT_EQ(listener->ingested_files.size(), 3);
   ASSERT_EQ(listener->ingested_files.back().cf_name, "toto");
   ASSERT_EQ(listener->ingested_files.back().global_seqno, 0);
@@ -3088,12 +3934,11 @@ TEST_P(ExternalSSTFileTest, IngestBehind) {
 
     bool allow_global_seqno = true;
     bool ingest_behind = true;
-    bool write_global_seqno = std::get<0>(GetParam());
-    bool verify_checksums_before_ingest = std::get<1>(GetParam());
+    bool verify_checksums_before_ingest = std::get<0>(GetParam());
 
     // Can't ingest behind since allow_ingest_behind isn't set to true
     ASSERT_NOK(GenerateAndAddExternalFile(
-        options, file_data, -1, allow_global_seqno, write_global_seqno,
+        options, file_data, -1, allow_global_seqno,
         verify_checksums_before_ingest, ingest_behind, false /*sort_data*/,
         &true_data));
 
@@ -3119,13 +3964,13 @@ TEST_P(ExternalSSTFileTest, IngestBehind) {
     // Universal picker should go at second from the bottom level
     ASSERT_EQ("0,1", FilesPerLevel());
     ASSERT_OK(GenerateAndAddExternalFile(
-        options, file_data, -1, allow_global_seqno, write_global_seqno,
+        options, file_data, -1, allow_global_seqno,
         verify_checksums_before_ingest, true /*ingest_behind*/,
         false /*sort_data*/, &true_data));
     ASSERT_EQ("0,1,1", FilesPerLevel());
     // this time ingest should fail as the file doesn't fit to the bottom level
     ASSERT_NOK(GenerateAndAddExternalFile(
-        options, file_data, -1, allow_global_seqno, write_global_seqno,
+        options, file_data, -1, allow_global_seqno,
         verify_checksums_before_ingest, true /*ingest_behind*/,
         false /*sort_data*/, &true_data));
     ASSERT_EQ("0,1,1", FilesPerLevel());
@@ -3169,9 +4014,8 @@ TEST_P(ExternalSSTFileTest, IngestBehind) {
       ASSERT_OK(db_->CreateColumnFamily(new_cf_option, "new_cf", &new_cfh));
       ASSERT_TRUE(GenerateAndAddExternalFile(
                       new_cf_option, file_data, -1, allow_global_seqno,
-                      write_global_seqno, verify_checksums_before_ingest,
-                      true /*ingest_behind*/, false /*sort_data*/, nullptr,
-                      /*cfh=*/new_cfh)
+                      verify_checksums_before_ingest, true /*ingest_behind*/,
+                      false /*sort_data*/, nullptr, /*cfh=*/new_cfh)
                       .IsInvalidArgument());
       ASSERT_OK(db_->DropColumnFamily(new_cfh));
       ASSERT_OK(db_->DestroyColumnFamilyHandle(new_cfh));
@@ -3281,6 +4125,9 @@ INSTANTIATE_TEST_CASE_P(FormatVersions, ExternalSSTBlockChecksumTest,
 TEST_P(ExternalSSTBlockChecksumTest, DISABLED_HugeBlockChecksum) {
   BlockBasedTableOptions table_options;
   table_options.format_version = GetParam();
+  // kFooterFormatVersionsToTest includes the unpublished draft format_version
+  // 8; writing it requires this opt-in.
+  SaveAndRestore<bool> allow_draft(&TEST_AllowUnsupportedFormatVersion(), true);
   for (auto t : GetSupportedChecksums()) {
     table_options.checksum = t;
     Options options = CurrentOptions();
@@ -3312,7 +4159,7 @@ TEST_P(ExternalSSTBlockChecksumTest, DISABLED_HugeBlockChecksum) {
   }
 }
 
-TEST_P(ExternalSSTFileTest, IngestFilesIntoMultipleColumnFamilies_Success) {
+TEST_P(ExternalSSTFileTest, IngestFilesIntoMultipleColumnFamiliesSuccess) {
   std::unique_ptr<FaultInjectionTestEnv> fault_injection_env(
       new FaultInjectionTestEnv(env_));
   Options options = CurrentOptions();
@@ -3331,10 +4178,8 @@ TEST_P(ExternalSSTFileTest, IngestFilesIntoMultipleColumnFamilies_Success) {
   std::vector<IngestExternalFileOptions> ifos(column_families.size());
   for (auto& ifo : ifos) {
     ifo.allow_global_seqno = true;  // Always allow global_seqno
-    // May or may not write global_seqno
-    ifo.write_global_seqno = std::get<0>(GetParam());
     // Whether to verify checksums before ingestion
-    ifo.verify_checksums_before_ingest = std::get<1>(GetParam());
+    ifo.verify_checksums_before_ingest = std::get<0>(GetParam());
   }
   std::vector<std::vector<std::pair<std::string, std::string>>> data;
   data.push_back(
@@ -3367,7 +4212,7 @@ TEST_P(ExternalSSTFileTest, IngestFilesIntoMultipleColumnFamilies_Success) {
 }
 
 TEST_P(ExternalSSTFileTest,
-       IngestFilesIntoMultipleColumnFamilies_NoMixedStateWithSnapshot) {
+       IngestFilesIntoMultipleColumnFamiliesNoMixedStateWithSnapshot) {
   std::unique_ptr<FaultInjectionTestEnv> fault_injection_env(
       new FaultInjectionTestEnv(env_));
   SyncPoint::GetInstance()->DisableProcessing();
@@ -3405,10 +4250,8 @@ TEST_P(ExternalSSTFileTest,
   std::vector<IngestExternalFileOptions> ifos(column_families.size());
   for (auto& ifo : ifos) {
     ifo.allow_global_seqno = true;  // Always allow global_seqno
-    // May or may not write global_seqno
-    ifo.write_global_seqno = std::get<0>(GetParam());
     // Whether to verify checksums before ingestion
-    ifo.verify_checksums_before_ingest = std::get<1>(GetParam());
+    ifo.verify_checksums_before_ingest = std::get<0>(GetParam());
   }
   std::vector<std::vector<std::pair<std::string, std::string>>> data;
   data.push_back(
@@ -3489,7 +4332,390 @@ TEST_P(ExternalSSTFileTest,
   Destroy(options, true /* delete_cf_paths */);
 }
 
-TEST_P(ExternalSSTFileTest, IngestFilesIntoMultipleColumnFamilies_PrepareFail) {
+// A multi column family read without a snapshot must not see part of an atomic
+// ingestion that assigns no new sequence number to some of its files. In these
+// examples, both column families hold only "a" in an SST file, and one
+// IngestExternalFiles() call ingests one file into each of them while the read
+// runs. The read must see the ingestion in both column families. Two cases:
+// - Between the references. Each file holds a new key that overlaps no data,
+//   and no snapshot exists, so both files get sequence number 0 and the latest
+//   sequence number does not move. The ingestion runs after the read has
+//   referenced and checked default, and before it references "other". Without
+//   the check of DBImpl::ingestion_state_counter_, the read keeps the old
+//   SuperVersion of default and gets the new one of "other".
+// - Mixed sequence numbers. The default file holds a new key and gets
+//   sequence number 0. The "other" file holds "a", which overlaps the SST
+//   file, so it gets the next sequence number S. The ingestion runs after the
+//   read has read its sequence number, which is below S, and before its first
+//   reference. Without the check, the read gets both new SuperVersions, finds
+//   the new key in default, and reads the old "a" in "other", because the new
+//   one is above its sequence number.
+TEST_F(ExternalSSTFileTest,
+       MultiCFReadDoesNotSeePartOfIngestionWithoutNewSequence) {
+  enum class Read { kMultiGet, kNewIterators };
+  struct Case {
+    const char* name;
+    // The reference of a column family before which the ingestion runs.
+    int ingest_before_ref;
+    // Whether the "other" file overlaps the existing "a".
+    bool other_overlaps;
+  };
+  const Case cases[] = {{"between references", 2, false},
+                        {"mixed sequence numbers", 1, true}};
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"other"}, options);
+  ASSERT_OK(Put(0, "a", "va"));
+  ASSERT_OK(Put(1, "a", "va"));
+  ASSERT_OK(Flush(0));
+  ASSERT_OK(Flush(1));
+  int round = 0;
+  for (const Case& c : cases) {
+    for (Read read : {Read::kMultiGet, Read::kNewIterators}) {
+      SCOPED_TRACE(std::string(c.name) + ", read " +
+                   std::to_string(static_cast<int>(read)));
+      const std::string value = "new" + std::to_string(round);
+      const std::string new_key = "x" + std::to_string(round);
+      ++round;
+      const std::vector<std::string> keys = {
+          new_key, c.other_overlaps ? std::string("a") : new_key};
+      std::vector<IngestExternalFileArg> args(2);
+      for (int cf = 0; cf < 2; ++cf) {
+        const std::string file = sst_files_dir_ + "partial_" + value + "_" +
+                                 std::to_string(cf) + ".sst";
+        SstFileWriter writer(EnvOptions(), options, handles_[cf]);
+        ASSERT_OK(writer.Open(file));
+        ASSERT_OK(writer.Put(keys[cf], value));
+        ASSERT_OK(writer.Finish());
+        args[cf].column_family = handles_[cf];
+        args[cf].external_files = {file};
+      }
+      const SequenceNumber seq_before = db_->GetLatestSequenceNumber();
+
+      constexpr char kBeforeRef[] = "DBImpl::MultiCFSnapshot::BeforeRefSV";
+      bool ingested = false;
+      int refs = 0;
+      SyncPoint::GetInstance()->SetCallBack(kBeforeRef, [&](void*) {
+        if (ingested || ++refs != c.ingest_before_ref) {
+          return;
+        }
+        ingested = true;
+        ASSERT_OK(db_->IngestExternalFiles(args));
+      });
+      SyncPoint::GetInstance()->EnableProcessing();
+
+      std::vector<std::string> found;
+      std::vector<ColumnFamilyHandle*> cfs = {handles_[0], handles_[1]};
+      if (read == Read::kMultiGet) {
+        const std::vector<Slice> key_slices = {keys[0], keys[1]};
+        std::vector<std::string> values;
+        const std::vector<Status> statuses =
+            db_->MultiGet(ReadOptions(), cfs, key_slices, &values);
+        for (int cf = 0; cf < 2; ++cf) {
+          found.push_back(statuses[cf].ok() ? values[cf]
+                                            : statuses[cf].ToString());
+        }
+      } else {
+        std::vector<Iterator*> raw;
+        ASSERT_OK(db_->NewIterators(ReadOptions(), cfs, &raw));
+        std::vector<std::unique_ptr<Iterator>> iters(raw.begin(), raw.end());
+        for (int cf = 0; cf < 2; ++cf) {
+          iters[cf]->Seek(keys[cf]);
+          ASSERT_OK(iters[cf]->status());
+          found.push_back(iters[cf]->Valid() && iters[cf]->key() == keys[cf]
+                              ? iters[cf]->value().ToString()
+                              : "NotFound");
+        }
+      }
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearCallBack(kBeforeRef);
+      ASSERT_TRUE(ingested);
+      // Only the "other" file of the mixed case gets a new sequence number.
+      ASSERT_EQ(seq_before + (c.other_overlaps ? 1 : 0),
+                db_->GetLatestSequenceNumber());
+      const std::vector<std::string> expected = {value, value};
+      EXPECT_EQ(expected, found);
+    }
+  }
+}
+
+// A compaction of one column family leads the MANIFEST write group that
+// commits an ingestion into two column families. When the group's MANIFEST
+// write is done, the compaction installs the new SuperVersion of its column
+// family, which has the ingested file, before the ingestion wakes up and
+// installs the SuperVersion of the other column family. A multi column family
+// read without a snapshot in that window must not see the ingestion in one
+// column family only. In this example, the ingested files hold "x", overlap no
+// data and get sequence number 0, so the read sequence number cannot hide
+// them. Schedule:
+// 1. A flush of "blocker" writes the MANIFEST and pauses there.
+// 2. A CompactFiles() of default queues behind it as a MANIFEST writer, and
+//    only then the commit of the prepared ingestion queues behind the
+//    compaction.
+// 3. The flush resumes. The compaction leads the next write group, which also
+//    commits the ingestion. The compaction then installs default's new
+//    SuperVersion and returns.
+// 4. The ingestion wakes up as a follower and pauses with the DB mutex
+//    released. The read runs. Its tries without the DB mutex retry, and its
+//    last try, which holds the DB mutex, waits for the ingestion (the sync
+//    point DBImpl::MultiCFSnapshot:WaitForIngestion lets the ingestion go on).
+// The test identifies the compaction and the ingestion by their threads, and
+// checks that the compaction led the write group, so a different order fails
+// the test instead of letting the read pass without the wait.
+TEST_F(ExternalSSTFileTest, MultiCFReadDuringIngestionCommittedByCompaction) {
+  // kPersistedMultiGet is a batched MultiGet() with kPersistedTier. It holds
+  // the DB mutex on its first try, which is its only try, so it must wait
+  // there. The other two reads wait on their last try.
+  enum class Read { kMultiGet, kNewIterators, kPersistedMultiGet };
+  for (Read read :
+       {Read::kMultiGet, Read::kNewIterators, Read::kPersistedMultiGet}) {
+    SCOPED_TRACE("read " + std::to_string(static_cast<int>(read)));
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.max_background_jobs = 8;
+    DestroyAndReopen(options);
+    CreateAndReopenWithCF({"other", "blocker"}, options);
+    env_->SetBackgroundThreads(4, Env::Priority::HIGH);
+    ASSERT_OK(Put(0, "a", "old"));
+    ASSERT_OK(Flush(0));
+    ASSERT_OK(Put(0, "k", "old"));
+    ASSERT_OK(Flush(0));
+    ASSERT_OK(Put(1, "k", "old"));
+    ASSERT_OK(Flush(1));
+    ASSERT_OK(Put(2, "o", "old"));
+    // The compaction moves the file with "a" in default to L1.
+    std::string compaction_input;
+    ColumnFamilyMetaData meta;
+    db_->GetColumnFamilyMetaData(handles_[0], &meta);
+    for (const auto& file : meta.levels[0].files) {
+      if (file.smallestkey == "a") {
+        compaction_input = file.name;
+      }
+    }
+    ASSERT_FALSE(compaction_input.empty());
+    std::vector<IngestExternalFileArg> args(2);
+    for (int cf = 0; cf < 2; ++cf) {
+      const std::string path =
+          sst_files_dir_ + "grouped_" + std::to_string(cf) + ".sst";
+      SstFileWriter writer(EnvOptions(), options, handles_[cf]);
+      ASSERT_OK(writer.Open(path));
+      ASSERT_OK(writer.Put("x", "new"));
+      ASSERT_OK(writer.Finish());
+      args[cf].column_family = handles_[cf];
+      args[cf].external_files = {path};
+    }
+    std::unique_ptr<FileIngestionHandle> handle;
+    ASSERT_OK(db_->PrepareFileIngestion(args, &handle));
+    const SequenceNumber seq_before = db_->GetLatestSequenceNumber();
+    // No background job may write the MANIFEST during the schedule below, so
+    // that the first MANIFEST writer that pauses is the flush of "blocker".
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+    // The schedule state is on the heap, and the callbacks capture a pointer
+    // to it, because background threads of the DB run some of them. It uses
+    // port::Mutex and port::CondVar, whose timed wait TSAN understands.
+    struct Schedule {
+      port::Mutex mu;
+      port::CondVar cv{&mu};
+      bool blocker_writing = false;
+      bool release_blocker = false;
+      bool read_window = false;
+      bool release_ingestion = false;
+      bool read_waited = false;
+      int locked_tries = 0;
+      std::thread::id compaction_thread;
+      std::thread::id ingestion_thread;
+      bool compaction_queued = false;
+      bool ingestion_queued = false;
+      bool compaction_led = false;
+      bool ingestion_led = false;
+    };
+    const auto schedule = std::make_unique<Schedule>();
+    Schedule* const st = schedule.get();
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:BeforeWriterWaiting", [st](void*) {
+          MutexLock l(&st->mu);
+          const std::thread::id self = std::this_thread::get_id();
+          st->compaction_queued |= self == st->compaction_thread;
+          st->ingestion_queued |= self == st->ingestion_thread;
+          st->cv.SignalAll();
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WakeUpAndNotDone", [st](void*) {
+          MutexLock l(&st->mu);
+          const std::thread::id self = std::this_thread::get_id();
+          st->compaction_led |= self == st->compaction_thread;
+          st->ingestion_led |= self == st->ingestion_thread;
+          st->cv.SignalAll();
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WriteManifestStart", [st](void*) {
+          MutexLock l(&st->mu);
+          if (st->blocker_writing) {
+            return;
+          }
+          st->blocker_writing = true;
+          st->cv.SignalAll();
+          while (!st->release_blocker) {
+            st->cv.Wait();
+          }
+        });
+    // The ingestion, a follower in the compaction's write group, pauses here
+    // with the DB mutex released. Other followers go on.
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::LogAndApply:WakeUpAndDone", [st](void* arg) {
+          {
+            MutexLock l(&st->mu);
+            if (st->read_window ||
+                std::this_thread::get_id() != st->ingestion_thread) {
+              return;
+            }
+            st->read_window = true;
+            st->cv.SignalAll();
+          }
+          auto* db_mutex = static_cast<InstrumentedMutex*>(arg);
+          db_mutex->Unlock();
+          {
+            MutexLock l(&st->mu);
+            while (!st->release_ingestion) {
+              st->cv.Wait();
+            }
+          }
+          db_mutex->Lock();
+        });
+    SyncPoint::GetInstance()->SetCallBack("DBImpl::MultiCFSnapshot::LastTry",
+                                          [st](void*) {
+                                            MutexLock l(&st->mu);
+                                            ++st->locked_tries;
+                                          });
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::MultiCFSnapshot:WaitForIngestion", [st](void*) {
+          MutexLock l(&st->mu);
+          st->read_waited = true;
+          st->release_ingestion = true;
+          st->cv.SignalAll();
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+    // Each wait of the test thread for the schedule is bounded, so a wrong
+    // schedule fails the test instead of hanging it. The read's own wait on
+    // bg_cv_ is not bounded; the WaitForIngestion callback lets the ingestion
+    // go on before that wait starts.
+    const auto wait_for = [st](const std::function<bool()>& pred) {
+      const uint64_t deadline_us =
+          SystemClock::Default()->NowMicros() + 5 * 60 * 1000 * 1000;
+      MutexLock l(&st->mu);
+      while (!pred()) {
+        if (st->cv.TimedWait(deadline_us)) {
+          return pred();
+        }
+      }
+      return true;
+    };
+    port::Thread blocker;
+    port::Thread compaction;
+    port::Thread ingestion;
+    Defer release_all([&]() {
+      {
+        MutexLock l(&st->mu);
+        st->release_blocker = true;
+        st->release_ingestion = true;
+        st->cv.SignalAll();
+      }
+      for (auto* t : {&blocker, &compaction, &ingestion}) {
+        if (t->joinable()) {
+          t->join();
+        }
+      }
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    });
+
+    blocker = port::Thread([&]() { EXPECT_OK(Flush(2)); });
+    ASSERT_TRUE(wait_for([st] { return st->blocker_writing; }));
+    compaction = port::Thread([&]() {
+      {
+        MutexLock l(&st->mu);
+        st->compaction_thread = std::this_thread::get_id();
+      }
+      EXPECT_OK(db_->CompactFiles(CompactionOptions(), handles_[0],
+                                  {compaction_input}, 1));
+    });
+    ASSERT_TRUE(wait_for([st] { return st->compaction_queued; }));
+    ingestion = port::Thread([&]() {
+      {
+        MutexLock l(&st->mu);
+        st->ingestion_thread = std::this_thread::get_id();
+      }
+      EXPECT_OK(db_->CommitFileIngestionHandle(std::move(handle)));
+    });
+    ASSERT_TRUE(wait_for([st] { return st->ingestion_queued; }));
+    {
+      MutexLock l(&st->mu);
+      st->release_blocker = true;
+      st->cv.SignalAll();
+    }
+    ASSERT_TRUE(
+        wait_for([st] { return st->read_window || st->ingestion_led; }));
+    {
+      MutexLock l(&st->mu);
+      ASSERT_TRUE(st->compaction_led);
+      ASSERT_FALSE(st->ingestion_led);
+    }
+    // CompactFiles() returns after it installs default's new SuperVersion,
+    // which has the ingested file of default.
+    compaction.join();
+
+    std::vector<ColumnFamilyHandle*> cfs = {handles_[0], handles_[1]};
+    std::vector<std::string> found;
+    if (read == Read::kMultiGet) {
+      std::vector<std::string> values;
+      const std::vector<Status> statuses =
+          db_->MultiGet(ReadOptions(), cfs, {Slice("x"), Slice("x")}, &values);
+      for (int cf = 0; cf < 2; ++cf) {
+        found.push_back(statuses[cf].ok() ? values[cf]
+                                          : statuses[cf].ToString());
+      }
+    } else if (read == Read::kPersistedMultiGet) {
+      ReadOptions ro;
+      ro.read_tier = kPersistedTier;
+      Slice keys[] = {"x", "x"};
+      PinnableSlice values[2];
+      Status statuses[2];
+      db_->MultiGet(ro, /*num_keys=*/2, cfs.data(), keys, values, statuses);
+      for (int cf = 0; cf < 2; ++cf) {
+        found.push_back(statuses[cf].ok() ? values[cf].ToString()
+                                          : statuses[cf].ToString());
+      }
+    } else {
+      std::vector<Iterator*> raw;
+      ASSERT_OK(db_->NewIterators(ReadOptions(), cfs, &raw));
+      std::vector<std::unique_ptr<Iterator>> iters(raw.begin(), raw.end());
+      for (auto& iter : iters) {
+        iter->Seek("x");
+        ASSERT_OK(iter->status());
+        found.push_back(iter->Valid() && iter->key() == "x"
+                            ? iter->value().ToString()
+                            : "NotFound");
+      }
+    }
+    const std::vector<std::string> expected = {"new", "new"};
+    EXPECT_EQ(expected, found);
+    {
+      MutexLock l(&st->mu);
+      EXPECT_TRUE(st->read_waited);
+      // Only the try that waited held the DB mutex.
+      EXPECT_EQ(1, st->locked_tries);
+      st->release_ingestion = true;
+      st->cv.SignalAll();
+    }
+    ingestion.join();
+    // The ingested files got sequence number 0.
+    ASSERT_EQ(seq_before, db_->GetLatestSequenceNumber());
+  }
+}
+
+TEST_P(ExternalSSTFileTest, IngestFilesIntoMultipleColumnFamiliesPrepareFail) {
   std::unique_ptr<FaultInjectionTestEnv> fault_injection_env(
       new FaultInjectionTestEnv(env_));
   Options options = CurrentOptions();
@@ -3513,10 +4739,8 @@ TEST_P(ExternalSSTFileTest, IngestFilesIntoMultipleColumnFamilies_PrepareFail) {
   std::vector<IngestExternalFileOptions> ifos(column_families.size());
   for (auto& ifo : ifos) {
     ifo.allow_global_seqno = true;  // Always allow global_seqno
-    // May or may not write global_seqno
-    ifo.write_global_seqno = std::get<0>(GetParam());
     // Whether to verify block checksums before ingest
-    ifo.verify_checksums_before_ingest = std::get<1>(GetParam());
+    ifo.verify_checksums_before_ingest = std::get<0>(GetParam());
   }
   std::vector<std::vector<std::pair<std::string, std::string>>> data;
   data.push_back(
@@ -3559,7 +4783,7 @@ TEST_P(ExternalSSTFileTest, IngestFilesIntoMultipleColumnFamilies_PrepareFail) {
   Destroy(options, true /* delete_cf_paths */);
 }
 
-TEST_P(ExternalSSTFileTest, IngestFilesIntoMultipleColumnFamilies_CommitFail) {
+TEST_P(ExternalSSTFileTest, IngestFilesIntoMultipleColumnFamiliesCommitFail) {
   std::unique_ptr<FaultInjectionTestEnv> fault_injection_env(
       new FaultInjectionTestEnv(env_));
   Options options = CurrentOptions();
@@ -3583,10 +4807,8 @@ TEST_P(ExternalSSTFileTest, IngestFilesIntoMultipleColumnFamilies_CommitFail) {
   std::vector<IngestExternalFileOptions> ifos(column_families.size());
   for (auto& ifo : ifos) {
     ifo.allow_global_seqno = true;  // Always allow global_seqno
-    // May or may not write global_seqno
-    ifo.write_global_seqno = std::get<0>(GetParam());
     // Whether to verify block checksums before ingestion
-    ifo.verify_checksums_before_ingest = std::get<1>(GetParam());
+    ifo.verify_checksums_before_ingest = std::get<0>(GetParam());
   }
   std::vector<std::vector<std::pair<std::string, std::string>>> data;
   data.push_back(
@@ -3629,7 +4851,7 @@ TEST_P(ExternalSSTFileTest, IngestFilesIntoMultipleColumnFamilies_CommitFail) {
 }
 
 TEST_P(ExternalSSTFileTest,
-       IngestFilesIntoMultipleColumnFamilies_PartialManifestWriteFail) {
+       IngestFilesIntoMultipleColumnFamiliesPartialManifestWriteFail) {
   std::unique_ptr<FaultInjectionTestEnv> fault_injection_env(
       new FaultInjectionTestEnv(env_));
   Options options = CurrentOptions();
@@ -3657,10 +4879,8 @@ TEST_P(ExternalSSTFileTest,
   std::vector<IngestExternalFileOptions> ifos(column_families.size());
   for (auto& ifo : ifos) {
     ifo.allow_global_seqno = true;  // Always allow global_seqno
-    // May or may not write global_seqno
-    ifo.write_global_seqno = std::get<0>(GetParam());
     // Whether to verify block checksums before ingestion
-    ifo.verify_checksums_before_ingest = std::get<1>(GetParam());
+    ifo.verify_checksums_before_ingest = std::get<0>(GetParam());
   }
   std::vector<std::vector<std::pair<std::string, std::string>>> data;
   data.push_back(
@@ -3840,7 +5060,7 @@ TEST_F(ExternalSSTFileTest, FIFOCompaction) {
   }
   // Overlaps with memtable, will trigger flush
   ASSERT_OK(GenerateAndAddExternalFile(options, file_data, -1,
-                                       /*allow_global_seqno=*/true, true, false,
+                                       /*allow_global_seqno=*/true, false,
                                        false, false, &true_data));
   ASSERT_EQ("2", FilesPerLevel());
 
@@ -3850,10 +5070,10 @@ TEST_F(ExternalSSTFileTest, FIFOCompaction) {
   }
   // global sequence number is always assigned, so this will fail
   ASSERT_NOK(GenerateAndAddExternalFile(options, file_data, -1,
-                                        /*allow_global_seqno=*/false, true,
-                                        false, false, false, &true_data));
+                                        /*allow_global_seqno=*/false, false,
+                                        false, false, &true_data));
   ASSERT_OK(GenerateAndAddExternalFile(options, file_data, -1,
-                                       /*allow_global_seqno=*/true, true, false,
+                                       /*allow_global_seqno=*/true, false,
                                        false, false, &true_data));
 
   // Compact to data to lower level to test multi-level FIFO later
@@ -3874,7 +5094,7 @@ TEST_F(ExternalSSTFileTest, FIFOCompaction) {
   }
   // Files are ingested into L0 for multi-level FIFO
   ASSERT_OK(GenerateAndAddExternalFile(options, file_data, -1,
-                                       /*allow_global_seqno=*/true, true, false,
+                                       /*allow_global_seqno=*/true, false,
                                        false, false, &true_data));
 
   ASSERT_EQ("1,0,0,0,0,0,1", FilesPerLevel());
@@ -3996,7 +5216,9 @@ TEST_F(ExternalSSTFileWithTimestampTest, Basic) {
     // Put [key=k, ts=k, value=k_val] for k in [50, 200)
     // RangeDelete[start_key=75, end_key=125, ts=100]
     std::string file2 = sst_files_dir_ + "file2.sst";
-    int range_del_begin = 75, range_del_end = 125, range_del_ts = 100;
+    int range_del_begin = 75;
+    int range_del_end = 125;
+    int range_del_ts = 100;
     ASSERT_OK(sst_file_writer.Open(file2));
     for (int k = 50; k < 200; k++) {
       ASSERT_OK(
@@ -4165,7 +5387,9 @@ TEST_F(ExternalSSTFileWithTimestampTest, Basic) {
 
     DestroyAndRecreateExternalSSTFilesDir();
   } while (ChangeOptions(kSkipPlainTable | kSkipFIFOCompaction |
-                         kRangeDelSkipConfigs));
+                         kRangeDelSkipConfigs |
+                         // sorted_hash rejects user-defined timestamps.
+                         kSkipSortedHash));
 }
 
 TEST_F(ExternalSSTFileWithTimestampTest, SanityCheck) {
@@ -4371,7 +5595,8 @@ TEST_F(ExternalSSTFileWithTimestampTest, TimestampsNotPersistedBasic) {
     // Put [key=k, ts=0, value=k_val0] for k in [50, 200)
     // RangeDelete[start_key=75, end_key=125, ts=0]
     std::string file2 = sst_files_dir_ + "file2.sst";
-    int range_del_begin = 75, range_del_end = 125;
+    int range_del_begin = 75;
+    int range_del_end = 125;
     ASSERT_OK(sst_file_writer.Open(file2));
     for (int k = 50; k < 200; k++) {
       // All these timestamps will later be effectively 0
@@ -4473,7 +5698,9 @@ TEST_F(ExternalSSTFileWithTimestampTest, TimestampsNotPersistedBasic) {
 
     DestroyAndRecreateExternalSSTFilesDir();
   } while (ChangeOptions(kSkipPlainTable | kSkipFIFOCompaction |
-                         kRangeDelSkipConfigs));
+                         kRangeDelSkipConfigs |
+                         // sorted_hash rejects user-defined timestamps.
+                         kSkipSortedHash));
 }
 
 TEST_F(ExternalSSTFileWithTimestampTest,
@@ -4542,8 +5769,7 @@ TEST_F(ExternalSSTFileWithTimestampTest,
 }
 
 INSTANTIATE_TEST_CASE_P(ExternalSSTFileTest, ExternalSSTFileTest,
-                        testing::Combine(testing::Bool(), testing::Bool(),
-                                         testing::Bool()));
+                        testing::Combine(testing::Bool(), testing::Bool()));
 
 class IngestDBGeneratedFileTest
     : public ExternalSSTFileTestBase,
@@ -4623,14 +5849,6 @@ TEST_P(IngestDBGeneratedFileTest, FailureCase) {
                   std::string::npos);
       ingest_opts.fail_if_not_bottommost_level = false;
     }
-    ingest_opts.write_global_seqno = true;
-    s = db_->IngestExternalFile(to_ingest_files, ingest_opts);
-    ASSERT_TRUE(s.ToString().find("write_global_seqno is deprecated and does "
-                                  "not work with allow_db_generated_files") !=
-                std::string::npos);
-    ASSERT_NOK(s);
-    ingest_opts.write_global_seqno = false;
-
     // Delete the overlapping key.
     ASSERT_OK(db_->Delete(WriteOptions(), handles_[1], Key(49)));
     ASSERT_OK(db_->CompactRange(cro, handles_[1], nullptr, nullptr));
@@ -4722,7 +5940,7 @@ TEST_P(IngestDBGeneratedFileTest2, NotOverlapWithDB) {
     Options temp_cf_opts;
     ColumnFamilyHandle* temp_cfh;
     temp_cf_opts.target_file_size_base = 4 << 10;
-    temp_cf_opts.memtable_factory.reset(new VectorRepFactory());
+    temp_cf_opts.memtable_factory = std::make_shared<VectorRepFactory>();
     temp_cf_opts.allow_concurrent_memtable_write = false;
     temp_cf_opts.compaction_style = kCompactionStyleUniversal;
     ASSERT_OK(db_->CreateColumnFamily(temp_cf_opts, "temp_cf", &temp_cfh));
@@ -4825,7 +6043,7 @@ TEST_P(IngestDBGeneratedFileTest2, NonZeroSeqno) {
   ingest_opts.fail_if_not_bottommost_level = std::get<3>(GetParam());
   ingest_opts.link_files = std::get<4>(GetParam());
   Random* rnd = Random::GetTLSInstance();
-  rnd->Reset(std::random_device{}());
+  rnd->Seed(std::random_device{}());
   std::ostringstream ingest_opts_trace;
   ingest_opts_trace << "ingest_opts params: " << "snapshot_consistency="
                     << ingest_opts.snapshot_consistency << ", "
@@ -5072,7 +6290,7 @@ TEST_P(IngestDBGeneratedFileTest2, ZeroAndNonZeroSeqno) {
     auto* target_cfh = handles_[1];
 
     Options live_write_cf_opts = options;
-    live_write_cf_opts.memtable_factory.reset(new VectorRepFactory());
+    live_write_cf_opts.memtable_factory = std::make_shared<VectorRepFactory>();
     live_write_cf_opts.compaction_style = kCompactionStyleUniversal;
     live_write_cf_opts.cf_allow_ingest_behind = true;
     live_write_cf_opts.num_levels = 50;
@@ -5106,7 +6324,7 @@ TEST_P(IngestDBGeneratedFileTest2, ZeroAndNonZeroSeqno) {
     temp_db_opts.create_if_missing = true;
     temp_db_opts.target_file_size_base = 1 << 10;
     temp_db_opts.write_buffer_size = 1 << 10;
-    temp_db_opts.memtable_factory.reset(new VectorRepFactory());
+    temp_db_opts.memtable_factory = std::make_shared<VectorRepFactory>();
     temp_db_opts.allow_concurrent_memtable_write = false;
     temp_db_opts.compaction_style = kCompactionStyleUniversal;
     temp_db_opts.env = env_;
@@ -5275,6 +6493,443 @@ TEST_P(IngestDBGeneratedFileTest2, ZeroAndNonZeroSeqno) {
     temp_db.reset();
     ASSERT_OK(DestroyDB(temp_db_name, temp_db_opts));
   } while (ChangeOptions(kSkipPlainTable | kSkipFIFOCompaction));
+}
+
+// Tests for the file times recorded for ingested files and for
+// IngestExternalFileOptions::reject_too_old_file
+class ExternalSSTFileTimeTest : public ExternalSSTFileTestBase {
+ protected:
+  uint64_t Now() {
+    int64_t now = 0;
+    EXPECT_OK(env_->GetCurrentTime(&now));
+    return static_cast<uint64_t>(now);
+  }
+
+  // Writes a single-key SST file with SstFileWriter at `write_time` (0 means
+  // unknown) according to the writer's clock.
+  std::string WriteFileAt(const Options& options, uint64_t write_time,
+                          const std::string& key) {
+    auto clock = std::make_shared<MockSystemClock>(env_->GetSystemClock());
+    clock->SetCurrentTime(write_time);
+    CompositeEnvWrapper writer_env(env_, clock);
+    Options writer_options = options;
+    writer_options.env = &writer_env;
+    std::string file = sst_files_dir_ + key + ".sst";
+    SstFileWriter writer(EnvOptions(), writer_options);
+    EXPECT_OK(writer.Open(file));
+    EXPECT_OK(writer.Put(key, "val"));
+    EXPECT_OK(writer.Finish());
+    return file;
+  }
+
+  // MANIFEST record of the file in `cfh` whose smallest user key is `key`
+  FileMetaData ManifestRecord(ColumnFamilyHandle* cfh, const std::string& key) {
+    std::vector<std::vector<FileMetaData>> metadata;
+    dbfull()->TEST_GetFilesMetaData(cfh, &metadata);
+    for (const auto& level : metadata) {
+      for (const auto& f : level) {
+        if (f.smallest.user_key() == key) {
+          return f;
+        }
+      }
+    }
+    ADD_FAILURE() << "No file starting with " << key;
+    return FileMetaData();
+  }
+
+  // MANIFEST file_creation_time and oldest_ancestor_time of the file in `cfh`
+  // whose smallest user key is `key`
+  std::pair<uint64_t, uint64_t> ManifestTimes(ColumnFamilyHandle* cfh,
+                                              const std::string& key) {
+    const FileMetaData f = ManifestRecord(cfh, key);
+    return {f.file_creation_time, f.oldest_ancestor_time};
+  }
+
+  size_t NumLiveFiles() {
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    return files.size();
+  }
+};
+
+TEST_F(ExternalSSTFileTimeTest, KeepRecordedTimes) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  env_->SetMockSleep();
+  DestroyAndReopen(options);
+
+  const uint64_t start = Now();
+  const uint64_t old_time = start - 5000;
+  std::string old_file = WriteFileAt(options, old_time, "a");
+  std::string unknown_time_file = WriteFileAt(options, 0, "b");
+  std::string future_file = WriteFileAt(options, start + 5000, "c");
+  ASSERT_OK(db_->IngestExternalFile({old_file, unknown_time_file, future_file},
+                                    IngestExternalFileOptions()));
+  const uint64_t end = Now();
+
+  // SstFileWriter files record no oldest ancestor time, so it matches the
+  // resolved file_creation_time
+  auto times = ManifestTimes(db_->DefaultColumnFamily(), "a");
+  EXPECT_EQ(times.first, old_time);
+  EXPECT_EQ(times.second, old_time);
+
+  // Unknown or future times are replaced with the ingestion time
+  for (const char* key : {"b", "c"}) {
+    SCOPED_TRACE(key);
+    times = ManifestTimes(db_->DefaultColumnFamily(), key);
+    EXPECT_GE(times.first, start);
+    EXPECT_LE(times.first, end);
+    EXPECT_EQ(times.second, times.first);
+  }
+}
+
+TEST_F(ExternalSSTFileTimeTest, KeepDBGeneratedFileTimes) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  env_->SetMockSleep();
+  CreateAndReopenWithCF({"src"}, options);
+
+  // Flush and then compact in a source CF so that its file has an oldest
+  // ancestor time older than its file creation time
+  ASSERT_OK(Put(1, "a", "val"));
+  ASSERT_OK(Flush(1));
+  env_->MockSleepForSeconds(1000);
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, handles_[1], nullptr, nullptr));
+  std::vector<LiveFileMetaData> live_meta;
+  db_->GetLiveFilesMetaData(&live_meta);
+  ASSERT_EQ(live_meta.size(), 1U);
+  const std::string src_file =
+      live_meta[0].directory + "/" + live_meta[0].relative_filename;
+  TablePropertiesCollection src_props;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(handles_[1], &src_props));
+  ASSERT_EQ(src_props.size(), 1U);
+  const TableProperties& props = *src_props.begin()->second;
+  ASSERT_GT(props.oldest_ancestor_time, 0U);
+  ASSERT_GE(props.file_creation_time, props.oldest_ancestor_time + 1000);
+
+  env_->MockSleepForSeconds(1000);
+  IngestExternalFileOptions ifo;
+  ifo.allow_db_generated_files = true;
+  ifo.snapshot_consistency = false;
+  ASSERT_OK(db_->IngestExternalFile(handles_[0], {src_file}, ifo));
+
+  auto times = ManifestTimes(handles_[0], "a");
+  EXPECT_EQ(times.first, props.file_creation_time);
+  EXPECT_EQ(times.second, props.oldest_ancestor_time);
+}
+
+TEST_F(ExternalSSTFileTimeTest, PeriodicCompactionFromWriteTime) {
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleLevel;
+  options.periodic_compaction_seconds = 10000;
+  env_->SetMockSleep();
+  DestroyAndReopen(options);
+
+  std::atomic<int> periodic_compactions{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "LevelCompactionPicker::PickCompaction:Return", [&](void* arg) {
+        Compaction* c = static_cast<Compaction*>(arg);
+        if (c->compaction_reason() == CompactionReason::kPeriodicCompaction) {
+          ++periodic_compactions;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  std::string file = WriteFileAt(options, Now(), "a");
+  env_->MockSleepForSeconds(6000);
+  ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  EXPECT_EQ(periodic_compactions.load(), 0);
+
+  // Due for periodic compaction relative to when the file was written, though
+  // not relative to when it was ingested
+  env_->MockSleepForSeconds(5000);
+  // Recompute files marked for compaction
+  ASSERT_OK(Put("b", "val"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  EXPECT_EQ(periodic_compactions.load(), 1);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+TEST_F(ExternalSSTFileTimeTest, RejectTooOldFile) {
+  for (CompactionStyle style :
+       {kCompactionStyleLevel, kCompactionStyleUniversal,
+        kCompactionStyleFIFO}) {
+    SCOPED_TRACE("compaction_style=" + std::to_string(static_cast<int>(style)));
+    Options options = CurrentOptions();
+    options.compaction_style = style;
+    options.disable_auto_compactions = true;
+    if (style == kCompactionStyleFIFO) {
+      options.ttl = 10000;
+      options.max_open_files = -1;
+    } else {
+      options.periodic_compaction_seconds = 10000;
+    }
+    env_->SetMockSleep();
+    DestroyAndReopen(options);
+    DestroyAndRecreateExternalSSTFilesDir();
+
+    const uint64_t now = Now();
+    std::string too_old = WriteFileAt(options, now - 10100, "a");
+    std::string not_too_old = WriteFileAt(options, now - 9900, "b");
+    std::string unknown_time = WriteFileAt(options, 0, "c");
+
+    IngestExternalFileOptions ifo;
+    ifo.reject_too_old_file = true;
+    Status s = db_->IngestExternalFile({not_too_old, too_old}, ifo);
+    ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+    ASSERT_EQ(NumLiveFiles(), 0U);
+
+    ASSERT_OK(db_->IngestExternalFile({not_too_old, unknown_time}, ifo));
+    ASSERT_EQ(NumLiveFiles(), 2U);
+
+    ASSERT_OK(db_->IngestExternalFile({too_old}, IngestExternalFileOptions()));
+    ASSERT_EQ(NumLiveFiles(), 3U);
+  }
+}
+
+// An SstFileWriter file's creation time is when it was finished, so that it is
+// no earlier than when any entry was added
+TEST_F(ExternalSSTFileTimeTest, CreationTimeIsWhenFileIsFinished) {
+  Options options = CurrentOptions();
+  auto clock = std::make_shared<MockSystemClock>(env_->GetSystemClock());
+  clock->SetCurrentTime(1000);
+  CompositeEnvWrapper writer_env(env_, clock);
+  Options writer_options = options;
+  writer_options.env = &writer_env;
+  const std::string file = sst_files_dir_ + "a.sst";
+  SstFileWriter writer(EnvOptions(), writer_options);
+  ASSERT_OK(writer.Open(file));
+  clock->SetCurrentTime(2000);
+  ASSERT_OK(writer.Put("a", "val"));
+  clock->SetCurrentTime(3000);
+  ASSERT_OK(writer.Finish());
+
+  SstFileReader reader(options);
+  ASSERT_OK(reader.Open(file));
+  EXPECT_EQ(reader.GetTableProperties()->file_creation_time, 3000U);
+}
+
+// For FIFO compaction, reject_too_old_file judges a file by its newest data as
+// FIFO TTL compaction estimates it: by its newest key time when known, else
+// its oldest ancestor time, even if the file was built recently
+TEST_F(ExternalSSTFileTimeTest, RejectFIFOFileWithOldNewestKey) {
+  for (bool newest_key_time_unknown : {false, true}) {
+    SCOPED_TRACE("newest_key_time_unknown=" +
+                 std::to_string(newest_key_time_unknown));
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.max_open_files = -1;
+    env_->SetMockSleep();
+    DestroyAndReopen(options);
+    Options fifo_options = options;
+    fifo_options.compaction_style = kCompactionStyleFIFO;
+    fifo_options.num_levels = 1;
+    fifo_options.ttl = 10000;
+    CreateColumnFamilies({"fifo"}, fifo_options);
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "fifo"},
+                             std::vector<Options>{options, fifo_options});
+
+    if (newest_key_time_unknown) {
+      // As in files written by older versions
+      SyncPoint::GetInstance()->SetCallBack(
+          "PropertyBlockBuilder::AddTableProperty:Start", [](void* arg) {
+            static_cast<TableProperties*>(arg)->newest_key_time = 0;
+          });
+      SyncPoint::GetInstance()->EnableProcessing();
+    }
+    // Compacting old data builds a new file with the same newest key time
+    // (when known) and oldest ancestor time
+    ASSERT_OK(Put("a", "val"));
+    ASSERT_OK(Flush());
+    env_->MockSleepForSeconds(20000);
+    CompactRangeOptions cro;
+    cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    ASSERT_OK(db_->CompactRange(cro, handles_[0], nullptr, nullptr));
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    TablePropertiesCollection props;
+    ASSERT_OK(db_->GetPropertiesOfAllTables(handles_[0], &props));
+    ASSERT_EQ(props.size(), 1U);
+    const TableProperties& file_props = *props.begin()->second;
+    if (newest_key_time_unknown) {
+      ASSERT_EQ(file_props.newest_key_time, 0U);
+    } else {
+      ASSERT_GT(file_props.newest_key_time, 0U);
+      ASSERT_GE(file_props.file_creation_time,
+                file_props.newest_key_time + 20000);
+    }
+    ASSERT_GT(file_props.oldest_ancestor_time, 0U);
+    ASSERT_GE(file_props.file_creation_time,
+              file_props.oldest_ancestor_time + 20000);
+    const std::string file = props.begin()->first;
+
+    IngestExternalFileOptions ifo;
+    ifo.allow_db_generated_files = true;
+    ifo.snapshot_consistency = false;
+    ifo.reject_too_old_file = true;
+    Status s = db_->IngestExternalFile(handles_[1], {file}, ifo);
+    ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+    ASSERT_EQ(NumTableFilesAtLevel(0, 1), 0);
+
+    ifo.reject_too_old_file = false;
+    ASSERT_OK(db_->IngestExternalFile(handles_[1], {file}, ifo));
+    ASSERT_EQ(NumTableFilesAtLevel(0, 1), 1);
+  }
+}
+
+// SstFileWriter files carry neither the newest key time nor the oldest
+// ancestor time table property, which FIFO TTL compaction looks at. Such a
+// file, and every newer file, should still expire by TTL.
+TEST_F(ExternalSSTFileTimeTest, FIFOTtlDeletesIngestedFile) {
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleFIFO;
+  options.ttl = 10000;
+  options.max_open_files = -1;
+  env_->SetMockSleep();
+  DestroyAndReopen(options);
+
+  std::string file = WriteFileAt(options, Now(), "a");
+  ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+  ASSERT_OK(Put("b", "val"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_EQ(NumLiveFiles(), 2U);
+
+  env_->MockSleepForSeconds(11000);
+  // Flush to trigger compaction
+  ASSERT_OK(Put("c", "val"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  EXPECT_EQ(NumLiveFiles(), 1U);
+  EXPECT_EQ(Get("a"), "NOT_FOUND");
+  EXPECT_EQ(Get("b"), "NOT_FOUND");
+  EXPECT_EQ(Get("c"), "val");
+}
+
+TEST_F(ExternalSSTFileTimeTest, RecordsDbOwnership) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  env_->SetMockSleep();
+  CreateAndReopenWithCF({"src"}, options);
+  DataFileProvenance ingested;
+  ingested.origin = DataFileProvenance::Origin::kIngestion;
+  const uint64_t old_time = Now() - 5000;
+
+  // The DB began holding the file when it was ingested, regardless of when
+  // the file was written
+  std::string file = WriteFileAt(options, old_time, "a");
+  uint64_t start = Now();
+  ASSERT_OK(db_->IngestExternalFile(handles_[0], {file},
+                                    IngestExternalFileOptions()));
+  FileMetaData f = ManifestRecord(handles_[0], "a");
+  EXPECT_EQ(f.file_creation_time, old_time);
+  EXPECT_GE(f.db_ownership_start_time, start);
+  EXPECT_LE(f.db_ownership_start_time, Now());
+  EXPECT_EQ(DataFileProvenance::DecodeFrom(f.data_file_provenance), ingested);
+
+  // With two-phase ingestion, from the prepare phase
+  file = WriteFileAt(options, old_time, "b");
+  start = Now();
+  std::unique_ptr<FileIngestionHandle> handle;
+  ASSERT_OK(db_->PrepareFileIngestion(handles_[0], {file},
+                                      IngestExternalFileOptions(), &handle));
+  const uint64_t prepared = Now();
+  env_->MockSleepForSeconds(1000);
+  ASSERT_OK(db_->CommitFileIngestionHandle(std::move(handle)));
+  f = ManifestRecord(handles_[0], "b");
+  EXPECT_EQ(f.file_creation_time, old_time);
+  EXPECT_GE(f.db_ownership_start_time, start);
+  EXPECT_LE(f.db_ownership_start_time, prepared);
+  EXPECT_EQ(DataFileProvenance::DecodeFrom(f.data_file_provenance), ingested);
+
+  // A file generated by a DB (here, another column family)
+  ASSERT_OK(Put(1, "c", "val"));
+  ASSERT_OK(Flush(1));
+  const FileMetaData src = ManifestRecord(handles_[1], "c");
+  ColumnFamilyMetaData src_meta;
+  db_->GetColumnFamilyMetaData(handles_[1], &src_meta);
+  ASSERT_EQ(src_meta.levels[0].files.size(), 1U);
+  const SstFileMetaData& src_file = src_meta.levels[0].files[0];
+  env_->MockSleepForSeconds(1000);
+  start = Now();
+  IngestExternalFileOptions ifo;
+  ifo.allow_db_generated_files = true;
+  ifo.snapshot_consistency = false;
+  ASSERT_OK(db_->IngestExternalFile(
+      handles_[0], {src_file.directory + "/" + src_file.relative_filename},
+      ifo));
+  f = ManifestRecord(handles_[0], "c");
+  EXPECT_EQ(f.file_creation_time, src.file_creation_time);
+  EXPECT_GE(f.db_ownership_start_time, start);
+  EXPECT_EQ(DataFileProvenance::DecodeFrom(f.data_file_provenance), ingested);
+}
+
+// bottommost_file_compaction_delay counts from when the DB began holding a
+// file, which for an ingested file is when it was ingested, not when its
+// contents were built
+TEST_F(ExternalSSTFileTimeTest, BottommostCompactionDelayFromIngestion) {
+  Options options = CurrentOptions();
+  options.compaction_style = kCompactionStyleLevel;
+  options.bottommost_file_compaction_delay = 5000;
+  env_->SetMockSleep();
+  CreateAndReopenWithCF({"src"}, options);
+
+  // A DB-generated file with nonzero sequence numbers, which ingestion keeps
+  ASSERT_OK(Put(1, "a", "val"));
+  ASSERT_OK(Put(1, "b", "val"));
+  ASSERT_OK(Flush(1));
+  // Only compactions of the ingested file are of interest
+  ASSERT_OK(
+      db_->SetOptions(handles_[1], {{"disable_auto_compactions", "true"}}));
+  ColumnFamilyMetaData src_meta;
+  db_->GetColumnFamilyMetaData(handles_[1], &src_meta);
+  ASSERT_EQ(src_meta.levels[0].files.size(), 1U);
+  const SstFileMetaData& src_file = src_meta.levels[0].files[0];
+  ASSERT_GT(src_file.largest_seqno, 0U);
+  // Keeps the file from being eligible for bottommost compaction until
+  // released
+  const Snapshot* snapshot = db_->GetSnapshot();
+
+  env_->MockSleepForSeconds(10000);
+  IngestExternalFileOptions ifo;
+  ifo.allow_db_generated_files = true;
+  ifo.snapshot_consistency = false;
+  ASSERT_OK(db_->IngestExternalFile(
+      handles_[0], {src_file.directory + "/" + src_file.relative_filename},
+      ifo));
+  ASSERT_EQ(NumTableFilesAtLevel(options.num_levels - 1, 0), 1);
+
+  std::atomic<int> bottommost_compactions{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "LevelCompactionPicker::PickCompaction:Return", [&](void* arg) {
+        Compaction* c = static_cast<Compaction*>(arg);
+        if (c->compaction_reason() == CompactionReason::kBottommostFiles) {
+          ++bottommost_compactions;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // Bump the published sequence number so that releasing the snapshot
+  // advances the oldest snapshot past the file's sequence numbers
+  ASSERT_OK(Put("y", "val"));
+  db_->ReleaseSnapshot(snapshot);
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  EXPECT_EQ(bottommost_compactions.load(), 0);
+
+  env_->MockSleepForSeconds(6000);
+  // Recompute files marked for compaction
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  EXPECT_EQ(bottommost_compactions.load(), 1);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
 }  // namespace ROCKSDB_NAMESPACE

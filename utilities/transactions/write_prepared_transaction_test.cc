@@ -12,11 +12,14 @@
 
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
+#include "file/file_util.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/db.h"
 #include "rocksdb/options.h"
+#include "rocksdb/sst_file_writer.h"
 #include "rocksdb/types.h"
+#include "rocksdb/utilities/checkpoint.h"
 #include "rocksdb/utilities/debug.h"
 #include "rocksdb/utilities/transaction.h"
 #include "rocksdb/utilities/transaction_db.h"
@@ -25,6 +28,7 @@
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "test_util/transaction_test_util.h"
+#include "util/defer.h"
 #include "util/mutexlock.h"
 #include "util/random.h"
 #include "util/string_util.h"
@@ -34,6 +38,11 @@
 #include "utilities/transactions/pessimistic_transaction_db.h"
 #include "utilities/transactions/transaction_test.h"
 #include "utilities/transactions/write_prepared_txn_db.h"
+
+#if USE_COROUTINES
+#include "folly/coro/BlockingWait.h"
+#include "rocksdb/coro_db.h"
+#endif
 
 using std::string;
 
@@ -314,7 +323,8 @@ TEST(CommitEntry64b, BasicTest) {
         uint64_t p = base + i + d;
         for (uint64_t c : {p, p + d / 2, p + d}) {
           uint64_t index = p % INDEX_SIZE;
-          CommitEntry before(p, c), after;
+          CommitEntry before(p, c);
+          CommitEntry after;
           CommitEntry64b entry64b(before, FORMAT);
           ok = entry64b.Parse(index, &after, FORMAT);
           ASSERT_TRUE(ok);
@@ -540,6 +550,111 @@ class WritePreparedTransactionTest
             std::get<4>(GetParam()), std::get<5>(GetParam())) {}
 };
 
+TEST_P(WritePreparedTransactionTest, SnapshotNewerVersionMetadataNotSupported) {
+  // Write-prepared DB-level snapshot reads require a custom visibility
+  // callback, so they must reject metadata tracking instead of forwarding past
+  // the transaction visibility layer.
+  assert(db);
+  ASSERT_OK(db->Put(WriteOptions(), "key", "value"));
+  const Snapshot* snapshot = db->GetSnapshot();
+  ReadOptions read_options;
+  read_options.snapshot = snapshot;
+
+  OutputMetadata output_metadata;
+  output_metadata.WantNewerVersionPresent();
+  std::string value;
+  ASSERT_TRUE(db->GetWithMetadata(read_options, "key", &value, &output_metadata)
+                  .IsNotSupported());
+
+  MultiGetOutputMetadata multiget_output_metadata;
+  multiget_output_metadata.WantNewerVersionPresent();
+  std::vector<Slice> keys{"key"};
+  std::vector<std::string> values;
+  const std::vector<Status> statuses = db->MultiGetWithMetadata(
+      read_options, keys, &values, &multiget_output_metadata);
+  ASSERT_TRUE(statuses[0].IsNotSupported());
+
+  PinnableWideColumns get_entity_result;
+  ASSERT_TRUE(db->GetEntityWithMetadata(read_options, "key", &get_entity_result,
+                                        &output_metadata)
+                  .IsNotSupported());
+
+  PinnableWideColumns entity_result;
+  Status entity_status;
+  db->MultiGetEntityWithMetadata(read_options, db->DefaultColumnFamily(),
+                                 keys.size(), keys.data(), &entity_result,
+                                 &entity_status, &multiget_output_metadata);
+  ASSERT_TRUE(entity_status.IsNotSupported()) << entity_status.ToString();
+
+  PinnableAttributeGroups attribute_groups;
+  attribute_groups.emplace_back(db->DefaultColumnFamily());
+  db->MultiGetEntityWithMetadata(read_options, keys.size(), keys.data(),
+                                 &attribute_groups, &multiget_output_metadata);
+  ASSERT_TRUE(attribute_groups[0].status().IsNotSupported())
+      << attribute_groups[0].status().ToString();
+
+  // Without an explicit snapshot, the base DB defaults forward to GetEntity /
+  // MultiGetEntity and leave newer_version_present false.
+  const WideColumns expected_columns{{kDefaultWideColumnName, "value"}};
+  ASSERT_OK(db->GetEntityWithMetadata(ReadOptions(), "key", &get_entity_result,
+                                      &output_metadata));
+  ASSERT_EQ(get_entity_result.columns(), expected_columns);
+  ASSERT_FALSE(*output_metadata.newer_version_present);
+
+  db->MultiGetEntityWithMetadata(ReadOptions(), db->DefaultColumnFamily(),
+                                 keys.size(), keys.data(), &entity_result,
+                                 &entity_status, &multiget_output_metadata);
+  ASSERT_OK(entity_status);
+  ASSERT_EQ(entity_result.columns(), expected_columns);
+  ASSERT_EQ(*multiget_output_metadata.newer_version_present,
+            std::vector<uint8_t>{0});
+
+  db->MultiGetEntityWithMetadata(ReadOptions(), keys.size(), keys.data(),
+                                 &attribute_groups, &multiget_output_metadata);
+  ASSERT_OK(attribute_groups[0].status());
+  ASSERT_EQ(attribute_groups[0].columns(), expected_columns);
+  ASSERT_EQ(*multiget_output_metadata.newer_version_present,
+            std::vector<uint8_t>{0});
+
+  db->ReleaseSnapshot(snapshot);
+}
+
+TEST_P(WritePreparedTransactionTest,
+       NewIteratorsRejectsTableFilterWithRangeConversion) {
+  options.min_tombstones_for_range_conversion = 2;
+  ASSERT_OK(ReOpenNoDelete());
+
+  std::function<bool(const TableProperties&)> table_filter =
+      [](const TableProperties&) { return true; };
+  ReadOptions read_options;
+  read_options.table_filter = &table_filter;
+  const std::vector<ReadOptions> per_cf_read_options = {read_options};
+  const std::vector<ColumnFamilyHandle*> column_families = {
+      db->DefaultColumnFamily()};
+  std::vector<Iterator*> iterators;
+  const Status s =
+      db->NewIterators(per_cf_read_options, column_families, &iterators);
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  ASSERT_TRUE(iterators.empty());
+}
+
+TEST_P(WritePreparedTransactionTest, NewIteratorsRejectsTailing) {
+  ReadOptions read_options;
+  read_options.tailing = true;
+  const std::vector<ColumnFamilyHandle*> column_families = {
+      db->DefaultColumnFamily()};
+  std::vector<Iterator*> iterators;
+
+  Status s = db->NewIterators(read_options, column_families, &iterators);
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  ASSERT_TRUE(iterators.empty());
+
+  s = db->NewIterators(std::vector<ReadOptions>{read_options}, column_families,
+                       &iterators);
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  ASSERT_TRUE(iterators.empty());
+}
+
 #if !defined(ROCKSDB_VALGRIND_RUN) || defined(ROCKSDB_FULL_VALGRIND_RUN)
 class SnapshotConcurrentAccessTest
     : public WritePreparedTransactionTestBase,
@@ -577,7 +692,7 @@ class SeqAdvanceConcurrentTest
         split_id_(std::get<4>(GetParam())),
         split_cnt_(std::get<5>(GetParam())) {
     special_env.skip_fsync_ = true;
-  };
+  }
 
  protected:
   // A test is split into split_cnt_ tests, each identified with split_id_ where
@@ -725,12 +840,49 @@ INSTANTIATE_TEST_CASE_P(
 
 #endif  // !defined(ROCKSDB_VALGRIND_RUN) || defined(ROCKSDB_FULL_VALGRIND_RUN)
 
+#if USE_COROUTINES
+TEST_P(WritePreparedTransactionTest, CoroutineReadsDoNotExposeUncommittedData) {
+  options.read_io_executor_threads = 1;
+  ASSERT_OK(ReOpen());
+  ASSERT_OK(db->Put(WriteOptions(), "key", "committed"));
+  std::unique_ptr<Transaction> transaction(
+      db->BeginTransaction(WriteOptions()));
+  ASSERT_NE(nullptr, transaction);
+  ASSERT_OK(transaction->SetName("txn"));
+  ASSERT_OK(transaction->Put("key", "uncommitted"));
+  ASSERT_OK(transaction->Prepare());
+
+  PinnableSlice value;
+  Status status = folly::coro::blockingWait(
+      CoroDB::CoGet(db, ReadOptions(), db->DefaultColumnFamily(), "key", &value,
+                    /*timestamp=*/nullptr));
+
+  ColumnFamilyHandle* column_families[] = {db->DefaultColumnFamily(),
+                                           db->DefaultColumnFamily()};
+  const Slice keys[] = {Slice("key"), Slice("key")};
+  PinnableSlice values[2];
+  Status statuses[2];
+  folly::coro::blockingWait(CoroDB::CoMultiGet(
+      db, ReadOptions(), 2, column_families, keys, values,
+      /*timestamps=*/nullptr, statuses, /*sorted_input=*/false));
+
+  ASSERT_OK(transaction->Rollback());
+  ASSERT_OK(status);
+  ASSERT_EQ("committed", value.ToString());
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ("committed", values[0].ToString());
+  ASSERT_EQ("committed", values[1].ToString());
+}
+#endif  // USE_COROUTINES
+
 TEST_P(WritePreparedTransactionTest, CommitMap) {
   WritePreparedTxnDB* wp_db = dynamic_cast<WritePreparedTxnDB*>(db);
   ASSERT_NE(wp_db, nullptr);
   ASSERT_NE(wp_db->db_impl_, nullptr);
   size_t size = wp_db->COMMIT_CACHE_SIZE;
-  CommitEntry c = {5, 12}, e;
+  CommitEntry c = {5, 12};
+  CommitEntry e;
   bool evicted = wp_db->AddCommitEntry(c.prep_seq % size, c, &e);
   ASSERT_FALSE(evicted);
 
@@ -782,7 +934,10 @@ TEST_P(WritePreparedTransactionTest, MaybeUpdateOldCommitMap) {
   // nonexistence could be interpreted as committed in the snapshot while it is
   // not true. We keep such entries around by adding them to the
   // old_commit_map_.
-  uint64_t p /*prepare*/, c /*commit*/, s /*snapshot*/, ns /*next_snapshot*/;
+  uint64_t p /*prepare*/;
+  uint64_t c /*commit*/;
+  uint64_t s /*snapshot*/;
+  uint64_t ns /*next_snapshot*/;
   p = 10l, c = 15l, s = 20l, ns = 21l;
   MaybeUpdateOldCommitMapTestWithNext(p, c, s, ns, false);
   // If we do not expect the old commit map to be updated, try also with a next
@@ -1020,7 +1175,7 @@ TEST_P(WritePreparedTransactionTest, DoubleSnapshot) {
   wp_db->ReleaseSnapshot(snapshot3);
 }
 
-size_t UniqueCnt(std::vector<SequenceNumber> vec) {
+size_t UniqueCnt(const std::vector<SequenceNumber>& vec) {
   std::set<SequenceNumber> aset;
   for (auto i : vec) {
     aset.insert(i);
@@ -1492,6 +1647,65 @@ TEST_P(WritePreparedTransactionTest, MaxCatchupWithUnbackedSnapshot) {
   db->ReleaseSnapshot(snap);
 }
 
+// A MultiGet batch without ReadOptions::snapshot registers one snapshot. In a
+// rare race, a concurrent commit-cache eviction moves future_max_evicted_seq_
+// to or past the new snapshot's sequence number. GetSnapshot() would then
+// prepare and commit empty transactions to move the sequence number forward.
+// The MultiGet path does not write, so the batch returns TryAgain for every key
+// instead, and it leaves no snapshot behind.
+TEST_P(WritePreparedTransactionTest, MultiGetEvictionRaceReturnsTryAgain) {
+  options.statistics = CreateDBStatistics();
+  ASSERT_OK(ReOpen());
+  WritePreparedTxnDB* wp_db = dynamic_cast<WritePreparedTxnDB*>(db);
+  ASSERT_NE(nullptr, wp_db);
+  ASSERT_OK(db->Put(WriteOptions(), "a", "va"));
+  ASSERT_OK(db->Put(WriteOptions(), "b", "vb"));
+  ColumnFamilyHandle* column_families[] = {db->DefaultColumnFamily(),
+                                           db->DefaultColumnFamily()};
+  const Slice keys[] = {"a", "b"};
+
+  const SequenceNumber last_seq = db->GetLatestSequenceNumber();
+  const SequenceNumber last_published =
+      wp_db->db_impl_->GetLastPublishedSequence();
+  const SequenceNumber old_future_max = wp_db->future_max_evicted_seq_.load();
+  ASSERT_LT(old_future_max, last_published);
+  // Simulate the race: right after the batch snapshot is taken, move
+  // future_max_evicted_seq_ to the last published sequence number, which is
+  // the snapshot's sequence number, as a concurrent AdvanceMaxEvictedSeq
+  // would.
+  SyncPoint::GetInstance()->SetCallBack(
+      "WritePreparedTxnDB::GetSnapshotInternal:first", [&](void*) {
+        wp_db->future_max_evicted_seq_.store(
+            wp_db->db_impl_->GetLastPublishedSequence());
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  PinnableSlice values[2];
+  Status statuses[2];
+  db->MultiGet(ReadOptions(), 2, column_families, keys, values, statuses);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_EQ(Status::Code::kTryAgain, statuses[0].code());
+  ASSERT_EQ(Status::Code::kTryAgain, statuses[1].code());
+  ASSERT_EQ(1, options.statistics->getTickerCount(TXN_GET_TRY_AGAIN));
+  // MultiGet wrote nothing and released its snapshot.
+  ASSERT_EQ(last_seq, db->GetLatestSequenceNumber());
+  ASSERT_EQ(last_published, wp_db->db_impl_->GetLastPublishedSequence());
+  uint64_t num_snapshots = 0;
+  ASSERT_TRUE(
+      db->GetIntProperty(DB::Properties::kNumSnapshots, &num_snapshots));
+  ASSERT_EQ(0, num_snapshots);
+
+  // Without the race, the same batch reads both keys.
+  wp_db->future_max_evicted_seq_.store(old_future_max);
+  PinnableSlice retry_values[2];
+  db->MultiGet(ReadOptions(), 2, column_families, keys, retry_values, statuses);
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ("va", retry_values[0].ToString());
+  ASSERT_EQ("vb", retry_values[1].ToString());
+}
+
 // Check that old_commit_map_ cleanup works correctly if the snapshot equals
 // max_evicted_seq_.
 TEST_P(WritePreparedTransactionTest, CleanupSnapshotEqualToMax) {
@@ -1619,7 +1833,8 @@ TEST_P(WritePreparedTransactionTest, SmallestUnCommittedSeq) {
   PinnableSlice pinnable_val;
   WriteOptions write_options;
   TransactionOptions txn_options;
-  std::vector<Transaction*> txns, committed_txns;
+  std::vector<Transaction*> txns;
+  std::vector<Transaction*> committed_txns;
 
   const int cnt = 100;
   for (int i = 0; i < cnt; i++) {
@@ -2220,7 +2435,7 @@ TEST_P(WritePreparedTransactionTest, IsInSnapshot) {
   }
 }
 
-void ASSERT_SAME(ReadOptions roptions, TransactionDB* db, Status exp_s,
+void ASSERT_SAME(ReadOptions roptions, TransactionDB* db, const Status& exp_s,
                  PinnableSlice& exp_v, Slice key) {
   Status s;
   PinnableSlice v;
@@ -2245,7 +2460,7 @@ void ASSERT_SAME(ReadOptions roptions, TransactionDB* db, Status exp_s,
   }
 }
 
-void ASSERT_SAME(TransactionDB* db, Status exp_s, PinnableSlice& exp_v,
+void ASSERT_SAME(TransactionDB* db, const Status& exp_s, PinnableSlice& exp_v,
                  Slice key) {
   ASSERT_SAME(ReadOptions(), db, exp_s, exp_v, key);
 }
@@ -2416,6 +2631,56 @@ TEST_P(WritePreparedTransactionTest, RollbackPreparedAfterCommitWriteFailure) {
   ASSERT_OK(ReOpenNoDelete());
 }
 
+TEST_P(WritePreparedTransactionTest, RollbackPreparedWithReadError) {
+  // Rolling back a prepared transaction reads the pre-transaction value of
+  // each written key. A retryable read IO error during that lookup must be
+  // returned to the caller with the transaction still PREPARED so that
+  // rollback can be retried.
+  BlockBasedTableOptions bbto;
+  bbto.no_block_cache = true;
+  options.table_factory.reset(NewBlockBasedTableFactory(bbto));
+  ASSERT_OK(ReOpen());
+  fault_fs->SetFileTypesExcludedFromFaultInjection({FileType::kInfoLogFile});
+
+  ASSERT_OK(db->Put(WriteOptions(), "key", "value"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+
+  TransactionOptions txn_options;
+  std::unique_ptr<Transaction> txn(
+      db->BeginTransaction(WriteOptions(), txn_options));
+  ASSERT_NE(nullptr, txn);
+  ASSERT_OK(txn->SetName("rollback_read_error"));
+  ASSERT_OK(txn->Delete("key"));
+  ASSERT_OK(txn->Prepare());
+
+  fault_fs->SetThreadLocalErrorContext(FaultInjectionIOType::kRead,
+                                       /*seed=*/0, /*one_in=*/1,
+                                       /*retryable=*/true,
+                                       /*has_data_loss=*/false);
+  fault_fs->EnableThreadLocalErrorInjection(FaultInjectionIOType::kRead);
+  const Status rollback_s = txn->Rollback();
+  fault_fs->DisableThreadLocalErrorInjection(FaultInjectionIOType::kRead);
+
+  ASSERT_NOK(rollback_s);
+  ASSERT_TRUE(rollback_s.IsIOError()) << rollback_s.ToString();
+  ASSERT_TRUE(FaultInjectionTestFS::IsInjectedError(rollback_s))
+      << rollback_s.ToString();
+  ASSERT_GE(fault_fs->GetAndResetInjectedThreadLocalErrorCount(
+                FaultInjectionIOType::kRead),
+            1);
+
+  ASSERT_OK(txn->Rollback());
+  txn.reset();
+
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "key", &value));
+  ASSERT_EQ("value", value);
+
+  ASSERT_OK(ReOpenNoDelete());
+  ASSERT_OK(db->Get(ReadOptions(), "key", &value));
+  ASSERT_EQ("value", value);
+}
+
 TEST_P(WritePreparedTransactionTest, DisableGCDuringRecovery) {
   // Use large buffer to avoid memtable flush after 1024 insertions
   options.write_buffer_size = 1024 * 1024;
@@ -2473,7 +2738,7 @@ TEST_P(WritePreparedTransactionTest, CompactionShouldKeepUncommittedKeys) {
   // Keep track of expected sequence number.
   SequenceNumber expected_seq = 0;
 
-  auto add_key = [&](std::function<Status()> func) {
+  auto add_key = [&](const std::function<Status()>& func) {
     ASSERT_OK(func());
     expected_seq++;
     if (options.two_write_queues) {
@@ -2891,7 +3156,7 @@ TEST_P(WritePreparedTransactionTest, ReleaseEarliestSnapshotDuringCompaction) {
 }
 
 TEST_P(WritePreparedTransactionTest,
-       ReleaseEarliestSnapshotDuringCompaction_WithSD) {
+       ReleaseEarliestSnapshotDuringCompactionWithSD) {
   constexpr size_t kSnapshotCacheBits = 7;  // same as default
   constexpr size_t kCommitCacheBits = 0;    // minimum commit cache
   UpdateTransactionDBOptions(kSnapshotCacheBits, kCommitCacheBits);
@@ -2943,7 +3208,7 @@ TEST_P(WritePreparedTransactionTest,
 }
 
 TEST_P(WritePreparedTransactionTest,
-       ReleaseEarliestSnapshotDuringCompaction_WithSD2) {
+       ReleaseEarliestSnapshotDuringCompactionWithSD2) {
   constexpr size_t kSnapshotCacheBits = 7;  // same as default
   constexpr size_t kCommitCacheBits = 0;    // minimum commit cache
   UpdateTransactionDBOptions(kSnapshotCacheBits, kCommitCacheBits);
@@ -2991,7 +3256,7 @@ TEST_P(WritePreparedTransactionTest,
 }
 
 TEST_P(WritePreparedTransactionTest,
-       ReleaseEarliestSnapshotDuringCompaction_WithDelete) {
+       ReleaseEarliestSnapshotDuringCompactionWithDelete) {
   constexpr size_t kSnapshotCacheBits = 7;  // same as default
   constexpr size_t kCommitCacheBits = 0;    // minimum commit cache
   UpdateTransactionDBOptions(kSnapshotCacheBits, kCommitCacheBits);
@@ -3082,7 +3347,7 @@ TEST_P(WritePreparedTransactionTest,
 }
 
 TEST_P(WritePreparedTransactionTest,
-       ReleaseEarliestWriteConflictSnapshot_SingleDelete) {
+       ReleaseEarliestWriteConflictSnapshotSingleDelete) {
   constexpr size_t kSnapshotCacheBits = 7;  // same as default
   constexpr size_t kCommitCacheBits = 0;    // minimum commit cache
   UpdateTransactionDBOptions(kSnapshotCacheBits, kCommitCacheBits);
@@ -4115,37 +4380,37 @@ TEST_P(WritePreparedTransactionTest, BasicRollbackDeletionTypeCb) {
 
 // Test that we can change write policy from WriteCommitted to WritePrepared
 // after a clean shutdown (which would empty the WAL)
-TEST_P(WritePreparedTransactionTest, WP_WC_DBBackwardCompatibility) {
+TEST_P(WritePreparedTransactionTest, WPWCDBBackwardCompatibility) {
   bool empty_wal = true;
   CrossCompatibilityTest(WRITE_COMMITTED, WRITE_PREPARED, empty_wal);
 }
 
 // Test that we fail fast if WAL is not emptied between changing the write
 // policy from WriteCommitted to WritePrepared
-TEST_P(WritePreparedTransactionTest, WP_WC_WALBackwardIncompatibility) {
+TEST_P(WritePreparedTransactionTest, WPWCWALBackwardIncompatibility) {
   bool empty_wal = true;
   CrossCompatibilityTest(WRITE_COMMITTED, WRITE_PREPARED, !empty_wal);
 }
 
 // Test that we can change write policy from WritePrepare back to WriteCommitted
 // after a clean shutdown (which would empty the WAL)
-TEST_P(WritePreparedTransactionTest, WC_WP_ForwardCompatibility) {
+TEST_P(WritePreparedTransactionTest, WCWPForwardCompatibility) {
   bool empty_wal = true;
   CrossCompatibilityTest(WRITE_PREPARED, WRITE_COMMITTED, empty_wal);
 }
 
 // Test that we fail fast if WAL is not emptied between changing the write
 // policy from WriteCommitted to WritePrepared
-TEST_P(WritePreparedTransactionTest, WC_WP_WALForwardIncompatibility) {
+TEST_P(WritePreparedTransactionTest, WCWPWALForwardIncompatibility) {
   bool empty_wal = true;
   CrossCompatibilityTest(WRITE_PREPARED, WRITE_COMMITTED, !empty_wal);
 }
 
-// With insert_seq = read iterator seqno, insertion depends on the latest
-// published read seq. In one-write-queue mode, the latest read seq reaches the
-// prepared seq, so insertion is blocked. In two-write-queues mode, the latest
-// published seq can still lag the prepared seq, so insertion remains safe and
-// is allowed.
+// This test scans point tombstones in both directions while a WritePrepared
+// transaction is prepared and not yet committed. A converted range tombstone
+// gets the scan's read sequence number. It expects one converted range
+// tombstone only with two write queues and ordered writes, where the latest
+// published sequence number can still be below the prepare sequence number.
 TEST_P(WritePreparedTransactionTest, RangeTombstoneInsertionWithWritePrepared) {
   for (bool forward : {true, false}) {
     SCOPED_TRACE(forward ? "forward" : "reverse");
@@ -4182,9 +4447,15 @@ TEST_P(WritePreparedTransactionTest, RangeTombstoneInsertionWithWritePrepared) {
     ASSERT_OK(txn->Put("z", "txn_val"));
     ASSERT_OK(txn->Prepare());
 
-    // Pre-commit: one-write-queue mode publishes the prepare seq to readers,
-    // so insertion must be discarded. Two-write-queues mode can still expose
-    // an older published seq to readers, so insertion remains safe.
+    // Before the commit, the test scans the point deletes in three
+    // configurations:
+    // - One write queue: the scan's read sequence number is at or above the
+    //   prepare sequence number, so the transaction guard discards the
+    //   conversion.
+    // - Two write queues with ordered writes: the scan reads below the
+    //   prepare sequence number and inserts one range tombstone.
+    // - unordered_write, which also uses two write queues: the iterator turns
+    //   conversion off, so nothing is inserted.
     {
       ReadOptions read_opts;
       std::unique_ptr<Iterator> iter(db->NewIterator(read_opts));
@@ -4197,12 +4468,16 @@ TEST_P(WritePreparedTransactionTest, RangeTombstoneInsertionWithWritePrepared) {
       }
       EXPECT_OK(iter->status());
     }
-    const size_t expected_insertions = options.two_write_queues ? 1u : 0u;
+    const bool expect_insertion =
+        options.two_write_queues && !options.unordered_write;
+    const size_t expected_insertions = expect_insertion ? 1u : 0u;
     EXPECT_EQ(
         options.statistics->getTickerCount(READ_PATH_RANGE_TOMBSTONES_INSERTED),
         expected_insertions);
+    // EXPECT, not ASSERT: an early return would leave the transaction
+    // prepared when the fixture closes the DB.
     EXPECT_EQ(inserted_ranges.size(), expected_insertions);
-    if (options.two_write_queues) {
+    if (expect_insertion && inserted_ranges.size() == 1) {
       EXPECT_EQ(inserted_ranges[0].first, "c");
       EXPECT_EQ(inserted_ranges[0].second, "h");
     }
@@ -4213,10 +4488,17 @@ TEST_P(WritePreparedTransactionTest, RangeTombstoneInsertionWithWritePrepared) {
   }
 }
 
-// When prepared entries have seqno <= max_tombstone_seq, range tombstone
-// insertion is blocked to prevent covering invisible prepared entries.
+// A transaction that is prepared but not committed keeps min_uncommitted at
+// or below its prepare sequence number. MaybeInsertRangeTombstone() refuses a
+// conversion at or above min_uncommitted, so a converted range tombstone
+// cannot cover the prepared entry, which the scan does not see.
 TEST_P(WritePreparedTransactionTest,
        RangeTombstoneInsertionBlockedByPreparedEntry) {
+  if (options.unordered_write) {
+    ROCKSDB_GTEST_BYPASS(
+        "unordered_write turns conversion off, so the guard is not reached");
+    return;
+  }
   for (bool forward : {true, false}) {
     SCOPED_TRACE(forward ? "forward" : "reverse");
     options.min_tombstones_for_range_conversion = 4;
@@ -4237,7 +4519,8 @@ TEST_P(WritePreparedTransactionTest,
     ASSERT_OK(txn->Prepare());
 
     // Now delete 5 contiguous keys -- these tombstones get seqnos AFTER
-    // the prepare_seq, so max_tombstone_seq >= min_uncommitted.
+    // the prepare_seq, so the scan's read sequence number is above
+    // min_uncommitted.
     for (char c = 'c'; c <= 'g'; c++) {
       ASSERT_OK(db->Delete(WriteOptions(), std::string(1, c)));
     }
@@ -4264,12 +4547,19 @@ TEST_P(WritePreparedTransactionTest,
   }
 }
 
-// Regression test: when range tombstone insertion bumps the seqno to
-// earliest_seq of the active memtable, it can shadow a prepared-but-
-// uncommitted Put whose prepare_seq falls between range_tomb_max_seq_
-// and earliest_seq.  After the txn commits, the Put is incorrectly hidden.
+// Regression test: a conversion must not hide a prepared but uncommitted Put
+// that the scan cannot see. A conversion is inserted at the scan's read
+// sequence number. MaybeInsertRangeTombstone() refuses it when that number is
+// at or above min_uncommitted; otherwise it is below the prepare sequence
+// number and does not cover the Put. After the transaction commits, the Put
+// must be visible.
 TEST_P(WritePreparedTransactionTest,
        RangeTombstoneSeqnoBumpShadowsPreparedWrite) {
+  if (options.unordered_write) {
+    ROCKSDB_GTEST_BYPASS(
+        "unordered_write turns conversion off, so the guard is not reached");
+    return;
+  }
   for (bool forward : {true, false}) {
     SCOPED_TRACE(forward ? "forward" : "reverse");
     options.min_tombstones_for_range_conversion = 2;
@@ -4303,10 +4593,8 @@ TEST_P(WritePreparedTransactionTest,
     // high earliest_seq.
     ASSERT_OK(db->Put(WriteOptions(), "z_dummy", "dummy"));
 
-    // Step 5: Iterate to trigger MaybeInsertRangeTombstone.
-    // The tombstones have max_seq < min_uncommitted (prepare_seq),
-    // so the check passes.  But insert_seq gets bumped to earliest_seq
-    // of the new memtable, which is > prepare_seq.
+    // Step 5: Iterate to trigger MaybeInsertRangeTombstone(), which refuses a
+    // conversion at or above min_uncommitted.
     {
       ReadOptions read_opts;
       std::unique_ptr<Iterator> iter(db->NewIterator(read_opts));
@@ -4324,19 +4612,548 @@ TEST_P(WritePreparedTransactionTest,
     ASSERT_OK(txn->Commit());
 
     // Step 7: The committed Put("e", "txn_value") should be visible.
-    // BUG: If the range tombstone was inserted with a bumped seqno >
-    // prepare_seq, it shadows this committed write.
+    // A range tombstone over "e" at a sequence number above prepare_seq
+    // would hide this committed write.
     std::string value;
     ASSERT_OK(db->Get(ReadOptions(), "e", &value));
     ASSERT_EQ(value, "txn_value");
   }
 }
 
+// See TestBaseDBScanOverUncommittedDelete() in transaction_test.h.
+TEST_P(WritePreparedTransactionTest,
+       RangeTombstoneInsertionOverPreparedDeleteFromBaseDB) {
+  TestBaseDBScanOverUncommittedDelete(/*prepare=*/true);
+}
+
+// See TestBaseDBScanSkipsPendingPrepare() in transaction_test.h.
+TEST_P(WritePreparedTransactionTest,
+       RangeTombstoneInsertionSkipsPendingPrepareFromBaseDB) {
+  TestBaseDBScanSkipsPendingPrepare();
+}
+
+namespace {
+// Two column families holding value1/cf2_value1, a prepared but uncommitted
+// transaction writing value2/cf2_value2 over them, and a snapshot taken above
+// the prepared sequence.
+struct PreparedEntityScenario {
+  ColumnFamilyHandle* cf2 = nullptr;
+  std::unique_ptr<Transaction> txn;
+  const Snapshot* snapshot = nullptr;
+  ReadOptions snapshot_read_options;
+
+  void TearDown(DB* db) {
+    txn.reset();  // References cf2, so it has to go before the handle.
+    db->ReleaseSnapshot(snapshot);
+    ASSERT_OK(db->DestroyColumnFamilyHandle(cf2));
+  }
+};
+
+void SetUpPreparedEntityScenario(TransactionDB* db, const Options& options,
+                                 PreparedEntityScenario* scenario) {
+  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(options), "cf2",
+                                   &scenario->cf2));
+
+  WriteOptions write_options;
+  ASSERT_OK(db->Put(write_options, "key1", "value1"));
+  ASSERT_OK(db->Put(write_options, scenario->cf2, "key1", "cf2_value1"));
+
+  scenario->txn.reset(
+      db->BeginTransaction(write_options, TransactionOptions()));
+  ASSERT_NE(scenario->txn, nullptr);
+  ASSERT_OK(scenario->txn->SetName("prepared_txn"));
+  ASSERT_OK(scenario->txn->Put("key1", "value2"));
+  ASSERT_OK(scenario->txn->Put(scenario->cf2, "key1", "cf2_value2"));
+  ASSERT_OK(scenario->txn->Prepare());
+
+  // Publishes a sequence number above the prepared one. Without it the
+  // two_write_queues configurations leave the prepared sequence unpublished,
+  // hence above the snapshot, where a plain sequence check hides it anyway.
+  ASSERT_OK(db->Put(write_options, "unrelated_key", "unrelated_value"));
+
+  scenario->snapshot = db->GetSnapshot();
+  ASSERT_NE(scenario->snapshot, nullptr);
+  scenario->snapshot_read_options.snapshot = scenario->snapshot;
+}
+
+// Verifies `key` in both column families through both GetEntity overloads.
+void VerifyGetEntity(DB* db, const ReadOptions& read_options,
+                     ColumnFamilyHandle* cf2, const Slice& key,
+                     const std::string& expected_default,
+                     const std::string& expected_cf2) {
+  {
+    PinnableWideColumns columns;
+    ASSERT_OK(
+        db->GetEntity(read_options, db->DefaultColumnFamily(), key, &columns));
+    ASSERT_FALSE(columns.columns().empty());
+    ASSERT_EQ(columns.columns()[0].value().ToString(), expected_default);
+  }
+
+  PinnableAttributeGroups result;
+  result.emplace_back(db->DefaultColumnFamily());
+  result.emplace_back(cf2);
+  ASSERT_OK(db->GetEntity(read_options, key, &result));
+  // Read both statuses before asserting on values, so that a mismatch fails
+  // the test instead of aborting an ASSERT_STATUS_CHECKED build.
+  ASSERT_OK(result[0].status());
+  ASSERT_OK(result[1].status());
+  ASSERT_FALSE(result[0].columns().empty());
+  ASSERT_EQ(result[0].columns()[0].value().ToString(), expected_default);
+  ASSERT_FALSE(result[1].columns().empty());
+  ASSERT_EQ(result[1].columns()[0].value().ToString(), expected_cf2);
+}
+
+#if USE_COROUTINES
+// Coroutine counterpart of VerifyGetEntity, covering the same two overrides.
+void CoVerifyGetEntity(DB* db, const ReadOptions& read_options,
+                       ColumnFamilyHandle* cf2, const Slice& key,
+                       const std::string& expected_default,
+                       const std::string& expected_cf2) {
+  {
+    PinnableWideColumns columns;
+    ASSERT_OK(folly::coro::blockingWait(CoroDB::CoGetEntity(
+        db, read_options, db->DefaultColumnFamily(), key, &columns)));
+    ASSERT_FALSE(columns.columns().empty());
+    ASSERT_EQ(columns.columns()[0].value().ToString(), expected_default);
+  }
+
+  PinnableAttributeGroups result;
+  result.emplace_back(db->DefaultColumnFamily());
+  result.emplace_back(cf2);
+  ASSERT_OK(folly::coro::blockingWait(
+      CoroDB::CoGetEntity(db, read_options, key, &result)));
+  ASSERT_OK(result[0].status());
+  ASSERT_OK(result[1].status());
+  ASSERT_FALSE(result[0].columns().empty());
+  ASSERT_EQ(result[0].columns()[0].value().ToString(), expected_default);
+  ASSERT_FALSE(result[1].columns().empty());
+  ASSERT_EQ(result[1].columns()[0].value().ToString(), expected_cf2);
+}
+#endif  // USE_COROUTINES
+}  // namespace
+
+// GetEntity must not expose a prepared-but-uncommitted write. It sits below
+// the reader's snapshot, so only WritePreparedTxnReadCallback can hide it.
+TEST_P(WritePreparedTransactionTest, GetEntitySkipsPreparedUncommitted) {
+  PreparedEntityScenario scenario;
+  ASSERT_NO_FATAL_FAILURE(SetUpPreparedEntityScenario(db, options, &scenario));
+  ColumnFamilyHandle* cf2 = scenario.cf2;
+
+  {
+    SCOPED_TRACE("prepared, not yet committed");
+    VerifyGetEntity(db, scenario.snapshot_read_options, cf2, "key1", "value1",
+                    "cf2_value1");
+    VerifyGetEntity(db, ReadOptions(), cf2, "key1", "value1", "cf2_value1");
+  }
+
+  {
+    SCOPED_TRACE("null column family handle");
+    // A null handle fails the query without any column family being read.
+    PinnableAttributeGroups result;
+    result.emplace_back(db->DefaultColumnFamily());
+    result.emplace_back(nullptr);
+    Status s = db->GetEntity(scenario.snapshot_read_options, "key1", &result);
+    ASSERT_TRUE(s.IsInvalidArgument());
+    ASSERT_TRUE(result[1].status().IsInvalidArgument());
+    ASSERT_TRUE(result[0].status().IsIncomplete());
+  }
+
+  ASSERT_OK(scenario.txn->Commit());
+
+  {
+    SCOPED_TRACE("committed after the snapshot was taken");
+    VerifyGetEntity(db, scenario.snapshot_read_options, cf2, "key1", "value1",
+                    "cf2_value1");
+    VerifyGetEntity(db, ReadOptions(), cf2, "key1", "value2", "cf2_value2");
+  }
+
+  scenario.TearDown(db);
+}
+
+// Transaction entity reads must apply the same WritePrepared visibility rules
+// as their value-only counterparts.
+TEST_P(WritePreparedTransactionTest, TxnGetEntitySkipsPreparedUncommitted) {
+  PreparedEntityScenario scenario;
+  ASSERT_NO_FATAL_FAILURE(SetUpPreparedEntityScenario(db, options, &scenario));
+
+  std::unique_ptr<Transaction> reader(db->BeginTransaction(WriteOptions()));
+  ASSERT_NE(reader, nullptr);
+
+  {
+    SCOPED_TRACE("prepared, not yet committed");
+    EXPECT_NO_FATAL_FAILURE(VerifyTxnGetEntity(
+        reader.get(), scenario.snapshot_read_options, "key1", "value1"));
+    EXPECT_NO_FATAL_FAILURE(
+        VerifyTxnGetEntity(reader.get(), ReadOptions(), "key1", "value1"));
+  }
+
+  ASSERT_OK(scenario.txn->Commit());
+
+  {
+    SCOPED_TRACE("committed after the snapshot was taken");
+    EXPECT_NO_FATAL_FAILURE(VerifyTxnGetEntity(
+        reader.get(), scenario.snapshot_read_options, "key1", "value1"));
+    EXPECT_NO_FATAL_FAILURE(
+        VerifyTxnGetEntity(reader.get(), ReadOptions(), "key1", "value2"));
+    EXPECT_NO_FATAL_FAILURE(VerifyTxnGetEntityForUpdate(
+        reader.get(), scenario.snapshot_read_options, "key1", "value1"));
+  }
+
+  reader.reset();
+  scenario.TearDown(db);
+}
+
+#if USE_COROUTINES
+TEST_P(WritePreparedTransactionTest, GetEntityCoroutine) {
+  options.env = Env::Default();
+  // CoroDB::CoGetEntity silently falls back to the synchronous DB API when the
+  // FileSystem exposes no read executor, and the executor is only created by
+  // SetReadIOExecutorThreads. Without this the test would pass while never
+  // entering GetEntityCoroutine.
+  options.env->GetFileSystem()->SetReadIOExecutorThreads(1);
+  if (options.env->GetFileSystem()->GetReadExecutor() == nullptr) {
+    ROCKSDB_GTEST_SKIP(
+        "FileSystem has no read executor; coroutine reads would fall back to "
+        "the synchronous path");
+    return;
+  }
+  ASSERT_OK(ReOpen());
+
+  ASSERT_NE(nullptr, db->GetCoroDB());
+  ASSERT_NE(nullptr, db->GetFileSystem()->GetReadExecutor());
+
+  PreparedEntityScenario scenario;
+  ASSERT_NO_FATAL_FAILURE(SetUpPreparedEntityScenario(db, options, &scenario));
+  ColumnFamilyHandle* cf2 = scenario.cf2;
+
+  // Each scenario runs through both the synchronous and the coroutine
+  // overrides, so the two are held to the same expectations under one env.
+  auto verify = [&](const ReadOptions& read_options,
+                    const std::string& expected_default,
+                    const std::string& expected_cf2) {
+    VerifyGetEntity(db, read_options, cf2, "key1", expected_default,
+                    expected_cf2);
+    CoVerifyGetEntity(db, read_options, cf2, "key1", expected_default,
+                      expected_cf2);
+  };
+
+  {
+    SCOPED_TRACE("prepared, not yet committed");
+    verify(scenario.snapshot_read_options, "value1", "cf2_value1");
+    verify(ReadOptions(), "value1", "cf2_value1");
+  }
+
+  ASSERT_OK(scenario.txn->Commit());
+
+  {
+    SCOPED_TRACE("committed after the snapshot was taken");
+    verify(scenario.snapshot_read_options, "value1", "cf2_value1");
+    verify(ReadOptions(), "value2", "cf2_value2");
+  }
+
+  scenario.TearDown(db);
+}
+#endif  // USE_COROUTINES
+
+// With two_write_queues, the commit of a prepared transaction writes its commit
+// marker through the second write queue. The commit marker allocates and
+// publishes a sequence number, but LastSequence() does not include it. The
+// helper CommitPreparedTransactions(n) commits n prepared transactions one
+// after the other, so that the last allocated sequence is n above
+// LastSequence(). With one write queue, LastSequence() is the newest sequence
+// number in use, and the tests check the same results. WriteUnprepared
+// transactions commit in the same way.
+class WritePreparedIngestionTest : public WritePreparedTransactionTest {
+ public:
+  // Removes the other DB, the export directory and the input files, also when
+  // a test stops early.
+  ~WritePreparedIngestionTest() override {
+    Options src_options;
+    src_options.env = options.env;
+    EXPECT_OK(DestroyDB(src_name_, src_options));
+    Status s = DestroyDir(options.env, export_dir_);
+    EXPECT_TRUE(s.ok() || s.IsNotFound()) << s.ToString();
+    for (const std::string& file : {ingest_file_, db_generated_file_}) {
+      if (options.env->FileExists(file).ok()) {
+        EXPECT_OK(options.env->DeleteFile(file));
+      }
+    }
+  }
+
+ protected:
+  DBImpl* GetDBImpl() {
+    return static_cast_with_check<DBImpl>(db->GetRootDB());
+  }
+
+  VersionSet* GetVersionSet() { return GetDBImpl()->GetVersionSet(); }
+
+  SequenceNumber LastPublished() {
+    return GetDBImpl()->GetLastPublishedSequence();
+  }
+
+  void CommitPreparedTransactions(int n) {
+    std::vector<std::unique_ptr<Transaction>> txns;
+    for (int i = 0; i < n; i++) {
+      txns.emplace_back(db->BeginTransaction(WriteOptions()));
+      ASSERT_OK(txns.back()->SetName("txn" + std::to_string(i)));
+      ASSERT_OK(txns.back()->Put("t" + std::to_string(i), "v"));
+    }
+    for (auto& txn : txns) {
+      ASSERT_OK(txn->Prepare());
+    }
+    for (auto& txn : txns) {
+      ASSERT_OK(txn->Commit());
+    }
+    if (options.two_write_queues) {
+      ASSERT_EQ(GetVersionSet()->LastSequence() + n,
+                GetVersionSet()->LastAllocatedSequence());
+    }
+  }
+
+  std::string GetAt(const Snapshot* snapshot, const std::string& key) {
+    ReadOptions read_options;
+    read_options.snapshot = snapshot;
+    std::string value;
+    Status s = db->Get(read_options, key, &value);
+    return s.ok() ? value : s.ToString();
+  }
+
+  // Writes keys "k0", "k1", ... in another DB until its last sequence number
+  // is `last_seqno`, and flushes them to one file. With `export_dir` set, it
+  // exports the column family there and returns the metadata in `*metadata`.
+  // Otherwise it copies the file to `file_copy`. The file keeps the sequence
+  // numbers of the other DB.
+  void MakeDbGeneratedFile(SequenceNumber last_seqno,
+                           const std::string& export_dir,
+                           std::unique_ptr<ExportImportFilesMetaData>* metadata,
+                           const std::string& file_copy) {
+    Options src_options;
+    src_options.create_if_missing = true;
+    src_options.env = options.env;
+    ASSERT_OK(DestroyDB(src_name_, src_options));
+    std::unique_ptr<DB> src;
+    ASSERT_OK(DB::Open(src_options, src_name_, &src));
+    for (SequenceNumber i = 0; i < last_seqno; i++) {
+      ASSERT_OK(src->Put(WriteOptions(), "k" + std::to_string(i), "v"));
+    }
+    ASSERT_OK(src->Flush(FlushOptions()));
+    ASSERT_EQ(last_seqno, src->GetLatestSequenceNumber());
+    if (!export_dir.empty()) {
+      Checkpoint* checkpoint_raw = nullptr;
+      ASSERT_OK(Checkpoint::Create(src.get(), &checkpoint_raw));
+      std::unique_ptr<Checkpoint> checkpoint(checkpoint_raw);
+      ExportImportFilesMetaData* metadata_raw = nullptr;
+      Status s = checkpoint->ExportColumnFamily(src->DefaultColumnFamily(),
+                                                export_dir, &metadata_raw);
+      // Own the metadata before any check can return.
+      metadata->reset(metadata_raw);
+      ASSERT_OK(s);
+    } else {
+      std::vector<LiveFileMetaData> files;
+      src->GetLiveFilesMetaData(&files);
+      ASSERT_EQ(1, files.size());
+      ASSERT_OK(CopyFile(options.env->GetFileSystem(),
+                         files[0].directory + "/" + files[0].relative_filename,
+                         Temperature::kUnknown, file_copy,
+                         Temperature::kUnknown, 0, /*use_fsync=*/false,
+                         /*io_tracer=*/nullptr));
+    }
+    ASSERT_OK(src->Close());
+  }
+
+  // Ingests a file that overlaps an existing key after `num_commits` commits,
+  // with a snapshot open. The snapshot makes the ingestion give the file a
+  // new sequence number. The file must get the sequence number right after
+  // the newest one in use, and both snapshots must read what their sequence
+  // numbers say.
+  void CheckIngestAfterCommits(int num_commits) {
+    // The ingestion flushes the memtable, which adds a second L0 file. Keep
+    // automatic compaction from merging the ingested file with the other file
+    // before the test reads the file's sequence number below.
+    ASSERT_OK(db->SetOptions({{"disable_auto_compactions", "true"}}));
+    ASSERT_OK(db->Put(WriteOptions(), "m", "old"));
+    ASSERT_NO_FATAL_FAILURE(CommitPreparedTransactions(num_commits));
+    const SequenceNumber published = LastPublished();
+    ManagedSnapshot before(db);
+    ASSERT_EQ(published, before.snapshot()->GetSequenceNumber());
+
+    const std::string& file = ingest_file_;
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(file));
+    ASSERT_OK(writer.Put("m", "new"));
+    ASSERT_OK(writer.Finish());
+    ASSERT_OK(db->IngestExternalFile({file}, IngestExternalFileOptions()));
+
+    std::vector<LiveFileMetaData> files;
+    db->GetLiveFilesMetaData(&files);
+    SequenceNumber ingested_seqno = 0;
+    for (const auto& f : files) {
+      if (f.smallestkey == "m" && f.largestkey == "m") {
+        ingested_seqno = std::max(ingested_seqno, f.largest_seqno);
+      }
+    }
+    EXPECT_EQ(published + 1, ingested_seqno);
+    EXPECT_EQ(ingested_seqno, LastPublished());
+
+    ManagedSnapshot after(db);
+    EXPECT_GT(after.snapshot()->GetSequenceNumber(),
+              before.snapshot()->GetSequenceNumber());
+    EXPECT_EQ("old", GetAt(before.snapshot(), "m"));
+    EXPECT_EQ("new", GetAt(after.snapshot(), "m"));
+    EXPECT_EQ("new", GetAt(nullptr, "m"));
+
+    // A later write gets a sequence number above the file's.
+    ASSERT_OK(db->Put(WriteOptions(), "z", "vz"));
+    EXPECT_GT(NewestSequenceOf("z"), ingested_seqno);
+  }
+
+  // The largest sequence number in use: the last published one, or with two
+  // write queues, the last allocated one if it is higher.
+  SequenceNumber LastInUse() {
+    return std::max(LastPublished(), GetVersionSet()->LastAllocatedSequence());
+  }
+
+  // The sequence number of the newest version of `key` in the default column
+  // family. With two write queues, LastPublished() after a write can be the
+  // sequence number of its commit marker, so a check of the data write uses
+  // this.
+  SequenceNumber NewestSequenceOf(const std::string& key) {
+    std::vector<KeyVersion> versions;
+    EXPECT_OK(GetAllKeyVersions(db, key, key, /*max_num_ikeys=*/10, &versions));
+    return versions.empty() ? 0 : versions.front().sequence;
+  }
+
+  const std::string src_name_ = dbname + "_src";
+  const std::string export_dir_ = dbname + "_export";
+  const std::string ingest_file_ = dbname + "_ingest.sst";
+  const std::string db_generated_file_ = dbname + "_db_generated.sst";
+};
+
+// Two commits leave the last allocated sequence 2 above LastSequence(). A file
+// that started after LastSequence() would reuse a commit marker's sequence
+// number, and the ingestion would move the allocated and published sequence
+// numbers backwards.
+TEST_P(WritePreparedIngestionTest, IngestAfterCommitsInSecondWriteQueue) {
+  CheckIngestAfterCommits(/*num_commits=*/2);
+}
+
+// One commit leaves the last allocated sequence 1 above LastSequence(). A file
+// that started after LastSequence() would get the sequence number of the open
+// snapshot, so it would not move any counter backwards, but snapshots with the
+// same sequence number would see different data.
+TEST_P(WritePreparedIngestionTest, IngestAfterOneCommitInSecondWriteQueue) {
+  CheckIngestAfterCommits(/*num_commits=*/1);
+}
+
+// An ingestion of DB-generated files keeps the sequence numbers of the files.
+// When the largest of them is above LastSequence() but not above the last
+// allocated sequence, the ingestion must not move the counters backwards.
+TEST_P(WritePreparedIngestionTest, IngestDbGeneratedFileBelowAllocated) {
+  ASSERT_NO_FATAL_FAILURE(CommitPreparedTransactions(2));
+  const SequenceNumber last_sequence = GetVersionSet()->LastSequence();
+  const SequenceNumber published = LastPublished();
+  const SequenceNumber allocated = GetVersionSet()->LastAllocatedSequence();
+  ManagedSnapshot before(db);
+
+  const std::string& file = db_generated_file_;
+  ASSERT_NO_FATAL_FAILURE(MakeDbGeneratedFile(
+      last_sequence + 1, /*export_dir=*/"", /*metadata=*/nullptr, file));
+  IngestExternalFileOptions ingest_options;
+  ingest_options.allow_db_generated_files = true;
+  ingest_options.snapshot_consistency = false;
+  ingest_options.allow_blocking_flush = false;
+  ASSERT_OK(db->IngestExternalFile({file}, ingest_options));
+
+  EXPECT_GE(LastPublished(), published);
+  EXPECT_GE(GetVersionSet()->LastAllocatedSequence(), allocated);
+  EXPECT_GE(GetVersionSet()->LastSequence(), last_sequence + 1);
+  const SequenceNumber in_use_after = LastInUse();
+  ManagedSnapshot after(db);
+  EXPECT_GE(after.snapshot()->GetSequenceNumber(),
+            before.snapshot()->GetSequenceNumber());
+  // "k0" has the smallest sequence number of the file, and the key named after
+  // last_sequence has the largest one, last_sequence + 1.
+  EXPECT_EQ("v", GetAt(nullptr, "k0"));
+  EXPECT_EQ("v", GetAt(nullptr, "k" + std::to_string(last_sequence)));
+
+  // A later write gets a sequence number above every one in use.
+  ASSERT_OK(db->Put(WriteOptions(), "z", "vz"));
+  EXPECT_GT(NewestSequenceOf("z"), in_use_after);
+}
+
+// An imported column family keeps the sequence numbers of its files. When the
+// largest of them is above LastSequence() but not above the last allocated
+// sequence, the import must not move the counters backwards.
+TEST_P(WritePreparedIngestionTest, ImportBelowAllocatedSequence) {
+  ASSERT_NO_FATAL_FAILURE(CommitPreparedTransactions(2));
+  const SequenceNumber last_sequence = GetVersionSet()->LastSequence();
+  const SequenceNumber published = LastPublished();
+  const SequenceNumber allocated = GetVersionSet()->LastAllocatedSequence();
+  ManagedSnapshot before(db);
+
+  // The export directory must not exist yet.
+  Status s = DestroyDir(options.env, export_dir_);
+  ASSERT_TRUE(s.ok() || s.IsNotFound()) << s.ToString();
+  std::unique_ptr<ExportImportFilesMetaData> metadata;
+  ASSERT_NO_FATAL_FAILURE(MakeDbGeneratedFile(last_sequence + 1, export_dir_,
+                                              &metadata, /*file_copy=*/""));
+
+  ColumnFamilyHandle* imported = nullptr;
+  // Destroys the handle also when the test stops early, before the DB closes.
+  Defer destroy_imported([&]() {
+    if (imported != nullptr) {
+      EXPECT_OK(db->DestroyColumnFamilyHandle(imported));
+    }
+  });
+  ImportColumnFamilyOptions import_options;
+  import_options.move_files = false;
+  ASSERT_OK(db->CreateColumnFamilyWithImport(ColumnFamilyOptions(options),
+                                             "imported", import_options,
+                                             *metadata, &imported));
+  EXPECT_GE(LastPublished(), published);
+  EXPECT_GE(GetVersionSet()->LastAllocatedSequence(), allocated);
+  EXPECT_GE(GetVersionSet()->LastSequence(), last_sequence + 1);
+  const SequenceNumber in_use_after = LastInUse();
+  ManagedSnapshot after(db);
+  EXPECT_GE(after.snapshot()->GetSequenceNumber(),
+            before.snapshot()->GetSequenceNumber());
+  // "k0" has the smallest sequence number of the file, and the key named after
+  // last_sequence has the largest one, last_sequence + 1.
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), imported, "k0", &value));
+  EXPECT_EQ("v", value);
+  ASSERT_OK(db->Get(ReadOptions(), imported,
+                    "k" + std::to_string(last_sequence), &value));
+  EXPECT_EQ("v", value);
+
+  // A later write gets a sequence number above every one in use.
+  ASSERT_OK(db->Put(WriteOptions(), "z", "vz"));
+  EXPECT_GT(NewestSequenceOf("z"), in_use_after);
+  ASSERT_OK(db->DropColumnFamily(imported));
+}
+
+INSTANTIATE_TEST_CASE_P(
+    WritePreparedTransaction, WritePreparedIngestionTest,
+    ::testing::ValuesIn(WRAP_PARAM_WITH_PER_KEY_POINT_LOCK_MANAGER_PARAMS(
+        WRAP_PARAM(bool, bool, TxnDBWritePolicy, WriteOrdering),
+        WritePreparedTransactionTest_Params)));
+
+constexpr std::array WriteUnpreparedIngestionTest_Params = {
+    std::make_tuple(false, false, WRITE_UNPREPARED, kOrderedWrite),
+    std::make_tuple(false, true, WRITE_UNPREPARED, kOrderedWrite)};
+
+INSTANTIATE_TEST_CASE_P(
+    WriteUnpreparedTransaction, WritePreparedIngestionTest,
+    ::testing::ValuesIn(WRAP_PARAM_WITH_PER_KEY_POINT_LOCK_MANAGER_PARAMS(
+        WRAP_PARAM(bool, bool, TxnDBWritePolicy, WriteOrdering),
+        WriteUnpreparedIngestionTest_Params)));
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {
   ROCKSDB_NAMESPACE::port::InstallStackTraceHandler();
   ::testing::InitGoogleTest(&argc, argv);
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
   if (getenv("CIRCLECI") || getenv("GITHUB_ACTIONS")) {
     // Looking for backtrace on "Resource temporarily unavailable" exceptions
     ::testing::FLAGS_gtest_catch_exceptions = false;

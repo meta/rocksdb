@@ -14,6 +14,7 @@
 #include "db/merge_helper.h"
 #include "db/pinned_iterators_manager.h"
 #include "db/read_callback.h"
+#include "db/version_set.h"
 #include "db/wide/wide_column_serialization.h"
 #include "db/wide/wide_columns_helper.h"
 #include "monitoring/file_read_sample.h"
@@ -113,6 +114,15 @@ void GetContext::MarkKeyMayExist() {
   }
 }
 
+void GetContext::RecordNewerVersionIfNeeded(SequenceNumber seq,
+                                            ValueType type) {
+  // Caller already filtered out the no-tracking case via
+  // NeedToTrackNewerVersions().
+  assert(callback_ != nullptr);
+  callback_->MaybeRecordNewerVersion(
+      seq, type, has_newer_version_result_ ? newer_version_present_ : nullptr);
+}
+
 Status GetContext::SaveWideColumnEntityToPinnable(
     const Slice& user_key, const Slice& entity, Cleanable* value_pinner,
     const SameFileBlobReader* same_file_reader) {
@@ -155,7 +165,7 @@ Status GetContext::SaveWideColumnEntityToColumns(
     return status;
   }
 
-  if (lazy_columns_same_file_reader_ != nullptr) {
+  if (!has_newer_version_result_ && lazy_columns_same_file_reader_ != nullptr) {
     // Lazy mode (GetEntityLazy): leave blob references unresolved so the caller
     // can resolve them on demand (by column / byte range). Capture the
     // SameFileBlobReader (the SST that held this entity, if it has embedded
@@ -228,7 +238,7 @@ Status GetContext::PushWideColumnEntityDefaultOperand(
   return status;
 }
 
-void GetContext::SaveValue(const Slice& value, SequenceNumber /*seq*/,
+void GetContext::SaveValue(const Slice& value, SequenceNumber seq,
                            Cleanable* value_pinner) {
   assert(state_ == kNotFound);
   assert(ucmp_->timestamp_size() == 0);
@@ -238,6 +248,12 @@ void GetContext::SaveValue(const Slice& value, SequenceNumber /*seq*/,
   appendToReplayLog(kTypeValue, value, Slice());
 
   state_ = kFound;
+  if (seq_ != nullptr && *seq_ == kMaxSequenceNumber) {
+    *seq_ = seq;
+  }
+  if (is_blob_index_ != nullptr) {
+    *is_blob_index_ = false;
+  }
   if (LIKELY(pinnable_val_ != nullptr)) {
     if (LIKELY(value_pinner != nullptr)) {
       pinnable_val_->PinSlice(value, value_pinner);
@@ -361,9 +377,14 @@ bool GetContext::SaveValue(const ParsedInternalKey& parsed_key,
          merge_context_ != nullptr);
   if (ucmp_->EqualWithoutTimestamp(parsed_key.user_key, user_key_)) {
     *matched = true;
-    // If the value is not in the snapshot, skip it
-    if (!CheckCallback(parsed_key.sequence)) {
-      return true;  // to continue to the next seq
+    if (callback_ != nullptr) {
+      if (UNLIKELY(NeedToTrackNewerVersions())) {
+        RecordNewerVersionIfNeeded(parsed_key.sequence, parsed_key.type);
+      }
+      // If the value is not in the snapshot, skip it.
+      if (!callback_->IsVisible(parsed_key.sequence)) {
+        return true;  // to continue to the next seq
+      }
     }
 
     if (seq_ != nullptr) {
@@ -422,6 +443,29 @@ bool GetContext::SaveValue(const ParsedInternalKey& parsed_key,
       // when we need to return timestamp to user. If a range tombstone has a
       // higher seqno than point tombstone, its timestamp should be returned.
       type = kTypeRangeDeletion;
+    }
+    const VersionStorageInfo* const storage_with_dropped_blob_files =
+        (type == kTypeBlobIndex || type == kTypeWideColumnEntity) &&
+                blob_fetcher_ != nullptr
+            ? blob_fetcher_->storage_with_dropped_blob_files()
+            : nullptr;
+    std::string remaining_columns;
+    if (UNLIKELY(storage_with_dropped_blob_files != nullptr)) {
+      switch (storage_with_dropped_blob_files->CheckDroppedBlobReferences(
+          type, unpacked_value, &remaining_columns)) {
+        case VersionStorageInfo::DroppedBlobRead::kUnaffected:
+          break;
+        case VersionStorageInfo::DroppedBlobRead::kRemainingColumns:
+          // The remaining columns are copied wherever they are kept.
+          unpacked_value = remaining_columns;
+          value_pinner = nullptr;
+          RecordTick(statistics_, BLOB_DB_DROPPED_BLOB_READ_COUNT);
+          break;
+        case VersionStorageInfo::DroppedBlobRead::kDeleted:
+          type = kTypeDeletion;
+          RecordTick(statistics_, BLOB_DB_DROPPED_BLOB_READ_COUNT);
+          break;
+      }
     }
     switch (type) {
       case kTypeValue:

@@ -7,6 +7,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <cstddef>
 #include <cstring>
 
 #include "options/cf_options.h"
@@ -24,6 +25,40 @@ DEFINE_bool(enable_print, false, "Print options generated to console.");
 #endif  // GFLAGS
 
 namespace ROCKSDB_NAMESPACE {
+
+constexpr size_t kReadOptionsAfterAutoRefresh =
+    offsetof(ReadOptions, auto_refresh_iterator_with_snapshot) + sizeof(bool);
+constexpr size_t kReadOptionsIndexFactoryPtrAlign =
+    alignof(const IndexFactory*);
+constexpr size_t kExpectedTableIndexFactoryOffset =
+    ((kReadOptionsAfterAutoRefresh + kReadOptionsIndexFactoryPtrAlign - 1) /
+     kReadOptionsIndexFactoryPtrAlign) *
+    kReadOptionsIndexFactoryPtrAlign;
+static_assert(
+    offsetof(ReadOptions, table_index_factory) ==
+        kExpectedTableIndexFactoryOffset,
+    "Keep table_index_factory at the first aligned pointer slot after "
+    "auto_refresh_iterator_with_snapshot");
+static_assert(offsetof(ReadOptions, read_index) >=
+                      kReadOptionsAfterAutoRefresh &&
+                  offsetof(ReadOptions, read_index) +
+                          sizeof(ReadOptions::ReadIndex) <=
+                      offsetof(ReadOptions, table_index_factory),
+              "Keep read_index in padding before table_index_factory so "
+              "legacy ReadOptions field offsets stay unchanged");
+static_assert(static_cast<int>(ReadOptions::ReadIndex::kDefault) == 0);
+static_assert(static_cast<int>(ReadOptions::ReadIndex::kBuiltin) == 1);
+static_assert(static_cast<int>(ReadOptions::ReadIndex::kPreferCustom) == 2);
+static_assert(
+    static_cast<int>(BlockBasedTableOptions::IndexMode::kStandardOnly) == 0);
+static_assert(
+    static_cast<int>(BlockBasedTableOptions::IndexMode::kStandardDefault) == 1);
+static_assert(
+    static_cast<int>(BlockBasedTableOptions::IndexMode::kCustomDefault) == 2);
+static_assert(
+    static_cast<int>(BlockBasedTableOptions::IndexMode::kCustomOnly) == 3);
+static_assert(static_cast<int>(
+                  BlockBasedTableOptions::IndexMode::kStandardRequired) == 4);
 
 // Verify options are settable from options strings.
 // We take the approach that depends on compiler behavior that copy constructor
@@ -130,7 +165,11 @@ TEST_F(OptionsSettableTest, BlockBasedTableOptionsAllFieldsSettable) {
       {offsetof(struct BlockBasedTableOptions, filter_policy),
        sizeof(std::shared_ptr<const FilterPolicy>)},
       {offsetof(struct BlockBasedTableOptions, user_defined_index_factory),
-       sizeof(std::shared_ptr<UserDefinedIndexFactory>)},
+       sizeof(std::shared_ptr<IndexFactory>)},
+      {offsetof(struct BlockBasedTableOptions, use_udi_as_primary_index),
+       sizeof(bool)},
+      {offsetof(struct BlockBasedTableOptions, fail_if_no_udi_on_open),
+       sizeof(bool)},
   };
 
   // In this test, we catch a new option of BlockBasedTableOptions that is not
@@ -184,7 +223,9 @@ TEST_F(OptionsSettableTest, BlockBasedTableOptionsAllFieldsSettable) {
       "index_type=kHashSearch;"
       "index_block_search_type=kBinary;"
       "data_block_index_type=kDataBlockBinaryAndHash;"
+      "optimize_key_common_prefix=kEnabled;"
       "index_shortening=kNoShortening;"
+      "index_mode=kCustomDefault;"
       "data_block_hash_table_util_ratio=0.75;"
       "checksum=kxxHash;no_block_cache=1;"
       "block_cache=1M;block_cache_compressed=1k;block_size=1024;"
@@ -207,8 +248,6 @@ TEST_F(OptionsSettableTest, BlockBasedTableOptionsAllFieldsSettable) {
       "prepopulate_block_cache=kDisable;"
       "initial_auto_readahead_size=0;"
       "num_file_reads_for_auto_readahead=0;"
-      "fail_if_no_udi_on_open=true;"
-      "use_udi_as_primary_index=true;"
       "separate_key_value_in_data_block=true;"
       "uniform_cv_threshold=0.2",
       new_bbto));
@@ -251,7 +290,8 @@ TEST_F(OptionsSettableTest, TablePropertiesAllFieldsSettable) {
       {offsetof(struct TableProperties, user_collected_properties),
        sizeof(UserCollectedProperties)},
       {offsetof(struct TableProperties, readable_properties),
-       sizeof(UserCollectedProperties)},
+       sizeof(TableProperties) -
+           offsetof(struct TableProperties, readable_properties)},
   };
 
   char* tp_ptr = new char[sizeof(TableProperties)];
@@ -282,6 +322,7 @@ TEST_F(OptionsSettableTest, TablePropertiesAllFieldsSettable) {
       "64625F686F73745F6964;db_session_id=64625F73657373696F6E5F6964;creation_"
       "time=0;num_data_blocks=123;num_data_blocks_compression_rejected=42;"
       "num_data_blocks_compression_bypassed=7;"
+      "referenced_blob_bytes=456;"
       "index_value_is_delta_encoded=0;top_level_"
       "index_size=0;data_size=100;uncompressed_data_size=1234;"
       "merge_operator_name=;index_partitions=0;file_"
@@ -291,16 +332,18 @@ TEST_F(OptionsSettableTest, TablePropertiesAllFieldsSettable) {
       "size=0;filter_size=0;orig_file_number=3;num_deletions=0;num_range_"
       "deletions=0;format_version=0;comparator_name="
       "636F6D70617261746F725F6E616D65;num_filter_entries=0;db_id="
-      "64625F686F73745F6964;column_family_id=2147483647;fixed_key_len=0;fast_"
+      "64625F686F73745F6964;"
+      "column_family_id=2147483647;fixed_key_len=0;fast_"
       "compression_estimated_data_size=0;filter_policy_name="
       "66696C7465725F706F6C6963795F6E616D65;oldest_key_time=0;newest_key_time="
       "0;column_family_"
       "name=64656661756C74;user_defined_timestamps_persisted=1;num_entries=100;"
-      "external_sst_file_global_seqno_offset=0;num_merge_operands=0;index_key_"
-      "is_user_key=0;key_largest_seqno=18446744073709551615;key_smallest_seqno="
+      "num_merge_operands=0;index_key_is_user_key=0;key_largest_seqno="
+      "18446744073709551615;key_smallest_seqno="
       "18;data_block_restart_interval=16;index_block_restart_interval=1;"
       "separate_key_value_in_data_block=0;num_uniform_blocks=0;"
-      "udi_is_primary_index=0;",
+      "lsm_info_at_creation=513;"
+      "udi_is_primary_index=0;standard_index_is_stub=0;",
       new_tp));
 
   // All bytes are set from the parse
@@ -319,6 +362,31 @@ TEST_F(OptionsSettableTest, TablePropertiesAllFieldsSettable) {
 
   delete[] tp_ptr;
   delete[] new_tp_ptr;
+}
+
+TEST_F(OptionsSettableTest, TablePropertiesReferencedBlobBytesRoundTrip) {
+  ConfigOptions config_options;
+  const std::optional<uint64_t> kReferencedBlobBytesCases[] = {12345, 0,
+                                                               std::nullopt};
+  for (const std::optional<uint64_t>& referenced_blob_bytes :
+       kReferencedBlobBytesCases) {
+    TableProperties original;
+    original.referenced_blob_bytes = referenced_blob_bytes;
+
+    std::string serialized;
+    ASSERT_OK(original.Serialize(config_options, &serialized));
+
+    TableProperties parsed;
+    ASSERT_OK(TableProperties::Parse(config_options, serialized, &parsed));
+    EXPECT_EQ(parsed.referenced_blob_bytes, referenced_blob_bytes);
+    EXPECT_EQ(
+        parsed.GetAggregatablePropertiesAsMap().at("referenced_blob_bytes"),
+        referenced_blob_bytes.value_or(0));
+
+    std::string mismatch;
+    EXPECT_TRUE(original.AreEqual(config_options, &parsed, &mismatch));
+    EXPECT_TRUE(mismatch.empty());
+  }
 }
 
 // If the test fails, likely a new option is added to DBOptions
@@ -355,6 +423,8 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
        sizeof(FileTypeSet)},
       {offsetof(struct DBOptions, compaction_service),
        sizeof(std::shared_ptr<CompactionService>)},
+      {offsetof(struct DBOptions, use_session_tmp_dir_for_remote_compaction),
+       sizeof(bool)},
       {offsetof(struct DBOptions, daily_offpeak_time_utc), sizeof(std::string)},
       {offsetof(struct DBOptions, calculate_sst_write_lifetime_hint_set),
        sizeof(CompactionStyleSet)},
@@ -442,6 +512,7 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
       "manifest_preallocation_size=1222;"
       "allow_mmap_writes=false;"
       "stats_dump_period_sec=70127;"
+      "mutex_hold_log_threshold_us=76543;"
       "stats_persist_period_sec=54321;"
       "persist_stats_to_disk=true;"
       "stats_history_buffer_size=14159;"
@@ -476,8 +547,10 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
       "avoid_unnecessary_blocking_io=false;"
       "log_readahead_size=0;"
       "write_dbid_to_manifest=false;"
+      "track_options_file_number_in_manifest=true;"
       "optimize_manifest_for_recovery=false;"
       "best_efforts_recovery=false;"
+      "best_efforts_blob_db_repair=false;"
       "max_bgerror_resume_count=2;"
       "bgerror_resume_retry_interval=1000000;"
       "db_host_id=hostname;"
@@ -486,6 +559,7 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
       "enforce_single_del_contracts=false;"
       "daily_offpeak_time_utc=08:30-19:00;"
       "max_compaction_trigger_wakeup_seconds=43200;"
+      "periodic_compaction_phase_recovery_percent=25;"
       "follower_refresh_catchup_period_ms=123;"
       "follower_catchup_retry_count=456;"
       "follower_catchup_retry_wait_ms=789;"
@@ -498,6 +572,9 @@ TEST_F(OptionsSettableTest, DBOptionsAllFieldsSettable) {
       "verify_manifest_content_on_close=false;"
       "prefix_seek_opt_in_only=true;"
       "fast_sst_open=true;"
+      "remote_compaction_manifest_floor=false;"
+      "use_separate_remote_compaction_pool=true;"
+      "use_session_tmp_dir_for_remote_compaction=true;"
       "reuse_manifest_on_open=true;",
       new_options));
 
@@ -645,11 +722,13 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
       "compression_opts={max_dict_buffer_bytes=5;use_zstd_dict_trainer=true;"
       "enabled=false;parallel_threads=6;zstd_max_train_bytes=7;strategy=8;max_"
       "dict_bytes=9;level=10;window_bits=11;max_compressed_bytes_per_kb=987;"
+      "auto_skip=true;auto_skip_min_sample_every=17;"
       "checksum=true};"
       "bottommost_compression_opts={max_dict_buffer_bytes=4;use_zstd_dict_"
       "trainer=true;enabled=true;parallel_threads=5;zstd_max_train_bytes=6;"
       "strategy=7;max_dict_bytes=8;level=9;window_bits=10;max_compressed_bytes_"
-      "per_kb=876;checksum=true};"
+      "per_kb=876;auto_skip=true;auto_skip_min_sample_"
+      "every=23;checksum=true};"
       "bottommost_compression=kDisableCompressionOption;"
       "compression_manager=BuiltinV2;"
       "level0_stop_writes_trigger=33;"
@@ -686,12 +765,14 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
       "enable_blob_direct_write=true;"
       "min_blob_size=256;"
       "blob_file_size=1000000;"
+      "blob_file_writable_file_max_buffer_size=131072;"
       "blob_compression_type=kBZip2Compression;"
       "blob_compression_opts={window_bits=-14;level=1;strategy=0;max_dict_"
       "bytes=0;"
       "zstd_max_train_bytes=0;enabled=true;parallel_threads=1;"
       "max_dict_buffer_bytes=0;use_zstd_dict_trainer=true;"
-      "max_compressed_bytes_per_kb=896;checksum=false};"
+      "max_compressed_bytes_per_kb=896;auto_skip=false;"
+      "auto_skip_min_sample_every=0;checksum=false};"
       "enable_blob_garbage_collection=true;"
       "blob_garbage_collection_age_cutoff=0.5;"
       "blob_garbage_collection_force_threshold=0.75;"
@@ -721,6 +802,7 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
       "memtable_op_scan_flush_trigger=123;"
       "memtable_avg_op_scan_flush_trigger=12;"
       "min_tombstones_for_range_conversion=8;"
+      "range_tombstone_conversion_cache_invalidation_threshold=4294967295;"
       "cf_allow_ingest_behind=1;"
       "memtable_batch_lookup_optimization=1;"
       "verify_output_flags=2053;",
@@ -736,6 +818,7 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
   // kColumnFamilyOptionsExcluded
   ASSERT_TRUE(new_options->enable_blob_direct_write);
   ASSERT_EQ(new_options->blob_direct_write_partitions, 3U);
+  ASSERT_EQ(new_options->blob_file_writable_file_max_buffer_size, 131072U);
   ASSERT_EQ(new_options->compaction_options_fifo.max_table_files_size, 3);
   ASSERT_EQ(new_options->compaction_options_fifo.allow_compaction, true);
   ASSERT_EQ(new_options->compaction_options_fifo.file_temperature_age_thresholds

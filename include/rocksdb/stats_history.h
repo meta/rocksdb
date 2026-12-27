@@ -8,9 +8,11 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <string>
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/status.h"
 
@@ -40,7 +42,7 @@ class DBImpl;
 class StatsHistoryIterator {
  public:
   StatsHistoryIterator() {}
-  virtual ~StatsHistoryIterator() {}
+  virtual ~StatsHistoryIterator() = default;
 
   virtual bool Valid() const = 0;
 

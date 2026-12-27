@@ -12,6 +12,7 @@
 #include "util/crc32c.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
@@ -53,6 +54,13 @@ ASSERT_FEATURE_COMPAT_HEADER();
 #endif
 
 #if defined(HAVE_ARM64_CRC)
+// True when the CPU has the PMULL (64-bit polynomial multiply) instruction.
+// If the build also has HAVE_ARM64_CRYPTO, crc32c_arm64() then uses the
+// 3-way parallel path for each full 1024-byte block. Set at most once by
+// Choose_Extend() while this file's globals are initialized at load time,
+// before any thread computes a CRC. crc32c_arm64() reads it without a lock,
+// so nothing else may write it: IsFastCrc32Supported() runs on every DB open,
+// and DB opens can run concurrently.
 bool pmull_runtime_flag = false;
 #endif
 
@@ -288,8 +296,9 @@ uint32_t ExtendImpl(uint32_t crc, const char* buf, size_t size) {
   // Point x at first 16-byte aligned byte in string.  This might be
   // just past the end of the string.
   const uintptr_t pval = reinterpret_cast<uintptr_t>(p);
-  const uint8_t* x = reinterpret_cast<const uint8_t*>(ALIGN(pval, 4));
-  if (x <= e) {
+  const size_t align_len = static_cast<size_t>(ALIGN(pval, 4) - pval);
+  if (align_len <= size) {
+    const uint8_t* x = p + align_len;
     // Process bytes until finished or p is 16-byte aligned
     while (p != x) {
       STEP1;
@@ -377,7 +386,6 @@ std::string IsFastCrc32Supported() {
   if (crc32c_runtime_check()) {
     has_fast_crc = true;
     arch = "Arm64";
-    pmull_runtime_flag = crc32c_pmull_runtime_check();
   } else {
     has_fast_crc = false;
     arch = "Arm64";
@@ -571,7 +579,9 @@ __attribute__((__no_sanitize_undefined__))
 uint32_t crc32c_3way(uint32_t crc, const char* buf, size_t len) {
   const unsigned char* next = (const unsigned char*)buf;
   uint64_t count;
-  uint64_t crc0, crc1, crc2;
+  uint64_t crc0;
+  uint64_t crc1;
+  uint64_t crc2;
   crc0 = crc ^ 0xffffffffu;
 
 

@@ -6,12 +6,16 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 
+#include "rocksdb/configurable.h"
 #include "rocksdb/customizable.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -44,10 +48,32 @@ struct PartitionerRequest {
  */
 class SstPartitioner {
  public:
-  virtual ~SstPartitioner() {}
+  virtual ~SstPartitioner() = default;
 
   // Return the name of this partitioner.
   virtual const char* Name() const = 0;
+
+  // Called for the start of an SST file or block. When return value is
+  // present, it must be a prefix of user_key. Partitioning is requested
+  // EXACTLY at the next future key that does not share that same prefix
+  // with user_key. Implications for returned prefix p on recursive next
+  // user key k:
+  // * if k.size() < p.size(), partition is requested before k
+  // * if k[0..p-1] != p, same
+  // * if p.size() == 0, no further partitions are requested (odd 0-len prefix)
+  // * if !p, ambiguous; must consult ShouldPartition on every key transition
+  // Note that any prefix code (https://en.wikipedia.org/wiki/Prefix_code)
+  // can be used with this optimization, not just fixed-size prefixes.
+  //
+  // Expected to be consistent with ShouldPartition for predictable
+  // partitioning behavior.
+  //
+  // Implementing this function (built-in SstPartitionerFixedPrefix does) is
+  // highly recommended for compaction CPU efficiency.
+  virtual OptSlice ShouldPartitionByPrefix(const Slice& /*user_key*/) {
+    // Default: must consult ShouldPartition()
+    return {};
+  }
 
   // It is called for all keys in compaction. When partitioner want to create
   // new SST file it needs to return true. It means compaction job will finish
@@ -65,12 +91,12 @@ class SstPartitioner {
   // Context information of a compaction run
   struct Context {
     // Does this compaction run include all data files
-    bool is_full_compaction;
+    bool is_full_compaction = false;
     // Is this compaction requested by the client (true),
     // or is it occurring as an automatic compaction process
-    bool is_manual_compaction;
+    bool is_manual_compaction = false;
     // Output level for this compaction
-    int output_level;
+    int output_level = 0;
     // Smallest key for compaction
     Slice smallest_user_key;
     // Largest key for compaction
@@ -83,7 +109,7 @@ class SstPartitioner {
 // including data loss, unreported corruption, deadlocks, and more.
 class SstPartitionerFactory : public Customizable {
  public:
-  ~SstPartitionerFactory() override {}
+  ~SstPartitionerFactory() override = default;
   static const char* Type() { return "SstPartitionerFactory"; }
   static Status CreateFromString(
       const ConfigOptions& options, const std::string& value,
@@ -104,9 +130,11 @@ class SstPartitionerFixedPrefix : public SstPartitioner {
  public:
   explicit SstPartitionerFixedPrefix(size_t len) : len_(len) {}
 
-  ~SstPartitionerFixedPrefix() override {}
+  ~SstPartitionerFixedPrefix() override = default;
 
   const char* Name() const override { return "SstPartitionerFixedPrefix"; }
+
+  OptSlice ShouldPartitionByPrefix(const Slice& user_key) override;
 
   PartitionerResult ShouldPartition(const PartitionerRequest& request) override;
 
@@ -124,7 +152,7 @@ class SstPartitionerFixedPrefixFactory : public SstPartitionerFactory {
  public:
   explicit SstPartitionerFixedPrefixFactory(size_t len);
 
-  ~SstPartitionerFixedPrefixFactory() override {}
+  ~SstPartitionerFixedPrefixFactory() override = default;
 
   static const char* kClassName() { return "SstPartitionerFixedPrefixFactory"; }
   const char* Name() const override { return kClassName(); }

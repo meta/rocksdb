@@ -8,12 +8,19 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <type_traits>
+#include <vector>
 
 #include "rocksdb/blob_file_partition_strategy.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/compression_type.h"
 #include "rocksdb/memtablerep.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/types.h"
 #include "rocksdb/universal_compaction.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -68,6 +75,9 @@ struct FileTemperatureAge {
   bool operator==(const FileTemperatureAge& rhs) const = default;
 };
 
+// With min_tombstones_for_range_conversion, a read that runs while FIFO
+// compaction deletes files (by size or by TTL) can see part of the deletion
+// (see that option).
 struct CompactionOptionsFIFO {
   // once the total sum of table files reaches this, we will delete the oldest
   // table file
@@ -97,9 +107,16 @@ struct CompactionOptionsFIFO {
   // won't be merged together.
   //
   // Note:
-  // - Flushed files will always have temperature kUnknown.
-  // - Compaction output files will have temperature kUnknown by default, so
-  //   only temperatures other than kUnknown needs to be specified.
+  // - Flushes write files with temperature `default_write_temperature`,
+  //   except flushes during DB::Open() recovery, which write kUnknown.
+  // - An element with temperature kUnknown sets no target temperature. A
+  //   local compaction for it writes `last_level_temperature` if that is set,
+  //   otherwise `default_write_temperature`. Opening the DB clears
+  //   `last_level_temperature` for FIFO compaction, so a value set with
+  //   SetOptions() applies only until the DB is reopened, and not on a remote
+  //   compaction worker: that is current behavior, not a supported setting.
+  //   The element skips files with temperature kUnknown, and files that
+  //   compaction would leave at the same temperature.
   // - The elements should be in increasing order with respect to `age` field.
   //
   // Dynamically changeable through SetOptions() API, e.g.,
@@ -346,6 +363,7 @@ struct AdvancedColumnFamilyOptions {
   //   * key exists in current memtable
   //   * new sizeof(new_value) <= sizeof(existing_value)
   //   * existing_value for that key is a put i.e. kTypeValue
+  //   * no range deletion in current memtable deletes existing_value
   // If inplace_callback function is set, check doc for inplace_callback.
   // Default: false.
   bool inplace_update_support = false;
@@ -641,7 +659,7 @@ struct AdvancedColumnFamilyOptions {
   // Compaction priority will take into account estimated bytes to be compacted
   // down to a level and favors compacting lower levels when there is a write
   // traffic spike (and hence more compaction debt). Refer to
-  // https://github.com/facebook/rocksdb/wiki/Leveled-Compactio#option-level_compaction_dynamic_level_bytes-and-levels-target-size
+  // https://github.com/meta/rocksdb/wiki/Leveled-Compactio#option-level_compaction_dynamic_level_bytes-and-levels-target-size
   // for more detailed description. See more implementation detail in:
   // VersionStorageInfo::ComputeCompactionScore().
   //
@@ -660,7 +678,7 @@ struct AdvancedColumnFamilyOptions {
   // - Since RocksDB v8.2, users can just restart DB with this option on, as
   //   long as num_levels is no smaller than number of non-empty levels in the
   //   LSM. Migration will be done automatically by RocksDB. See more in
-  //   https://github.com/facebook/rocksdb/wiki/Leveled-Compaction#migrating-from-level_compaction_dynamic_level_bytesfalse-to-level_compaction_dynamic_level_bytestrue
+  //   https://github.com/meta/rocksdb/wiki/Leveled-Compaction#migrating-from-level_compaction_dynamic_level_bytesfalse-to-level_compaction_dynamic_level_bytestrue
   //
   // Default: true
   bool level_compaction_dynamic_level_bytes = true;
@@ -752,7 +770,7 @@ struct AdvancedColumnFamilyOptions {
   // Default: a factory that provides a skip-list-based implementation of
   // MemTableRep.
   std::shared_ptr<MemTableRepFactory> memtable_factory =
-      std::shared_ptr<SkipListFactory>(new SkipListFactory);
+      std::make_shared<SkipListFactory>();
 
   // Block-based table related options are moved to BlockBasedTableOptions.
   // Related options that were originally here but now moved include:
@@ -852,7 +870,7 @@ struct AdvancedColumnFamilyOptions {
   // and it can only be populated through import and ingestion. It is intended
   // to protect "ingestion only" column families. This option is not currently
   // supported on the default column family because of error handling challenges
-  // analogous to https://github.com/facebook/rocksdb/issues/13429
+  // analogous to https://github.com/meta/rocksdb/issues/13429
   //
   // This option is not mutable with SetOptions(). It can be changed between
   // DB::Open() calls, but open will fail if recovering WAL writes to a CF with
@@ -868,16 +886,20 @@ struct AdvancedColumnFamilyOptions {
   //    updated from the file system.
   //
   // FIFO: Files with all keys older than TTL will be deleted. TTL is only
-  //    supported if option max_open_files is set to -1.
+  //    supported if option max_open_files is set to -1. With table formats
+  //    that do not record file times in table properties (see
+  //    `periodic_compaction_seconds`), a file's age comes from its creation
+  //    time in the MANIFEST. So a file that FIFO rewrites (intra-L0 or
+  //    temperature change compaction) counts from the rewrite, and a file
+  //    without a creation time (such as one written before RocksDB 6.6) stops
+  //    TTL deletion of itself and every newer file. Deletion can then be late,
+  //    but never early.
   //
   // Universal: users should only set the option `periodic_compaction_seconds`
   //    below instead. For backward compatibility, this option has the same
   //    meaning as `periodic_compaction_seconds`. See more in comments for
   //    `periodic_compaction_seconds` on the interaction between these two
   //    options.
-  //
-  // This option only supports block based table format for any compaction
-  // style.
   //
   // unit: seconds. Ex: 1 day = 1 * 24 * 60 * 60
   // 0 means disabling.
@@ -911,7 +933,8 @@ struct AdvancedColumnFamilyOptions {
   //    UniversalCompactionBuilder::PickPeriodicCompaction().
   //    For backward compatibility, the effective value of this option takes
   //    into account the value of option `ttl`. The logic is as follows:
-  //    - both options are set to 30 days if they have the default value.
+  //    - both options are set to 30 days if they have the default value and
+  //    the table format is block based table.
   //    - if both options are zero, zero is picked. Otherwise, we take the min
   //    value among non-zero options values (i.e. takes the stricter limit).
   //
@@ -919,13 +942,18 @@ struct AdvancedColumnFamilyOptions {
   // filters periodically. Users can also use the feature to clear up SST
   // files using old format.
   //
-  // A file's age is computed by looking at file_creation_time or creation_time
-  // table properties in order, if they have valid non-zero values; if not, the
-  // age is based on the file's last modified time (given by the underlying
-  // Env).
+  // A file's age is computed from its file_creation_time or, if that is not
+  // known, its oldest_ancestor_time. Both are recorded in the MANIFEST. Block
+  // based tables, and external tables whose implementation keeps RocksDB's
+  // properties block, also store them in table properties. If neither is
+  // known, the age is based on the file's last modified time (given by the
+  // underlying Env).
   //
-  // This option only supports block based table format for any compaction
-  // style.
+  // For a file added by IngestExternalFile() or CreateColumnFamilyWithImport(),
+  // the age is based on the creation time recorded in the file or import
+  // metadata (when known and not in the future), not on when it was added, so
+  // such a file can be compacted soon after it is added. See also
+  // IngestExternalFileOptions::reject_too_old_file.
   //
   // unit: seconds. Ex: 7 days = 7 * 24 * 60 * 60
   //
@@ -1102,6 +1130,15 @@ struct AdvancedColumnFamilyOptions {
   // Dynamically changeable through the SetOptions() API
   uint64_t blob_file_size = 1ULL << 28;
 
+  // Max size of the in-memory write buffer for blob files only, overriding
+  // DBOptions::writable_file_max_buffer_size for blob writers.
+  // 0 => inherit DBOptions::writable_file_max_buffer_size.
+  //
+  // Default: 0
+  //
+  // Dynamically changeable through the SetOptions() API
+  uint64_t blob_file_writable_file_max_buffer_size = 0;
+
   // The compression algorithm to use for large values stored in blob files.
   // Note that enable_blob_files has to be set in order for this option to have
   // any effect.
@@ -1201,7 +1238,8 @@ struct AdvancedColumnFamilyOptions {
 
   // When enabled, values >= min_blob_size are written directly to blob files
   // during the write path and replaced in WAL and memtable with BlobIndex
-  // references.
+  // references. Direct write does not move merge operands to blob files. A
+  // merge on top of a value in a blob file reads that value as its base value.
   //
   // Requires enable_blob_files = true.
   // Experimental reduced-scope v1 restrictions. These limitations keep the v1
@@ -1222,6 +1260,16 @@ struct AdvancedColumnFamilyOptions {
   //  - read-only and secondary opens can read flushed/manifest-visible blob
   //    files, but do not resolve still-active direct-write blob files.
   //
+  // An SstFileManager max allowed space is a soft limit for direct-write blob
+  // files. Their bytes are already on disk when a file is sealed, so the seal
+  // and the write or flush that triggered it still succeed, the file is kept,
+  // and writes then stop with a SpaceLimit background error. A direct-write
+  // blob file is counted only once it is sealed, and memtables waiting for a
+  // flush are not flushed after the error, so usage can exceed the limit by up
+  // to about blob_file_size * blob_direct_write_partitions for each memtable
+  // not flushed yet (up to max_write_buffer_number). Blob files written by
+  // flush or compaction instead fail that job and are deleted.
+  //
   // Default: false
   //
   // Not dynamically changeable through the SetOptions() API.
@@ -1240,7 +1288,7 @@ struct AdvancedColumnFamilyOptions {
 
   // Custom partition strategy for blob direct writes.
   // If null, uses the default round-robin strategy.
-  // Put()/Merge-style value separation uses SelectPartition(..., Slice value),
+  // Put() value separation uses SelectPartition(..., Slice value),
   // while PutEntity() wide-column separation calls
   // SelectPartition(..., WideColumns columns) once per entity and reuses the
   // selected partition for all blob-backed columns in that entity.
@@ -1343,7 +1391,10 @@ struct AdvancedColumnFamilyOptions {
   // "BottommostFiles". Usually such compaction can happen as soon as a
   // relevant snapshot is released. This option allows user to delay
   // such compactions. A file is qualified for "BottommostFiles" compaction
-  // if it is at least "bottommost_file_compaction_delay" seconds old.
+  // if this DB has held it for at least "bottommost_file_compaction_delay"
+  // seconds, i.e. since the DB started writing it or, for an ingested or
+  // imported file, since the file was added to the DB (see
+  // SstFileMetaData::db_ownership_start_time).
   //
   // Default: 0 (no delay)
   // Dynamically changeable through the SetOptions() API.
@@ -1404,42 +1455,89 @@ struct AdvancedColumnFamilyOptions {
   // EXPERIMENTAL
   //
   // During forward or reverse iteration, when this many or more strictly
-  // contiguous point tombstones (kTypeDeletion, kTypeDeletionWithTimestamp,
-  // kTypeSingleDeletion) are encountered with no live keys between them,
-  // a range tombstone [first_tombstone_key, next_live_key) is inserted into
-  // the current mutable memtable (only if memtable is not empty). This is a
-  // logically redundant entry that does not change any data, but optimizes
-  // future iterators by potentially skipping a large number of tombstone scans.
+  // contiguous point tombstones (kTypeDeletion, kTypeSingleDeletion) are
+  // encountered with no live keys between them, a range tombstone covering
+  // them is inserted into the current mutable memtable. If the scan doesn't
+  // reach a live key beyond the run (for example, a forward scan that stops at
+  // the end of the data or at iterate_upper_bound), the tombstone at that end
+  // of the run can stay a point tombstone. This is a logically redundant entry
+  // that does not change any data, but optimizes future iterators by
+  // potentially skipping a large number of tombstone scans.
   //
   // This optimization is best-effort and is currently disabled for iterator
   // configurations that may not expose all interior live keys, including:
-  // * user-defined timestamp reads without full visibility (for example,
-  //   ReadOptions::iter_start_ts or a non-max ReadOptions::timestamp)
   // * prefix extractor reads that are neither total-order
   //   (ReadOptions::total_order_seek / ReadOptions::auto_prefix_mode) nor
   //   bounded by ReadOptions::prefix_same_as_start
+  // * reads with ReadOptions::read_tier other than kReadAllTier
+  // * DBs opened with DBOptions::unordered_write, because a write can be in
+  //   the read snapshot before it is in the memtable
+  // * reads through the base DB (for example, TransactionDB::GetBaseDB() or
+  //   TransactionDB::NewMultiScan(), which reads through the base DB) of a
+  //   WritePrepared or WriteUnprepared TransactionDB, because such reads see
+  //   uncommitted transaction data as committed; iterators from
+  //   TransactionDB::NewIterator(), TransactionDB::NewIterators() and
+  //   Transaction::GetIterator() can still convert
+  //
+  // It is also disabled in column families with user-defined timestamps,
+  // because a converted range tombstone can hide keys from reads at older
+  // timestamps.
   //
   // Even if the above restrictions are met, there are still scenarios where a
   // converted range tombstone may be discarded:
   //   * The snapshot's active mutable memtable has already become immutable.
-  //   * The iterator's snapshot seq is below the active memtable's earliest
-  //     sequence number.
-  //   * A range tombstone covering [first_tombstone_key, next_live_key) is
-  //     already present in the memtable.
+  //   * The iterator's snapshot seq is at or below the active memtable's
+  //     earliest sequence number, for example in a scan right after a flush,
+  //     before the next write.
+  //   * A bounded lookup in the active memtable finds a visible range
+  //     tombstone that covers the candidate range.
   //   * A WritePrepared/WriteUnprepared transaction read callback is in use
   //     and the snapshot seq is at or above its min uncommitted seq.
   //   * An IngestExternalFile call is currently in flight on this column
-  //     family OR the inserted range tombstone seqno would be lower than the
-  //     ingested file seqno.
+  //     family OR the inserted range tombstone seqno would not be higher
+  //     than the ingested file seqno OR the iterator's Version predates a
+  //     file ingested while the active memtable was current.
+  //   * An IngestExternalFile(s) call with atomic_replace_range deleted files
+  //     while the active memtable was current, and the iterator's sequence
+  //     number is not above the DB's latest sequence number at the time of
+  //     that call.
+  //   * DeleteFilesInRange(), DeleteFilesInRanges() or a FIFO compaction
+  //     dropped files while the active memtable was current, and the
+  //     iterator's Version predates that drop.
+  //
+  // DeleteFilesInRange(), DeleteFilesInRanges() and FIFO compaction drop files
+  // without a new sequence number. A read that started before such a drop
+  // keeps seeing the dropped files. A newer iterator can convert a run of
+  // deleted keys that surrounds a key of a dropped file, and the older read
+  // then sees that key as deleted while it still sees the other keys of the
+  // dropped files. So with this option, a read that runs during such a drop
+  // can see part of the drop.
   //
   // Read-write iterators using ReadOptions::table_filter are rejected while
   // this option is enabled, see more details in ReadOptions::table_filter
   // comments.
   //
-  // Set to 0 to disable.
+  // Set to 0 to disable. Otherwise the value must be at least 2: DB open and
+  // SetOptions() reject 1 with InvalidArgument. A run of one point tombstone
+  // gains nothing from a range tombstone, which replaces one entry with
+  // another, and such a run can end at its own key, which gives an empty
+  // range.
   //
   // Dynamically changeable through SetOptions() API
   uint32_t min_tombstones_for_range_conversion = 0;
+
+  // EXPERIMENTAL. Applies when min_tombstones_for_range_conversion is enabled.
+  //
+  // Frequent conversions can cause quadratic work rebuilding the range
+  // tombstone cache. At this count of range tombstones in the active memtable,
+  // conversions stop invalidating the cache, reducing CPU work and contention
+  // for concurrent scans. The count includes user-issued and converted ranges.
+  //
+  // Scans may step over more point tombstones until the cache is refreshed
+  // (for example, by a DeleteRange) or the memtable becomes immutable.
+  // Set to 0 to let every conversion invalidate the cache.
+  // Dynamically changeable through the SetOptions() API.
+  uint32_t range_tombstone_conversion_cache_invalidation_threshold = 300;
 
   // If either DBOptions::allow_ingest_behind or this option is set to true,
   // this column family will prepare for ingesting files to the last level

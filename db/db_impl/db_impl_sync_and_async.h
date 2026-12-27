@@ -6,11 +6,6 @@
 
 #include "util/coro_utils.h"
 
-#if defined(USE_COROUTINES) && defined(WITH_COROUTINES)
-#include "folly/executors/IOExecutor.h"
-#include "folly/io/async/EventBase.h"
-#endif  // USE_COROUTINES && WITH_COROUTINES
-
 #if defined(WITHOUT_COROUTINES) || \
     (defined(USE_COROUTINES) && defined(WITH_COROUTINES))
 
@@ -41,18 +36,114 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::Get)
     read_options.io_activity = Env::IOActivity::kGet;
   }
 
-#ifdef WITH_COROUTINES
-  auto* read_executor = immutable_db_options_.fs->GetReadExecutor();
-  if (read_executor != nullptr) {
-    auto* read_event_base = read_executor->getEventBase();
-    assert(read_event_base != nullptr);
-    Status s = co_await folly::coro::co_nothrow(folly::coro::co_withExecutor(
-        folly::Executor::getKeepAliveToken(read_event_base),
-        GetImplCoroutine(read_options, column_family, key, value, timestamp)));
-    co_return s;
+  // Calls the GetImpl() overload that takes GetImplOptions, which read-only and
+  // secondary DBs override, directly: in the coroutine build, going through the
+  // overload that only fills GetImplOptions would add a coroutine frame.
+  GetImplOptions get_impl_options;
+  get_impl_options.column_family = column_family;
+  get_impl_options.value = value;
+  get_impl_options.timestamp = timestamp;
+  CO_RETURN CO_AWAIT(GetImpl, read_options, key, get_impl_options);
+}
+
+DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetEntity)
+(const ReadOptions& _read_options, ColumnFamilyHandle* column_family,
+ const Slice& key, PinnableWideColumns* columns) {
+  if (!column_family) {
+    CO_RETURN Status::InvalidArgument(
+        "Cannot call GetEntity without a column family handle");
   }
-#endif
-  CO_RETURN GetImpl(read_options, column_family, key, value, timestamp);
+  if (!columns) {
+    CO_RETURN Status::InvalidArgument(
+        "Cannot call GetEntity without a PinnableWideColumns object");
+  }
+  if (_read_options.io_activity != Env::IOActivity::kUnknown &&
+      _read_options.io_activity != Env::IOActivity::kGetEntity) {
+    CO_RETURN Status::InvalidArgument(
+        "Can only call GetEntity with `ReadOptions::io_activity` set to "
+        "`Env::IOActivity::kUnknown` or `Env::IOActivity::kGetEntity`");
+  }
+  ReadOptions read_options(_read_options);
+  if (read_options.io_activity == Env::IOActivity::kUnknown) {
+    read_options.io_activity = Env::IOActivity::kGetEntity;
+  }
+  columns->Reset();
+
+  GetImplOptions get_impl_options;
+  get_impl_options.column_family = column_family;
+  get_impl_options.columns = columns;
+
+  CO_RETURN CO_AWAIT(GetImpl, read_options, key, get_impl_options);
+}
+
+DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetEntity)
+(const ReadOptions& _read_options, const Slice& key,
+ PinnableAttributeGroups* result) {
+  if (!result) {
+    CO_RETURN Status::InvalidArgument(
+        "Cannot call GetEntity without PinnableAttributeGroups object");
+  }
+  Status s;
+  const size_t num_column_families = result->size();
+  if (_read_options.io_activity != Env::IOActivity::kUnknown &&
+      _read_options.io_activity != Env::IOActivity::kGetEntity) {
+    s = Status::InvalidArgument(
+        "Can only call GetEntity with `ReadOptions::io_activity` set to "
+        "`Env::IOActivity::kUnknown` or `Env::IOActivity::kGetEntity`");
+    for (size_t i = 0; i < num_column_families; ++i) {
+      (*result)[i].SetStatus(s);
+    }
+    CO_RETURN s;
+  }
+  // return early if no CF was passed in
+  if (num_column_families == 0) {
+    CO_RETURN s;
+  }
+  ReadOptions read_options(_read_options);
+  if (read_options.io_activity == Env::IOActivity::kUnknown) {
+    read_options.io_activity = Env::IOActivity::kGetEntity;
+  }
+  std::vector<Slice> keys;
+  std::vector<ColumnFamilyHandle*> column_families;
+  for (size_t i = 0; i < num_column_families; ++i) {
+    // If any of the CFH is null, break early since the entire query will fail
+    if (!(*result)[i].column_family()) {
+      s = Status::InvalidArgument(
+          "DB failed to query because one or more group(s) have null column "
+          "family handle");
+      (*result)[i].SetStatus(
+          Status::InvalidArgument("Column family handle cannot be null"));
+      break;
+    }
+    // Adding the same key slice for different CFs
+    keys.emplace_back(key);
+    column_families.emplace_back((*result)[i].column_family());
+  }
+  if (!s.ok()) {
+    for (size_t i = 0; i < num_column_families; ++i) {
+      if ((*result)[i].status().ok()) {
+        (*result)[i].SetStatus(
+            Status::Incomplete("DB not queried due to invalid argument(s) in "
+                               "one or more of the attribute groups"));
+      }
+    }
+    CO_RETURN s;
+  }
+  std::vector<PinnableWideColumns> columns(num_column_families);
+  std::vector<Status> statuses(num_column_families);
+  CO_AWAIT(MultiGetCommon, read_options, num_column_families,
+           column_families.data(), keys.data(),
+           /* values */ nullptr, columns.data(),
+           /* timestamps */ nullptr, statuses.data(),
+           /* newer_version_present */ nullptr,
+           /* sorted_input */ false);
+  // Set results
+  for (size_t i = 0; i < num_column_families; ++i) {
+    (*result)[i].Reset();
+    (*result)[i].SetStatus(statuses[i]);
+    (*result)[i].SetColumns(std::move(columns[i]));
+  }
+  CO_RETURN s;
 }
 
 DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
@@ -75,6 +166,13 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
          get_impl_options.columns != nullptr);
 
   assert(get_impl_options.column_family);
+
+  if (get_impl_options.newer_version_present != nullptr &&
+      read_options.snapshot != nullptr &&
+      get_impl_options.callback != nullptr) {
+    CO_RETURN Status::NotSupported(
+        "Newer-version metadata is not supported with a read callback");
+  }
 
   if (read_options.timestamp) {
     const Status s = FailIfTsMismatchCf(get_impl_options.column_family,
@@ -113,25 +211,50 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
     InstrumentedMutexLock lock(&trace_mutex_);
     if (tracer_) {
       // TODO: maybe handle the tracing status?
-      tracer_->Get(get_impl_options.column_family, key).PermitUncheckedError();
+      tracer_->Get(get_impl_options.column_family, key, read_options)
+          .PermitUncheckedError();
     }
   }
 
-  if (get_impl_options.get_merge_operands_options != nullptr) {
-    for (int i = 0; i < get_impl_options.get_merge_operands_options
-                            ->expected_max_number_of_operands;
-         ++i) {
-      get_impl_options.merge_operands[i].Reset();
-    }
-  }
+  MergeContext merge_context;
+  PrepareGetMergeOperands(get_impl_options, &merge_context);
 
-  // Acquire SuperVersion
+  // Acquire SuperVersion (or, for a batched lazy read, use the shared one the
+  // batch already referenced -- see GetImplOptions::lazy_columns_shared_sv).
+  const bool own_super_version =
+      get_impl_options.lazy_columns_shared_sv == nullptr;
+  SuperVersion* sv;
 #if defined(WITH_COROUTINES)
-  SuperVersion* sv = cfd->GetReferencedSuperVersion(this);
-  Defer sv_cleanup([&] { CleanupSuperVersion(sv); });
+  if (own_super_version) {
+    sv = cfd->GetReferencedSuperVersion(this);
+  } else {
+    sv = get_impl_options.lazy_columns_shared_sv;
+  }
+  Defer sv_cleanup([&] {
+    if (own_super_version) {
+      CleanupSuperVersion(sv);
+    }
+  });
 #else
-  SuperVersion* sv = GetAndRefSuperVersion(cfd);
-  Defer sv_cleanup([&] { ReturnAndCleanupSuperVersion(cfd, sv); });
+  if (own_super_version) {
+    sv = GetAndRefSuperVersion(cfd);
+  } else {
+    sv = get_impl_options.lazy_columns_shared_sv;
+  }
+  // A replaced Version view (see below) never goes back to the thread-local
+  // slot, so it is always freed with CleanupSuperVersion(). A view is the
+  // only SuperVersion with a null `mem` (see
+  // SuperVersion::is_replaced_version_view).
+  Defer sv_cleanup([&] {
+    if (!own_super_version) {
+      return;
+    }
+    if (sv->mem == nullptr) {
+      CleanupSuperVersion(sv);
+    } else {
+      ReturnAndCleanupSuperVersion(cfd, sv);
+    }
+  });
 #endif
   if (read_options.timestamp && read_options.timestamp->size() > 0) {
     const Status s =
@@ -146,7 +269,11 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
   TEST_SYNC_POINT("DBImpl::GetImpl:2");
 
   SequenceNumber snapshot;
-  if (read_options.snapshot != nullptr) {
+  if (!own_super_version) {
+    // Batched lazy read: use the batch's consistent sequence number (derived
+    // once, with the shared SuperVersion, by MultiCFSnapshot).
+    snapshot = get_impl_options.lazy_columns_snapshot_seq;
+  } else if (read_options.snapshot != nullptr) {
     if (get_impl_options.callback) {
       // Already calculated based on read_options.snapshot
       snapshot = get_impl_options.callback->max_visible_seq();
@@ -161,6 +288,39 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
     // visible to the snapshot before compaction nor the newer data inserted
     // afterwards.
     snapshot = GetLastPublishedSequence();
+    // A file ingestion between the reference and the read above can give the
+    // read a sequence number that sees writes after the ingestion, while the
+    // SuperVersion misses the ingested files (see
+    // SuperVersionMissesIngestion()). A merge after the ingestion would then
+    // apply to the value from before it. The sequence number is read again
+    // after the new reference, so it is still read after the SuperVersion is
+    // referenced (see the note above). The read timestamp was checked against
+    // the first SuperVersion, so each new one gets the check.
+    //
+    // The loop runs only when the column family has a merge operator, which
+    // cannot change for a column family. A point lookup combines entries only
+    // through merge operands and range tombstones: the memtable and the table
+    // reader stop at the first entry for the key that is not a merge operand,
+    // and a range tombstone hides older entries. Without a merge operator, a
+    // Get() that pairs the old SuperVersion with the later sequence number
+    // returns either the newest entry from before the ingestion or a write
+    // made after it, and the DB held both states. A range tombstone in the
+    // memtable is either a later write, or a conversion over keys that the
+    // converting read saw as deleted, so it changes neither case. So the loop
+    // is skipped to keep its cost off such column families.
+    // MultiGet(), iterators and Refresh() read several keys and keep the loop.
+    while (cfd->ioptions().merge_operator != nullptr &&
+           SuperVersionMissesIngestion(*cfd, *sv)) {
+      sv = ReplaceSuperVersionMissingIngestion(cfd, sv);
+      snapshot = GetLastPublishedSequence();
+      if (read_options.timestamp && read_options.timestamp->size() > 0) {
+        const Status s =
+            FailIfReadCollapsedHistory(cfd, sv, *(read_options.timestamp));
+        if (!s.ok()) {
+          CO_RETURN s;
+        }
+      }
+    }
     if (get_impl_options.callback) {
       // The unprep_seqs are not published for write unprepared, so it could be
       // that max_visible_seq is larger. Seek to the std::max of the two.
@@ -180,6 +340,56 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
       snapshot = get_impl_options.callback->max_visible_seq();
     }
   }
+  // A snapshot older than a whole-CF replacement reads the replaced Version
+  // (see ColumnFamilyData::AddReplacedVersion()). Only reads with an explicit
+  // snapshot are routed. A read without one needs no routing: it reads its
+  // own SuperVersion, which has either the files before the replacement or
+  // the replacement files.
+  bool routed = false;
+  if (own_super_version && read_options.snapshot != nullptr) {
+    SuperVersion* view = UNLIKELY(cfd->MayReadReplacedVersion(snapshot))
+                             ? GetReplacedVersionView(cfd, snapshot, sv)
+                             : nullptr;
+    if (view != nullptr) {
+#if defined(WITH_COROUTINES)
+      CleanupSuperVersion(sv);
+#else
+      ReturnAndCleanupSuperVersion(cfd, sv);
+#endif
+      sv = view;
+      routed = true;
+    }
+  }
+  SequenceNumber lookup_snapshot = snapshot;
+  const bool newer_version_present_requested =
+      get_impl_options.newer_version_present != nullptr &&
+      read_options.snapshot != nullptr;
+  const SequenceNumber newer_version_upper_bound_seq =
+      newer_version_present_requested ? GetLastPublishedSequence() : snapshot;
+  // Newer-version metadata of a routed read. Once it is published, the
+  // replacement that the read skips acts like a range tombstone over the whole
+  // column family at the cutoff plus the new files, so each key has a later
+  // write. So the read reports a newer version for each key when the snapshot
+  // is below the upper bound, the same condition under which a read that is not
+  // routed tracks newer versions. This can report true for a key that the
+  // replacement did not change. While the replacement writes the MANIFEST, a
+  // read at a snapshot taken before that write can report true for a key with
+  // no committed later write, also when the MANIFEST write then fails. That
+  // departs from the promise of OutputMetadata::newer_version_present; a true
+  // result only makes the caller do extra work. The read never tracks newer
+  // versions in the view: the view holds neither the replacement nor any write
+  // after the cutoff, so tracking in it could report false for a key that the
+  // replacement or a later write changed.
+  const bool track_newer_versions = newer_version_present_requested &&
+                                    snapshot < newer_version_upper_bound_seq &&
+                                    !routed;
+  if (newer_version_present_requested && routed &&
+      snapshot < newer_version_upper_bound_seq) {
+    *get_impl_options.newer_version_present = true;
+  }
+  if (track_newer_versions) {
+    lookup_snapshot = newer_version_upper_bound_seq;
+  }
   // If timestamp is used, we use read callback to ensure <key,t,s> is returned
   // only if t <= read_opts.timestamp and s <= snapshot.
   // HACK: temporarily overwrite input struct field but restore
@@ -191,25 +401,34 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
                 .callback);  // timestamp with callback is not supported
     read_cb.Refresh(snapshot);
     get_impl_options.callback = &read_cb;
+  } else if (track_newer_versions && get_impl_options.callback == nullptr) {
+    read_cb.Refresh(snapshot);
+    get_impl_options.callback = &read_cb;
+  }
+  if (track_newer_versions) {
+    read_cb.EnableNewerVersionTracking(snapshot, newer_version_upper_bound_seq,
+                                       get_impl_options.newer_version_present);
   }
   TEST_SYNC_POINT("DBImpl::GetImpl:3");
   TEST_SYNC_POINT("DBImpl::GetImpl:4");
 
-  // Prepare to store a list of merge operations if merge occurs.
-  MergeContext merge_context;
-  merge_context.get_merge_operands_options =
-      get_impl_options.get_merge_operands_options;
   SequenceNumber max_covering_tombstone_seq = 0;
 
   Status s;
   // First look in the memtable, then in the immutable memtable (if any).
   // s is both in/out. When in, s could either be OK or MergeInProgress.
   // merge_operands will contain the sequence of merges in the latter case.
-  LookupKey lkey(key, snapshot, read_options.timestamp);
+  LookupKey lkey(key, lookup_snapshot, read_options.timestamp);
   PERF_TIMER_STOP(get_snapshot_time);
 
-  bool skip_memtable = (read_options.read_tier == kPersistedTier &&
-                        has_unpersisted_data_.load(std::memory_order_relaxed));
+  // A replaced Version view has no memtable: a null `mem` means a view (see
+  // SuperVersion::is_replaced_version_view). MultiGetEntityLazy() can pass a
+  // view as lazy_columns_shared_sv (GetEntityLazyForBatch()), which this
+  // function does not route, so the check uses sv, not `routed`.
+  bool skip_memtable =
+      (read_options.read_tier == kPersistedTier &&
+       has_unpersisted_data_.load(std::memory_order_relaxed)) ||
+      sv->mem == nullptr;
   bool done = false;
   bool is_blob_index = false;
   bool* is_blob_ptr = get_impl_options.is_blob_index;
@@ -342,85 +561,33 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
           size = get_impl_options.columns->payload_size();
         }
       } else {
-        // Return all merge operands for get_impl_options.key
-        *get_impl_options.number_of_operands =
-            static_cast<int>(merge_context.GetNumOperands());
-        // OK status is returned, some merge operand is found.
-        assert(*get_impl_options.number_of_operands > 0);
-        if (*get_impl_options.number_of_operands >
-            get_impl_options.get_merge_operands_options
-                ->expected_max_number_of_operands) {
-          s = Status::Incomplete(
-              Status::SubCode::KMergeOperandsInsufficientCapacity);
-        } else {
-          // Each operand depends on one of the following resources: `sv`,
-          // `pinned_iters_mgr`, or `merge_context`. It would be crazy expensive
-          // to reference `sv` for each operand relying on it because `sv` is
-          // (un)ref'd in all threads using the DB. Furthermore, we do not track
-          // on which resource each operand depends.
-          //
-          // To solve this, we bundle the resources in a `GetMergeOperandsState`
-          // and manage them with a `SharedCleanablePtr` shared among the
-          // `PinnableSlice`s we return. This bundle includes one `sv` reference
-          // and ownership of the `merge_context` and `pinned_iters_mgr`
-          // objects.
-          bool ref_sv = ShouldReferenceSuperVersion(merge_context);
-          if (ref_sv) {
-            assert(!merge_context.GetOperands().empty());
-            SharedCleanablePtr shared_cleanable;
-            GetMergeOperandsState* state = new GetMergeOperandsState(
-                std::move(merge_context), std::move(pinned_iters_mgr));
-
-            sv->Ref();
-
-            state->sv_handle = new SuperVersionHandle(
-                this, &mutex_, sv,
-                immutable_db_options_.avoid_unnecessary_blocking_io);
-
-            shared_cleanable.Allocate();
-            shared_cleanable->RegisterCleanup(CleanupGetMergeOperandsState,
-                                              state /* arg1 */,
-                                              nullptr /* arg2 */);
-            for (size_t i = 0; i < state->merge_context.GetOperands().size();
-                 ++i) {
-              const Slice& sl = state->merge_context.GetOperands()[i];
-              size += sl.size();
-
-              get_impl_options.merge_operands->PinSlice(
-                  sl, nullptr /* cleanable */);
-              if (i == state->merge_context.GetOperands().size() - 1) {
-                shared_cleanable.MoveAsCleanupTo(
-                    get_impl_options.merge_operands);
-              } else {
-                shared_cleanable.RegisterCopyWith(
-                    get_impl_options.merge_operands);
-              }
-              get_impl_options.merge_operands++;
-            }
-          } else {
-            for (const Slice& sl : merge_context.GetOperands()) {
-              size += sl.size();
-              get_impl_options.merge_operands->PinSelf(sl);
-              get_impl_options.merge_operands++;
-            }
-          }
+        // Keep an OK subcode set above, such as
+        // OkMergeOperandThresholdExceeded, unless finalization fails.
+        Status finalize_status = FinalizeGetMergeOperands(
+            get_impl_options, sv, &merge_context, &pinned_iters_mgr, &size);
+        if (!finalize_status.ok()) {
+          s = std::move(finalize_status);
         }
       }
       RecordTick(stats_, BYTES_READ, size);
       PERF_COUNTER_ADD(get_read_bytes, size);
     }
 
+    if (get_impl_options.lazy_columns_version != nullptr && s.ok()) {
+      // Lazy result (GetEntityLazy / MultiGetEntityLazy): the entity's blob
+      // references were left unresolved. Hand back the Version they must be
+      // resolved against (for both the single-key and batched paths).
+      *get_impl_options.lazy_columns_version = sv->current;
+    }
     if (get_impl_options.lazy_columns_pin != nullptr && s.ok()) {
-      // Lazy result (GetEntityLazy): the entity's blob references were left
-      // unresolved. Hand back the Version they must be resolved against and
-      // transfer an extra SuperVersion reference into the result's pin, so the
-      // result -- and thus deferred blob reads -- stay valid after this call
-      // returns (as an iterator's SuperVersion pin does). The reference is
-      // released when the pin's cleanup runs (result destruction); the
-      // borrowed reference for this call is dropped by the sv_cleanup Defer.
-      if (get_impl_options.lazy_columns_version != nullptr) {
-        *get_impl_options.lazy_columns_version = sv->current;
-      }
+      // Single-key GetEntityLazy: transfer an extra SuperVersion reference into
+      // the result's pin, so the result -- and thus deferred blob reads -- stay
+      // valid after this call returns (as an iterator's SuperVersion pin does).
+      // The reference is released when the pin's cleanup runs (result
+      // destruction); the borrowed reference for this call is dropped by the
+      // sv_cleanup Defer. The batched path passes no pin here (it uses
+      // lazy_columns_shared_sv) because the batch holds one shared pin per
+      // column family instead.
       TransferSuperVersionPin(sv, get_impl_options.lazy_columns_pin);
     }
     RecordInHistogram(stats_, BYTES_PER_READ, size);
@@ -511,9 +678,12 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::MultiGetImpl)
       *mget_iter->s = Status::OK();
     }
 
+    // A replaced Version view has no memtable: a null `mem` means a view (see
+    // SuperVersion::is_replaced_version_view).
     bool skip_memtable =
         (read_options.read_tier == kPersistedTier &&
-         has_unpersisted_data_.load(std::memory_order_relaxed));
+         has_unpersisted_data_.load(std::memory_order_relaxed)) ||
+        super_version->mem == nullptr;
     if (!skip_memtable) {
       super_version->mem->MultiGet(read_options, &range, callback,
                                    false /* immutable_memtable */,
@@ -642,7 +812,7 @@ DEFINE_SYNC_AND_ASYNC(void, DBImpl::MultiGetCommon)
 (const ReadOptions& read_options, const size_t num_keys,
  ColumnFamilyHandle** column_families, const Slice* keys, PinnableSlice* values,
  PinnableWideColumns* columns, std::string* timestamps, Status* statuses,
- const bool sorted_input) {
+ std::vector<uint8_t>* newer_version_present, const bool sorted_input) {
   if (num_keys == 0) {
     CO_RETURN;
   }
@@ -677,7 +847,8 @@ DEFINE_SYNC_AND_ASYNC(void, DBImpl::MultiGetCommon)
     InstrumentedMutexLock lock(&trace_mutex_);
     if (tracer_) {
       // TODO: maybe handle the tracing status?
-      tracer_->MultiGet(num_keys, column_families, keys).PermitUncheckedError();
+      tracer_->MultiGet(num_keys, column_families, keys, read_options)
+          .PermitUncheckedError();
     }
   }
 
@@ -748,7 +919,8 @@ DEFINE_SYNC_AND_ASYNC(void, DBImpl::MultiGetCommon)
                     MultiGetContext::MAX_BATCH_SIZE>::iterator& cf_iter) {
         return &(*cf_iter);
       },
-      &cf_sv_pairs, kExtraSvRef, &consistent_seqnum, &sv_from_thread_local);
+      &cf_sv_pairs, kExtraSvRef, /*route_by_snapshot=*/true, &consistent_seqnum,
+      &sv_from_thread_local);
 
   if (!s.ok()) {
     for (size_t i = 0; i < num_keys; ++i) {
@@ -761,8 +933,26 @@ DEFINE_SYNC_AND_ASYNC(void, DBImpl::MultiGetCommon)
 
   GetWithTimestampReadCallback timestamp_read_callback(0);
   ReadCallback* read_callback = nullptr;
-  if (read_options.timestamp && read_options.timestamp->size() > 0) {
+  SequenceNumber lookup_seqnum = consistent_seqnum;
+  const bool newer_version_present_requested =
+      newer_version_present != nullptr && read_options.snapshot != nullptr;
+  const SequenceNumber newer_version_upper_bound_seq =
+      newer_version_present_requested ? GetLastPublishedSequence()
+                                      : consistent_seqnum;
+  const bool track_newer_versions =
+      newer_version_present_requested &&
+      consistent_seqnum < newer_version_upper_bound_seq;
+  if (track_newer_versions) {
+    lookup_seqnum = newer_version_upper_bound_seq;
+  }
+  if ((read_options.timestamp && read_options.timestamp->size() > 0) ||
+      track_newer_versions) {
     timestamp_read_callback.Refresh(consistent_seqnum);
+    if (track_newer_versions) {
+      timestamp_read_callback.EnableNewerVersionTracking(
+          consistent_seqnum, newer_version_upper_bound_seq,
+          /*single_key_result=*/nullptr);
+    }
     read_callback = &timestamp_read_callback;
   }
 
@@ -771,10 +961,29 @@ DEFINE_SYNC_AND_ASYNC(void, DBImpl::MultiGetCommon)
   auto cf_sv_pair_iter = cf_sv_pairs.begin();
   while (key_range_per_cf_iter != key_range_per_cf.end() &&
          cf_sv_pair_iter != cf_sv_pairs.end()) {
-    s = CO_AWAIT(MultiGetImpl, read_options, key_range_per_cf_iter->start,
-                 key_range_per_cf_iter->num_keys, &sorted_keys,
-                 cf_sv_pair_iter->super_version, consistent_seqnum,
-                 read_callback);
+    if (UNLIKELY(track_newer_versions &&
+                 cf_sv_pair_iter->super_version->is_replaced_version_view)) {
+      // A column family routed to a replaced Version reports a newer version
+      // for each of its keys and does not track in the view (see GetImpl()).
+      // The other column families of the batch track as usual. A replaced
+      // column family has no user-defined timestamp, and the timestamp check
+      // above rejects a read timestamp for it, so no callback is needed.
+      assert(!read_options.timestamp);
+      for (size_t i = key_range_per_cf_iter->start;
+           i < key_range_per_cf_iter->start + key_range_per_cf_iter->num_keys;
+           ++i) {
+        sorted_keys[i]->newer_version_present = true;
+      }
+      s = CO_AWAIT(MultiGetImpl, read_options, key_range_per_cf_iter->start,
+                   key_range_per_cf_iter->num_keys, &sorted_keys,
+                   cf_sv_pair_iter->super_version, consistent_seqnum,
+                   /*callback=*/nullptr);
+    } else {
+      s = CO_AWAIT(MultiGetImpl, read_options, key_range_per_cf_iter->start,
+                   key_range_per_cf_iter->num_keys, &sorted_keys,
+                   cf_sv_pair_iter->super_version, lookup_seqnum,
+                   read_callback);
+    }
     if (!s.ok()) {
       break;
     }
@@ -802,6 +1011,7 @@ DEFINE_SYNC_AND_ASYNC(void, DBImpl::MultiGetCommon)
       CleanupSuperVersion(cf_sv_pair.super_version);
     }
   }
+  CopyNewerVersionPresent(key_context, newer_version_present);
 }
 
 DEFINE_SYNC_AND_ASYNC(void, DBImpl::MultiGet)
@@ -824,21 +1034,11 @@ DEFINE_SYNC_AND_ASYNC(void, DBImpl::MultiGet)
   if (read_options.io_activity == Env::IOActivity::kUnknown) {
     read_options.io_activity = Env::IOActivity::kMultiGet;
   }
-#ifdef WITH_COROUTINES
-  auto* read_executor = immutable_db_options_.fs->GetReadExecutor();
-  if (read_executor != nullptr) {
-    auto* read_event_base = read_executor->getEventBase();
-    assert(read_event_base != nullptr);
-    co_await folly::coro::co_nothrow(folly::coro::co_withExecutor(
-        folly::Executor::getKeepAliveToken(read_event_base),
-        MultiGetCommonCoroutine(
-            read_options, num_keys, column_families, keys, values,
-            /* columns */ nullptr, timestamps, statuses, sorted_input)));
-    co_return;
-  }
-#endif
-  MultiGetCommon(read_options, num_keys, column_families, keys, values,
-                 /* columns */ nullptr, timestamps, statuses, sorted_input);
+  CO_AWAIT(MultiGetCommon, read_options, num_keys, column_families, keys,
+           values,
+           /* columns */ nullptr, timestamps, statuses,
+           /* newer_version_present */ nullptr, sorted_input);
+  CO_RETURN;
 }
 
 }  // namespace ROCKSDB_NAMESPACE

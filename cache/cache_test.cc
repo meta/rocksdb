@@ -9,19 +9,27 @@
 
 #include "rocksdb/cache.h"
 
+#include <algorithm>
+#include <cassert>
+#include <cstdio>
 #include <forward_list>
 #include <functional>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "cache/lru_cache.h"
+#include "cache/sharded_cache.h"
 #include "cache/typed_cache.h"
 #include "port/stack_trace.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/slice.h"
 #include "table/block_based/block_cache.h"
 #include "test_util/secondary_cache_test_util.h"
 #include "test_util/testharness.h"
 #include "util/coding.h"
+#include "util/coding_lean.h"
 #include "util/hash_containers.h"
 #include "util/string_util.h"
 
@@ -112,9 +120,11 @@ class CacheTest : public testing::Test,
   // These functions encode/decode keys in tests cases that use
   // int keys.
   // Currently, HyperClockCache requires keys to be 16B long, whereas
-  // LRUCache doesn't, so the encoding depends on the cache type.
+  // LRUCache doesn't, so the encoding depends on the cache type. S3FifoCache
+  // gets 16-byte keys too: they are the block cache's keys, and its path
+  // for them (no heap key copy) is the one whose charges these tests check.
   std::string EncodeKey(int k) {
-    if (IsHyperClock()) {
+    if (IsHyperClock() || GetParam() == kS3Fifo) {
       return EncodeKey16Bytes(k);
     } else {
       return EncodeKey32Bits(k);
@@ -122,7 +132,7 @@ class CacheTest : public testing::Test,
   }
 
   int DecodeKey(const Slice& k) {
-    if (IsHyperClock()) {
+    if (IsHyperClock() || GetParam() == kS3Fifo) {
       return DecodeKey16Bytes(k);
     } else {
       return DecodeKey32Bits(k);
@@ -180,7 +190,8 @@ TEST_P(CacheTest, UsageTest) {
   auto precise_cache = NewCache(kCapacity, 0, false, kFullChargeCacheMetadata);
   ASSERT_EQ(0, cache->GetUsage());
   size_t baseline_meta_usage = precise_cache->GetUsage();
-  if (!IsHyperClock()) {
+  // S3FifoCache charges its slot table and ghost.
+  if (!IsHyperClock() && GetParam() != kS3Fifo) {
     ASSERT_EQ(0, baseline_meta_usage);
   }
 
@@ -210,7 +221,8 @@ TEST_P(CacheTest, UsageTest) {
   ASSERT_EQ(0, cache->GetUsage());
   if (GetParam() != kAutoHyperClock) {
     // NOTE: AutoHyperClockCache meta usage grows in proportion to lifetime
-    // max number of entries.
+    // max number of entries. S3FifoCache shrinks its table back to the initial
+    // size once EraseUnRefEntries leaves it empty.
     ASSERT_EQ(baseline_meta_usage, precise_cache->GetUsage());
   }
 
@@ -249,7 +261,8 @@ TEST_P(CacheTest, PinnedUsageTest) {
   auto cache = NewCache(kCapacity, 8, false, kDontChargeCacheMetadata);
   auto precise_cache = NewCache(kCapacity, 8, false, kFullChargeCacheMetadata);
   size_t baseline_meta_usage = precise_cache->GetUsage();
-  if (!IsHyperClock()) {
+  // S3FifoCache charges its slot table and ghost.
+  if (!IsHyperClock() && GetParam() != kS3Fifo) {
     ASSERT_EQ(0, baseline_meta_usage);
   }
 
@@ -468,7 +481,11 @@ TEST_P(CacheTest, ExternalRefPinsEntries) {
       ASSERT_EQ(101, Lookup(100));
     }
   }
-  ASSERT_EQ(-1, Lookup(100));
+  // S3FifoCache promoted 100 to resident when it was hit twice, and insertions
+  // of keys never looked up do not evict a resident entry (scan resistance).
+  if (GetParam() != kS3Fifo) {
+    ASSERT_EQ(-1, Lookup(100));
+  }
 }
 
 TEST_P(CacheTest, EvictionPolicyRef) {
@@ -778,7 +795,7 @@ TEST_P(CacheTest, OverCapacity) {
     cache.Release(handles[i]);
   }
 
-  if (IsHyperClock()) {
+  if (IsHyperClock() || GetParam() == kS3Fifo) {
     // Make sure eviction is triggered.
     ASSERT_OK(cache.Insert(EncodeKey(-1), nullptr, 1, handles.data()));
 
@@ -915,6 +932,20 @@ TEST_P(CacheTest, ApplyToHandleTest) {
 TEST_P(CacheTest, DefaultShardBits) {
   // Prevent excessive allocation (to save time & space)
   estimated_value_size_ = 100000;
+  if (GetParam() == kS3Fifo) {
+    // S3FifoCache keeps each shard within [4 MiB, 128 MiB] instead (see
+    // S3FifoCache::DefaultShardBits).
+    std::shared_ptr<Cache> cache = NewCache(32U << 20);
+    ASSERT_EQ(3,
+              dynamic_cast<ShardedCacheBase*>(cache.get())->GetNumShardBits());
+    cache = NewCache((8U << 20) - 1);
+    ASSERT_EQ(0,
+              dynamic_cast<ShardedCacheBase*>(cache.get())->GetNumShardBits());
+    cache = NewCache(3U * 1024U * 1024U * 1024U);
+    ASSERT_EQ(6,
+              dynamic_cast<ShardedCacheBase*>(cache.get())->GetNumShardBits());
+    return;
+  }
   // Implementations use different minimum shard sizes
   size_t min_shard_size = (IsHyperClock() ? 32U * 1024U : 512U) * 1024U;
 
@@ -946,6 +977,25 @@ TEST_P(CacheTest, GetChargeAndDeleter) {
   ASSERT_EQ(1, cache_->GetCharge(h1));
   ASSERT_EQ(&CacheTest::kHelper, cache_->GetCacheItemHelper(h1));
   cache_->Release(h1);
+}
+
+TEST_P(LRUCacheTest, UnchargedStandaloneGetCharge) {
+  auto cache = NewCache(1000, 0, true, kFullChargeCacheMetadata);
+  Cache::Handle* pinned = nullptr;
+  ASSERT_OK(
+      cache->Insert(EncodeKey(1), EncodeValue(1), &kHelper, 800, &pinned));
+
+  ASSERT_EQ(nullptr, cache->CreateStandalone(EncodeKey(2), EncodeValue(2),
+                                             &kHelper, 500, false));
+
+  Cache::Handle* h = cache->CreateStandalone(EncodeKey(2), EncodeValue(2),
+                                             &kHelper, 500, true);
+  ASSERT_NE(h, nullptr);
+  EXPECT_EQ(0, cache->GetCharge(h));
+  EXPECT_EQ(0, cache->GetUsage(h));
+
+  cache->Release(h);
+  cache->Release(pinned);
 }
 
 namespace {

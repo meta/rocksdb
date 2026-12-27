@@ -224,6 +224,8 @@ TEST_F(DBLogicalBlockSizeCacheTest, OpenWithColumnFamilies) {
   // cf_path and have 2 references to the cached size,
   // drop the column family handle won't drop the cache,
   // drop and then delete the column family handle will drop the cache.
+  // A read-only DB rejects the drop, so there the cache stays until the DB
+  // closes.
   Options options;
   options.create_if_missing = true;
   options.env = env_.get();
@@ -267,9 +269,21 @@ TEST_F(DBLogicalBlockSizeCacheTest, OpenWithColumnFamilies) {
     ASSERT_TRUE(cache_->Contains(cf_path_0_));
     ASSERT_EQ(2, cache_->GetRefCount(cf_path_0_));
 
+    // A read-only DB rejects the drops. Its column families stay alive, so
+    // deleting their handles below does not release cf_path_0_, as in the
+    // DestroyColumnFamilyHandle test.
+    const bool read_only = (i == 1);
+
     // Drop handles won't drop the cache.
-    ASSERT_OK(db->DropColumnFamily(cfs[0]));
-    ASSERT_OK(db->DropColumnFamily(cfs[1]));
+    if (read_only) {
+      ASSERT_EQ(Status::Code::kNotSupported,
+                db->DropColumnFamily(cfs[0]).code());
+      ASSERT_EQ(Status::Code::kNotSupported,
+                db->DropColumnFamily(cfs[1]).code());
+    } else {
+      ASSERT_OK(db->DropColumnFamily(cfs[0]));
+      ASSERT_OK(db->DropColumnFamily(cfs[1]));
+    }
     ASSERT_EQ(2, cache_->Size());
     ASSERT_TRUE(cache_->Contains(dbname_));
     ASSERT_EQ(1, cache_->GetRefCount(dbname_));
@@ -282,18 +296,23 @@ TEST_F(DBLogicalBlockSizeCacheTest, OpenWithColumnFamilies) {
     ASSERT_TRUE(cache_->Contains(dbname_));
     ASSERT_EQ(1, cache_->GetRefCount(dbname_));
     ASSERT_TRUE(cache_->Contains(cf_path_0_));
-    ASSERT_EQ(1, cache_->GetRefCount(cf_path_0_));
+    ASSERT_EQ(read_only ? 2 : 1, cache_->GetRefCount(cf_path_0_));
 
-    // Delete 2nd handle will drop the cache for cf_path_0_.
+    // Delete 2nd handle will drop the cache for cf_path_0_ if the column
+    // families were dropped.
     ASSERT_OK(db->DestroyColumnFamilyHandle(cfs[1]));
-    ASSERT_EQ(1, cache_->Size());
+    const size_t cache_size = read_only ? 2 : 1;
+    ASSERT_EQ(cache_size, cache_->Size());
     ASSERT_TRUE(cache_->Contains(dbname_));
     ASSERT_EQ(1, cache_->GetRefCount(dbname_));
+    if (read_only) {
+      ASSERT_EQ(2, cache_->GetRefCount(cf_path_0_));
+    }
 
     // Delete the default handle won't affect the cache because db still refers
     // to the default CF.
     ASSERT_OK(db->DestroyColumnFamilyHandle(cfs[2]));
-    ASSERT_EQ(1, cache_->Size());
+    ASSERT_EQ(cache_size, cache_->Size());
     ASSERT_TRUE(cache_->Contains(dbname_));
     ASSERT_EQ(1, cache_->GetRefCount(dbname_));
 

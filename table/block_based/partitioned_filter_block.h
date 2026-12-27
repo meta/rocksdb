@@ -5,19 +5,34 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <list>
+#include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "block_cache.h"
+#include "db/dbformat.h"
+#include "file/file_prefetch_buffer.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
+#include "rocksdb/status.h"
 #include "table/block_based/block.h"
+#include "table/block_based/block_builder.h"
+#include "table/block_based/cachable_entry.h"
+#include "table/block_based/filter_block.h"
 #include "table/block_based/filter_block_reader_common.h"
+#include "table/block_based/filter_policy_internal.h"
 #include "table/block_based/full_filter_block.h"
 #include "table/block_based/index_builder.h"
+#include "table/block_based/parsed_full_filter_block.h"
+#include "table/format.h"
+#include "trace_replay/block_cache_tracer.h"
 #include "util/atomic.h"
 #include "util/autovector.h"
 #include "util/hash_containers.h"
@@ -30,13 +45,13 @@ class PartitionedFilterBlockBuilder : public FullFilterBlockBuilder {
   explicit PartitionedFilterBlockBuilder(
       const SliceTransform* prefix_extractor, bool whole_key_filtering,
       FilterBitsBuilder* filter_bits_builder, int index_block_restart_interval,
-      const bool use_value_delta_encoding,
-      PartitionedIndexBuilder* const p_index_builder,
+      const bool use_value_delta_encoding, uint32_t format_version,
+      PartitionedIndexBuilder* const partitioned_index_builder,
       const uint32_t partition_size, size_t ts_sz,
       const bool persist_user_defined_timestamps,
-      bool decouple_from_index_partitions);
+      bool decouple_from_index_partitions, bool use_common_prefix = false);
 
-  virtual ~PartitionedFilterBlockBuilder();
+  ~PartitionedFilterBlockBuilder() override;
 
   void Add(const Slice& key_without_ts) override;
   void AddWithPrevKey(const Slice& key_without_ts,
@@ -84,11 +99,9 @@ class PartitionedFilterBlockBuilder : public FullFilterBlockBuilder {
   void AddImpl(const Slice& key_without_ts, const Slice& prev_key_without_ts);
 
  private:  // data
-  // Currently we keep the same number of partitions for filters and indexes.
-  // This would allow for some potentioal optimizations in future. If such
-  // optimizations did not realize we can use different number of partitions and
-  // eliminate p_index_builder_
-  PartitionedIndexBuilder* const p_index_builder_;
+  // Supplies the separator format and, unless decoupled, partition boundaries.
+  // Never null: a partitioned filter is created alongside a partitioned index.
+  PartitionedIndexBuilder* const partitioned_index_builder_;
   const size_t ts_sz_;
   const bool decouple_from_index_partitions_;
 
@@ -140,7 +153,11 @@ class PartitionedFilterBlockBuilder : public FullFilterBlockBuilder {
   // same for user keys
   BlockBuilder index_on_filter_block_builder_without_seq_;
   // For delta-encoding handles
-  BlockHandle last_encoded_handle_;
+  BlockHandle last_encoded_handle_ = BlockHandle::NullBlockHandle();
+  const bool use_value_delta_encoding_;
+  // format_version >= 8 value-delta codec for the index on filter partitions
+  // (see IndexValue::EncodeTo). Must match what the reader of this block uses.
+  const bool value_delta_escape_;
   // True if we are between two calls to Finish(), because we have returned
   // the filter at the front of filters_ but haven't yet added it to the
   // partition index.
@@ -178,10 +195,22 @@ class PartitionedFilterBlockReader
 
   size_t ApproximateMemoryUsage() const override;
 
+  // Test-only inspection helper for the decoded top-level filter array size.
+  size_t TEST_NumTopFilterPartitions() const {
+    return top_filter_entries_.size();
+  }
+
  private:
   BlockHandle GetFilterPartitionHandle(
       const CachableEntry<Block_kFilterPartitionIndex>& filter_block,
       const Slice& entry) const;
+  // Initializes `iter` over the top-level filter partition index in
+  // `filter_block`, for use with `SeekFilterPartitionHandle`.
+  void NewFilterPartitionIndexIterator(
+      const CachableEntry<Block_kFilterPartitionIndex>& filter_block,
+      IndexBlockIter* iter) const;
+  BlockHandle SeekFilterPartitionHandle(IndexBlockIter* iter,
+                                        const Slice& entry) const;
   Status GetFilterPartitionBlock(
       FilePrefetchBuffer* prefetch_buffer, const BlockHandle& handle,
       GetContext* get_context, BlockCacheLookupContext* lookup_context,
@@ -218,9 +247,35 @@ class PartitionedFilterBlockReader
   const InternalKeyComparator* internal_comparator() const;
   bool index_key_includes_seq() const;
   bool index_value_is_full() const;
+  bool index_value_delta_escape() const;
   bool user_defined_timestamps_persisted() const;
 
  protected:
+  // Compact top-level filter partition entry (see the overview comment above
+  // `AppendTopPartitionKey()` in `partitioned_index_reader.h`). Separator key
+  // bytes live in `top_filter_keys_` at [key_offset, key_offset + key_size).
+  // When `is_pinned` is true, `payload.pinned` is active; otherwise
+  // `payload.handle` is active.
+  struct TopFilterEntry {
+    struct Pinned {
+      ParsedFullFilterBlock* block;
+      FilterBitsReader* reader;
+    };
+    union Payload {
+      BlockHandle handle;
+      Pinned pinned;
+
+      Payload() : handle(BlockHandle::NullBlockHandle()) {}
+    };
+    Payload payload;
+    uint32_t key_offset = 0;
+    uint32_t key_size = 0;
+    bool is_pinned = false;
+  };
+  void InitTopFilterEntries();
+  size_t FindTopFilterEntry(const Slice& ikey) const;
+  std::vector<TopFilterEntry> top_filter_entries_;
+  std::string top_filter_keys_;
   // For partition blocks pinned in cache. Can be a subset of blocks
   // in case some fail insertion on attempt to pin.
   UnorderedMap<uint64_t, CachableEntry<ParsedFullFilterBlock>> filter_map_;

@@ -10,10 +10,13 @@
 #include "memory/arena.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <string>
+#include <utility>
 
 #include "logging/logging.h"
 #include "port/malloc.h"
-#include "port/port.h"
 #include "rocksdb/env.h"
 #include "test_util/sync_point.h"
 #include "util/string_util.h"

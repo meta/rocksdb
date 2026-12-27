@@ -6844,7 +6844,7 @@ class TablePropertiesJni : public JavaClass {
 
     jmethodID mid = env->GetMethodID(
         jclazz, "<init>",
-        "(JJJJJJJJJJJJJJJJJJJJJJ[BLjava/lang/String;Ljava/lang/String;Ljava/"
+        "(JJJJJJJJJJJJJJJJJJJJJ[BLjava/lang/String;Ljava/lang/String;Ljava/"
         "lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/"
         "String;Ljava/util/Map;Ljava/util/Map;)V");
     if (mid == nullptr) {
@@ -6973,14 +6973,12 @@ class TablePropertiesJni : public JavaClass {
         static_cast<jlong>(table_properties.format_version),
         static_cast<jlong>(table_properties.fixed_key_len),
         static_cast<jlong>(table_properties.column_family_id),
-        static_cast<jlong>(table_properties.creation_time),
+        static_cast<jlong>(table_properties.oldest_ancestor_time),
         static_cast<jlong>(table_properties.oldest_key_time),
         static_cast<jlong>(
             table_properties.slow_compression_estimated_data_size),
         static_cast<jlong>(
             table_properties.fast_compression_estimated_data_size),
-        static_cast<jlong>(
-            table_properties.external_sst_file_global_seqno_offset),
         jcolumn_family_name, jfilter_policy_name, jcomparator_name,
         jmerge_operator_name, jprefix_extractor_name,
         jproperty_collectors_names, jcompression_name,
@@ -7224,6 +7222,52 @@ class IndexSearchTypeJni {
   }
 };
 
+// The portal class for org.rocksdb.OptimizeKeyCommonPrefix
+class OptimizeKeyCommonPrefixJni {
+ public:
+  // Returns the equivalent org.rocksdb.OptimizeKeyCommonPrefix for the provided
+  // C++ ROCKSDB_NAMESPACE::BlockBasedTableOptions::OptimizeKeyCommonPrefix enum
+  static jbyte toJavaOptimizeKeyCommonPrefix(
+      const ROCKSDB_NAMESPACE::BlockBasedTableOptions::OptimizeKeyCommonPrefix&
+          optimize_key_common_prefix) {
+    switch (optimize_key_common_prefix) {
+      case ROCKSDB_NAMESPACE::BlockBasedTableOptions::OptimizeKeyCommonPrefix::
+          kDisabled:
+        return 0x0;
+      case ROCKSDB_NAMESPACE::BlockBasedTableOptions::OptimizeKeyCommonPrefix::
+          kIfFastSeek:
+        return 0x1;
+      case ROCKSDB_NAMESPACE::BlockBasedTableOptions::OptimizeKeyCommonPrefix::
+          kEnabled:
+        return 0x2;
+      default:
+        return 0x7F;  // undefined
+    }
+  }
+
+  // Returns the equivalent C++
+  // ROCKSDB_NAMESPACE::BlockBasedTableOptions::OptimizeKeyCommonPrefix enum for
+  // the provided Java org.rocksdb.OptimizeKeyCommonPrefix
+  static ROCKSDB_NAMESPACE::BlockBasedTableOptions::OptimizeKeyCommonPrefix
+  toCppOptimizeKeyCommonPrefix(jbyte joptimize_key_common_prefix) {
+    switch (joptimize_key_common_prefix) {
+      case 0x0:
+        return ROCKSDB_NAMESPACE::BlockBasedTableOptions::
+            OptimizeKeyCommonPrefix::kDisabled;
+      case 0x1:
+        return ROCKSDB_NAMESPACE::BlockBasedTableOptions::
+            OptimizeKeyCommonPrefix::kIfFastSeek;
+      case 0x2:
+        return ROCKSDB_NAMESPACE::BlockBasedTableOptions::
+            OptimizeKeyCommonPrefix::kEnabled;
+      default:
+        // undefined/default
+        return ROCKSDB_NAMESPACE::BlockBasedTableOptions::
+            OptimizeKeyCommonPrefix::kIfFastSeek;
+    }
+  }
+};
+
 // The portal class for org.rocksdb.ChecksumType
 class ChecksumTypeJni {
  public:
@@ -7328,8 +7372,10 @@ class PriorityJni {
         return 0x1;
       case ROCKSDB_NAMESPACE::Env::Priority::HIGH:
         return 0x2;
-      case ROCKSDB_NAMESPACE::Env::Priority::TOTAL:
+      case ROCKSDB_NAMESPACE::Env::Priority::READ:
         return 0x3;
+      case ROCKSDB_NAMESPACE::Env::Priority::TOTAL:
+        return 0x4;
       default:
         return 0x7F;  // undefined
     }
@@ -7346,6 +7392,8 @@ class PriorityJni {
       case 0x2:
         return ROCKSDB_NAMESPACE::Env::Priority::HIGH;
       case 0x3:
+        return ROCKSDB_NAMESPACE::Env::Priority::READ;
+      case 0x4:
         return ROCKSDB_NAMESPACE::Env::Priority::TOTAL;
       default:
         // undefined/default
@@ -7370,6 +7418,8 @@ class ThreadTypeJni {
         return 0x2;
       case ROCKSDB_NAMESPACE::ThreadStatus::ThreadType::BOTTOM_PRIORITY:
         return 0x3;
+      case ROCKSDB_NAMESPACE::ThreadStatus::ThreadType::READ_PRIORITY:
+        return 0x4;
       default:
         return 0x7F;  // undefined
     }
@@ -7388,6 +7438,8 @@ class ThreadTypeJni {
         return ThreadStatus::ThreadType::USER;
       case 0x3:
         return ROCKSDB_NAMESPACE::ThreadStatus::ThreadType::BOTTOM_PRIORITY;
+      case 0x4:
+        return ROCKSDB_NAMESPACE::ThreadStatus::ThreadType::READ_PRIORITY;
       default:
         // undefined/default
         return ROCKSDB_NAMESPACE::ThreadStatus::ThreadType::LOW_PRIORITY;
@@ -9408,7 +9460,7 @@ class BlockBasedTableOptionsJni
     }
 
     jmethodID method_id_init = env->GetMethodID(
-        jclazz, "<init>", "(ZZZZBBDBZJIIIJZZZZZIIZDZZJJBBBJD)V");
+        jclazz, "<init>", "(ZZZZBBDBZJIIIJZZZZZIIZDZZJJBBBBJD)V");
     if (method_id_init == nullptr) {
       // exception thrown: NoSuchMethodException or OutOfMemoryError
       return nullptr;
@@ -9462,6 +9514,8 @@ class BlockBasedTableOptionsJni
             table_factory_options->index_shortening),
         IndexSearchTypeJni::toJavaIndexSearchType(
             table_factory_options->index_block_search_type),
+        OptimizeKeyCommonPrefixJni::toJavaOptimizeKeyCommonPrefix(
+            table_factory_options->optimize_key_common_prefix),
         FilterPolicyJni::toJavaIndexType(filter_policy_type),
         filter_policy_handle, filter_policy_config_value);
     if (env->ExceptionCheck()) {

@@ -8,12 +8,32 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+
+#include "file/file_prefetch_buffer.h"
 #include "file/file_util.h"
+#include "file/random_access_file_reader.h"
 #include "memory/memory_allocator_impl.h"
+#include "options/cf_options.h"
+#include "rocksdb/advanced_compression.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/memory_allocator.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/table.h"
 #include "table/block_based/block.h"
 #include "table/block_based/block_type.h"
 #include "table/format.h"
 #include "table/persistent_cache_options.h"
+#include "util/aligned_buffer.h"
 #include "util/cast_util.h"
 #include "util/coro_utils.h"
 

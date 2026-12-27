@@ -9,9 +9,9 @@
 #include "rocksdb/options.h"
 
 #include <jni.h>
-#include <stdio.h>
-#include <stdlib.h>
 
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <vector>
 
@@ -2187,6 +2187,18 @@ jboolean Java_org_rocksdb_Options_writeDbidToManifest(JNIEnv*, jclass,
   return static_cast<jboolean>(opt->write_dbid_to_manifest);
 }
 
+void Java_org_rocksdb_Options_setTrackOptionsFileNumberInManifest(
+    JNIEnv*, jclass, jlong jhandle, jboolean jtrack) {
+  auto* opt = reinterpret_cast<ROCKSDB_NAMESPACE::Options*>(jhandle);
+  opt->track_options_file_number_in_manifest = static_cast<bool>(jtrack);
+}
+
+jboolean Java_org_rocksdb_Options_trackOptionsFileNumberInManifest(
+    JNIEnv*, jclass, jlong jhandle) {
+  auto* opt = reinterpret_cast<ROCKSDB_NAMESPACE::Options*>(jhandle);
+  return static_cast<jboolean>(opt->track_options_file_number_in_manifest);
+}
+
 /*
  * Class:     org_rocksdb_Options
  * Method:    setLogReadaheadSize
@@ -3928,6 +3940,30 @@ jint Java_org_rocksdb_Options_minTombstonesForRangeConversion(JNIEnv*, jclass,
                                                               jlong jhandle) {
   auto* opts = reinterpret_cast<ROCKSDB_NAMESPACE::Options*>(jhandle);
   return static_cast<jint>(opts->min_tombstones_for_range_conversion);
+}
+
+/*
+ * Class:     org_rocksdb_Options
+ * Method:    setRangeTombstoneConversionCacheInvalidationThreshold
+ * Signature: (JI)V
+ */
+void Java_org_rocksdb_Options_setRangeTombstoneConversionCacheInvalidationThreshold(
+    JNIEnv*, jclass, jlong jhandle, jint jthreshold) {
+  auto* opts = reinterpret_cast<ROCKSDB_NAMESPACE::Options*>(jhandle);
+  opts->range_tombstone_conversion_cache_invalidation_threshold =
+      static_cast<uint32_t>(jthreshold);
+}
+
+/*
+ * Class:     org_rocksdb_Options
+ * Method:    rangeTombstoneConversionCacheInvalidationThreshold
+ * Signature: (J)I
+ */
+jint Java_org_rocksdb_Options_rangeTombstoneConversionCacheInvalidationThreshold(
+    JNIEnv*, jclass, jlong jhandle) {
+  auto* opts = reinterpret_cast<ROCKSDB_NAMESPACE::Options*>(jhandle);
+  return static_cast<jint>(
+      opts->range_tombstone_conversion_cache_invalidation_threshold);
 }
 
 /*
@@ -5894,6 +5930,32 @@ jint Java_org_rocksdb_ColumnFamilyOptions_minTombstonesForRangeConversion(
   return static_cast<jint>(opts->min_tombstones_for_range_conversion);
 }
 
+/*
+ * Class:     org_rocksdb_ColumnFamilyOptions
+ * Method:    setRangeTombstoneConversionCacheInvalidationThreshold
+ * Signature: (JI)V
+ */
+void Java_org_rocksdb_ColumnFamilyOptions_setRangeTombstoneConversionCacheInvalidationThreshold(
+    JNIEnv*, jclass, jlong jhandle, jint jthreshold) {
+  auto* opts =
+      reinterpret_cast<ROCKSDB_NAMESPACE::ColumnFamilyOptions*>(jhandle);
+  opts->range_tombstone_conversion_cache_invalidation_threshold =
+      static_cast<uint32_t>(jthreshold);
+}
+
+/*
+ * Class:     org_rocksdb_ColumnFamilyOptions
+ * Method:    rangeTombstoneConversionCacheInvalidationThreshold
+ * Signature: (J)I
+ */
+jint Java_org_rocksdb_ColumnFamilyOptions_rangeTombstoneConversionCacheInvalidationThreshold(
+    JNIEnv*, jclass, jlong jhandle) {
+  auto* opts =
+      reinterpret_cast<ROCKSDB_NAMESPACE::ColumnFamilyOptions*>(jhandle);
+  return static_cast<jint>(
+      opts->range_tombstone_conversion_cache_invalidation_threshold);
+}
+
 /////////////////////////////////////////////////////////////////////
 // ROCKSDB_NAMESPACE::DBOptions
 
@@ -7815,6 +7877,18 @@ jboolean Java_org_rocksdb_DBOptions_writeDbidToManifest(JNIEnv*, jclass,
                                                         jlong jhandle) {
   auto* opt = reinterpret_cast<ROCKSDB_NAMESPACE::DBOptions*>(jhandle);
   return static_cast<jboolean>(opt->write_dbid_to_manifest);
+}
+
+void Java_org_rocksdb_DBOptions_setTrackOptionsFileNumberInManifest(
+    JNIEnv*, jclass, jlong jhandle, jboolean jtrack) {
+  auto* opt = reinterpret_cast<ROCKSDB_NAMESPACE::DBOptions*>(jhandle);
+  opt->track_options_file_number_in_manifest = static_cast<bool>(jtrack);
+}
+
+jboolean Java_org_rocksdb_DBOptions_trackOptionsFileNumberInManifest(
+    JNIEnv*, jclass, jlong jhandle) {
+  auto* opt = reinterpret_cast<ROCKSDB_NAMESPACE::DBOptions*>(jhandle);
+  return static_cast<jboolean>(opt->track_options_file_number_in_manifest);
 }
 
 /*

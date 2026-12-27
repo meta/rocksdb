@@ -7,8 +7,11 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <list>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -20,12 +23,22 @@
 #include "db/blob/blob_log_format.h"
 #include "db/blob/blob_log_writer.h"
 #include "db/db_iter.h"
+#include "file/random_access_file_reader.h"
+#include "port/port.h"
 #include "rocksdb/compaction_filter.h"
 #include "rocksdb/db.h"
+#include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/listener.h"
+#include "rocksdb/metadata.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/types.h"
+#include "rocksdb/write_batch.h"
 #include "util/mutexlock.h"
 #include "util/timer_queue.h"
 #include "utilities/blob_db/blob_db.h"
@@ -98,6 +111,12 @@ class BlobDBImpl : public BlobDB {
              ColumnFamilyHandle* column_family, const Slice& key,
              PinnableSlice* value, std::string* timestamp) override;
 
+  using BlobDB::GetWithMetadata;
+  Status GetWithMetadata(const ReadOptions& _read_options,
+                         ColumnFamilyHandle* column_family, const Slice& key,
+                         PinnableSlice* value,
+                         OutputMetadata* output_metadata) override;
+
   Status Get(const ReadOptions& _read_options,
              ColumnFamilyHandle* column_family, const Slice& key,
              PinnableSlice* value, uint64_t* expiration) override;
@@ -112,12 +131,26 @@ class BlobDBImpl : public BlobDB {
       std::vector<Iterator*>* /*iterators*/) override {
     return Status::NotSupported("Not implemented");
   }
+  Status NewIterators(
+      const std::vector<ReadOptions>& /*read_options*/,
+      const std::vector<ColumnFamilyHandle*>& /*column_families*/,
+      std::vector<Iterator*>* /*iterators*/) override {
+    return Status::NotSupported("Not implemented");
+  }
 
   using BlobDB::MultiGet;
   void MultiGet(const ReadOptions& _read_options, size_t num_keys,
                 ColumnFamilyHandle** column_families, const Slice* keys,
                 PinnableSlice* values, std::string* timestamps,
                 Status* statuses, const bool sorted_input) override;
+
+  using BlobDB::MultiGetWithMetadata;
+  void MultiGetWithMetadata(const ReadOptions& _read_options, size_t num_keys,
+                            ColumnFamilyHandle* const* column_families,
+                            const Slice* keys, PinnableSlice* values,
+                            Status* statuses,
+                            MultiGetOutputMetadata* output_metadata,
+                            const bool sorted_input) override;
 
   using BlobDB::Write;
   Status Write(const WriteOptions& opts, WriteBatch* updates) override;
@@ -151,7 +184,7 @@ class BlobDBImpl : public BlobDB {
       const LiveFilesStorageInfoOptions& opts,
       std::vector<LiveFileStorageInfo>* files) override;
 
-  ~BlobDBImpl();
+  ~BlobDBImpl() override;
 
   Status Open(std::vector<ColumnFamilyHandle*>* handles);
 
@@ -210,7 +243,14 @@ class BlobDBImpl : public BlobDB {
 
   Status GetImpl(const ReadOptions& read_options,
                  ColumnFamilyHandle* column_family, const Slice& key,
-                 PinnableSlice* value, uint64_t* expiration = nullptr);
+                 PinnableSlice* value, uint64_t* expiration = nullptr,
+                 bool* newer_version_present = nullptr);
+
+  void MultiGetImpl(const ReadOptions& read_options, size_t num_keys,
+                    ColumnFamilyHandle* const* column_families,
+                    const Slice* keys, PinnableSlice* values,
+                    std::string* timestamps, Status* statuses,
+                    std::vector<uint8_t>* newer_version_present = nullptr);
 
   Status GetBlobValue(const Slice& key, const Slice& index_entry,
                       PinnableSlice* value, uint64_t* expiration = nullptr);
@@ -375,6 +415,7 @@ class BlobDBImpl : public BlobDB {
   uint64_t EpochNow() { return clock_->NowMicros() / 1000000; }
 
   Status CloseImpl();
+  void FreeBaseDB();
 
   // name of the database directory
   std::string dbname_;

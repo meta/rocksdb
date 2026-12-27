@@ -8,7 +8,12 @@
 
 #include <gtest/gtest.h>
 
+#include <optional>
+
 #include "db/dbformat.h"
+#include "db/wide/wide_column_serialization.h"
+#include "db/write_batch_internal.h"
+#include "rocksdb/wide_columns.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 

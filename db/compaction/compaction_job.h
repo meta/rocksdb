@@ -9,38 +9,72 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "db/blob/blob_constants.h"
+#include "db/blob/blob_counting_iterator.h"
+#include "db/blob/blob_file_addition.h"
 #include "db/blob/blob_file_completion_callback.h"
+#include "db/blob/blob_file_garbage.h"
+#include "db/blob/blob_garbage_meter.h"
 #include "db/column_family.h"
+#include "db/compaction/compaction.h"
+#include "db/compaction/compaction_iteration_stats.h"
 #include "db/compaction/compaction_iterator.h"
 #include "db/compaction/compaction_outputs.h"
+#include "db/dbformat.h"
+#include "db/error_handler.h"
 #include "db/flush_scheduler.h"
 #include "db/internal_stats.h"
 #include "db/job_context.h"
 #include "db/log_writer.h"
 #include "db/memtable_list.h"
+#include "db/merge_helper.h"
 #include "db/range_del_aggregator.h"
 #include "db/seqno_to_time_mapping.h"
 #include "db/version_edit.h"
+#include "db/version_set.h"
 #include "db/write_controller.h"
 #include "db/write_thread.h"
+#include "env/file_system_tracer.h"
 #include "logging/event_logger.h"
+#include "logging/log_buffer.h"
+#include "monitoring/instrumented_mutex.h"
 #include "options/cf_options.h"
 #include "options/db_options.h"
 #include "port/port.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/compaction_filter.h"
 #include "rocksdb/compaction_job_stats.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
+#include "rocksdb/file_checksum.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/memtablerep.h"
+#include "rocksdb/options.h"
+#include "rocksdb/perf_level.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table_properties.h"
+#include "rocksdb/types.h"
 #include "rocksdb/wal_iterator.h"
+#include "table/internal_iterator.h"
+#include "table/unique_id_impl.h"
+#include "trace_replay/io_tracer.h"
 #include "util/autovector.h"
 #include "util/stop_watch.h"
 #include "util/thread_local.h"
@@ -51,6 +85,7 @@ class Arena;
 class CompactionState;
 class ErrorHandler;
 class MemTable;
+class MissingBlobRepairIterator;
 class SnapshotChecker;
 class SystemClock;
 class TableCache;
@@ -166,14 +201,30 @@ class CompactionJob {
                 std::string full_history_ts_low = "", std::string trim_ts = "",
                 BlobFileCompletionCallback* blob_callback = nullptr,
                 int* bg_compaction_scheduled = nullptr,
-                int* bg_bottom_compaction_scheduled = nullptr);
+                int* bg_bottom_compaction_scheduled = nullptr,
+                std::atomic<int>* num_running_remote_compactions = nullptr);
 
   virtual ~CompactionJob();
+
+  using RemoteCompactionExecutor = std::function<void(std::function<void()>)>;
+  using LocalCompactionExecutor =
+      std::function<Status(std::function<void()>, Env::Priority)>;
+
+  // Set before Prepare(). Remote submissions are asynchronous: returning
+  // accepts the task exactly once, and throwing must leave it unsubmitted.
+  // Local execution blocks until the task finishes or is canceled. Both
+  // executors must outlive Run(). Service workers leave these unset.
+  void SetCompactionExecutors(RemoteCompactionExecutor remote_executor,
+                              LocalCompactionExecutor local_executor) {
+    remote_compaction_executor_ = std::move(remote_executor);
+    local_compaction_executor_ = std::move(local_executor);
+  }
 
   // no copy/move
   CompactionJob(CompactionJob&& job) = delete;
   CompactionJob(const CompactionJob& job) = delete;
   CompactionJob& operator=(const CompactionJob& job) = delete;
+  CompactionJob& operator=(CompactionJob&& job) = delete;
 
   // REQUIRED: mutex held
   // Prepare for the compaction by setting up boundaries for each subcompaction
@@ -221,6 +272,7 @@ class CompactionJob {
 
   // Iterate through input and compact the kv-pairs.
   void ProcessKeyValueCompaction(SubcompactionState* sub_compact);
+  void ProcessLocalKeyValueCompaction(SubcompactionState* sub_compact);
 
   CompactionState* compact_;
   InternalStats::CompactionStatsFull internal_stats_;
@@ -237,6 +289,10 @@ class CompactionJob {
   IOStatus io_status_;
 
   CompactionJobStats* job_stats_;
+
+  // Lower bound for the minimal sequence number whose write time is
+  // preserved. See Prepare().
+  SequenceNumber preserve_time_min_seqno_floor_ = 0;
 
  private:
   friend class CompactionJobTestBase;
@@ -305,6 +361,7 @@ class CompactionJob {
 
   void InitializeCompactionRun();
   void RunSubcompactions();
+  void RecordRemoteCompactionInputBlobFileCount();
   void UpdateTimingStats(uint64_t start_micros);
   void RemoveEmptyOutputs();
   void CleanupAbortedSubcompactions();
@@ -324,7 +381,8 @@ class CompactionJob {
                              uint64_t num_input_range_del);
 
   CompactionServiceJobStatus ProcessKeyValueCompactionWithCompactionService(
-      SubcompactionState* sub_compact);
+      SubcompactionState* sub_compact,
+      CompactionFilter::MergeOrder merge_order);
 
   struct CompactionIOStatsSnapshot {
     PerfLevel prev_perf_level = PerfLevel::kEnableTime;
@@ -368,8 +426,9 @@ class CompactionJob {
   struct SubcompactionInternalIterators {
     std::unique_ptr<InternalIterator> raw_input;
     std::unique_ptr<InternalIterator> clip;
-    std::unique_ptr<InternalIterator> blob_counter;
+    std::unique_ptr<BlobCountingIterator> blob_counter;
     std::unique_ptr<InternalIterator> trim_history_iter;
+    std::unique_ptr<MissingBlobRepairIterator> missing_blob_repair;
   };
 
   bool ShouldUseLocalCompaction(SubcompactionState* sub_compact);
@@ -378,7 +437,8 @@ class CompactionJob {
       SubcompactionState* sub_compact,
       const CompactionFilter* configured_compaction_filter,
       const CompactionFilter*& compaction_filter,
-      std::unique_ptr<CompactionFilter>& compaction_filter_from_factory);
+      std::unique_ptr<CompactionFilter>& compaction_filter_from_factory,
+      CompactionFilter::MergeOrder& merge_order);
   void InitializeReadOptionsAndBoundaries(
       size_t ts_sz, ReadOptions& read_options,
       SubcompactionKeyBoundaries& boundaries);
@@ -396,11 +456,14 @@ class CompactionJob {
       MergeHelper& merge, std::unique_ptr<BlobFileBuilder>& blob_file_builder,
       const WriteOptions& write_options);
   std::pair<CompactionFileOpenFunc, CompactionFileCloseFunc> CreateFileHandlers(
-      SubcompactionState* sub_compact, SubcompactionKeyBoundaries& boundaries);
+      SubcompactionState* sub_compact, SubcompactionKeyBoundaries& boundaries,
+      BlobFileBuilder* blob_file_builder,
+      const BlobCountingIterator* blob_counter);
   Status ProcessKeyValue(SubcompactionState* sub_compact, ColumnFamilyData* cfd,
                          CompactionIterator* c_iter,
                          const CompactionFileOpenFunc& open_file_func,
                          const CompactionFileCloseFunc& close_file_func,
+                         bool defer_blob_output_preparation,
                          uint64_t& prev_cpu_micros);
   void UpdateSubcompactionJobStatsIncrementally(
       CompactionIterator* c_iter, CompactionJobStats* compaction_job_stats,
@@ -414,7 +477,8 @@ class CompactionJob {
                                        InternalIterator* input_iter,
                                        CompactionIterator* c_iter,
                                        Status status);
-  Status CleanupCompactionFiles(SubcompactionState* sub_compact, Status status,
+  Status CleanupCompactionFiles(SubcompactionState* sub_compact,
+                                const Status& status,
                                 const CompactionFileOpenFunc& open_file_func,
                                 const CompactionFileCloseFunc& close_file_func);
   Status FinalizeBlobFiles(SubcompactionState* sub_compact,
@@ -429,15 +493,17 @@ class CompactionJob {
                              uint64_t prev_cpu_micros,
                              const CompactionIOStatsSnapshot& io_stats);
 
-  // update the thread status for starting a compaction.
   void ReportStartedCompaction(Compaction* compaction);
+  void InitializeThreadStatus();
 
   Status FinishCompactionOutputFile(
       const Status& input_status,
       const ParsedInternalKey& prev_iter_output_internal_key,
       const Slice& next_table_min_key, const Slice* comp_start_user_key,
       const Slice* comp_end_user_key, const CompactionIterator* c_iter,
-      SubcompactionState* sub_compact, CompactionOutputs& outputs);
+      bool post_prepare_retry, SubcompactionState* sub_compact,
+      BlobFileBuilder* blob_file_builder,
+      const BlobCountingIterator* blob_counter, CompactionOutputs& outputs);
   Status InstallCompactionResults(bool* compaction_released);
   Status OpenCompactionOutputFile(SubcompactionState* sub_compact,
                                   CompactionOutputs& outputs);
@@ -450,6 +516,8 @@ class CompactionJob {
   void NotifyOnSubcompactionCompleted(SubcompactionState* sub_compact);
 
   uint32_t job_id_;
+  // Limits unsafe resume-boundary diagnostics to one per compaction job.
+  mutable std::atomic<bool> logged_unsafe_resume_boundary_{false};
 
   // DBImpl state
   const std::string& dbname_;
@@ -500,8 +568,16 @@ class CompactionJob {
   int* bg_compaction_scheduled_;
   int* bg_bottom_compaction_scheduled_;
 
+  // Stores the pointer to DBImpl::num_running_remote_compactions_, backing the
+  // public rocksdb.num-running-remote-compactions property. Null when the job
+  // has no owning DBImpl to report to (compaction service workers, unit tests).
+  // Updated without the DB mutex held.
+  std::atomic<int>* num_running_remote_compactions_;
+  RemoteCompactionExecutor remote_compaction_executor_;
+  LocalCompactionExecutor local_compaction_executor_;
+
   // Stores the sequence number to time mapping gathered from all input files
-  // it also collects the smallest_seqno -> oldest_ancester_time from the SST.
+  // it also collects the smallest_seqno -> oldest_ancestor_time from the SST.
   SeqnoToTimeMapping seqno_to_time_mapping_;
 
   // Max seqno that can be zeroed out in last level, including for preserving
@@ -517,12 +593,52 @@ class CompactionJob {
   // Setting this requires DBMutex.
   uint64_t options_file_number_ = 0;
 
+  // MANIFEST position (file number and size, in bytes) captured in Prepare()
+  // (mutex held) to send to the remote worker as a floor. Zero when
+  // DBOptions::remote_compaction_manifest_floor is off (or this is not a remote
+  // compaction), meaning no floor is sent. Setting these requires DBMutex.
+  uint64_t min_manifest_file_number_ = 0;
+  uint64_t min_manifest_file_size_ = 0;
+
+  // Remote subcompactions run concurrently and validate their blob garbage
+  // before moving output into the primary. This aggregate prevents each
+  // subcompaction from independently claiming up to the same blob-file total.
+  port::Mutex remote_blob_garbage_mutex_;
+  std::unordered_map<uint64_t, BlobGarbageMeter::BlobStats>
+      remote_blob_garbage_;
+
+  // Minimum blob-file dependency among subcompactions successfully dispatched
+  // to a remote worker. Recorded once for the whole job after they finish.
+  std::atomic<uint64_t> remote_compaction_min_blob_file_number_{
+      std::numeric_limits<uint64_t>::max()};
+
   // Writer for persisting compaction progress during compaction
   log::Writer* compaction_progress_writer_ = nullptr;
 
   // Get table file name in where it's outputting to, which should also be in
   // `output_directory_`.
   virtual std::string GetTableFileName(uint64_t file_number);
+  virtual const std::string& GetBlobOutputPath() const;
+  virtual uint64_t NewBlobFileNumber();
+  virtual uint64_t GetNextBlobFileNumber() const;
+  virtual Status RestoreNextBlobFileNumber(
+      const SubcompactionProgress& subcompaction_progress);
+  virtual std::optional<uint64_t> GetBlobGarbageCollectionCutoffFileNumber()
+      const {
+    return std::nullopt;
+  }
+
+  // True if this job builds output files as a remote (offloaded)
+  // CompactionService worker. Overridden by CompactionServiceCompactionJob.
+  virtual bool IsRemoteCompaction() const { return false; }
+  // Checks the actual filter order against what the job requires before any
+  // input is processed. A remote worker compares it with the primary's
+  // request and records the acknowledgment or decline in its result.
+  virtual Status ValidateCompactionFilterMergeOrder(
+      const CompactionFilter* /*compaction_filter*/,
+      CompactionFilter::MergeOrder /*merge_order*/) {
+    return Status::OK();
+  }
   // The rate limiter priority (io_priority) is determined dynamically here.
   // The Compaction Read and Write priorities are the same for different
   // scenarios, such as write stalled.
@@ -536,7 +652,7 @@ class CompactionJob {
       const ReadOptions& read_options,
       std::vector<std::shared_ptr<const TableProperties>>&
           output_files_table_properties,
-      bool is_proximal_level = false);
+      bool is_proximal_level);
 
   Status ReadTablePropertiesDirectly(
       const ImmutableOptions& ioptions, const MutableCFOptions& moptions,
@@ -553,11 +669,21 @@ class CompactionJob {
   bool ShouldUpdateSubcompactionProgress(
       const SubcompactionState* sub_compact, const CompactionIterator* c_iter,
       const ParsedInternalKey& prev_iter_output_internal_key,
-      const Slice& next_table_min_internal_key, const FileMetaData* meta) const;
+      const Slice& next_table_min_internal_key, const FileMetaData* meta,
+      const BlobFileBuilder* blob_file_builder,
+      const BlobCountingIterator* blob_counter, bool post_prepare_retry) const;
 
   void UpdateSubcompactionProgress(const CompactionIterator* c_iter,
                                    const Slice next_table_min_key,
                                    SubcompactionState* sub_compact);
+
+  Status RestoreBlobCompactionProgress(
+      SubcompactionState* sub_compact,
+      const SubcompactionProgress& subcompaction_progress);
+
+  void UpdateBlobCompactionProgress(
+      SubcompactionState* sub_compact,
+      SubcompactionProgress& subcompaction_progress);
 
   Status PersistSubcompactionProgress(SubcompactionState* sub_compact);
 
@@ -566,6 +692,12 @@ class CompactionJob {
       SubcompactionProgress& subcompaction_progress);
 };
 
+// Version of the blob-aware remote compaction result produced by this binary.
+// Zero means the worker did not advertise support.
+constexpr uint64_t kCompactionServiceBlobVersion = 1;
+constexpr uint64_t kCompactionServiceBlobGCCutoffVersion = 1;
+constexpr uint64_t kCompactionServiceMergeBeforeFilterVersion = 1;
+
 // CompactionServiceInput is used the pass compaction information between two
 // db instances. It contains the information needed to do a compaction. It
 // doesn't contain the LSM tree information, which is passed though MANIFEST
@@ -573,13 +705,43 @@ class CompactionJob {
 struct CompactionServiceInput {
   std::string cf_name;
 
+  // Requests merge-before-filter. Old workers ignore this field and return no
+  // applied-order acknowledgment, so the primary falls back to local compaction
+  // before importing their output.
+  bool merge_before_filter = false;
+
+  // Snapshot sequence numbers in strictly increasing order.
   std::vector<SequenceNumber> snapshots;
 
   // SST files for compaction, it should already be expended to include all the
   // files needed for this compaction, for both input level files and output
   // level files.
   std::vector<std::string> input_files;
+
+  // Blob files potentially referenced by input_files. CompactionService
+  // implementations can use this list to make the files available to the
+  // remote worker.
+  std::vector<std::string> input_blob_files;
+
+  // When present, the remote worker uses this primary-computed cutoff instead
+  // of deriving one from its reconstructed Version. An absent field disables
+  // blob GC on the worker for compatibility with older primaries.
+  bool has_blob_gc_cutoff_file_number = false;
+  uint64_t blob_gc_cutoff_file_number = 0;
+
+  // The primary reserves this half-open file-number range before scheduling
+  // the remote compaction. A worker that creates blob files must allocate them
+  // consecutively from this range.
+  uint64_t blob_file_number_start = kInvalidBlobFileNumber;
+  uint64_t blob_file_number_limit = kInvalidBlobFileNumber;
   int output_level = 0;
+
+  // The primary's CompactionOptions::output_temperature_override, also used
+  // for the target temperature of a FIFO temperature change compaction.
+  // kUnknown means no override, or an older primary. An older worker ignores
+  // this field; the primary then runs the compaction locally if the output
+  // files do not have this temperature.
+  Temperature output_temperature_override = Temperature::kUnknown;
 
   // db_id is used to generate unique id of sst on the remote compactor
   std::string db_id;
@@ -592,6 +754,36 @@ struct CompactionServiceInput {
 
   uint64_t options_file_number = 0;
 
+  // MANIFEST position (file number and size, in bytes) the primary scheduled
+  // this compaction from, used as a floor by the remote worker: it refuses to
+  // reconstruct the compaction against an older MANIFEST view (an older file
+  // number, or the same file number read to a smaller size) and falls back to
+  // local compaction. A non-zero min_manifest_file_number also signals the
+  // worker to use "trust the MANIFEST" recovery. Zero means the primary did not
+  // provide a floor (kill switch off, or an older primary); the worker then
+  // uses the original recovery with no floor check.
+  // See DBOptions::remote_compaction_manifest_floor.
+  uint64_t min_manifest_file_number = 0;
+  uint64_t min_manifest_file_size = 0;
+
+  // The primary's values. The worker opens the DB as a secondary, which
+  // sanitizes them to 0 as a read-only DB. They are sent here rather than
+  // re-read from the OPTIONS file so that they always arrive together with
+  // preserve_time_min_seqno_floor: a preserve window without that floor would
+  // bring back the kBottommostFiles compaction loop.
+  uint64_t preserve_internal_time_seconds = 0;
+  uint64_t preclude_last_level_data_seconds = 0;
+  // The primary's lower bound for the minimal sequence number whose write time
+  // is preserved: the version-carried preserve boundary for a kBottommostFiles
+  // compaction, 0 otherwise.
+  SequenceNumber preserve_time_min_seqno_floor = 0;
+  // The primary's per-key placement decisions. The worker declines the job if
+  // its own Compaction differs. proximal_level is Compaction::kInvalidLevel
+  // when per-key placement is off, and 0 only from an older primary.
+  int proximal_level = 0;
+  int proximal_output_range_type = 0;
+  SequenceNumber keep_in_last_level_through_seqno = 0;
+
   // serialization interface to read and write the object
   static Status Read(const std::string& data_str, CompactionServiceInput* obj);
   Status Write(std::string* output);
@@ -602,7 +794,9 @@ struct CompactionServiceInput {
 #endif  // NDEBUG
 };
 
-// CompactionServiceOutputFile is the metadata for the output SST file
+// CompactionServiceOutputFile is the metadata for the output SST file. Parsing
+// a serialized result sets only the fields present in it, so every member
+// needs a default value.
 struct CompactionServiceOutputFile {
   std::string file_name;
   uint64_t file_size{};
@@ -610,25 +804,26 @@ struct CompactionServiceOutputFile {
   SequenceNumber largest_seqno{};
   std::string smallest_internal_key;
   std::string largest_internal_key;
-  uint64_t oldest_ancester_time = kUnknownOldestAncesterTime;
+  uint64_t oldest_blob_file_number = kInvalidBlobFileNumber;
+  uint64_t oldest_ancestor_time = kUnknownOldestAncestorTime;
   uint64_t file_creation_time = kUnknownFileCreationTime;
   uint64_t epoch_number = kUnknownEpochNumber;
   std::string file_checksum = kUnknownFileChecksum;
   std::string file_checksum_func_name = kUnknownFileChecksumFuncName;
   uint64_t paranoid_hash{};
-  bool marked_for_compaction;
+  bool marked_for_compaction = false;
   UniqueId64x2 unique_id{};
   TableProperties table_properties;
-  bool is_proximal_level_output;
+  bool is_proximal_level_output = false;
   Temperature file_temperature = Temperature::kUnknown;
 
   CompactionServiceOutputFile() = default;
   CompactionServiceOutputFile(
       const std::string& name, uint64_t size, SequenceNumber smallest,
       SequenceNumber largest, std::string _smallest_internal_key,
-      std::string _largest_internal_key, uint64_t _oldest_ancester_time,
-      uint64_t _file_creation_time, uint64_t _epoch_number,
-      const std::string& _file_checksum,
+      std::string _largest_internal_key, uint64_t _oldest_blob_file_number,
+      uint64_t _oldest_ancestor_time, uint64_t _file_creation_time,
+      uint64_t _epoch_number, const std::string& _file_checksum,
       const std::string& _file_checksum_func_name, uint64_t _paranoid_hash,
       bool _marked_for_compaction, UniqueId64x2 _unique_id,
       const TableProperties& _table_properties, bool _is_proximal_level_output,
@@ -639,7 +834,8 @@ struct CompactionServiceOutputFile {
         largest_seqno(largest),
         smallest_internal_key(std::move(_smallest_internal_key)),
         largest_internal_key(std::move(_largest_internal_key)),
-        oldest_ancester_time(_oldest_ancester_time),
+        oldest_blob_file_number(_oldest_blob_file_number),
+        oldest_ancestor_time(_oldest_ancestor_time),
         file_creation_time(_file_creation_time),
         epoch_number(_epoch_number),
         file_checksum(_file_checksum),
@@ -657,7 +853,22 @@ struct CompactionServiceOutputFile {
 // permission is able to install the result to the DB.
 struct CompactionServiceResult {
   Status status;
+  // Nonzero only after validating the actual worker filter/factory order.
+  uint64_t merge_before_filter_version = 0;
+  // The worker declined an order mismatch before processing input records.
+  bool merge_order_mismatch = false;
+  // The worker declined before processing input records because its per-key
+  // placement differs from the primary's.
+  bool per_key_placement_mismatch = false;
   std::vector<CompactionServiceOutputFile> output_files;
+
+  // Blob metadata generated by the remote compaction. Blob file additions
+  // identify files in output_path that must be installed before the output
+  // SSTs. Garbage records apply to blob files already known to the primary.
+  std::vector<BlobFileAddition> blob_file_additions;
+  std::vector<BlobFileGarbage> blob_file_garbages;
+  uint64_t blob_compaction_version = 0;
+  uint64_t blob_gc_cutoff_version = 0;
   int output_level = 0;
 
   // location of the output files
@@ -730,11 +941,24 @@ class CompactionServiceCompactionJob : private CompactionJob {
  private:
   // Get table file name in output_path
   std::string GetTableFileName(uint64_t file_number) override;
+  const std::string& GetBlobOutputPath() const override;
+  uint64_t NewBlobFileNumber() override;
+  uint64_t GetNextBlobFileNumber() const override;
+  Status RestoreNextBlobFileNumber(
+      const SubcompactionProgress& subcompaction_progress) override;
+  std::optional<uint64_t> GetBlobGarbageCollectionCutoffFileNumber()
+      const override;
+  bool IsRemoteCompaction() const override { return true; }
+  Status ValidateCompactionFilterMergeOrder(
+      const CompactionFilter* compaction_filter,
+      CompactionFilter::MergeOrder merge_order) override;
   // Specific the compaction output path, otherwise it uses default DB path
   const std::string output_path_;
 
   // Compaction job input
   const CompactionServiceInput& compaction_input_;
+
+  uint64_t next_blob_file_number_;
 
   // Compaction job result
   CompactionServiceResult* compaction_result_;

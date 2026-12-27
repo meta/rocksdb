@@ -74,6 +74,39 @@ TEST(CompactForTieringCollector, LastLevelFile) {
   }
 }
 
+TEST(CompactForTieringCollector, ProximalLevelFile) {
+  TablePropertiesCollectorFactory::Context context;
+  context.column_family_id = 1;
+  // The level just above the last level (num_levels - 2).
+  context.level_at_creation = 4;
+  context.num_levels = 6;
+  context.last_level_inclusive_max_seqno_threshold = 50;
+
+  // No collector created for a file on the level just above the last level.
+  for (double compaction_trigger_ratio : {0.1, 0.4, 1.0, 1.5}) {
+    auto factory =
+        NewCompactForTieringCollectorFactory(compaction_trigger_ratio);
+    std::unique_ptr<TablePropertiesCollector> collector(
+        factory->CreateTablePropertiesCollector(context));
+    ASSERT_EQ(nullptr, collector);
+  }
+}
+
+TEST(CompactForTieringCollector, L0FileInTwoLevelDB) {
+  TablePropertiesCollectorFactory::Context context;
+  context.column_family_id = 1;
+  // In a 2-level DB, L0 is the level just above the last level, but it is
+  // not excluded: flush files there still get the collector.
+  context.level_at_creation = 0;
+  context.num_levels = 2;
+  context.last_level_inclusive_max_seqno_threshold = 50;
+
+  auto factory = NewCompactForTieringCollectorFactory(0.4);
+  std::unique_ptr<TablePropertiesCollector> collector(
+      factory->CreateTablePropertiesCollector(context));
+  ASSERT_NE(nullptr, collector);
+}
+
 TEST(CompactForTieringCollector, CollectorEnabled) {
   TablePropertiesCollectorFactory::Context context;
   context.column_family_id = 1;

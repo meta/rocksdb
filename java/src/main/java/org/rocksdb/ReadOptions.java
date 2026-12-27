@@ -250,9 +250,10 @@ public class ReadOptions extends RocksObject {
   }
 
   /**
-   * Keep the blocks loaded by the iterator pinned in memory as long as the
-   * iterator is not deleted, If used when reading from tables created with
-   * BlockBasedTableOptions::use_delta_encoding = false,
+   * Keep the blocks loaded by the iterator pinned in memory until the
+   * iterator is deleted or refreshed (see
+   * {@link RocksIteratorInterface#refresh()}). If used when reading from
+   * tables created with BlockBasedTableOptions::use_delta_encoding = false,
    * Iterator's property "rocksdb.iterator.is-key-pinned" is guaranteed to
    * return 1.
    *

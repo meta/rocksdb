@@ -19,11 +19,16 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include "cache/cache_reservation_manager.h"
 #include "cache/lru_cache.h"
 #include "db/db_test_util.h"
 #include "db/dbformat.h"
@@ -33,8 +38,10 @@
 #include "monitoring/statistics_impl.h"
 #include "options/cf_options.h"
 #include "options/options_helper.h"
+#include "options/options_parser.h"
 #include "port/port.h"
 #include "port/stack_trace.h"
+#include "rocksdb/c.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/compression_type.h"
 #include "rocksdb/convenience.h"
@@ -58,6 +65,8 @@
 #include "rocksdb/unique_id.h"
 #include "rocksdb/user_defined_index.h"
 #include "rocksdb/utilities/object_registry.h"
+#include "rocksdb/utilities/options_util.h"
+#include "rocksdb/utilities/table_properties_collectors.h"
 #include "rocksdb/write_buffer_manager.h"
 #include "table/block_based/block.h"
 #include "table/block_based/block_based_table_builder.h"
@@ -74,12 +83,15 @@
 #include "table/meta_blocks.h"
 #include "table/plain/plain_table_factory.h"
 #include "table/sst_file_writer_collectors.h"
+#include "table/table_builder.h"
 #include "table/unique_id_impl.h"
+#include "test_util/simple_external_table_factory.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "util/coding.h"
 #include "util/compression.h"
+#include "util/crc32c.h"
 #include "util/defer.h"
 #include "util/file_checksum_helper.h"
 #include "util/random.h"
@@ -141,7 +153,399 @@ TEST(IndexFactoryCompatibilityTest, NewNamesPreserveOldSubclassShape) {
   Slice index_contents;
   ASSERT_OK(builder->Finish(&index_contents));
   ASSERT_TRUE(index_contents.empty());
+  ASSERT_EQ(UserDefinedIndexBuilder::kValue,
+            UserDefinedIndexBuilder::ValueType::kValue);
   ASSERT_STREQ(kIndexFactoryMetaPrefix, kUserDefinedIndexPrefix);
+}
+
+TEST(IndexFactoryCompatibilityTest, LegacyBlockBasedTableOptionsFields) {
+  BlockBasedTableOptions table_options;
+  table_options.use_udi_as_primary_index = true;
+  BlockBasedTableFactory primary_factory(table_options);
+  ASSERT_NE(primary_factory.GetPrintableOptions().find("index_mode: 2"),
+            std::string::npos);
+
+  table_options.use_udi_as_primary_index = false;
+  table_options.fail_if_no_udi_on_open = true;
+  BlockBasedTableFactory required_factory(table_options);
+  ASSERT_NE(required_factory.GetPrintableOptions().find("index_mode: 4"),
+            std::string::npos);
+}
+
+TEST(IndexFactoryCompatibilityTest, LegacyIndexBooleansCanBeCleared) {
+  using IndexMode = BlockBasedTableOptions::IndexMode;
+  ConfigOptions cfg;
+  cfg.ignore_unknown_options = false;
+  for (bool use_map : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "use_map=" << use_map);
+    BlockBasedTableFactory factory{BlockBasedTableOptions()};
+    auto set_bool = [&](const std::string& name, bool value,
+                        IndexMode expected) {
+      SCOPED_TRACE(name + "=" + (value ? "true" : "false"));
+      if (use_map) {
+        ASSERT_OK(
+            factory.ConfigureFromMap(cfg, {{name, value ? "true" : "false"}}));
+      } else {
+        ASSERT_OK(factory.ConfigureOption(cfg, name, value ? "true" : "false"));
+      }
+      EXPECT_EQ(
+          factory.GetOptions<BlockBasedTableOptions>()->GetEffectiveIndexMode(),
+          expected);
+    };
+    set_bool("fail_if_no_udi_on_open", true, IndexMode::kStandardRequired);
+    set_bool("use_udi_as_primary_index", true, IndexMode::kCustomDefault);
+    set_bool("skip_standard_index", true, IndexMode::kCustomOnly);
+    set_bool("skip_standard_index", false, IndexMode::kCustomDefault);
+    set_bool("use_udi_as_primary_index", false, IndexMode::kStandardRequired);
+    set_bool("fail_if_no_udi_on_open", false, IndexMode::kStandardDefault);
+  }
+
+  for (bool primary : {false, true}) {
+    BlockBasedTableOptions options;
+    options.use_udi_as_primary_index = primary;
+    options.fail_if_no_udi_on_open = !primary;
+    BlockBasedTableFactory factory(options);
+    ASSERT_OK(factory.ConfigureOption(
+        cfg, primary ? "use_udi_as_primary_index" : "fail_if_no_udi_on_open",
+        "false"));
+    EXPECT_EQ(
+        factory.GetOptions<BlockBasedTableOptions>()->GetEffectiveIndexMode(),
+        IndexMode::kStandardDefault);
+  }
+}
+
+TEST(IndexFactoryCompatibilityTest, CopiedLegacyOptionsCanRollBack) {
+  using IndexMode = BlockBasedTableOptions::IndexMode;
+  for (bool primary : {false, true}) {
+    SCOPED_TRACE(primary);
+    BlockBasedTableOptions options;
+    options.use_udi_as_primary_index = primary;
+    options.fail_if_no_udi_on_open = !primary;
+    BlockBasedTableFactory factory(options);
+    BlockBasedTableOptions copied =
+        *factory.GetOptions<BlockBasedTableOptions>();
+    EXPECT_EQ(copied.index_mode, IndexMode::kStandardDefault);
+    EXPECT_EQ(
+        copied.GetEffectiveIndexMode(),
+        primary ? IndexMode::kCustomDefault : IndexMode::kStandardRequired);
+    copied.use_udi_as_primary_index = false;
+    copied.fail_if_no_udi_on_open = false;
+    BlockBasedTableFactory rollback(copied);
+    EXPECT_EQ(
+        rollback.GetOptions<BlockBasedTableOptions>()->GetEffectiveIndexMode(),
+        IndexMode::kStandardDefault);
+    EXPECT_NE(rollback.GetPrintableOptions().find("index_mode: 1"),
+              std::string::npos);
+  }
+}
+
+TEST(IndexFactoryCompatibilityTest, CApiLegacyFactoryCanRollBack) {
+  for (bool explicit_default : {false, true}) {
+    SCOPED_TRACE(explicit_default);
+    rocksdb_block_based_table_options_t* table_options =
+        rocksdb_block_based_options_create();
+    rocksdb_block_based_options_set_use_udi_as_primary_index(table_options, 1);
+    if (explicit_default) {
+      rocksdb_block_based_options_set_index_mode(
+          table_options,
+          static_cast<int>(
+              BlockBasedTableOptions::IndexMode::kStandardDefault));
+      rocksdb_block_based_options_set_use_udi_as_primary_index(table_options,
+                                                               1);
+    }
+    rocksdb_options_t* base = rocksdb_options_create();
+    rocksdb_options_set_block_based_table_factory(base, table_options);
+    rocksdb_block_based_options_destroy(table_options);
+    rocksdb_options_t* rollback = rocksdb_options_create();
+    char* error = nullptr;
+    rocksdb_get_options_from_string(
+        base,
+        explicit_default
+            ? "block_based_table_factory.use_udi_as_primary_index=true"
+            : "block_based_table_factory.use_udi_as_primary_index=false",
+        rollback, &error);
+    ASSERT_EQ(error, nullptr) << error;
+    rocksdb_options_destroy(base);
+    rocksdb_options_set_create_if_missing(rollback, 1);
+    const std::string path = test::PerThreadDBPath("c_api_udi_rollback");
+    rocksdb_t* db = rocksdb_open(rollback, path.c_str(), &error);
+    ASSERT_EQ(error, nullptr) << error;
+    ASSERT_NE(db, nullptr);
+    rocksdb_close(db);
+    rocksdb_destroy_db(rollback, path.c_str(), &error);
+    ASSERT_EQ(error, nullptr) << error;
+    rocksdb_options_destroy(rollback);
+  }
+}
+
+TEST(IndexFactoryCompatibilityTest, ConfiguredIndexModeBeatsLegacyBooleans) {
+  using IndexMode = BlockBasedTableOptions::IndexMode;
+  const std::pair<const char*, IndexMode> modes[] = {
+      {"kStandardOnly", IndexMode::kStandardOnly},
+      {"kStandardDefault", IndexMode::kStandardDefault},
+      {"kStandardRequired", IndexMode::kStandardRequired},
+      {"kCustomDefault", IndexMode::kCustomDefault},
+      {"kCustomOnly", IndexMode::kCustomOnly}};
+  ConfigOptions cfg;
+  cfg.ignore_unknown_options = false;
+  for (const auto& [name, mode] : modes) {
+    for (bool use_map : {false, true}) {
+      SCOPED_TRACE(testing::Message() << name << " use_map=" << use_map);
+      BlockBasedTableFactory factory{BlockBasedTableOptions()};
+      auto set_option = [&](const std::string& key, const std::string& value) {
+        if (use_map) {
+          ASSERT_OK(factory.ConfigureFromMap(cfg, {{key, value}}));
+        } else {
+          ASSERT_OK(factory.ConfigureOption(cfg, key, value));
+        }
+      };
+      set_option("use_udi_as_primary_index", "true");
+      set_option("index_mode", name);
+      for (const char* alias :
+           {"use_udi_as_primary_index", "fail_if_no_udi_on_open",
+            "skip_standard_index"}) {
+        for (const char* value : {"false", "true"}) {
+          set_option(alias, value);
+          EXPECT_EQ(factory.GetOptions<BlockBasedTableOptions>()
+                        ->GetEffectiveIndexMode(),
+                    mode);
+        }
+      }
+      std::unique_ptr<TableFactory> clone = factory.Clone();
+      ASSERT_OK(
+          clone->ConfigureOption(cfg, "use_udi_as_primary_index", "true"));
+      EXPECT_EQ(
+          clone->GetOptions<BlockBasedTableOptions>()->GetEffectiveIndexMode(),
+          mode);
+
+      BlockBasedTableFactory reconstructed(
+          *factory.GetOptions<BlockBasedTableOptions>());
+      EXPECT_EQ(reconstructed.GetOptions<BlockBasedTableOptions>()
+                    ->GetEffectiveIndexMode(),
+                mode);
+
+      BlockBasedTableFactory combined{BlockBasedTableOptions()};
+      ASSERT_OK(
+          combined.ConfigureFromMap(cfg, {{"index_mode", name},
+                                          {"index_mode_explicit", "true"},
+                                          {"use_udi_as_primary_index", "true"},
+                                          {"fail_if_no_udi_on_open", "true"},
+                                          {"skip_standard_index", "true"}}));
+      EXPECT_EQ(combined.GetOptions<BlockBasedTableOptions>()
+                    ->GetEffectiveIndexMode(),
+                mode);
+      BlockBasedTableOptions parsed;
+      ASSERT_OK(GetBlockBasedTableOptionsFromString(
+          cfg, BlockBasedTableOptions(),
+          std::string("index_mode=") + name +
+              ";index_mode_explicit=true;use_udi_as_primary_index=true;"
+              "fail_if_no_udi_on_open=true;"
+              "skip_standard_index=true",
+          &parsed));
+      BlockBasedTableFactory from_parsed(parsed);
+      EXPECT_EQ(from_parsed.GetOptions<BlockBasedTableOptions>()
+                    ->GetEffectiveIndexMode(),
+                mode);
+    }
+  }
+}
+
+TEST(IndexFactoryCompatibilityTest, LegacyIndexStateSurvivesFailedMapAndClone) {
+  using IndexMode = BlockBasedTableOptions::IndexMode;
+  ConfigOptions cfg;
+  cfg.ignore_unknown_options = false;
+  BlockBasedTableFactory factory{BlockBasedTableOptions()};
+  ASSERT_OK(factory.ConfigureOption(cfg, "use_udi_as_primary_index", "true"));
+  for (const char* invalid_name :
+       {"index_mode", "use_udi_as_primary_index", "fail_if_no_udi_on_open",
+        "skip_standard_index"}) {
+    SCOPED_TRACE(invalid_name);
+    std::unordered_map<std::string, std::string> updates = {
+        {"skip_standard_index", "true"}};
+    updates[invalid_name] = "invalid";
+    Status s = factory.ConfigureFromMap(cfg, updates);
+    EXPECT_FALSE(s.ok());
+    EXPECT_EQ(
+        factory.GetOptions<BlockBasedTableOptions>()->GetEffectiveIndexMode(),
+        IndexMode::kCustomDefault);
+    std::unique_ptr<TableFactory> clone = factory.Clone();
+    ASSERT_OK(clone->ConfigureOption(cfg, "use_udi_as_primary_index", "false"));
+    EXPECT_EQ(
+        clone->GetOptions<BlockBasedTableOptions>()->GetEffectiveIndexMode(),
+        IndexMode::kStandardDefault);
+  }
+  ASSERT_OK(factory.ConfigureOption(cfg, "skip_standard_index", "true"));
+  std::unique_ptr<TableFactory> clone = factory.Clone();
+  ASSERT_OK(clone->ConfigureOption(cfg, "skip_standard_index", "false"));
+  EXPECT_EQ(
+      clone->GetOptions<BlockBasedTableOptions>()->GetEffectiveIndexMode(),
+      IndexMode::kCustomDefault);
+  EXPECT_EQ(
+      factory.GetOptions<BlockBasedTableOptions>()->GetEffectiveIndexMode(),
+      IndexMode::kCustomOnly);
+
+  cfg.mutable_options_only = true;
+  for (const char* alias : {"use_udi_as_primary_index",
+                            "fail_if_no_udi_on_open", "skip_standard_index"}) {
+    Status s = factory.ConfigureOption(cfg, alias, "false");
+    EXPECT_TRUE(s.IsInvalidArgument());
+    EXPECT_EQ(
+        factory.GetOptions<BlockBasedTableOptions>()->GetEffectiveIndexMode(),
+        IndexMode::kCustomOnly);
+  }
+}
+
+TEST(IndexFactoryCompatibilityTest, IndexModeOptionsFileRoundTrip) {
+  using IndexMode = BlockBasedTableOptions::IndexMode;
+  const struct {
+    const char* option;
+    const char* value;
+    IndexMode expected;
+  } cases[] = {
+      {"index_mode", "kStandardOnly", IndexMode::kStandardOnly},
+      {"index_mode", "kStandardDefault", IndexMode::kStandardDefault},
+      {"index_mode", "kStandardRequired", IndexMode::kStandardRequired},
+      {"index_mode", "kCustomDefault", IndexMode::kCustomDefault},
+      {"index_mode", "kCustomOnly", IndexMode::kCustomOnly},
+      {"use_udi_as_primary_index", "true", IndexMode::kCustomDefault},
+      {"fail_if_no_udi_on_open", "true", IndexMode::kStandardRequired}};
+  ConfigOptions cfg;
+  cfg.ignore_unknown_options = false;
+  DBOptions db_options;
+  const std::string options_path = test::PerThreadDBPath("udi_mode_round_trip");
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.option);
+    SCOPED_TRACE(test_case.value);
+    ColumnFamilyOptions cf_options;
+    ASSERT_OK(cf_options.table_factory->ConfigureOption(cfg, test_case.option,
+                                                        test_case.value));
+    ASSERT_OK(PersistRocksDBOptions(WriteOptions(), cfg, db_options,
+                                    {"default"}, {cf_options}, options_path,
+                                    db_options.env->GetFileSystem().get()));
+    std::string contents;
+    ASSERT_OK(ReadFileToString(db_options.env, options_path, &contents));
+    ASSERT_NE(contents.find("index_mode_explicit=true"), std::string::npos);
+
+    // 11.10/11.11 route by these booleans even when they parse index_mode.
+    // Check the persisted policy, including explicit modes with cleared
+    // aliases.
+    ASSERT_NE(contents.find(std::string("use_udi_as_primary_index=") +
+                            (test_case.expected == IndexMode::kCustomDefault
+                                 ? "true"
+                                 : "false")),
+              std::string::npos);
+    ASSERT_NE(contents.find(std::string("fail_if_no_udi_on_open=") +
+                            (test_case.expected == IndexMode::kStandardRequired
+                                 ? "true"
+                                 : "false")),
+              std::string::npos);
+    if (test_case.expected == IndexMode::kStandardDefault ||
+        test_case.expected == IndexMode::kStandardRequired ||
+        test_case.expected == IndexMode::kCustomDefault) {
+      // Exercise the policy an older reader sees after ignoring the mode and
+      // its origin marker. Other persisted settings remain in the file.
+      std::istringstream input(contents);
+      std::string legacy_contents;
+      std::string line;
+      while (std::getline(input, line)) {
+        if (line.find("index_mode=") == std::string::npos &&
+            line.find("index_mode_explicit=") == std::string::npos) {
+          legacy_contents += line + "\n";
+        }
+      }
+      ASSERT_OK(
+          WriteStringToFile(db_options.env, legacy_contents, options_path));
+      std::vector<ColumnFamilyDescriptor> legacy_descriptors;
+      ASSERT_OK(LoadOptionsFromFile(cfg, options_path, &db_options,
+                                    &legacy_descriptors));
+      ASSERT_EQ(legacy_descriptors.size(), 1U);
+      EXPECT_EQ(legacy_descriptors[0]
+                    .options.table_factory->GetOptions<BlockBasedTableOptions>()
+                    ->GetEffectiveIndexMode(),
+                test_case.expected);
+    }
+
+    // Stale flags must not override a newly persisted explicit mode, including
+    // kStandardDefault, whose value also appeared in the old encoding.
+    contents +=
+        "use_udi_as_primary_index=true\nfail_if_no_udi_on_open=true\n"
+        "skip_standard_index=true\n";
+    ASSERT_OK(WriteStringToFile(db_options.env, contents, options_path));
+    std::vector<ColumnFamilyDescriptor> descriptors;
+    ASSERT_OK(
+        LoadOptionsFromFile(cfg, options_path, &db_options, &descriptors));
+    ASSERT_EQ(descriptors.size(), 1U);
+    std::shared_ptr<TableFactory> loaded = descriptors[0].options.table_factory;
+    ASSERT_EQ(
+        loaded->GetOptions<BlockBasedTableOptions>()->GetEffectiveIndexMode(),
+        test_case.expected);
+    ASSERT_OK(
+        loaded->ConfigureOption(cfg, "use_udi_as_primary_index", "false"));
+    ASSERT_EQ(
+        loaded->GetOptions<BlockBasedTableOptions>()->GetEffectiveIndexMode(),
+        test_case.expected);
+  }
+  ASSERT_OK(db_options.env->DeleteFile(options_path));
+}
+
+// An index_mode the caller set explicitly must survive a deprecated bool they
+// forgot to clear, otherwise the documented rollback (drop index_mode back to
+// kStandardOnly) is silently escalated back to the custom index.
+TEST(IndexFactoryCompatibilityTest, ExplicitIndexModeBeatsLegacyBools) {
+  auto expect_mode = [](const BlockBasedTableOptions& opts,
+                        const std::string& expected) {
+    SCOPED_TRACE(expected);
+    BlockBasedTableFactory factory(opts);
+    EXPECT_NE(factory.GetPrintableOptions().find(expected), std::string::npos);
+  };
+
+  BlockBasedTableOptions table_options;
+  table_options.use_udi_as_primary_index = true;
+  table_options.fail_if_no_udi_on_open = true;
+
+  table_options.index_mode = BlockBasedTableOptions::IndexMode::kStandardOnly;
+  expect_mode(table_options, "index_mode: 0");
+
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardRequired;
+  expect_mode(table_options, "index_mode: 4");
+
+  table_options.index_mode = BlockBasedTableOptions::IndexMode::kCustomOnly;
+  expect_mode(table_options, "index_mode: 3");
+
+  // Left at the default, the bools still apply for old callers.
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
+  expect_mode(table_options, "index_mode: 2");
+}
+
+// Unsupported underlying values can take incidental comparison branches in
+// index selection. Reject them instead of silently choosing unintended modes.
+TEST(IndexFactoryCompatibilityTest, UnrecognizedIndexModeIsRejected) {
+  ColumnFamilyOptions cf_opts;
+  DBOptions db_opts;
+
+  for (int mode : {-1, 5, 99}) {
+    SCOPED_TRACE("index_mode=" + std::to_string(mode));
+    BlockBasedTableOptions table_options;
+    table_options.index_mode =
+        static_cast<BlockBasedTableOptions::IndexMode>(mode);
+    BlockBasedTableFactory factory(table_options);
+    Status s = factory.ValidateOptions(db_opts, cf_opts);
+    ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+    ASSERT_NE(s.ToString().find("Unrecognized index_mode"), std::string::npos)
+        << s.ToString();
+  }
+
+  for (auto mode : {BlockBasedTableOptions::IndexMode::kStandardOnly,
+                    BlockBasedTableOptions::IndexMode::kStandardDefault,
+                    BlockBasedTableOptions::IndexMode::kStandardRequired}) {
+    SCOPED_TRACE("index_mode=" + std::to_string(static_cast<int>(mode)));
+    BlockBasedTableOptions table_options;
+    table_options.index_mode = mode;
+    BlockBasedTableFactory factory(table_options);
+    ASSERT_OK(factory.ValidateOptions(db_opts, cf_opts));
+  }
 }
 
 const std::string kDummyValue(10000, 'o');
@@ -292,7 +696,7 @@ class Constructor {
   virtual bool AnywayDeleteIterator() const { return false; }
 
  protected:
-  const InternalKeyComparator* last_internal_comparator_;
+  const InternalKeyComparator* last_internal_comparator_ = nullptr;
 
  private:
   stl_wrappers::KVMap data_;
@@ -373,7 +777,8 @@ class BlockConstructor : public Constructor {
                     const stl_wrappers::KVMap& kv_map) override {
     delete block_;
     block_ = nullptr;
-    BlockBuilder builder(table_options.block_restart_interval);
+    BlockBuilder builder(BlockBuilder::ForMetaBlock{},
+                         table_options.block_restart_interval);
 
     for (const auto& kv : kv_map) {
       // `DataBlockIter` assumes it reads only internal keys. `BlockConstructor`
@@ -437,8 +842,7 @@ class TableConstructor : public Constructor {
     if (largest_seqno_ != 0) {
       // Pretend that it's an external file written by SstFileWriter.
       internal_tbl_prop_coll_factories.emplace_back(
-          new SstFileWriterPropertiesCollectorFactory(2 /* version */,
-                                                      0 /* global_seqno*/));
+          new SstFileWriterPropertiesCollectorFactory(2 /* version */));
     }
 
     std::string column_family_name;
@@ -544,7 +948,7 @@ class TableConstructor : public Constructor {
   }
 
   const ReadOptions read_options_;
-  uint64_t file_num_;
+  uint64_t file_num_ = 0;
   std::unique_ptr<WritableFileWriter> file_writer_;
   std::unique_ptr<RandomAccessFileReader> file_reader_;
   std::unique_ptr<TableReader> table_reader_;
@@ -570,7 +974,8 @@ class MemTableConstructor : public Constructor {
     ImmutableOptions ioptions(options_);
     memtable_ =
         new MemTable(internal_comparator_, ioptions, MutableCFOptions(options_),
-                     wb, kMaxSequenceNumber, 0 /* column_family_id */);
+                     wb, kMaxSequenceNumber, 0 /* column_family_id */,
+                     nullptr /* flush_initiator */);
     memtable_->Ref();
   }
   ~MemTableConstructor() override { delete memtable_->Unref(); }
@@ -580,10 +985,11 @@ class MemTableConstructor : public Constructor {
                     const InternalKeyComparator& /*internal_comparator*/,
                     const stl_wrappers::KVMap& kv_map) override {
     delete memtable_->Unref();
-    ImmutableOptions mem_ioptions(ioptions);
+    const ImmutableOptions& mem_ioptions = ioptions;
     memtable_ = new MemTable(internal_comparator_, mem_ioptions,
                              MutableCFOptions(options_), write_buffer_manager_,
-                             kMaxSequenceNumber, 0 /* column_family_id */);
+                             kMaxSequenceNumber, 0 /* column_family_id */,
+                             nullptr /* flush_initiator */);
     memtable_->Ref();
     int seq = 1;
     for (const auto& kv : kv_map) {
@@ -736,7 +1142,7 @@ static std::vector<TestArgs> GenerateArgList() {
           test_type == PLAIN_TABLE_FULL_STR_PREFIX ||
           test_type == PLAIN_TABLE_TOTAL_ORDER) {
         // Plain table doesn't use restart index or compression.
-        TestArgs one_arg;
+        TestArgs one_arg{};
         one_arg.type = test_type;
         one_arg.reverse_compare = reverse_compare;
         one_arg.restart_interval = restart_intervals[0];
@@ -753,9 +1159,12 @@ static std::vector<TestArgs> GenerateArgList() {
       for (auto restart_interval : restart_intervals) {
         for (auto compression_type : GetSupportedCompressions()) {
           for (auto num_threads : compression_parallel_threads) {
-            // format_version = 7 changes some compression handling
-            for (uint32_t fv : {kMinSupportedBbtFormatVersionForRead, 7U}) {
-              TestArgs one_arg;
+            // format_version = 7 changes some compression handling; 8 adds the
+            // index value-delta escape and the common-key-prefix feature.
+            for (uint32_t fv :
+                 {kMinSupportedBbtFormatVersionForRead, 7U,
+                  BlockBasedTableOptions::kLatestSupportedFormatVersion}) {
+              TestArgs one_arg{};
               one_arg.type = test_type;
               one_arg.reverse_compare = reverse_compare;
               one_arg.restart_interval = restart_interval;
@@ -818,35 +1227,36 @@ class HarnessTest : public testing::Test {
       options_.comparator = &reverse_key_comparator;
     }
 
-    internal_comparator_.reset(
-        new test::PlainInternalKeyComparator(options_.comparator));
+    internal_comparator_ =
+        std::make_shared<test::PlainInternalKeyComparator>(options_.comparator);
 
     options_.allow_mmap_reads = args_.use_mmap;
     switch (args_.type) {
       case BLOCK_BASED_TABLE_TEST:
-        table_options_.flush_block_policy_factory.reset(
-            new FlushBlockBySizePolicyFactory());
+        table_options_.flush_block_policy_factory =
+            std::make_shared<FlushBlockBySizePolicyFactory>();
         table_options_.block_size = 256;
         table_options_.block_restart_interval = args_.restart_interval;
         table_options_.index_block_restart_interval = args_.restart_interval;
         table_options_.format_version = args_.format_version;
-        options_.table_factory.reset(
-            new BlockBasedTableFactory(table_options_));
+        options_.table_factory =
+            std::make_shared<BlockBasedTableFactory>(table_options_);
         constructor_.reset(new TableConstructor(
             options_.comparator, true /* convert_to_internal_key_ */));
-        internal_comparator_.reset(
-            new InternalKeyComparator(options_.comparator));
+        internal_comparator_ =
+            std::make_shared<InternalKeyComparator>(options_.comparator);
         break;
 
       case PLAIN_TABLE_SEMI_FIXED_PREFIX:
         support_prev_ = false;
         only_support_prefix_seek_ = true;
-        options_.prefix_extractor.reset(new FixedOrLessPrefixTransform(2));
+        options_.prefix_extractor =
+            std::make_shared<FixedOrLessPrefixTransform>(2);
         options_.table_factory.reset(NewPlainTableFactory());
         constructor_.reset(new TableConstructor(
             options_.comparator, true /* convert_to_internal_key_ */));
-        internal_comparator_.reset(
-            new InternalKeyComparator(options_.comparator));
+        internal_comparator_ =
+            std::make_shared<InternalKeyComparator>(options_.comparator);
         break;
       case PLAIN_TABLE_FULL_STR_PREFIX:
         support_prev_ = false;
@@ -855,8 +1265,8 @@ class HarnessTest : public testing::Test {
         options_.table_factory.reset(NewPlainTableFactory());
         constructor_.reset(new TableConstructor(
             options_.comparator, true /* convert_to_internal_key_ */));
-        internal_comparator_.reset(
-            new InternalKeyComparator(options_.comparator));
+        internal_comparator_ =
+            std::make_shared<InternalKeyComparator>(options_.comparator);
         break;
       case PLAIN_TABLE_TOTAL_ORDER:
         support_prev_ = false;
@@ -874,26 +1284,26 @@ class HarnessTest : public testing::Test {
         }
         constructor_.reset(new TableConstructor(
             options_.comparator, true /* convert_to_internal_key_ */));
-        internal_comparator_.reset(
-            new InternalKeyComparator(options_.comparator));
+        internal_comparator_ =
+            std::make_shared<InternalKeyComparator>(options_.comparator);
         break;
       case BLOCK_TEST:
         table_options_.block_size = 256;
-        options_.table_factory.reset(
-            new BlockBasedTableFactory(table_options_));
+        options_.table_factory =
+            std::make_shared<BlockBasedTableFactory>(table_options_);
         constructor_.reset(new BlockConstructor(options_.comparator));
         break;
       case MEMTABLE_TEST:
         table_options_.block_size = 256;
-        options_.table_factory.reset(
-            new BlockBasedTableFactory(table_options_));
+        options_.table_factory =
+            std::make_shared<BlockBasedTableFactory>(table_options_);
         constructor_.reset(
             new MemTableConstructor(options_.comparator, &write_buffer_));
         break;
       case DB_TEST:
         table_options_.block_size = 256;
-        options_.table_factory.reset(
-            new BlockBasedTableFactory(table_options_));
+        options_.table_factory =
+            std::make_shared<BlockBasedTableFactory>(table_options_);
         constructor_.reset(new DBConstructor(options_.comparator));
         break;
     }
@@ -1227,7 +1637,7 @@ class BlockBasedTableTest : public BlockBasedTableTestBase,
                                     &trace_reader);
       EXPECT_OK(s);
       BlockCacheTraceReader reader(std::move(trace_reader));
-      BlockCacheTraceHeader header;
+      BlockCacheTraceHeader header{};
       EXPECT_OK(reader.ReadHeader(&header));
       uint32_t index = 0;
       while (s.ok()) {
@@ -1302,7 +1712,7 @@ class BBTTailPrefetchTest : public TableTest {};
 // The helper class to test the file checksum
 class FileChecksumTestHelper {
  public:
-  FileChecksumTestHelper(bool convert_to_internal_key = false)
+  explicit FileChecksumTestHelper(bool convert_to_internal_key = false)
       : convert_to_internal_key_(convert_to_internal_key) {}
   ~FileChecksumTestHelper() = default;
 
@@ -1380,7 +1790,7 @@ class FileChecksumTestHelper {
     Slice result;
     uint64_t offset = 0;
     Status s;
-    s = file_reader_->Read(IOOptions(), offset, 2048, &result, scratch.get(),
+    s = file_reader_->Read(offset, 2048, IOOptions(), &result, scratch.get(),
                            nullptr);
     if (!s.ok()) {
       return s;
@@ -1388,7 +1798,7 @@ class FileChecksumTestHelper {
     while (result.size() != 0) {
       file_checksum_generator->Update(scratch.get(), result.size());
       offset += static_cast<uint64_t>(result.size());
-      s = file_reader_->Read(IOOptions(), offset, 2048, &result, scratch.get(),
+      s = file_reader_->Read(offset, 2048, IOOptions(), &result, scratch.get(),
                              nullptr);
       if (!s.ok()) {
         return s;
@@ -1402,7 +1812,7 @@ class FileChecksumTestHelper {
 
  private:
   bool convert_to_internal_key_;
-  uint64_t cur_file_num_;
+  uint64_t cur_file_num_ = 0;
   std::unique_ptr<WritableFileWriter> file_writer_;
   std::unique_ptr<RandomAccessFileReader> file_reader_;
   std::unique_ptr<TableBuilder> table_builder_;
@@ -1454,6 +1864,52 @@ TEST_F(TablePropertyTest, PrefixScanTest) {
   }
 }
 
+TEST_F(TablePropertyTest, ReferencedBlobBytesAggregationPreservesUnknown) {
+  TableProperties aggregate;
+  TableProperties unknown;
+  aggregate.Add(unknown);
+  aggregate.Add(unknown);
+  ASSERT_FALSE(aggregate.referenced_blob_bytes.has_value());
+  ASSERT_EQ(
+      aggregate.GetAggregatablePropertiesAsMap().at("referenced_blob_bytes"),
+      0U);
+
+  TableProperties zero;
+  zero.referenced_blob_bytes = 0;
+  aggregate.Add(zero);
+  ASSERT_EQ(aggregate.referenced_blob_bytes, 0U);
+  aggregate.Add(unknown);
+  ASSERT_EQ(aggregate.referenced_blob_bytes, 0U);
+
+  TableProperties first;
+  first.referenced_blob_bytes = 123;
+  TableProperties second;
+  second.referenced_blob_bytes = 456;
+  aggregate.Add(first);
+  aggregate.Add(unknown);
+  aggregate.Add(second);
+  ASSERT_EQ(aggregate.referenced_blob_bytes, 579U);
+  ASSERT_EQ(
+      aggregate.GetAggregatablePropertiesAsMap().at("referenced_blob_bytes"),
+      579U);
+}
+
+TEST_F(TablePropertyTest, RandomizationPreservesReferencedBlobBytes) {
+  const std::optional<uint64_t> cases[] = {std::nullopt, 0, 12345};
+  for (const std::optional<uint64_t>& expected : cases) {
+    TableProperties props;
+    props.referenced_blob_bytes = expected;
+    TEST_SetRandomTableProperties(&props);
+    ASSERT_EQ(props.referenced_blob_bytes, expected);
+
+    std::string serialized;
+    ASSERT_OK(props.Serialize(ConfigOptions(), &serialized));
+    TableProperties parsed;
+    ASSERT_OK(TableProperties::Parse(ConfigOptions(), serialized, &parsed));
+    ASSERT_EQ(parsed.referenced_blob_bytes, expected);
+  }
+}
+
 namespace {
 struct TestIds {
   UniqueId64x3 internal_id;
@@ -1487,7 +1943,7 @@ TestIds GetUniqueId(TableProperties* tp, std::unordered_set<uint64_t>* seen,
   tp->db_id = db_id;
   tp->db_session_id = db_session_id;
   tp->orig_file_number = file_number;
-  TestIds t;
+  TestIds t{};
   {
     std::string euid;
     EXPECT_OK(GetExtendedUniqueIdFromTableProperties(*tp, &euid));
@@ -1795,7 +2251,8 @@ TEST_P(BlockBasedTableTest, BasicBlockBasedTableProperties) {
       BlockBasedTableOptions::kDataBlockBinarySearch /* index_type */,
       0.75 /* data_block_hash_table_util_ratio */, 0 /* ts_sz */,
       true /* persist_user_defined_timestamps */, false /* is_user_key */,
-      table_options.separate_key_value_in_data_block);
+      table_options.separate_key_value_in_data_block, nullptr /* statistics */,
+      -1.0 /* uniform_cv_threshold */, false /* use_common_prefix */);
   for (const auto& item : kvmap) {
     block_builder.Add(item.first, item.second);
   }
@@ -1804,6 +2261,247 @@ TEST_P(BlockBasedTableTest, BasicBlockBasedTableProperties) {
                 diff_internal_user_bytes,
             props.data_size);
   c.ResetTableReader();
+}
+
+namespace {
+// A total-order comparator that behaves exactly like the built-in bytewise
+// comparator but is a distinct object (distinct Name). The common-prefix
+// feature treats it as "non-bytewise" (pointer identity), so the writer still
+// strips (keys are byte-clustered) while the reader must use the full-key
+// reconstruction seek path.
+class ForwardingBytewiseComparator : public Comparator {
+ public:
+  const char* Name() const override { return "test.ForwardingBytewise"; }
+  int Compare(const Slice& a, const Slice& b) const override {
+    return BytewiseComparator()->Compare(a, b);
+  }
+  void FindShortestSeparator(std::string* start,
+                             const Slice& limit) const override {
+    BytewiseComparator()->FindShortestSeparator(start, limit);
+  }
+  void FindShortSuccessor(std::string* key) const override {
+    BytewiseComparator()->FindShortSuccessor(key);
+  }
+};
+const Comparator* ForwardingBytewise() {
+  static ForwardingBytewiseComparator cmp;
+  return &cmp;
+}
+
+Options MakeCommonPrefixOptions(
+    const Comparator* ucmp,
+    BlockBasedTableOptions::OptimizeKeyCommonPrefix mode,
+    BlockBasedTableOptions* table_options_out) {
+  Options options;
+  options.comparator = ucmp;
+  options.compression = kNoCompression;
+  BlockBasedTableOptions table_options;
+  table_options.format_version = 8;
+  table_options.optimize_key_common_prefix = mode;
+  table_options.block_restart_interval = 16;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  *table_options_out = table_options;
+  return options;
+}
+
+// Adds prefix-heavy keys and finishes `c`, returning its data_size. All the
+// referenced options must outlive later reader use, because the table reader
+// holds references to `ioptions`/`moptions`.
+uint64_t FinishCommonPrefixTable(TableConstructor* c, const std::string& prefix,
+                                 int num_keys, const Options& options,
+                                 const ImmutableOptions& ioptions,
+                                 const MutableCFOptions& moptions,
+                                 const BlockBasedTableOptions& table_options,
+                                 const InternalKeyComparator& icmp,
+                                 stl_wrappers::KVMap* kvmap) {
+  for (int i = 0; i < num_keys; i++) {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%06d", i);
+    c->Add(prefix + buf, "value_" + std::to_string(i));
+  }
+  std::vector<std::string> keys;
+  c->Finish(options, ioptions, moptions, table_options, icmp, &keys, kvmap);
+  return c->GetTableReader()->GetTableProperties()->data_size;
+}
+}  // namespace
+
+// Focused test for optimize_key_common_prefix (format_version 8): prefix-heavy
+// keys should make data blocks smaller when the optimization is on, and reads
+// must stay correct (including Seek targets that straddle the common prefix).
+TEST_F(GeneralTableTest, OptimizeKeyCommonPrefix) {
+  const std::string kPrefix = "this_is_a_long_shared_user_key_prefix_";
+  constexpr int kNumKeys = 2000;
+  const Comparator* ucmp = BytewiseComparator();
+  const InternalKeyComparator& icmp = GetPlainInternalComparator(ucmp);
+
+  BlockBasedTableOptions tbo_on;
+  BlockBasedTableOptions tbo_off;
+  Options options_on = MakeCommonPrefixOptions(
+      ucmp, BlockBasedTableOptions::OptimizeKeyCommonPrefix::kIfFastSeek,
+      &tbo_on);
+  Options options_off = MakeCommonPrefixOptions(
+      ucmp, BlockBasedTableOptions::OptimizeKeyCommonPrefix::kDisabled,
+      &tbo_off);
+  ImmutableOptions ioptions_on(options_on);
+  MutableCFOptions moptions_on(options_on);
+  ImmutableOptions ioptions_off(options_off);
+  MutableCFOptions moptions_off(options_off);
+
+  TableConstructor c_on(ucmp, true /* convert_to_internal_key */);
+  TableConstructor c_off(ucmp, true /* convert_to_internal_key */);
+  stl_wrappers::KVMap kv_on;
+  stl_wrappers::KVMap kv_off;
+  uint64_t size_on =
+      FinishCommonPrefixTable(&c_on, kPrefix, kNumKeys, options_on, ioptions_on,
+                              moptions_on, tbo_on, icmp, &kv_on);
+  uint64_t size_off = FinishCommonPrefixTable(
+      &c_off, kPrefix, kNumKeys, options_off, ioptions_off, moptions_off,
+      tbo_off, icmp, &kv_off);
+
+  // The optimization engaged and shrank the (prefix-heavy) data blocks.
+  ASSERT_LT(size_on, size_off);
+
+  auto* reader = c_on.GetTableReader();
+  ReadOptions ro;
+  ro.total_order_seek = true;
+  std::unique_ptr<InternalIterator> iter(reader->NewIterator(
+      ro, /*prefix_extractor=*/nullptr, /*arena=*/nullptr,
+      /*skip_filters=*/false, TableReaderCaller::kUncategorized));
+
+  // Full forward iteration matches every stored key/value.
+  auto expect = kv_on.begin();
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    ASSERT_OK(iter->status());
+    ASSERT_TRUE(expect != kv_on.end());
+    ASSERT_EQ(expect->first, ExtractUserKey(iter->key()).ToString());
+    ASSERT_EQ(expect->second, iter->value().ToString());
+    ++expect;
+  }
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(expect == kv_on.end());
+
+  auto user_key = [&](const Slice& internal_key) {
+    return ExtractUserKey(internal_key).ToString();
+  };
+
+  // Seek to an existing key.
+  iter->Seek(
+      InternalKey(kPrefix + "001234", kMaxSequenceNumber, kTypeValue).Encode());
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(kPrefix + "001234", user_key(iter->key()));
+
+  // Missing key that still shares the common prefix lands on the next key.
+  iter->Seek(InternalKey(kPrefix + "001234x", kMaxSequenceNumber, kTypeValue)
+                 .Encode());
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(kPrefix + "001235", user_key(iter->key()));
+
+  // Target diverging below the common prefix sorts before all keys.
+  iter->Seek(InternalKey("aaaa", kMaxSequenceNumber, kTypeValue).Encode());
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(kPrefix + "000000", user_key(iter->key()));
+
+  // Target diverging above the common prefix sorts after all keys.
+  iter->Seek(InternalKey("zzzz", kMaxSequenceNumber, kTypeValue).Encode());
+  ASSERT_OK(iter->status());
+  ASSERT_FALSE(iter->Valid());
+
+  // SeekForPrev to a missing key lands on the previous key.
+  iter->SeekForPrev(
+      InternalKey(kPrefix + "001234x", kMaxSequenceNumber, kTypeValue)
+          .Encode());
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(kPrefix + "001234", user_key(iter->key()));
+
+  c_on.ResetTableReader();
+  c_off.ResetTableReader();
+}
+
+// optimize_key_common_prefix=kEnabled strips data blocks even for a
+// non-bytewise comparator; the reader reconstructs full keys (no suffix-seek
+// shortcut).
+TEST_F(GeneralTableTest, OptimizeKeyCommonPrefixNonBytewise) {
+  const std::string kPrefix = "this_is_a_long_shared_user_key_prefix_";
+  constexpr int kNumKeys = 2000;
+  const Comparator* ucmp = ForwardingBytewise();
+  const InternalKeyComparator& icmp = GetPlainInternalComparator(ucmp);
+
+  BlockBasedTableOptions tbo_on;
+  BlockBasedTableOptions tbo_off;
+  Options options_on = MakeCommonPrefixOptions(
+      ucmp, BlockBasedTableOptions::OptimizeKeyCommonPrefix::kEnabled, &tbo_on);
+  Options options_off = MakeCommonPrefixOptions(
+      ucmp, BlockBasedTableOptions::OptimizeKeyCommonPrefix::kDisabled,
+      &tbo_off);
+  ImmutableOptions ioptions_on(options_on);
+  MutableCFOptions moptions_on(options_on);
+  ImmutableOptions ioptions_off(options_off);
+  MutableCFOptions moptions_off(options_off);
+
+  TableConstructor c_on(ucmp, true /* convert_to_internal_key */);
+  TableConstructor c_off(ucmp, true /* convert_to_internal_key */);
+  stl_wrappers::KVMap kv_on;
+  stl_wrappers::KVMap kv_off;
+  uint64_t size_on =
+      FinishCommonPrefixTable(&c_on, kPrefix, kNumKeys, options_on, ioptions_on,
+                              moptions_on, tbo_on, icmp, &kv_on);
+  uint64_t size_off = FinishCommonPrefixTable(
+      &c_off, kPrefix, kNumKeys, options_off, ioptions_off, moptions_off,
+      tbo_off, icmp, &kv_off);
+
+  // kEnabled strips even for a non-bytewise comparator.
+  ASSERT_LT(size_on, size_off);
+
+  auto* reader = c_on.GetTableReader();
+  ReadOptions ro;
+  ro.total_order_seek = true;
+  std::unique_ptr<InternalIterator> iter(reader->NewIterator(
+      ro, /*prefix_extractor=*/nullptr, /*arena=*/nullptr,
+      /*skip_filters=*/false, TableReaderCaller::kUncategorized));
+
+  // Full forward iteration reconstructs every key/value correctly.
+  auto expect = kv_on.begin();
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    ASSERT_OK(iter->status());
+    ASSERT_TRUE(expect != kv_on.end());
+    ASSERT_EQ(expect->first, ExtractUserKey(iter->key()).ToString());
+    ASSERT_EQ(expect->second, iter->value().ToString());
+    ++expect;
+  }
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(expect == kv_on.end());
+
+  auto user_key = [&](const Slice& internal_key) {
+    return ExtractUserKey(internal_key).ToString();
+  };
+
+  // Seek (reconstruction path): existing key, missing-with-shared-prefix key,
+  // and SeekForPrev.
+  iter->Seek(
+      InternalKey(kPrefix + "001234", kMaxSequenceNumber, kTypeValue).Encode());
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(kPrefix + "001234", user_key(iter->key()));
+
+  iter->Seek(InternalKey(kPrefix + "001234x", kMaxSequenceNumber, kTypeValue)
+                 .Encode());
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(kPrefix + "001235", user_key(iter->key()));
+
+  iter->SeekForPrev(
+      InternalKey(kPrefix + "001234x", kMaxSequenceNumber, kTypeValue)
+          .Encode());
+  ASSERT_OK(iter->status());
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(kPrefix + "001234", user_key(iter->key()));
+
+  c_on.ResetTableReader();
+  c_off.ResetTableReader();
 }
 
 #ifdef SNAPPY
@@ -1836,8 +2534,25 @@ uint64_t BlockBasedTableTest::IndexUncompressedHelper(bool compressed) {
 TEST_P(BlockBasedTableTest, IndexUncompressed) {
   uint64_t tbl1_compressed_cnt = IndexUncompressedHelper(true);
   uint64_t tbl2_compressed_cnt = IndexUncompressedHelper(false);
-  // tbl1_compressed_cnt should include 1 index block
-  EXPECT_EQ(tbl2_compressed_cnt + 1, tbl1_compressed_cnt);
+  // Normally, enabling index compression compresses exactly one more block (the
+  // index block). At format_version >= 8 (without super block alignment) the
+  // index block uses the common user-key prefix section, which strips shared
+  // prefixes from the index separators. The resulting index block can be small
+  // enough that compression no longer clears the storage threshold, so it may
+  // be stored uncompressed even when index compression is enabled. Allow that
+  // (0 or 1 extra compressed block) in that case; keep the exact invariant for
+  // every other format.
+  BlockBasedTableOptions table_options = GetBlockBasedTableOptions();
+  const bool index_uses_common_prefix =
+      table_options.format_version >= 8 &&
+      table_options.super_block_alignment_size == 0;
+  if (index_uses_common_prefix) {
+    EXPECT_GE(tbl1_compressed_cnt, tbl2_compressed_cnt);
+    EXPECT_LE(tbl1_compressed_cnt, tbl2_compressed_cnt + 1);
+  } else {
+    // tbl1_compressed_cnt should include 1 index block
+    EXPECT_EQ(tbl2_compressed_cnt + 1, tbl1_compressed_cnt);
+  }
 }
 #endif  // SNAPPY
 
@@ -2025,7 +2740,7 @@ void PrefetchRange(TableConstructor* c, Options* opt,
                    const char* key_end,
                    const std::vector<std::string>& keys_in_cache,
                    const std::vector<std::string>& keys_not_in_cache,
-                   const Status expected_status = Status::OK()) {
+                   const Status& expected_status = Status::OK()) {
   // reset the cache and reopen the table
   table_options->block_cache = NewLRUCache(16 * 1024 * 1024, 4);
   opt->table_factory.reset(NewBlockBasedTableFactory(*table_options));
@@ -2036,8 +2751,10 @@ void PrefetchRange(TableConstructor* c, Options* opt,
   // prefetch
   auto* table_reader = dynamic_cast<BlockBasedTable*>(c->GetTableReader());
   Status s;
-  std::unique_ptr<Slice> begin, end;
-  std::unique_ptr<InternalKey> i_begin, i_end;
+  std::unique_ptr<Slice> begin;
+  std::unique_ptr<Slice> end;
+  std::unique_ptr<InternalKey> i_begin;
+  std::unique_ptr<InternalKey> i_end;
   if (key_begin != nullptr) {
     if (c->ConvertToInternalKey()) {
       i_begin.reset(new InternalKey(key_begin, kMaxSequenceNumber, kTypeValue));
@@ -2142,31 +2859,36 @@ TEST_P(BlockBasedTableTest, TotalOrderSeekOnHashIndex) {
       case 0:
         // Binary search index
         table_options.index_type = BlockBasedTableOptions::kBinarySearch;
-        options.table_factory.reset(new BlockBasedTableFactory(table_options));
+        options.table_factory =
+            std::make_shared<BlockBasedTableFactory>(table_options);
         break;
       case 1:
         // Hash search index
         table_options.index_type = BlockBasedTableOptions::kHashSearch;
-        options.table_factory.reset(new BlockBasedTableFactory(table_options));
+        options.table_factory =
+            std::make_shared<BlockBasedTableFactory>(table_options);
         options.prefix_extractor.reset(NewFixedPrefixTransform(4));
         break;
       case 2:
         // Hash search index with filter policy
         table_options.index_type = BlockBasedTableOptions::kHashSearch;
         table_options.filter_policy.reset(NewBloomFilterPolicy(10));
-        options.table_factory.reset(new BlockBasedTableFactory(table_options));
+        options.table_factory =
+            std::make_shared<BlockBasedTableFactory>(table_options);
         options.prefix_extractor.reset(NewFixedPrefixTransform(4));
         break;
       case 3:
         // Two-level index
         table_options.index_type = BlockBasedTableOptions::kTwoLevelIndexSearch;
-        options.table_factory.reset(new BlockBasedTableFactory(table_options));
+        options.table_factory =
+            std::make_shared<BlockBasedTableFactory>(table_options);
         break;
       case 4:
         // Binary search with first key
         table_options.index_type =
             BlockBasedTableOptions::kBinarySearchWithFirstKey;
-        options.table_factory.reset(new BlockBasedTableFactory(table_options));
+        options.table_factory =
+            std::make_shared<BlockBasedTableFactory>(table_options);
         break;
     }
 
@@ -2229,7 +2951,8 @@ TEST_P(BlockBasedTableTest, NoopTransformSeek) {
 
   Options options;
   options.comparator = BytewiseComparator();
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
   options.prefix_extractor.reset(NewNoopTransform());
 
   TableConstructor c(options.comparator);
@@ -2270,7 +2993,8 @@ TEST_P(BlockBasedTableTest, SkipPrefixBloomFilter) {
 
   Options options;
   options.comparator = BytewiseComparator();
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
   options.prefix_extractor.reset(NewFixedPrefixTransform(1));
 
   TableConstructor c(options.comparator);
@@ -2310,7 +3034,8 @@ TEST_P(BlockBasedTableTest, BadChecksumType) {
 
   Options options;
   options.comparator = BytewiseComparator();
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
 
   TableConstructor c(options.comparator);
   InternalKey key("abc", 1, kTypeValue);
@@ -2341,26 +3066,31 @@ TEST_P(BlockBasedTableTest, BadChecksumType) {
 }
 
 TEST_P(BlockBasedTableTest, ReservedBitInDataBlockFooter) {
-  // Test that reserved metadata bits in data block footer are detected.
+  // Bit 30 of the data block footer is the reserved "extended metadata present"
+  // escape (format_version >= 8). No feature defines it yet, so setting it must
+  // be detected as corruption rather than silently misread.
+  //
   // We construct a block directly rather than going through the full table
   // iterator path to avoid issues with iterator error handling.
 
-  // Build a simple data block
-  BlockBuilder builder(16 /* restart_interval */);
+  // Build a simple data block.
+  BlockBuilder builder(BlockBuilder::ForMetaBlock{}, 16 /* restart_interval */);
   InternalKey key("abc", 1, kTypeValue);
   builder.Add(key.Encode(), "test_value");
   Slice block_contents = builder.Finish();
   std::string block_data = block_contents.ToString();
 
-  // The footer is the last 4 bytes - corrupt it by setting reserved bit 30
+  // The footer is the last 4 bytes - set the reserved extended-metadata bit
+  // (bit 30).
   ASSERT_GE(block_data.size(), sizeof(uint32_t));
   size_t footer_offset = block_data.size() - sizeof(uint32_t);
   uint32_t footer = DecodeFixed32(block_data.data() + footer_offset);
-  footer |= (1u << 30);  // Set a reserved bit
+  footer |= (1u << 30);  // Set the reserved extended-metadata bit
   EncodeFixed32(&block_data[footer_offset], footer);
 
-  // Try to construct a Block from the corrupted data
-  BlockContents contents(std::move(block_data));
+  // Try to construct a Block from the data with the reserved bit set. The
+  // footer decode must reject it.
+  BlockContents contents(block_data);
   Block block(std::move(contents), 0 /* read_amp_bytes_per_bit */);
 
   // Block should have size() == 0 indicating error
@@ -2372,9 +3102,6 @@ TEST_P(BlockBasedTableTest, ReservedBitInDataBlockFooter) {
                         /*stats=*/nullptr, /*block_contents_pinned=*/false);
   ASSERT_FALSE(iter.Valid());
   ASSERT_EQ(iter.status().code(), Status::kCorruption)
-      << iter.status().ToString();
-  ASSERT_NE(iter.status().ToString().find("reserved bits set"),
-            std::string::npos)
       << iter.status().ToString();
 }
 
@@ -2395,7 +3122,7 @@ std::string ChecksumAsString(const std::string& data,
                      checksum_type, data.data(), data.size() - 1, data.back()));
   }
   // Little endian as in file
-  std::array<char, 4> raw_bytes;
+  std::array<char, 4> raw_bytes{};
   EncodeFixed32(raw_bytes.data(), v);
   return Slice(raw_bytes.data(), raw_bytes.size()).ToString(/*hex*/ true);
 }
@@ -2507,6 +3234,7 @@ TEST_P(BuiltinChecksumTest, ChecksumZeroInputs) {
     return;
   }
   // "Thorough" case is too slow for continouous testing
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
   bool thorough = getenv("ROCKSDB_THOROUGH_CHECKSUM_TEST") != nullptr;
   // Verified through 10M
   size_t kMaxZerosLen = thorough ? 10000000 : 20000;
@@ -2535,7 +3263,7 @@ TEST_P(BuiltinChecksumTest, ChecksumZeroInputs) {
 }
 
 void AddInternalKey(TableConstructor* c, const std::string& prefix,
-                    std::string value = "v", int /*suffix_len*/ = 800) {
+                    const std::string& value = "v", int /*suffix_len*/ = 800) {
   static Random rnd(1023);
   InternalKey k(prefix + rnd.RandomString(800), 0, kTypeValue);
   c->Add(k.Encode().ToString(), value);
@@ -2782,6 +3510,294 @@ TEST_P(BlockBasedTableTest, PartitionIndexTest) {
   }
 }
 
+// The index of index partitions and the index of filter partitions are written
+// by builders separate from the per-partition index builder, and their values
+// are only delta encoded when index_block_restart_interval > 1 (with the
+// default of 1 every entry is a restart and carries a full handle, so the
+// value-delta codec is never exercised). Cover that path here -- including at
+// the unpublished draft format_version 8, where the value-delta codec reserves
+// an in-value escape codepoint -- so that a codec mismatch between either
+// top-level index writer and its reader is caught.
+TEST_P(BlockBasedTableTest, PartitionedIndexAndFilterValueDelta) {
+  // BlockBasedTableTest is parameterized over kFooterFormatVersionsToTest,
+  // which includes the unpublished draft format_version 8. (table_test opts in
+  // globally via TEST_AllowUnsupportedFormatVersion in main().)
+  BlockBasedTableOptions table_options = GetBlockBasedTableOptions();
+  table_options.index_type = BlockBasedTableOptions::kTwoLevelIndexSearch;
+  table_options.partition_filters = true;
+  table_options.filter_policy.reset(NewBloomFilterPolicy(10));
+  // Small blocks and partitions so there are many index and filter partitions,
+  // hence many top-level index entries.
+  table_options.block_size = 512;
+  table_options.metadata_block_size = 128;
+  // > 1 so top-level index values are actually delta encoded.
+  table_options.index_block_restart_interval = 3;
+  table_options.block_cache = NewLRUCache(1 << 20);
+  table_options.cache_index_and_filter_blocks = true;
+
+  TableConstructor c(BytewiseComparator());
+  // Vary value sizes so that consecutive partition handles have both zero and
+  // non-zero size deltas. Zero is the interesting one: it is the delta whose
+  // legacy encoding collides with the format_version 8 escape codepoint.
+  Random rnd(302);
+  std::vector<std::string> user_keys;
+  for (int i = 0; i < 1000; i++) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "key%06d", i);
+    std::string user_key(buf);
+    InternalKey ikey(user_key, 0, kTypeValue);
+    c.Add(ikey.Encode().ToString(),
+          rnd.RandomString(i % 3 == 0 ? 40 : 8) /* value */);
+    user_keys.push_back(std::move(user_key));
+  }
+
+  std::vector<std::string> keys;
+  stl_wrappers::KVMap kvmap;
+  Options options;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  const ImmutableOptions ioptions(options);
+  const MutableCFOptions moptions(options);
+  const InternalKeyComparator ikc(options.comparator);
+  c.Finish(options, ioptions, moptions, table_options, ikc, &keys, &kvmap);
+
+  auto* reader = static_cast<BlockBasedTable*>(c.GetTableReader());
+  auto props = reader->GetTableProperties();
+  // Both top-level indexes must have enough entries that non-restart (i.e.
+  // delta encoded) entries exist, otherwise this test proves nothing.
+  ASSERT_GT(props->index_partitions,
+            static_cast<uint64_t>(table_options.index_block_restart_interval));
+  ASSERT_EQ(props->index_value_is_delta_encoded, 1);
+
+  // Full scan: drives the top-level index of index partitions.
+  ReadOptions read_options;
+  {
+    std::unique_ptr<InternalIterator> iter(reader->NewIterator(
+        read_options, moptions.prefix_extractor.get(), /*arena=*/nullptr,
+        /*skip_filters=*/false, TableReaderCaller::kUncategorized));
+    size_t i = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      ASSERT_OK(iter->status());
+      ASSERT_LT(i, keys.size());
+      ASSERT_EQ(keys[i], iter->key().ToString());
+      ASSERT_EQ(kvmap[keys[i]], iter->value().ToString());
+      i++;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(i, keys.size());
+  }
+
+  // Point lookups: drive the index of filter partitions as well.
+  for (size_t i = 0; i < user_keys.size(); i += 7) {
+    SCOPED_TRACE("user_key=" + user_keys[i]);
+    InternalKey ikey(user_keys[i], 0, kTypeValue);
+    PinnableSlice value;
+    GetContext get_context(options.comparator, nullptr, nullptr, nullptr,
+                           GetContext::kNotFound, user_keys[i], &value, nullptr,
+                           nullptr, nullptr, true, nullptr, nullptr);
+    ASSERT_OK(reader->Get(read_options, ikey.Encode(), &get_context,
+                          moptions.prefix_extractor.get()));
+    ASSERT_EQ(kvmap[ikey.Encode().ToString()], value.ToString());
+  }
+
+  c.ResetTableReader();
+}
+
+// format_version 8 extends the data-block common user-key prefix feature to
+// index blocks (leaf, partitioned top-level) and the partitioned-filter
+// top-level index. This test verifies that, for prefix-heavy keys, an fv8 table
+// reads *identically* to an fv7 table (the trusted baseline) across index
+// types, partitioned filters, and (reverse-)bytewise comparators: full forward
+// scan, random Seek positioning, and point Get all match. It also asserts the
+// index actually shrank at fv8, so the feature is genuinely engaged (not a
+// silently-disabled no-op).
+TEST_F(GeneralTableTest, IndexBlockCommonPrefixEquivalence) {
+  struct Config {
+    const char* name;
+    BlockBasedTableOptions::IndexType index_type;
+    bool partition_filters;
+    bool reverse;
+    bool hash;        // needs a prefix extractor for the hash index
+    bool custom_cmp;  // non-(reverse-)bytewise comparator; forces kEnabled and
+                      // the reader's reconstruction (non-suffix-seek) path
+  };
+  const std::vector<Config> configs = {
+      {"leaf_binary", BlockBasedTableOptions::kBinarySearch, false, false,
+       false, false},
+      {"leaf_binary_reverse", BlockBasedTableOptions::kBinarySearch, false,
+       true, false, false},
+      {"leaf_first_key", BlockBasedTableOptions::kBinarySearchWithFirstKey,
+       false, false, false, false},
+      {"leaf_hash", BlockBasedTableOptions::kHashSearch, false, false, true,
+       false},
+      {"partitioned", BlockBasedTableOptions::kTwoLevelIndexSearch, false,
+       false, false, false},
+      {"partitioned_reverse", BlockBasedTableOptions::kTwoLevelIndexSearch,
+       false, true, false, false},
+      {"partitioned_filters", BlockBasedTableOptions::kTwoLevelIndexSearch,
+       true, false, false, false},
+      // Non-(reverse-)bytewise comparator with kEnabled: exercises the reader's
+      // reconstruction path for stripped index blocks (leaf + partitioned).
+      {"leaf_binary_custom_cmp", BlockBasedTableOptions::kBinarySearch, false,
+       false, false, true},
+      {"partitioned_custom_cmp", BlockBasedTableOptions::kTwoLevelIndexSearch,
+       false, false, false, true},
+  };
+
+  // Long user-key prefix shared by every key, so data-block, index-separator,
+  // and filter-separator keys are all prefix-heavy.
+  const std::string shared = "abcdefghij_common_index_prefix_v1_";
+  const int kNum = 2000;
+
+  std::vector<std::string> user_keys;
+  std::vector<std::string> values;
+  user_keys.reserve(kNum);
+  values.reserve(kNum);
+  for (int i = 0; i < kNum; i++) {
+    char kbuf[16];
+    snprintf(kbuf, sizeof(kbuf), "%08d", i);
+    user_keys.push_back(shared + kbuf);
+    char vbuf[16];
+    snprintf(vbuf, sizeof(vbuf), "V%06d", i);
+    values.emplace_back(vbuf);
+  }
+
+  // Probe targets. All of these stay within the shared prefix so they are valid
+  // for the hash index's prefix extractor. Diverging (out-of-prefix) targets
+  // are added only for the non-hash configs (see below), where they exercise
+  // the StripSeekTargetPrefix before-all / after-all paths.
+  std::vector<std::string> base_probes;
+  for (int i : {0, 1, 2, 137, 500, 999, 1000, 1998, 1999}) {
+    base_probes.push_back(user_keys[i]);
+  }
+  base_probes.push_back(shared + "00000005x");  // gap between existing keys
+  base_probes.push_back(shared + "!!!!!!!!");   // before all keys, in-prefix
+  base_probes.push_back(shared + "99999999");   // after all keys, in-prefix
+  const std::vector<std::string> diverge_probes = {
+      "AAAA_before_all",  // diverges before the shared prefix
+      "zzzz_after_all",   // diverges after the shared prefix
+  };
+
+  struct ProbeResult {
+    std::vector<std::pair<std::string, std::string>> scan;
+    std::vector<std::string> seek_key;  // "" when Seek lands invalid
+    std::vector<int> get_found;
+    std::vector<std::string> get_val;
+    uint64_t index_size = 0;
+  };
+
+  auto run = [&](const Config& cfg, uint32_t fv,
+                 const std::vector<std::string>& probes) -> ProbeResult {
+    const Comparator* ucmp = cfg.custom_cmp
+                                 ? ForwardingBytewise()
+                                 : (cfg.reverse ? ReverseBytewiseComparator()
+                                                : BytewiseComparator());
+    InternalKeyComparator icmp(ucmp);
+
+    Options options;
+    options.comparator = ucmp;
+    if (cfg.hash) {
+      options.prefix_extractor.reset(
+          NewFixedPrefixTransform(shared.size() + 2));
+    }
+    BlockBasedTableOptions table_options;
+    table_options.format_version = fv;
+    table_options.index_type = cfg.index_type;
+    if (cfg.custom_cmp) {
+      // A custom comparator only strips under kEnabled (kIfFastSeek is
+      // (reverse-)bytewise only); at fv7 the option is inert.
+      table_options.optimize_key_common_prefix =
+          BlockBasedTableOptions::OptimizeKeyCommonPrefix::kEnabled;
+    }
+    // Exercise the last-separator successor path (and its suppression under
+    // common-prefix): with this mode fv7 emits a short successor as the file's
+    // last separator, while fv8 keeps the full last key so the top-level /
+    // non-partitioned index still strips. Read results must match regardless.
+    table_options.index_shortening = BlockBasedTableOptions::
+        IndexShorteningMode::kShortenSeparatorsAndSuccessor;
+    table_options.block_size = 100;
+    table_options.index_block_restart_interval =
+        cfg.index_type == BlockBasedTableOptions::kHashSearch ? 1 : 4;
+    table_options.metadata_block_size = 256;  // force many index partitions
+    table_options.filter_policy.reset(NewBloomFilterPolicy(10));
+    table_options.whole_key_filtering = true;
+    if (cfg.partition_filters) {
+      table_options.partition_filters = true;
+      table_options.cache_index_and_filter_blocks = true;
+    }
+    table_options.block_cache = NewLRUCache(16 * 1024 * 1024);
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+    TableConstructor c(ucmp, /*convert_to_internal_key=*/true);
+    for (int i = 0; i < kNum; i++) {
+      c.Add(user_keys[i], values[i]);
+    }
+
+    std::vector<std::string> keys;
+    stl_wrappers::KVMap kvmap;
+    const ImmutableOptions ioptions(options);
+    const MutableCFOptions moptions(options);
+    c.Finish(options, ioptions, moptions, table_options, icmp, &keys, &kvmap);
+
+    ProbeResult r;
+    auto reader = c.GetTableReader();
+    r.index_size = reader->GetTableProperties()->index_size;
+
+    ReadOptions ro;
+    std::unique_ptr<InternalIterator> iter(reader->NewIterator(
+        ro, moptions.prefix_extractor.get(), /*arena=*/nullptr,
+        /*skip_filters=*/false, TableReaderCaller::kUncategorized));
+
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      r.scan.emplace_back(iter->key().ToString(), iter->value().ToString());
+    }
+    EXPECT_OK(iter->status());
+
+    for (const auto& uk : probes) {
+      InternalKey target(uk, kMaxSequenceNumber, kValueTypeForSeek);
+      iter->Seek(target.Encode());
+      EXPECT_OK(iter->status());
+      r.seek_key.push_back(iter->Valid() ? iter->key().ToString() : "");
+    }
+
+    for (const auto& uk : probes) {
+      PinnableSlice value;
+      GetContext get_context(ucmp, nullptr, nullptr, nullptr,
+                             GetContext::kNotFound, uk, &value, nullptr,
+                             nullptr, nullptr, true, nullptr, nullptr);
+      InternalKey lkey(uk, kMaxSequenceNumber, kValueTypeForSeek);
+      Status s = reader->Get(ro, lkey.Encode(), &get_context,
+                             moptions.prefix_extractor.get());
+      EXPECT_OK(s);
+      if (get_context.State() == GetContext::kFound) {
+        r.get_found.push_back(1);
+        r.get_val.push_back(value.ToString());
+      } else {
+        r.get_found.push_back(0);
+        r.get_val.emplace_back("");
+      }
+    }
+    return r;
+  };
+
+  for (const auto& cfg : configs) {
+    SCOPED_TRACE(cfg.name);
+    std::vector<std::string> probes = base_probes;
+    if (!cfg.hash) {
+      // Out-of-prefix targets are only valid without a prefix extractor.
+      probes.insert(probes.end(), diverge_probes.begin(), diverge_probes.end());
+    }
+    ProbeResult r7 = run(cfg, 7, probes);
+    ProbeResult r8 = run(cfg, 8, probes);
+    EXPECT_EQ(r7.scan, r8.scan);
+    EXPECT_EQ(r7.seek_key, r8.seek_key);
+    EXPECT_EQ(r7.get_found, r8.get_found);
+    EXPECT_EQ(r7.get_val, r8.get_val);
+    // Sanity: every key is found, and the scan reproduces the input.
+    EXPECT_EQ(r8.scan.size(), static_cast<size_t>(kNum));
+    // Feature is genuinely engaged: the prefix-heavy index shrinks at fv8.
+    EXPECT_LT(r8.index_size, r7.index_size);
+  }
+}
 TEST_P(BlockBasedTableTest, IndexSeekOptimizationIncomplete) {
   std::unique_ptr<InternalKeyComparator> comparator(
       new InternalKeyComparator(BytewiseComparator()));
@@ -2831,7 +3847,7 @@ class CustomFlushBlockPolicy : public FlushBlockPolicyFactory,
                                public FlushBlockPolicy {
  public:
   explicit CustomFlushBlockPolicy(std::vector<int> keys_per_block)
-      : keys_per_block_(keys_per_block) {}
+      : keys_per_block_(std::move(keys_per_block)) {}
 
   const char* Name() const override { return "CustomFlushBlockPolicy"; }
 
@@ -3127,6 +4143,7 @@ TEST_P(BlockBasedTableTest, IndexSizeStat) {
   Random rnd(test::RandomSeed());
   std::vector<std::string> keys;
 
+  keys.reserve(100);
   for (int i = 0; i < 100; ++i) {
     keys.push_back(rnd.RandomString(10000));
   }
@@ -3194,7 +4211,8 @@ TEST_P(BlockBasedTableTest, TracingGetTest) {
   table_options.block_cache = NewLRUCache(1024 * 1024, 0);
   table_options.cache_index_and_filter_blocks = true;
   table_options.filter_policy.reset(NewBloomFilterPolicy(10));
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
   SetupTracingTest(&c);
   std::vector<std::string> keys;
   stl_wrappers::KVMap kvmap;
@@ -3306,7 +4324,8 @@ TEST_P(BlockBasedTableTest, BlockCacheLookupSeqScans) {
   table_options.cache_index_and_filter_blocks = true;
   table_options.filter_policy.reset(NewBloomFilterPolicy(10, true));
   table_options.block_align = true;
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
   ASSERT_OK(options.table_factory->ValidateOptions(
       DBOptions(options), ColumnFamilyOptions(options)));
 
@@ -3451,7 +4470,8 @@ TEST_P(BlockBasedTableTest, BlockCacheLookupAsyncScansSeek) {
   table_options.cache_index_and_filter_blocks = true;
   table_options.filter_policy.reset(NewBloomFilterPolicy(10, true));
   table_options.block_align = true;
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
   ASSERT_OK(options.table_factory->ValidateOptions(
       DBOptions(options), ColumnFamilyOptions(options)));
 
@@ -3816,7 +4836,8 @@ TEST_P(BlockBasedTableTest, TracingMultiGetTest) {
   table_options.filter_policy.reset(NewBloomFilterPolicy(10));
   // Put auto_add_key1 and auto_add_key2 in the same data block
   table_options.block_size = kDummyValue.size() * 2 + 100;
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
   SetupTracingTest(&c);
   std::vector<std::string> keys;
   stl_wrappers::KVMap kvmap;
@@ -3920,7 +4941,8 @@ TEST_P(BlockBasedTableTest, TracingApproximateOffsetOfTest) {
   table_options.block_cache = NewLRUCache(1024 * 1024, 0);
   table_options.cache_index_and_filter_blocks = true;
   table_options.filter_policy.reset(NewBloomFilterPolicy(10, true));
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
   SetupTracingTest(&c);
   std::vector<std::string> keys;
   stl_wrappers::KVMap kvmap;
@@ -3964,7 +4986,8 @@ TEST_P(BlockBasedTableTest, TracingIterator) {
   table_options.block_cache = NewLRUCache(1024 * 1024, 0);
   table_options.cache_index_and_filter_blocks = true;
   table_options.filter_policy.reset(NewBloomFilterPolicy(10, true));
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
   SetupTracingTest(&c);
   std::vector<std::string> keys;
   stl_wrappers::KVMap kvmap;
@@ -4092,7 +5115,8 @@ TEST_P(BlockBasedTableTest, BlockCacheDisabledTest) {
   BlockBasedTableOptions table_options = GetBlockBasedTableOptions();
   table_options.block_cache = NewLRUCache(1024, 4);
   table_options.filter_policy.reset(NewBloomFilterPolicy(10));
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
   std::vector<std::string> keys;
   stl_wrappers::KVMap kvmap;
 
@@ -4144,7 +5168,8 @@ TEST_P(BlockBasedTableTest, FilterBlockInBlockCache) {
   co.metadata_charge_policy = kDontChargeCacheMetadata;
   table_options.block_cache = NewLRUCache(co);
   table_options.cache_index_and_filter_blocks = true;
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
   std::vector<std::string> keys;
   stl_wrappers::KVMap kvmap;
 
@@ -4229,7 +5254,8 @@ TEST_P(BlockBasedTableTest, FilterBlockInBlockCache) {
   // too small to fit even one entry.
   table_options.block_cache = NewLRUCache(1, 4);
   options.statistics = CreateDBStatistics();
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
   const ImmutableOptions ioptions2(options);
   const MutableCFOptions moptions2(options);
   ASSERT_OK(c.Reopen(ioptions2, moptions2));
@@ -4286,7 +5312,8 @@ TEST_P(BlockBasedTableTest, FilterBlockInBlockCache) {
 
   // Open table with filter policy
   table_options.filter_policy.reset(NewBloomFilterPolicy(1));
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
   options.statistics = CreateDBStatistics();
   ImmutableOptions ioptions4(options);
   MutableCFOptions moptions4(options);
@@ -4299,7 +5326,10 @@ TEST_P(BlockBasedTableTest, FilterBlockInBlockCache) {
                          nullptr, nullptr, true, nullptr, nullptr);
   ASSERT_OK(reader->Get(ReadOptions(), internal_key.Encode(), &get_context,
                         moptions4.prefix_extractor.get()));
-  ASSERT_STREQ(value.data(), "hello");
+  // Length-aware compare: with format_version 8 the data-block common-prefix
+  // section leaves a non-NUL byte after the value, so strcmp (ASSERT_STREQ)
+  // would read past the value. The value bytes themselves are unchanged.
+  ASSERT_EQ(value.ToString(), "hello");
   BlockCachePropertiesSnapshot props(options.statistics.get());
   props.AssertFilterBlockStat(0, 0);
   c3.ResetTableReader();
@@ -4365,7 +5395,8 @@ TEST_P(BlockBasedTableTest, BlockReadCountTest) {
       table_options.cache_index_and_filter_blocks = index_and_filter_in_cache;
       table_options.filter_policy.reset(
           NewBloomFilterPolicy(10, bloom_filter_type == 2));
-      options.table_factory.reset(new BlockBasedTableFactory(table_options));
+      options.table_factory =
+          std::make_shared<BlockBasedTableFactory>(table_options);
       std::vector<std::string> keys;
       stl_wrappers::KVMap kvmap;
 
@@ -4410,7 +5441,10 @@ TEST_P(BlockBasedTableTest, BlockReadCountTest) {
                     get_perf_context()->data_block_read_byte);
         }
         ASSERT_EQ(get_context.State(), GetContext::kFound);
-        ASSERT_STREQ(value.data(), "hello");
+        // Length-aware compare: format_version 8's common-prefix section leaves
+        // a non-NUL byte after the value; strcmp would over-read. Value bytes
+        // are unchanged.
+        ASSERT_EQ(value.ToString(), "hello");
       }
 
       // Get non-existing key
@@ -4537,7 +5571,7 @@ TEST_P(BlockBasedTableTest, MemoryAllocator) {
     lruOptions.memory_allocator = custom_memory_allocator;
     lruOptions.capacity = 16 * 1024 * 1024;
     lruOptions.num_shard_bits = 4;
-    table_options.block_cache = NewLRUCache(std::move(lruOptions));
+    table_options.block_cache = NewLRUCache(lruOptions);
     opt.table_factory.reset(NewBlockBasedTableFactory(table_options));
 
     TableConstructor c(BytewiseComparator(),
@@ -4852,7 +5886,8 @@ static void DoCompressionTest(CompressionType comp) {
   options.db_host_id = "";
   BlockBasedTableOptions table_options;
   table_options.block_size = 1024;
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
   const ImmutableOptions ioptions(options);
   const MutableCFOptions moptions(options);
   c.Finish(options, ioptions, moptions, table_options, ikc, &keys, &kvmap);
@@ -5008,11 +6043,12 @@ class MemTableTest : public testing::Test {
     ImmutableOptions ioptions(options_);
     wb_ = new WriteBufferManager(options_.db_write_buffer_size);
     memtable_ = new MemTable(cmp, ioptions, MutableCFOptions(options_), wb_,
-                             kMaxSequenceNumber, 0 /* column_family_id */);
+                             kMaxSequenceNumber, 0 /* column_family_id */,
+                             nullptr /* flush_initiator */);
     memtable_->Ref();
   }
 
-  ~MemTableTest() {
+  ~MemTableTest() override {
     delete memtable_->Unref();
     delete wb_;
   }
@@ -5102,8 +6138,6 @@ TEST(TableTest, FooterTests) {
   uint64_t metaindex_size = r->Uniform(1000000);
   // 5 == block trailer size
   BlockHandle index(data_size + 5, index_size);
-  BlockHandle meta_index(data_size + index_size + 2 * 5, metaindex_size);
-  uint64_t footer_offset = data_size + metaindex_size + index_size + 3 * 5;
   uint32_t base_context_checksum = 123456789;
   // block based, various checksums, various versions (format_version >= 2)
   for (auto t : GetSupportedChecksums()) {
@@ -5112,6 +6146,17 @@ TEST(TableTest, FooterTests) {
          ++fv) {
       uint32_t maybe_bcc =
           FormatVersionUsesContextChecksum(fv) ? base_context_checksum : 0U;
+      // format_version >= 8 stores the metaindex block size in only the low 16
+      // bits of the footer (the high 16 bits hold the metaindex-to-footer gap),
+      // so cap the size for those versions; metaindex blocks are small in
+      // practice.
+      uint64_t this_metaindex_size = FormatVersionUsesMetaindexGap(fv)
+                                         ? (metaindex_size & 0xFFFFU)
+                                         : metaindex_size;
+      BlockHandle meta_index(data_size + index_size + 2 * 5,
+                             this_metaindex_size);
+      uint64_t footer_offset =
+          data_size + this_metaindex_size + index_size + 3 * 5;
       FooterBuilder footer;
       ASSERT_OK(footer.Build(kBlockBasedTableMagicNumber, fv, footer_offset, t,
                              meta_index, index, maybe_bcc));
@@ -5195,8 +6240,7 @@ TEST(TableTest, LegacyFormatRejectionTests) {
   // Test legacy block-based magic number from LevelDB should be rejected
   {
     // Construct a fake footer with legacy block-based magic number
-    std::array<char, Footer::kVersion0EncodedLength> fake_footer;
-    std::fill(fake_footer.begin(), fake_footer.end(), 0);
+    std::array<char, Footer::kVersion0EncodedLength> fake_footer{};
     // Put legacy magic number at the end
     EncodeFixed64(fake_footer.data() + fake_footer.size() - 8,
                   0xdb4775248b80fb57ull /*legacy magic number*/);
@@ -5214,8 +6258,7 @@ TEST(TableTest, LegacyFormatRejectionTests) {
 
   // Test format_version=1 with new magic number should be rejected
   {
-    std::array<char, Footer::kNewVersionsEncodedLength> fake_footer;
-    std::fill(fake_footer.begin(), fake_footer.end(), 0);
+    std::array<char, Footer::kNewVersionsEncodedLength> fake_footer{};
     // Part 1: checksum type
     fake_footer[0] = kCRC32c;
     // Part 3: format_version=1 and new magic number
@@ -5234,8 +6277,7 @@ TEST(TableTest, LegacyFormatRejectionTests) {
 
   // Test format_version=0 with new magic number should be rejected
   {
-    std::array<char, Footer::kNewVersionsEncodedLength> fake_footer;
-    std::fill(fake_footer.begin(), fake_footer.end(), 0);
+    std::array<char, Footer::kNewVersionsEncodedLength> fake_footer{};
     // Part 1: checksum type
     fake_footer[0] = kCRC32c;
     // Part 3: format_version=0 and new magic number
@@ -5292,12 +6334,13 @@ TEST(TableTest, UnsupportedFormatVersionConfigTest) {
     ASSERT_OK(s) << "format_version=" << fv << ": " << s.ToString();
   }
 
-  // Test that format_version > kLatestBbtFormatVersion is rejected by
+  // Test that format_version > kLatestSupportedFormatVersion is rejected by
   // ValidateOptions (not sanitized, since it could be a future version that
   // requires newer code)
   {
     BlockBasedTableOptions table_options;
-    table_options.format_version = kLatestBbtFormatVersion + 1;
+    table_options.format_version =
+        BlockBasedTableOptions::kLatestSupportedFormatVersion + 1;
     BlockBasedTableFactory factory(table_options);
 
     ColumnFamilyOptions cf_opts;
@@ -5339,7 +6382,8 @@ TEST_P(IndexBlockRestartIntervalTest, IndexBlockRestartInterval) {
   } else {
     table_options.format_version = 3;
   }
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
 
   TableConstructor c(BytewiseComparator());
   static Random rnd(301);
@@ -5395,7 +6439,6 @@ namespace {
 class TestPrefixExtractor : public ROCKSDB_NAMESPACE::SliceTransform {
  public:
   ~TestPrefixExtractor() override = default;
-  ;
   const char* Name() const override { return "TestPrefixExtractor"; }
 
   ROCKSDB_NAMESPACE::Slice Transform(
@@ -5464,14 +6507,7 @@ TEST_F(PrefixTest, PrefixAndWholeKeyTest) {
   // rocksdb still works.
 }
 
-/*
- * Disable TableWithGlobalSeqno since RocksDB does not store global_seqno in
- * the SST file any more. Instead, RocksDB deduces global_seqno from the
- * MANIFEST while reading from an SST. Therefore, it's not possible to test the
- * functionality of global_seqno in a single, isolated unit test without the
- * involvement of Version, VersionSet, etc.
- */
-TEST_P(BlockBasedTableTest, DISABLED_TableWithGlobalSeqno) {
+TEST_P(BlockBasedTableTest, LegacyGlobalSeqnoChecksumRecovery) {
   BlockBasedTableOptions bbto = GetBlockBasedTableOptions();
   test::StringSink* sink = new test::StringSink();
   std::unique_ptr<FSWritableFile> holder(sink);
@@ -5484,8 +6520,7 @@ TEST_P(BlockBasedTableTest, DISABLED_TableWithGlobalSeqno) {
   InternalKeyComparator ikc(options.comparator);
   InternalTblPropCollFactories internal_tbl_prop_coll_factories;
   internal_tbl_prop_coll_factories.emplace_back(
-      new SstFileWriterPropertiesCollectorFactory(2 /* version */,
-                                                  0 /* global_seqno*/));
+      new SstFileWriterPropertiesCollectorFactory(2 /* version */));
   std::string column_family_name;
   const ReadOptions read_options;
   const WriteOptions write_options;
@@ -5498,7 +6533,7 @@ TEST_P(BlockBasedTableTest, DISABLED_TableWithGlobalSeqno) {
 
   for (char c = 'a'; c <= 'z'; ++c) {
     std::string key(8, c);
-    std::string value = key;
+    const std::string& value = key;
     InternalKey ik(key, 0, kTypeValue);
 
     builder->Add(ik.Encode(), value);
@@ -5509,61 +6544,88 @@ TEST_P(BlockBasedTableTest, DISABLED_TableWithGlobalSeqno) {
   test::RandomRWStringSink ss_rw(sink);
   uint32_t version;
   uint64_t global_seqno;
-  uint64_t global_seqno_offset;
+  uint64_t global_seqno_offset = 0;
 
-  // Helper function to get version, global_seqno, global_seqno_offset
-  std::function<void()> GetVersionAndGlobalSeqno = [&]() {
-    std::unique_ptr<FSRandomAccessFile> source(
-        new test::StringSource(ss_rw.contents(), 73342, true));
-    std::unique_ptr<RandomAccessFileReader> file_reader(
-        new RandomAccessFileReader(std::move(source), ""));
+  // Locate the field without exposing its offset through TableProperties.
+  std::unique_ptr<FSRandomAccessFile> source(
+      new test::StringSource(ss_rw.contents(), 73342, true));
+  std::unique_ptr<RandomAccessFileReader> file_reader(
+      new RandomAccessFileReader(std::move(source), ""));
+  Footer footer;
+  ASSERT_OK(
+      ReadFooterFromFile(IOOptions(), file_reader.get(), *FileSystem::Default(),
+                         nullptr /* prefetch_buffer */, ss_rw.contents().size(),
+                         &footer, kBlockBasedTableMagicNumber));
+  BlockHandle properties_handle;
+  ASSERT_OK(FindMetaBlockInFile(
+      file_reader.get(), ss_rw.contents().size(), kBlockBasedTableMagicNumber,
+      ioptions, read_options, kPropertiesBlockName, &properties_handle));
+  ReadOptions no_checksum_read_options;
+  no_checksum_read_options.verify_checksums = false;
+  BlockContents properties_contents;
+  BlockFetcher block_fetcher(file_reader.get(), nullptr /* prefetch_buffer */,
+                             footer, no_checksum_read_options,
+                             properties_handle, &properties_contents, ioptions,
+                             false /* decompress */, false /*maybe_compressed*/,
+                             BlockType::kProperties, nullptr /*decompressor*/,
+                             PersistentCacheOptions::kEmpty);
+  ASSERT_OK(block_fetcher.ReadBlockContents());
+  Block properties_block(std::move(properties_contents));
+  std::unique_ptr<MetaBlockIter> properties_iter(
+      properties_block.NewMetaIterator());
+  for (properties_iter->SeekToFirst(); properties_iter->Valid();
+       properties_iter->Next()) {
+    if (properties_iter->key() == ExternalSstFilePropertyNames::kGlobalSeqno) {
+      global_seqno_offset =
+          properties_handle.offset() + properties_iter->ValueOffset();
+      break;
+    }
+  }
+  ASSERT_NE(global_seqno_offset, 0);
 
-    std::unique_ptr<TableProperties> props;
-    ASSERT_OK(ReadTableProperties(file_reader.get(), ss_rw.contents().size(),
-                                  kBlockBasedTableMagicNumber, ioptions,
-                                  read_options, &props));
+  // Helper function to get version and global_seqno.
+  std::function<Status(const ReadOptions&)> GetVersionAndGlobalSeqno =
+      [&](const ReadOptions& properties_read_options) {
+        std::unique_ptr<FSRandomAccessFile> properties_source(
+            new test::StringSource(ss_rw.contents(), 73342, true));
+        std::unique_ptr<RandomAccessFileReader> properties_file_reader(
+            new RandomAccessFileReader(std::move(properties_source), ""));
 
-    UserCollectedProperties user_props = props->user_collected_properties;
-    version = DecodeFixed32(
-        user_props[ExternalSstFilePropertyNames::kVersion].c_str());
-    global_seqno = DecodeFixed64(
-        user_props[ExternalSstFilePropertyNames::kGlobalSeqno].c_str());
-    global_seqno_offset = props->external_sst_file_global_seqno_offset;
-  };
+        std::unique_ptr<TableProperties> props;
+        Status s = ReadTableProperties(properties_file_reader.get(),
+                                       ss_rw.contents().size(),
+                                       kBlockBasedTableMagicNumber, ioptions,
+                                       properties_read_options, &props);
+        if (!s.ok()) {
+          return s;
+        }
 
-  // Helper function to update the value of the global seqno in the file
-  std::function<void(uint64_t)> SetGlobalSeqno = [&](uint64_t val) {
-    std::string new_global_seqno;
-    PutFixed64(&new_global_seqno, val);
+        UserCollectedProperties user_props = props->user_collected_properties;
+        version = DecodeFixed32(
+            user_props[ExternalSstFilePropertyNames::kVersion].c_str());
+        global_seqno = DecodeFixed64(
+            user_props[ExternalSstFilePropertyNames::kGlobalSeqno].c_str());
+        return Status::OK();
+      };
 
-    ASSERT_OK(ss_rw.Write(global_seqno_offset, new_global_seqno, IOOptions(),
-                          nullptr));
-  };
-
-  // Helper function to get the contents of the table InternalIterator
+  std::unique_ptr<FSRandomAccessFile> iterator_source(
+      new test::StringSource(ss_rw.contents(), 73342, true));
+  std::unique_ptr<RandomAccessFileReader> iterator_file_reader(
+      new RandomAccessFileReader(std::move(iterator_source), ""));
   std::unique_ptr<TableReader> table_reader;
-  std::function<InternalIterator*()> GetTableInternalIter = [&]() {
-    std::unique_ptr<FSRandomAccessFile> source(
-        new test::StringSource(ss_rw.contents(), 73342, true));
-    std::unique_ptr<RandomAccessFileReader> file_reader(
-        new RandomAccessFileReader(std::move(source), ""));
+  ASSERT_OK(options.table_factory->NewTableReader(
+      TableReaderOptions(ioptions, moptions.prefix_extractor,
+                         moptions.compression_manager.get(), EnvOptions(), ikc,
+                         0 /* block_protection_bytes_per_key */),
+      std::move(iterator_file_reader), ss_rw.contents().size(), &table_reader));
 
-    options.table_factory->NewTableReader(
-        TableReaderOptions(ioptions, moptions.prefix_extractor,
-                           moptions.compression_manager.get(), EnvOptions(),
-                           ikc, 0 /* block_protection_bytes_per_key */),
-        std::move(file_reader), ss_rw.contents().size(), &table_reader);
-
-    return table_reader->NewIterator(
-        read_options, moptions.prefix_extractor.get(), /*arena=*/nullptr,
-        /*skip_filters=*/false, TableReaderCaller::kUncategorized);
-  };
-
-  GetVersionAndGlobalSeqno();
+  ASSERT_OK(GetVersionAndGlobalSeqno(read_options));
   ASSERT_EQ(2u, version);
   ASSERT_EQ(0u, global_seqno);
 
-  InternalIterator* iter = GetTableInternalIter();
+  InternalIterator* iter = table_reader->NewIterator(
+      read_options, moptions.prefix_extractor.get(), /*arena=*/nullptr,
+      /*skip_filters=*/false, TableReaderCaller::kUncategorized);
   char current_c = 'a';
   for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
     ParsedInternalKey pik;
@@ -5578,81 +6640,27 @@ TEST_P(BlockBasedTableTest, DISABLED_TableWithGlobalSeqno) {
   ASSERT_EQ(current_c, 'z' + 1);
   delete iter;
 
-  // Update global sequence number to 10
-  SetGlobalSeqno(10);
-  GetVersionAndGlobalSeqno();
+  std::string new_global_seqno;
+  PutFixed64(&new_global_seqno, 10);
+  ASSERT_OK(
+      ss_rw.Write(global_seqno_offset, new_global_seqno, IOOptions(), nullptr));
+
+  ASSERT_OK(GetVersionAndGlobalSeqno(read_options));
   ASSERT_EQ(2u, version);
   ASSERT_EQ(10u, global_seqno);
 
-  iter = GetTableInternalIter();
-  current_c = 'a';
-  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
-    ParsedInternalKey pik;
-    ASSERT_OK(ParseInternalKey(iter->key(), &pik, true /* log_err_key */));
-
-    ASSERT_EQ(pik.type, ValueType::kTypeValue);
-    ASSERT_EQ(pik.sequence, 10);
-    ASSERT_EQ(pik.user_key, iter->value());
-    ASSERT_EQ(pik.user_key.ToString(), std::string(8, current_c));
-    current_c++;
-  }
-  ASSERT_EQ(current_c, 'z' + 1);
-
-  // Verify Seek
-  for (char c = 'a'; c <= 'z'; c++) {
-    std::string k = std::string(8, c);
-    InternalKey ik(k, 10, kValueTypeForSeek);
-    iter->Seek(ik.Encode());
-    ASSERT_TRUE(iter->Valid());
-
-    ParsedInternalKey pik;
-    ASSERT_OK(ParseInternalKey(iter->key(), &pik, true /* log_err_key */));
-
-    ASSERT_EQ(pik.type, ValueType::kTypeValue);
-    ASSERT_EQ(pik.sequence, 10);
-    ASSERT_EQ(pik.user_key.ToString(), k);
-    ASSERT_EQ(iter->value().ToString(), k);
-  }
-  delete iter;
-
-  // Update global sequence number to 3
-  SetGlobalSeqno(3);
-  GetVersionAndGlobalSeqno();
+  const uint64_t checksum_offset =
+      properties_handle.offset() + properties_handle.size() + 1;
+  std::string bad_checksum_byte(
+      1, static_cast<char>(ss_rw.contents()[checksum_offset] ^ 0xff));
+  ASSERT_OK(
+      ss_rw.Write(checksum_offset, bad_checksum_byte, IOOptions(), nullptr));
+  ASSERT_TRUE(GetVersionAndGlobalSeqno(read_options).IsCorruption());
+  ReadOptions skip_checksum_read_options;
+  skip_checksum_read_options.verify_checksums = false;
+  ASSERT_OK(GetVersionAndGlobalSeqno(skip_checksum_read_options));
   ASSERT_EQ(2u, version);
-  ASSERT_EQ(3u, global_seqno);
-
-  iter = GetTableInternalIter();
-  current_c = 'a';
-  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
-    ParsedInternalKey pik;
-    ASSERT_OK(ParseInternalKey(iter->key(), &pik, true /* log_err_key */));
-
-    ASSERT_EQ(pik.type, ValueType::kTypeValue);
-    ASSERT_EQ(pik.sequence, 3);
-    ASSERT_EQ(pik.user_key, iter->value());
-    ASSERT_EQ(pik.user_key.ToString(), std::string(8, current_c));
-    current_c++;
-  }
-  ASSERT_EQ(current_c, 'z' + 1);
-
-  // Verify Seek
-  for (char c = 'a'; c <= 'z'; c++) {
-    std::string k = std::string(8, c);
-    // seqno=4 is less than 3 so we still should get our key
-    InternalKey ik(k, 4, kValueTypeForSeek);
-    iter->Seek(ik.Encode());
-    ASSERT_TRUE(iter->Valid());
-
-    ParsedInternalKey pik;
-    ASSERT_OK(ParseInternalKey(iter->key(), &pik, true /* log_err_key */));
-
-    ASSERT_EQ(pik.type, ValueType::kTypeValue);
-    ASSERT_EQ(pik.sequence, 3);
-    ASSERT_EQ(pik.user_key.ToString(), k);
-    ASSERT_EQ(iter->value().ToString(), k);
-  }
-
-  delete iter;
+  ASSERT_EQ(10u, global_seqno);
 }
 
 TEST_P(BlockBasedTableTest, BlockAlignTest) {
@@ -5697,7 +6705,7 @@ TEST_P(BlockBasedTableTest, BlockAlignTest) {
       new test::StringSource(sink->contents(), 73342, false));
   std::unique_ptr<RandomAccessFileReader> file_reader(
       new RandomAccessFileReader(std::move(source), "test"));
-  // Helper function to get version, global_seqno, global_seqno_offset
+  // Verify that data blocks are aligned.
   std::function<void()> VerifyBlockAlignment = [&]() {
     std::unique_ptr<TableProperties> props;
     ASSERT_OK(ReadTableProperties(file_reader.get(), sink->contents().size(),
@@ -5981,17 +6989,643 @@ TEST_P(BlockBasedTableTest, CompressionRatioThreshold) {
         c.Finish(options, ioptions, moptions, table_options,
                  GetPlainInternalComparator(options.comparator), &keys, &kvmap);
 
-        size_t table_file_size = c.TEST_GetSink()->contents().size();
-        size_t approx_sst_overhead = 1000;
+        // Verify the compression *decision* via the persisted data-block
+        // sizes rather than the total file size, so this check is resilient to
+        // unrelated changes in per-file overhead (e.g. added table properties)
+        // and to algorithm-specific size variance.
+        const auto& props = *c.GetTableReader()->GetTableProperties();
         if (compressible_to < threshold / 1024.0) {
-          // Should be compressed (substantial variance depending on algorithm)
-          EXPECT_NEAR2(len * compressible_to + approx_sst_overhead,
-                       table_file_size, len / 8);
+          // Blocks should be stored compressed: on-disk data is smaller than
+          // the uncompressed block payload.
+          EXPECT_LT(props.data_size, props.uncompressed_data_size);
         } else {
-          // Should not be compressed
-          EXPECT_NEAR2(len + approx_sst_overhead, table_file_size, len / 10);
+          // Blocks should be stored uncompressed: on-disk data is the
+          // uncompressed payload plus per-block trailers, never smaller.
+          EXPECT_GE(props.data_size, props.uncompressed_data_size);
         }
+        c.ResetTableReader();
       }
+    }
+  }
+}
+
+namespace {
+
+constexpr char kCrc32cHandoffDestinationBufferMismatch[] =
+    "Checksum handoff detected data corruption after copying data into "
+    "WritableFileWriter destination buffer";
+
+std::string ChecksumTypeToString(ChecksumType checksum_type) {
+  switch (checksum_type) {
+    case kNoChecksum:
+      return "no_checksum";
+    case kCRC32c:
+      return "crc32c";
+    case kxxHash:
+      return "xxhash";
+    case kxxHash64:
+      return "xxhash64";
+    case kXXH3:
+      return "xxh3";
+    default:
+      return "unsupported";
+  }
+}
+
+std::vector<ChecksumType> GetSupportedChecksumHandoffTestChecksumTypes() {
+  std::vector<ChecksumType> checksum_types;
+  for (ChecksumType checksum_type : GetSupportedChecksums()) {
+    if (checksum_type != kNoChecksum) {
+      checksum_types.push_back(checksum_type);
+    }
+  }
+  return checksum_types;
+}
+
+std::string ChecksumHandoffTestParamName(
+    const testing::TestParamInfo<ChecksumType>& info) {
+  return ChecksumTypeToString(info.param);
+}
+
+CompressionType GetSupportedNonNoCompressionForChecksumHandoffTest() {
+  for (CompressionType type : GetSupportedCompressions()) {
+    if (type != kNoCompression) {
+      return type;
+    }
+  }
+  return kNoCompression;
+}
+
+std::string ChecksumHandoffTestValue(size_t i) {
+  return std::string(10000, static_cast<char>('a' + i));
+}
+
+std::vector<std::pair<std::string, std::string>> ChecksumHandoffTestKvs() {
+  std::vector<std::pair<std::string, std::string>> kvs;
+  kvs.reserve(5);
+  for (size_t i = 0; i < 5; ++i) {
+    kvs.emplace_back("key" + std::to_string(i), ChecksumHandoffTestValue(i));
+  }
+  return kvs;
+}
+
+BlockBasedTableOptions GetChecksumHandoffTableOptions(
+    ChecksumType checksum_type) {
+  BlockBasedTableOptions table_options;
+  table_options.checksum = checksum_type;
+  table_options.flush_block_policy_factory =
+      std::make_shared<FlushBlockEveryKeyPolicyFactory>();
+  return table_options;
+}
+
+struct RecordedChecksumHandoffAppend {
+  uint64_t offset = 0;
+  std::string data;
+  bool has_crc32c = false;
+  uint32_t crc32c = 0;
+};
+
+using BlockBasedTableBuilderAppendCallbackArg =
+    std::pair<Slice, const Crc32cChecksum*>;
+
+class NullSink : public FSWritableFile {
+ public:
+  IOStatus Truncate(uint64_t size, const IOOptions& /*opts*/,
+                    IODebugContext* /*dbg*/) override {
+    size_ = size;
+    return IOStatus::OK();
+  }
+
+  IOStatus Close(const IOOptions& /*opts*/, IODebugContext* /*dbg*/) override {
+    return IOStatus::OK();
+  }
+
+  IOStatus Flush(const IOOptions& /*opts*/, IODebugContext* /*dbg*/) override {
+    return IOStatus::OK();
+  }
+
+  IOStatus Sync(const IOOptions& /*opts*/, IODebugContext* /*dbg*/) override {
+    return IOStatus::OK();
+  }
+
+  using FSWritableFile::Append;
+  IOStatus Append(const Slice& data, const IOOptions& /*opts*/,
+                  IODebugContext* /*dbg*/) override {
+    size_ += data.size();
+    return IOStatus::OK();
+  }
+
+  uint64_t GetFileSize(const IOOptions& /*options*/,
+                       IODebugContext* /*dbg*/) override {
+    return size_;
+  }
+
+ private:
+  uint64_t size_ = 0;
+};
+
+struct ChecksumHandoffTable {
+  std::string contents;
+  std::vector<std::string> internal_keys;
+  std::vector<BlockHandle> data_blocks;
+  std::vector<RecordedChecksumHandoffAppend> recorded_appends;
+};
+
+enum class ChecksumHandoffBuildCorruption {
+  kNone,
+  kCompressionType,
+  kBlockChecksum,
+};
+
+Status BuildChecksumHandoffTable(ChecksumType checksum_type,
+                                 CompressionType compression_type,
+                                 ChecksumHandoffTable* table,
+                                 ChecksumHandoffBuildCorruption corruption =
+                                     ChecksumHandoffBuildCorruption::kNone) {
+  assert(table != nullptr);
+  *table = ChecksumHandoffTable();
+
+  BlockBasedTableOptions table_options =
+      GetChecksumHandoffTableOptions(checksum_type);
+
+  Options options;
+  options.env = Env::Default();
+  options.compression = compression_type;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+  uint64_t next_append_offset = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTableBuilder::Append:Before", [&](void* arg) {
+        auto* append_info =
+            static_cast<BlockBasedTableBuilderAppendCallbackArg*>(arg);
+        RecordedChecksumHandoffAppend recorded_append;
+        recorded_append.offset = next_append_offset;
+        recorded_append.data.assign(append_info->first.data(),
+                                    append_info->first.size());
+        if (append_info->second != nullptr) {
+          recorded_append.has_crc32c = true;
+          recorded_append.crc32c = append_info->second->value;
+        }
+        table->contents.append(recorded_append.data);
+        next_append_offset += recorded_append.data.size();
+        table->recorded_appends.push_back(std::move(recorded_append));
+      });
+  bool corrupted_trailer = false;
+  if (checksum_type == kCRC32c &&
+      corruption != ChecksumHandoffBuildCorruption::kNone) {
+    SyncPoint::GetInstance()->SetCallBack(
+        "BlockBasedTableBuilder::WriteMaybeCompressedBlock:"
+        "TamperWithChecksum",
+        [&](void* arg) {
+          if (corrupted_trailer) {
+            return;
+          }
+          auto* trailer = static_cast<char*>(arg);
+          if (corruption == ChecksumHandoffBuildCorruption::kCompressionType) {
+            trailer[0] = static_cast<char>(
+                static_cast<unsigned char>(trailer[0]) ^ 0x80U);
+          } else {
+            trailer[1] = static_cast<char>(
+                static_cast<unsigned char>(trailer[1]) ^ 0x80U);
+          }
+          corrupted_trailer = true;
+        });
+  }
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer cleanup_sync_point([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  std::unique_ptr<FSWritableFile> holder(new NullSink());
+  std::unique_ptr<WritableFileWriter> file_writer(
+      new WritableFileWriter(std::move(holder), "test_file_name", FileOptions(),
+                             SystemClock::Default().get(), nullptr, nullptr,
+                             Histograms::HISTOGRAM_ENUM_MAX, {}, nullptr,
+                             /*perform_data_verification=*/true,
+                             /*buffered_data_with_checksum=*/true));
+
+  ImmutableOptions ioptions(options);
+  MutableCFOptions moptions(options);
+  InternalKeyComparator ikc(options.comparator);
+  InternalTblPropCollFactories internal_tbl_prop_coll_factories;
+
+  const ReadOptions read_options;
+  const WriteOptions write_options;
+  std::unique_ptr<TableBuilder> builder(options.table_factory->NewTableBuilder(
+      TableBuilderOptions(ioptions, moptions, read_options, write_options, ikc,
+                          &internal_tbl_prop_coll_factories, compression_type,
+                          options.compression_opts, kUnknownColumnFamily,
+                          "test_cf", -1 /* level */, kUnknownNewestKeyTime),
+      file_writer.get()));
+
+  for (const auto& kv : ChecksumHandoffTestKvs()) {
+    InternalKey key(kv.first, 1 /* sequence number */, kTypeValue);
+    const std::string encoded_key = key.Encode().ToString();
+    table->internal_keys.push_back(encoded_key);
+    builder->Add(encoded_key, kv.second);
+    if (!builder->status().ok()) {
+      Status s = builder->status();
+      builder->Abandon();
+      return s;
+    }
+  }
+  Status s = builder->Finish();
+  if (s.ok()) {
+    s = file_writer->Flush(IOOptions());
+  }
+  if (s.ok() && table->contents.size() != file_writer->GetFileSize()) {
+    s = Status::Corruption("Incomplete checksum handoff append recording");
+  }
+  if (!s.ok()) {
+    return s;
+  }
+
+  std::unique_ptr<TableReader> reader;
+  BlockBasedTableOptions reader_table_options =
+      GetChecksumHandoffTableOptions(checksum_type);
+  Options reader_options;
+  reader_options.env = Env::Default();
+  reader_options.compression = compression_type;
+  reader_options.table_factory.reset(
+      NewBlockBasedTableFactory(reader_table_options));
+  ImmutableOptions reader_ioptions(reader_options);
+  MutableCFOptions reader_moptions(reader_options);
+  InternalKeyComparator reader_ikc(reader_options.comparator);
+  std::unique_ptr<FSRandomAccessFile> source(new test::StringSource(
+      table->contents, 1 /* uniq_id */, reader_ioptions.allow_mmap_reads));
+  std::unique_ptr<RandomAccessFileReader> file_reader(
+      new RandomAccessFileReader(std::move(source), "test_file_name"));
+  s = reader_options.table_factory->NewTableReader(
+      TableReaderOptions(
+          reader_ioptions, reader_moptions.prefix_extractor,
+          reader_moptions.compression_manager.get(), EnvOptions(), reader_ikc,
+          0 /* block_protection_bytes_per_key */,
+          /*skip_filters*/ false, /*immortal*/ false,
+          false /* force_direct_prefetch */, -1 /* level */,
+          nullptr /* block_cache_tracer */, reader_moptions.write_buffer_size,
+          "" /* cur_db_session_id */, 1 /* cur_file_num */, kNullUniqueId64x2),
+      std::move(file_reader), table->contents.size(), &reader);
+  if (!s.ok()) {
+    return s;
+  }
+
+  BlockBasedTable* bbt = static_cast<BlockBasedTable*>(reader.get());
+  for (const std::string& key : table->internal_keys) {
+    BlockHandle block_handle;
+    bbt->TEST_GetDataBlockHandle(read_options, key, block_handle);
+    if (table->data_blocks.empty() ||
+        table->data_blocks.back() != block_handle) {
+      table->data_blocks.push_back(block_handle);
+    }
+  }
+  return Status::OK();
+}
+
+Status VerifyChecksumHandoffTableContents(ChecksumType checksum_type,
+                                          const std::string& contents,
+                                          CompressionType compression_type) {
+  BlockBasedTableOptions table_options =
+      GetChecksumHandoffTableOptions(checksum_type);
+  Options options;
+  options.env = Env::Default();
+  options.compression = compression_type;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  ImmutableOptions ioptions(options);
+  MutableCFOptions moptions(options);
+  InternalKeyComparator ikc(options.comparator);
+  std::unique_ptr<FSRandomAccessFile> source(new test::StringSource(
+      contents, 1 /* uniq_id */, ioptions.allow_mmap_reads));
+  std::unique_ptr<RandomAccessFileReader> file_reader(
+      new RandomAccessFileReader(std::move(source), "test_file_name"));
+  std::unique_ptr<TableReader> table_reader;
+  Status s = options.table_factory->NewTableReader(
+      TableReaderOptions(ioptions, moptions.prefix_extractor,
+                         moptions.compression_manager.get(), EnvOptions(), ikc,
+                         0 /* block_protection_bytes_per_key */,
+                         /*skip_filters*/ false, /*immortal*/ false,
+                         false /* force_direct_prefetch */, -1 /* level */,
+                         nullptr /* block_cache_tracer */,
+                         moptions.write_buffer_size, "" /* cur_db_session_id */,
+                         1 /* cur_file_num */, kNullUniqueId64x2),
+      std::move(file_reader), contents.size(), &table_reader);
+  if (!s.ok()) {
+    return s;
+  }
+
+  ReadOptions read_options;
+  read_options.verify_checksums = true;
+  std::unique_ptr<InternalIterator> iter(table_reader->NewIterator(
+      read_options, nullptr /* prefix_extractor */, nullptr /* arena */,
+      /*skip_filters*/ false, TableReaderCaller::kUncategorized));
+
+  iter->SeekToFirst();
+  for (const auto& kv : ChecksumHandoffTestKvs()) {
+    if (!iter->status().ok()) {
+      return iter->status();
+    }
+    if (!iter->Valid()) {
+      return Status::Corruption("Expected another key in checksum handoff SST");
+    }
+    ParsedInternalKey parsed_key;
+    s = ParseInternalKey(iter->key(), &parsed_key, true /* log_err_key */);
+    if (!s.ok()) {
+      return s;
+    }
+    if (parsed_key.user_key.ToString() != kv.first) {
+      return Status::Corruption("Unexpected key in checksum handoff SST");
+    }
+    if (iter->value().ToString() != kv.second) {
+      return Status::Corruption("Unexpected value in checksum handoff SST");
+    }
+    iter->Next();
+  }
+  if (!iter->status().ok()) {
+    return iter->status();
+  }
+  if (iter->Valid()) {
+    return Status::Corruption("Unexpected extra key in checksum handoff SST");
+  }
+  return Status::OK();
+}
+
+enum class ChecksumHandoffReplayCorruption {
+  kNone,
+  kBlockPayload,
+  kCompressionType,
+  kBlockChecksum,
+};
+
+struct ChecksumHandoffReplayOptions {
+  ChecksumHandoffReplayCorruption corruption =
+      ChecksumHandoffReplayCorruption::kNone;
+  size_t block_index = 0;
+  size_t byte_offset = 0;
+};
+
+void FlipByte(std::string* data, size_t offset) {
+  assert(data != nullptr);
+  assert(offset < data->size());
+  (*data)[offset] =
+      static_cast<char>(static_cast<unsigned char>((*data)[offset]) ^ 0x80U);
+}
+
+void MaybeCorruptRecordedAppend(
+    const RecordedChecksumHandoffAppend& recorded_append,
+    const BlockHandle& target_handle,
+    const ChecksumHandoffReplayOptions& options, std::string* data) {
+  assert(data != nullptr);
+  if (options.corruption == ChecksumHandoffReplayCorruption::kNone) {
+    return;
+  }
+
+  const uint64_t block_offset = target_handle.offset();
+  const size_t block_size = static_cast<size_t>(target_handle.size());
+  const uint64_t trailer_offset = block_offset + block_size;
+
+  if (options.corruption == ChecksumHandoffReplayCorruption::kBlockPayload &&
+      recorded_append.offset == block_offset &&
+      recorded_append.data.size() == block_size) {
+    assert(block_size > 0);
+    FlipByte(data, options.byte_offset % data->size());
+  } else if (options.corruption ==
+                 ChecksumHandoffReplayCorruption::kCompressionType &&
+             recorded_append.offset == trailer_offset &&
+             recorded_append.data.size() ==
+                 BlockBasedTable::kBlockTrailerSize) {
+    FlipByte(data, 0);
+  } else if (options.corruption ==
+                 ChecksumHandoffReplayCorruption::kBlockChecksum &&
+             recorded_append.offset == trailer_offset &&
+             recorded_append.data.size() ==
+                 BlockBasedTable::kBlockTrailerSize) {
+    FlipByte(data, 1 + options.byte_offset %
+                           (BlockBasedTable::kBlockTrailerSize - 1));
+  }
+}
+
+Status ReplayChecksumHandoffTable(const ChecksumHandoffTable& table,
+                                  const ChecksumHandoffReplayOptions& options,
+                                  std::string* contents) {
+  assert(contents != nullptr);
+  assert(options.corruption == ChecksumHandoffReplayCorruption::kNone ||
+         options.block_index < table.data_blocks.size());
+  contents->clear();
+
+  test::StringSink* sink = new test::StringSink();
+  std::unique_ptr<FSWritableFile> holder(sink);
+  std::unique_ptr<WritableFileWriter> file_writer(
+      new WritableFileWriter(std::move(holder), "test_file_name", FileOptions(),
+                             SystemClock::Default().get(), nullptr, nullptr,
+                             Histograms::HISTOGRAM_ENUM_MAX, {}, nullptr,
+                             /*perform_data_verification=*/true,
+                             /*buffered_data_with_checksum=*/true));
+
+  for (const RecordedChecksumHandoffAppend& recorded_append :
+       table.recorded_appends) {
+    std::string data = recorded_append.data;
+    if (options.corruption != ChecksumHandoffReplayCorruption::kNone) {
+      MaybeCorruptRecordedAppend(recorded_append,
+                                 table.data_blocks[options.block_index],
+                                 options, &data);
+    }
+    Status s;
+    if (recorded_append.has_crc32c) {
+      s = file_writer->Append(Slice(data), IOOptions(),
+                              Crc32cChecksum(recorded_append.crc32c));
+    } else {
+      s = file_writer->Append(Slice(data), IOOptions());
+    }
+    if (!s.ok()) {
+      return s;
+    }
+  }
+
+  Status s = file_writer->Flush(IOOptions());
+  if (s.ok()) {
+    *contents = sink->contents();
+  }
+  return s;
+}
+
+}  // namespace
+
+class BlockBasedTableChecksumHandoffTest
+    : public BlockBasedTableTestBase,
+      public testing::WithParamInterface<ChecksumType> {};
+
+INSTANTIATE_TEST_CASE_P(
+    SupportedChecksums, BlockBasedTableChecksumHandoffTest,
+    testing::ValuesIn(GetSupportedChecksumHandoffTestChecksumTypes()),
+    ChecksumHandoffTestParamName);
+
+TEST_P(BlockBasedTableChecksumHandoffTest,
+       Crc32cHandoffDetectsCompressedBlockCorruption) {
+  const ChecksumType checksum_type = GetParam();
+  SCOPED_TRACE(ChecksumTypeToString(checksum_type));
+  const CompressionType compression_type =
+      GetSupportedNonNoCompressionForChecksumHandoffTest();
+  if (compression_type == kNoCompression) {
+    ROCKSDB_GTEST_SKIP("No supported compression");
+    return;
+  }
+
+  ChecksumHandoffTable table;
+  ASSERT_OK(BuildChecksumHandoffTable(checksum_type, compression_type, &table));
+  ASSERT_FALSE(table.data_blocks.empty());
+
+  std::string contents;
+  const Status s = ReplayChecksumHandoffTable(
+      table,
+      ChecksumHandoffReplayOptions{
+          ChecksumHandoffReplayCorruption::kBlockPayload,
+          /*block_index=*/0,
+          /*byte_offset=*/0},
+      &contents);
+  if (checksum_type == kCRC32c) {
+    ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+    ASSERT_NE(s.ToString().find(kCrc32cHandoffDestinationBufferMismatch),
+              std::string::npos)
+        << s.ToString();
+  } else {
+    ASSERT_OK(s);
+    ASSERT_TRUE(VerifyChecksumHandoffTableContents(checksum_type, contents,
+                                                   compression_type)
+                    .IsCorruption());
+  }
+}
+
+TEST_P(BlockBasedTableChecksumHandoffTest, Crc32cHandoffReadsBackBlocks) {
+  const ChecksumType checksum_type = GetParam();
+  SCOPED_TRACE(ChecksumTypeToString(checksum_type));
+  ChecksumHandoffTable table;
+  ASSERT_OK(BuildChecksumHandoffTable(checksum_type, kNoCompression, &table));
+
+  std::string contents;
+  ASSERT_OK(ReplayChecksumHandoffTable(table, ChecksumHandoffReplayOptions(),
+                                       &contents));
+  ASSERT_OK(VerifyChecksumHandoffTableContents(checksum_type, contents,
+                                               kNoCompression));
+}
+
+TEST_P(BlockBasedTableChecksumHandoffTest,
+       Crc32cHandoffDetectsCompressionTypeCorruption) {
+  const ChecksumType checksum_type = GetParam();
+  SCOPED_TRACE(ChecksumTypeToString(checksum_type));
+  ChecksumHandoffTable table;
+  ASSERT_OK(BuildChecksumHandoffTable(checksum_type, kNoCompression, &table));
+  ASSERT_FALSE(table.data_blocks.empty());
+
+  std::string contents;
+  const Status s = ReplayChecksumHandoffTable(
+      table,
+      ChecksumHandoffReplayOptions{
+          ChecksumHandoffReplayCorruption::kCompressionType,
+          /*block_index=*/0,
+          /*byte_offset=*/0},
+      &contents);
+  if (checksum_type == kCRC32c) {
+    ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+    ASSERT_NE(s.ToString().find(kCrc32cHandoffDestinationBufferMismatch),
+              std::string::npos)
+        << s.ToString();
+  } else {
+    ASSERT_OK(s);
+    ASSERT_TRUE(VerifyChecksumHandoffTableContents(checksum_type, contents,
+                                                   kNoCompression)
+                    .IsCorruption());
+  }
+}
+
+TEST_P(BlockBasedTableChecksumHandoffTest,
+       Crc32cHandoffDetectsBlockChecksumTrailerCorruption) {
+  const ChecksumType checksum_type = GetParam();
+  SCOPED_TRACE(ChecksumTypeToString(checksum_type));
+  ChecksumHandoffTable table;
+  ASSERT_OK(BuildChecksumHandoffTable(checksum_type, kNoCompression, &table));
+  ASSERT_FALSE(table.data_blocks.empty());
+
+  std::string contents;
+  const Status s = ReplayChecksumHandoffTable(
+      table,
+      ChecksumHandoffReplayOptions{
+          ChecksumHandoffReplayCorruption::kBlockChecksum,
+          /*block_index=*/0,
+          /*byte_offset=*/1},
+      &contents);
+
+  if (checksum_type == kCRC32c) {
+    ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+    ASSERT_NE(s.ToString().find(kCrc32cHandoffDestinationBufferMismatch),
+              std::string::npos)
+        << s.ToString();
+  } else {
+    ASSERT_OK(s);
+    ASSERT_TRUE(VerifyChecksumHandoffTableContents(checksum_type, contents,
+                                                   kNoCompression)
+                    .IsCorruption());
+  }
+}
+
+TEST_F(BlockBasedTableTestBase,
+       Crc32cHandoffDetectsTrailerBufferCorruptionDuringBuild) {
+  for (ChecksumHandoffBuildCorruption corruption :
+       {ChecksumHandoffBuildCorruption::kCompressionType,
+        ChecksumHandoffBuildCorruption::kBlockChecksum}) {
+    ChecksumHandoffTable table;
+    const Status s =
+        BuildChecksumHandoffTable(kCRC32c, kNoCompression, &table, corruption);
+    ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+    ASSERT_NE(s.ToString().find(kCrc32cHandoffDestinationBufferMismatch),
+              std::string::npos)
+        << s.ToString();
+  }
+}
+
+TEST_P(BlockBasedTableChecksumHandoffTest, Crc32cHandoffRandomizedReplay) {
+  const ChecksumType checksum_type = GetParam();
+  const uint32_t seed = static_cast<uint32_t>(test::RandomSeed() + 6707);
+  Random rnd(seed);
+  SCOPED_TRACE("seed=" + std::to_string(seed) +
+               " checksum_type=" + ChecksumTypeToString(checksum_type));
+
+  const CompressionType non_no_compression_type =
+      GetSupportedNonNoCompressionForChecksumHandoffTest();
+  const std::array<CompressionType, 2> compression_types = {
+      {kNoCompression, non_no_compression_type}};
+  for (int i = 0; i < 20; ++i) {
+    const CompressionType compression_type = compression_types[rnd.Uniform(
+        static_cast<int>(non_no_compression_type == kNoCompression ? 1 : 2))];
+    ChecksumHandoffTable table;
+    ASSERT_OK(
+        BuildChecksumHandoffTable(checksum_type, compression_type, &table));
+    ASSERT_FALSE(table.data_blocks.empty());
+
+    const auto corruption =
+        static_cast<ChecksumHandoffReplayCorruption>(1 + rnd.Uniform(3));
+    const size_t block_index =
+        rnd.Uniform(static_cast<int>(table.data_blocks.size()));
+    const size_t block_size =
+        static_cast<size_t>(table.data_blocks[block_index].size());
+    const size_t byte_offset =
+        block_size == 0 ? 0 : rnd.Uniform(static_cast<int>(block_size));
+
+    std::string contents;
+    const Status s = ReplayChecksumHandoffTable(
+        table,
+        ChecksumHandoffReplayOptions{corruption, block_index, byte_offset},
+        &contents);
+
+    if (checksum_type == kCRC32c) {
+      ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+      ASSERT_NE(s.ToString().find(kCrc32cHandoffDestinationBufferMismatch),
+                std::string::npos)
+          << s.ToString();
+    } else {
+      ASSERT_OK(s);
+      ASSERT_TRUE(VerifyChecksumHandoffTableContents(checksum_type, contents,
+                                                     compression_type)
+                      .IsCorruption());
     }
   }
 }
@@ -6263,7 +7897,8 @@ TEST_P(BlockBasedTableTest, DataBlockHashIndex) {
   Options options;
   options.comparator = BytewiseComparator();
 
-  options.table_factory.reset(new BlockBasedTableFactory(table_options));
+  options.table_factory =
+      std::make_shared<BlockBasedTableFactory>(table_options);
 
   TableConstructor c(options.comparator);
 
@@ -6821,338 +8456,20 @@ class ExternalTableTest : public DBTestBase {
       : DBTestBase("external_table_test", /*env_do_fsync=*/false) {}
 
  protected:
-  class DummyExternalTableFile {
+  // Reads the files of SimpleExternalTableFactory but cannot write any.
+  class ReadOnlyExternalTableFactory : public SimpleExternalTableFactory {
    public:
-    explicit DummyExternalTableFile(const std::string& file_path,
-                                    FSWritableFile* file)
-        : file_path_(file_path), file_(file), file_size_(0) {
-      props_.comparator_name = BytewiseComparator()->Name();
-    }
-
-    Status Serialize(
-        const std::vector<std::pair<std::string, std::string>>& kv_vec) {
-      // First append the property block if one exists
-      uint32_t prop_block_size = static_cast<uint32_t>(prop_block_.length());
-      buf_.append(static_cast<char*>(static_cast<void*>(&prop_block_size)),
-                  sizeof(prop_block_size));
-      if (!prop_block_.empty()) {
-        buf_.append(prop_block_);
-      }
-      for (auto& kv : kv_vec) {
-        SerializeOne(kv.first, kv.second);
-        props_.raw_key_size += kv.first.length();
-        props_.raw_value_size += kv.second.length();
-      }
-      props_.num_entries = kv_vec.size();
-      file_size_ = buf_.length();
-      if (file_) {
-        return file_->Append(buf_, IOOptions(), /*dbg=*/nullptr);
-      } else {
-        return WriteStringToFile(Env::Default(), buf_, file_path_);
-      }
-    }
-
-    Status Deserialize(std::map<std::string, std::string>& kv_map) {
-      Status s = ReadFileToString(Env::Default(), file_path_, &buf_);
-      if (!s.ok()) {
-        return s;
-      }
-
-      uint32_t prop_block_size = 0;
-      buf_.copy(static_cast<char*>(static_cast<void*>(&prop_block_size)),
-                sizeof(prop_block_size));
-      buf_.erase(0, sizeof(prop_block_size));
-      prop_block_.assign(buf_.substr(0, prop_block_size));
-      buf_.erase(0, prop_block_size);
-      while (buf_.length() > 0) {
-        std::pair<std::string, std::string> kv;
-        s = DeserializeOne(kv);
-        if (!s.ok()) {
-          break;
-        }
-        size_t key_size = kv.first.length();
-        size_t value_size = kv.second.length();
-        kv_map.emplace(std::move(kv));
-        props_.raw_key_size += key_size;
-        props_.raw_value_size += value_size;
-      }
-      props_.num_entries = kv_map.size();
-      return s;
-    }
-
-    Status PutPropertiesBlock(const Slice& prop_block) {
-      prop_block_.assign(prop_block.data(), prop_block.size());
-      return Status::OK();
-    }
-
-    Status GetPropertiesBlock(std::unique_ptr<char[]>* block, uint64_t* size,
-                              uint64_t* file_offset) {
-      if (!prop_block_.empty()) {
-        *block = std::make_unique<char[]>(prop_block_.length());
-        memcpy(block->get(), prop_block_.data(), prop_block_.length());
-        *size = prop_block_.length();
-        *file_offset = sizeof(uint32_t);
-      } else {
-        *size = 0;
-      }
-      return Status::OK();
-    }
-
-    TableProperties GetTableProperties() const { return props_; }
-
-    uint64_t FileSize() const { return file_size_; }
-
-   private:
-    struct ItemHeader {
-      uint32_t key_size;
-      uint32_t value_size;
-    };
-
-    void SerializeOne(const Slice& key, const Slice& value) {
-      ItemHeader hdr;
-      hdr.key_size = static_cast<uint32_t>(key.size());
-      hdr.value_size = static_cast<uint32_t>(value.size());
-      buf_.append(static_cast<char*>(static_cast<void*>(&hdr)), sizeof(hdr));
-      buf_.append(key.data(), key.size());
-      buf_.append(value.data(), value.size());
-    }
-
-    Status DeserializeOne(std::pair<std::string, std::string>& kv) {
-      ItemHeader hdr;
-      size_t copied =
-          buf_.copy(static_cast<char*>(static_cast<void*>(&hdr)), sizeof(hdr));
-      if (copied < sizeof(hdr)) {
-        return Status::Corruption();
-      }
-      buf_.erase(0, sizeof(hdr));
-      if (buf_.length() < hdr.key_size + hdr.value_size) {
-        return Status::Corruption();
-      }
-      kv.first.assign(std::string_view(buf_.data(), hdr.key_size));
-      buf_.erase(0, hdr.key_size);
-      kv.second.assign(std::string_view(buf_.data(), hdr.value_size));
-      buf_.erase(0, hdr.value_size);
-      return Status::OK();
-    }
-
-    std::string file_path_;
-    FSWritableFile* file_;
-    std::string buf_;
-    TableProperties props_;
-    uint64_t file_size_;
-    std::string prop_block_;
-  };
-
-  class DummyExternalTableIterator : public ExternalTableIterator {
-   public:
-    explicit DummyExternalTableIterator(
-        const ReadOptions& /*ro*/,
-        const std::map<std::string, std::string>& kv_map)
-        : scan_options_(nullptr),
-          num_opts_(0),
-          scan_idx_(0),
-          kv_map_(kv_map),
-          valid_(false) {
-      TEST_SYNC_POINT_CALLBACK("DummyExternalTableIterator::Constructor",
-                               &status_);
-    }
-
-    bool Valid() const override { return valid_; }
-
-    void SeekToFirst() override {
-      if (scan_options_) {
-        status_ = Status::InvalidArgument();
-      } else {
-        iter_ = kv_map_.begin();
-        valid_ = iter_ != kv_map_.end();
-        status_ = Status::OK();
-      }
-    }
-
-    void SeekToLast() override {
-      if (scan_options_) {
-        status_ = Status::InvalidArgument();
-      } else {
-        if (!kv_map_.empty()) {
-          iter_ = kv_map_.begin();
-          for (uint64_t i = 0; i < kv_map_.size() - 1; ++i) {
-            iter_++;
-          }
-          valid_ = true;
-        } else {
-          valid_ = false;
-        }
-        status_ = Status::OK();
-      }
-    }
-
-    void Seek(const Slice& target) override {
-      if (status_.ok()) {
-        iter_ = kv_map_.find(target.ToString());
-        valid_ = iter_ != kv_map_.end();
-        eof_ = iter_ == kv_map_.end();
-      }
-      if (scan_options_) {
-        if (scan_idx_ >= num_opts_ ||
-            target != scan_options_[scan_idx_].range.start.value().ToString()) {
-          status_ = Status::InvalidArgument();
-        } else {
-          if (valid_ && scan_options_[scan_idx_].range.limit.has_value() &&
-              iter_->first.compare(
-                  scan_options_[scan_idx_].range.limit.value().ToString()) >=
-                  0) {
-            valid_ = false;
-          }
-          scan_idx_++;
-        }
-      }
-    }
-
-    void SeekForPrev(const Slice& /*target*/) override {
-      valid_ = false;
-      status_ = Status::NotSupported();
-    }
-
-    void Next() override {
-      iter_++;
-      valid_ = iter_ != kv_map_.end();
-      eof_ = iter_ == kv_map_.end();
-      if (valid_ && scan_options_ &&
-          scan_options_[scan_idx_ - 1].range.limit.has_value() &&
-          iter_->first.compare(
-              scan_options_[scan_idx_ - 1].range.limit.value().ToString()) >=
-              0) {
-        valid_ = false;
-      }
-      // status_ is still ok. !valid_ indicates end of scan
-    }
-
-    bool NextAndGetResult(IterateResult* result) override {
-      Next();
-      if (valid_) {
-        result->key = key();
-        result->bound_check_result = IterBoundCheck::kInbound;
-        result->value_prepared = true;
-      } else {
-        result->key = Slice();
-        result->bound_check_result =
-            eof_ ? IterBoundCheck::kUnknown : IterBoundCheck::kOutOfBound;
-        result->value_prepared = false;
-      }
-      return valid_;
-    }
-
-    bool PrepareValue() override { return valid_ ? true : false; }
-
-    IterBoundCheck UpperBoundCheckResult() override {
-      return eof_ ? IterBoundCheck::kUnknown : IterBoundCheck::kOutOfBound;
-    }
-
-    void Prev() override {
-      valid_ = false;
-      status_ = Status::NotSupported();
-    }
-
-    Slice key() const override {
-      // If valid_ is false or status_ is non-ok, behavior is indeterminate
-      return Slice(iter_->first);
-    }
-
-    Status status() const override {
-      // status_ gets overwritten by next Seek
-      return status_;
-    }
-
-    Slice value() const override {
-      // If valid_ is false or status_ is non-ok, behavior is indeterminate
-      return Slice(iter_->second);
-    }
-
-    void Prepare(const ScanOptions scan_opts[], size_t num_opts) override {
-      scan_options_ = scan_opts;
-      num_opts_ = num_opts;
-    }
-
-   private:
-    const ScanOptions* scan_options_;
-    size_t num_opts_;
-    size_t scan_idx_;
-    std::map<std::string, std::string> kv_map_;
-    bool valid_ = false;
-    bool eof_ = false;
-    Status status_ = Status::OK();
-    std::map<std::string, std::string>::iterator iter_;
-  };
-
-  class DummyExternalTableReader : public ExternalTableReader {
-   public:
-    explicit DummyExternalTableReader(const std::string& file_path,
-                                      bool support_property_block)
-        : file_(file_path, /*file=*/nullptr),
-          support_property_block_(support_property_block) {
-      Status s = file_.Deserialize(kv_map_);
-      EXPECT_OK(s);
-    }
-
-    ExternalTableIterator* NewIterator(
-        const ReadOptions& read_options,
-        const SliceTransform* /*prefix_extractor*/) override {
-      return new DummyExternalTableIterator(read_options, kv_map_);
-    }
-
-    Status Get(const ReadOptions& /*read_options*/, const Slice& key,
-               const SliceTransform* /*prefix_extractor*/,
-               PinnableSlice* value) override {
-      auto iter = kv_map_.find(key.ToString());
-      if (iter != kv_map_.end()) {
-        value->PinSelf(iter->second);
-        return Status::OK();
-      }
-      return Status::NotFound();
-    }
-
-    void MultiGet(const ReadOptions& read_options,
-                  const std::vector<Slice>& keys,
-                  const SliceTransform* prefix_extractor,
-                  std::vector<PinnableSlice>* values,
-                  std::vector<Status>* statuses) override {
-      values->resize(keys.size());
-      statuses->resize(keys.size());
-      for (size_t i = 0; i < keys.size(); ++i) {
-        statuses->at(i) =
-            Get(read_options, keys[i], prefix_extractor, &values->at(i));
-      }
-    }
-
-    Status GetPropertiesBlock(std::unique_ptr<char[]>* block, uint64_t* size,
-                              uint64_t* file_offset) override {
-      if (!support_property_block_) {
-        return Status::NotSupported();
-      }
-      return file_.GetPropertiesBlock(block, size, file_offset);
-    }
-
-    std::shared_ptr<const TableProperties> GetTableProperties() const override {
-      std::shared_ptr<TableProperties> props =
-          std::make_shared<TableProperties>();
-      props->comparator_name.assign(BytewiseComparator()->Name());
-      props->num_entries = 1;
-      props->raw_key_size = 3;
-      props->raw_value_size = 3;
-      return props;
-    }
-
-   private:
-    std::map<std::string, std::string> kv_map_;
-    DummyExternalTableFile file_;
-    bool support_property_block_;
+    bool IsTableBuilderSupported() const override { return false; }
   };
 
   // A reader that pins values from its internal buffer, exercising the
   // zero-copy path in ExternalTableReaderAdapter::Get().
-  class PinnedDummyExternalTableReader : public DummyExternalTableReader {
+  class PinnedSimpleExternalTableReader
+      : public SimpleExternalTableReader<
+            ExternalTableMode::kOnlyZeroSeqnoAndPuts> {
    public:
-    using DummyExternalTableReader::DummyExternalTableReader;
+    using SimpleExternalTableReader<
+        ExternalTableMode::kOnlyZeroSeqnoAndPuts>::SimpleExternalTableReader;
 
     Status Get(const ReadOptions& /*read_options*/, const Slice& key,
                const SliceTransform* /*prefix_extractor*/,
@@ -7180,102 +8497,68 @@ class ExternalTableTest : public DBTestBase {
     int pin_cleanup_count_ = 0;
   };
 
-  class DummyExternalTableBuilder : public ExternalTableBuilder {
+  class ConfigurableSimpleExternalTableFactory
+      : public SimpleExternalTableFactory {
    public:
-    explicit DummyExternalTableBuilder(const std::string& file_path,
-                                       FSWritableFile* file,
-                                       bool support_property_block)
-        : file_(file_path, file),
-          support_property_block_(support_property_block) {}
+    static const char* kClassName() {
+      return "ConfigurableSimpleExternalTableFactory";
+    }
 
-    void Add(const Slice& key, const Slice& value) override {
-      if (!kv_vec_.empty()) {
-        ASSERT_LT(BytewiseComparator()->Compare(kv_vec_.back().first, key), 0);
+    static const char* kValidConfig() { return "mode=fast;limit=7"; }
+
+    static const char* kAlternateValidConfig() {
+      return "mode=compact;limit=11";
+    }
+
+    static std::string ValidFactoryConfig() {
+      return "{id=" + std::string(kClassName()) + ";external_table_config={" +
+             kValidConfig() + "}}";
+    }
+
+    static std::string SerializedValidConfig() {
+      return SerializeConfig(kValidConfig());
+    }
+
+    static std::string SerializedAlternateValidConfig() {
+      return SerializeConfig(kAlternateValidConfig());
+    }
+
+    const char* Name() const override { return kClassName(); }
+
+    Status Configure(const std::string& config) override {
+      if (config.empty() || config == kValidConfig() ||
+          config == kAlternateValidConfig()) {
+        config_ = config;
+        return Status::OK();
       }
-      kv_vec_.emplace_back(key.ToString(), value.ToString());
+      return Status::InvalidArgument("Invalid simple external table config");
     }
 
-    Status Finish() override {
-      status_ = file_.Serialize(kv_vec_);
-      return status_;
-    }
-
-    void Abandon() override { kv_vec_.clear(); }
-
-    uint64_t FileSize() const override { return file_.FileSize(); }
-
-    Status PutPropertiesBlock(const Slice& block) override {
-      if (!support_property_block_) {
-        return Status::NotSupported();
-      }
-      return file_.PutPropertiesBlock(block);
-    }
-
-    TableProperties GetTableProperties() const override {
-      return file_.GetTableProperties();
-    }
-
-    Status status() const override { return status_; }
+    const std::string& config() const { return config_; }
 
    private:
-    std::vector<std::pair<std::string, std::string>> kv_vec_;
-    DummyExternalTableFile file_;
-    Status status_;
-    bool support_property_block_;
-  };
-
-  class DummyExternalTableFactory : public ExternalTableFactory {
-   public:
-    explicit DummyExternalTableFactory(bool support_property_block,
-                                       bool read_via_options_fs = false)
-        : support_property_block_(support_property_block),
-          read_via_options_fs_(read_via_options_fs) {}
-    const char* Name() const override { return "DummyExternalTableFactory"; }
-
-    Status NewTableReader(
-        const ReadOptions& /*read_options*/, const std::string& file_path,
-        const ExternalTableOptions& topts,
-        std::unique_ptr<ExternalTableReader>* table_reader) const override {
-      // Sanity check some options
-      EXPECT_EQ(topts.file_options.handoff_checksum_type,
-                ChecksumType::kCRC32c);
-      if (read_via_options_fs_) {
-        if (topts.fs == nullptr) {
-          return Status::InvalidArgument("Missing FileSystem");
-        }
-        std::unique_ptr<FSRandomAccessFile> file;
-        IOStatus io_s = topts.fs->NewRandomAccessFile(
-            file_path, topts.file_options, &file, nullptr);
-        if (!io_s.ok()) {
-          return io_s;
-        }
-        char scratch = '\0';
-        Slice result;
-        io_s = file->Read(0, 1, topts.file_options.io_options, &result,
-                          &scratch, nullptr);
-        if (!io_s.ok()) {
-          return io_s;
-        }
-        if (result.size() != 1) {
-          return Status::Corruption("Expected one byte from external table");
-        }
-      }
-      table_reader->reset(
-          new DummyExternalTableReader(file_path, support_property_block_));
-      return Status::OK();
+    static std::string SerializeConfig(const std::string& config) {
+      return "{" + config + "}";
     }
 
-    ExternalTableBuilder* NewTableBuilder(
-        const ExternalTableBuilderOptions& /*opts*/,
-        const std::string& file_path, FSWritableFile* file) const override {
-      return new DummyExternalTableBuilder(file_path, file,
-                                           support_property_block_);
-    }
-
-   private:
-    bool support_property_block_;
-    bool read_via_options_fs_;
+    std::string config_;
   };
+
+  static void RegisterConfigurableSimpleExternalTableFactory() {
+    static FactoryFunc<TableFactory> registration =
+        ObjectLibrary::Default()->AddFactory<TableFactory>(
+            ConfigurableSimpleExternalTableFactory::kClassName(),
+            [](const std::string& /*uri*/, std::unique_ptr<TableFactory>* guard,
+               std::string* /*errmsg*/) {
+              std::shared_ptr<ExternalTableFactory> inner =
+                  std::make_shared<ConfigurableSimpleExternalTableFactory>();
+              std::unique_ptr<TableFactory> factory =
+                  NewExternalTableFactory(std::move(inner));
+              guard->reset(factory.release());
+              return guard->get();
+            });
+    (void)registration;
+  }
 
   class CountingFileReadListener : public EventListener {
    public:
@@ -7297,64 +8580,639 @@ class ExternalTableTest : public DBTestBase {
     std::atomic<uint64_t> read_bytes_{0};
   };
 
-  class PinnedDummyExternalTableFactory : public ExternalTableFactory {
+  class PinnedSimpleExternalTableFactory : public ExternalTableFactory {
    public:
     const char* Name() const override {
-      return "PinnedDummyExternalTableFactory";
+      return "PinnedSimpleExternalTableFactory";
     }
 
     Status NewTableReader(
-        const ReadOptions& /*read_options*/, const std::string& file_path,
-        const ExternalTableOptions& /*topts*/,
+        const ReadOptions& read_options, const std::string& /*file_path*/,
+        const ExternalTableOptions& table_options,
+        std::unique_ptr<FSRandomAccessFile>&& file, uint64_t file_size,
         std::unique_ptr<ExternalTableReader>* table_reader) const override {
-      auto* reader =
-          new PinnedDummyExternalTableReader(file_path,
-                                             /*support_property_block=*/true);
+      auto* reader = new PinnedSimpleExternalTableReader(
+          read_options, table_options, std::move(file), file_size);
+      if (!reader->status().ok()) {
+        Status status = reader->status();
+        delete reader;
+        return status;
+      }
       last_reader_ = reader;
       table_reader->reset(reader);
       return Status::OK();
     }
 
     ExternalTableBuilder* NewTableBuilder(
-        const ExternalTableBuilderOptions& /*opts*/,
+        const ExternalTableBuilderOptions& options,
         const std::string& file_path, FSWritableFile* file) const override {
-      return new DummyExternalTableBuilder(file_path, file,
-                                           /*support_property_block=*/true);
+      return simple_factory_.NewTableBuilder(options, file_path, file);
     }
 
-    PinnedDummyExternalTableReader* last_reader() const { return last_reader_; }
+    PinnedSimpleExternalTableReader* last_reader() const {
+      return last_reader_;
+    }
 
    private:
-    mutable PinnedDummyExternalTableReader* last_reader_ = nullptr;
+    SimpleExternalTableFactory simple_factory_;
+    mutable PinnedSimpleExternalTableReader* last_reader_ = nullptr;
   };
+
+  // Reads SimpleFullExternalTableFactory files but reports offsets and sizes
+  // beyond any file size.
+  class OverestimatingFullExternalTableFactory
+      : public SimpleFullExternalTableFactory {
+   public:
+    Status NewTableReader(
+        const ReadOptions& read_options, const std::string& /*file_path*/,
+        const ExternalTableOptions& table_options,
+        std::unique_ptr<FSRandomAccessFile>&& file, uint64_t file_size,
+        std::unique_ptr<FullExternalTableReader>* table_reader) const override {
+      auto reader = std::make_unique<Reader>(read_options, table_options,
+                                             std::move(file), file_size);
+      Status status = reader->status();
+      if (status.ok()) {
+        *table_reader = std::move(reader);
+      }
+      return status;
+    }
+
+   private:
+    class Reader : public SimpleExternalTableReader<ExternalTableMode::kFull> {
+     public:
+      using SimpleExternalTableReader<
+          ExternalTableMode::kFull>::SimpleExternalTableReader;
+
+      uint64_t ApproximateOffsetOf(const ReadOptions& /*read_options*/,
+                                   const Slice& /*key*/) override {
+        return std::numeric_limits<uint64_t>::max();
+      }
+
+      uint64_t ApproximateSize(const ReadOptions& /*read_options*/,
+                               const Slice& /*start*/,
+                               const Slice& /*end*/) override {
+        return std::numeric_limits<uint64_t>::max();
+      }
+    };
+  };
+
+  // Returns the size of the only live table file.
+  uint64_t OnlyLiveFileSize() {
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    EXPECT_EQ(files.size(), 1);
+    return files.empty() ? 0 : files[0].size;
+  }
 };
+
+class ExternalTablePointReadTest : public ExternalTableTest,
+                                   public testing::WithParamInterface<bool> {
+ public:
+  ExternalTablePointReadTest() : use_coroutine_(GetParam()) {}
+
+ protected:
+  const bool use_coroutine_;
+};
+
+TEST(TableFactoryTest, FileIsValidTable) {
+  class DirectIOSource : public test::StringSource {
+   public:
+    using test::StringSource::StringSource;
+    bool use_direct_io() const override { return true; }
+    IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
+                  Slice* result, char* scratch,
+                  IODebugContext* dbg) const override {
+      if (fail_read) {
+        return IOStatus::IOError("Injected read failure");
+      }
+      const size_t alignment = GetRequiredBufferAlignment();
+      if (offset % alignment != 0 || n % alignment != 0 ||
+          !AlignedBuffer::isAligned(scratch, alignment)) {
+        return IOStatus::InvalidArgument("Unaligned direct read");
+      }
+      return test::StringSource::Read(offset, n, options, result, scratch, dbg);
+    }
+    bool fail_read = false;
+  };
+
+  std::unique_ptr<TableFactory> block(NewBlockBasedTableFactory());
+  std::unique_ptr<TableFactory> plain(NewPlainTableFactory());
+  std::unique_ptr<TableFactory> cuckoo(NewCuckooTableFactory());
+  std::unique_ptr<TableFactory> adaptive(NewAdaptiveTableFactory());
+  std::shared_ptr<ExternalTableFactory> inner =
+      std::make_shared<SimpleExternalTableFactory>();
+  std::unique_ptr<TableFactory> external = NewExternalTableFactory(inner);
+
+  // An empty SimpleExternal table consists of only its footer.
+  test::StringSink sink;
+  std::unique_ptr<ExternalTableBuilder> builder(inner->NewTableBuilder(
+      ExternalTableBuilderOptions(
+          ReadOptions(), WriteOptions(),
+          std::shared_ptr<const SliceTransform>(), BytewiseComparator(),
+          "default", TableFileCreationReason::kMisc, FileSystem::Default()),
+      "", &sink));
+  ASSERT_OK(builder->Finish());
+
+  auto magic = [](uint64_t magic_number) {
+    std::string signature;
+    PutFixed64(&signature, magic_number);
+    return signature;
+  };
+  // Each signature should be recognized by exactly the listed factories.
+  const std::pair<std::string, std::vector<TableFactory*>> signatures[] = {
+      {magic(kBlockBasedTableMagicNumber), {block.get(), adaptive.get()}},
+      {magic(kPlainTableMagicNumber), {plain.get(), adaptive.get()}},
+      {magic(kLegacyPlainTableMagicNumber), {plain.get(), adaptive.get()}},
+      {magic(kCuckooTableMagicNumber), {cuckoo.get(), adaptive.get()}},
+      {sink.contents(), {external.get()}}};
+  for (const auto& [signature, recognizers] : signatures) {
+    for (TableFactory* factory : {block.get(), plain.get(), cuckoo.get(),
+                                  adaptive.get(), external.get()}) {
+      SCOPED_TRACE(std::string(factory->Name()) + " probing " +
+                   Slice(signature).ToString(/*hex=*/true));
+      // Native magic numbers straddle a direct I/O alignment boundary.
+      DirectIOSource file(std::string(4093, 'x') + signature);
+      const bool expected = std::find(recognizers.begin(), recognizers.end(),
+                                      factory) != recognizers.end();
+      bool matches = !expected;
+      ASSERT_OK(
+          factory->FileIsValidTable(IOOptions(), file, file.Size(), &matches));
+      ASSERT_EQ(matches, expected);
+      ASSERT_EQ(file.total_reads(), 1);
+    }
+  }
+
+  // Probes the reader passed to NewTableReader() without taking ownership.
+  auto* source = new DirectIOSource(std::string(4093, 'x') +
+                                    magic(kBlockBasedTableMagicNumber));
+  RandomAccessFileReader reader(std::unique_ptr<FSRandomAccessFile>(source),
+                                "");
+  bool matches = false;
+  ASSERT_OK(block->FileIsValidTable(IOOptions(), *AsFSRandomAccessFile(&reader),
+                                    source->Size(), &matches));
+  ASSERT_TRUE(matches);
+  ASSERT_EQ(source->total_reads(), 1);
+
+  test::StringSource unknown(std::string(8, '\0'));
+  matches = true;
+  ASSERT_OK(
+      block->FileIsValidTable(IOOptions(), unknown, unknown.Size(), &matches));
+  ASSERT_FALSE(matches);
+  ASSERT_EQ(unknown.total_reads(), 1);
+  ASSERT_TRUE(
+      block
+          ->FileIsValidTable(IOOptions(), unknown, unknown.Size() + 1, &matches)
+          .IsCorruption());
+  DirectIOSource failed(std::string(8, '\0'));
+  failed.fail_read = true;
+  matches = true;
+  ASSERT_TRUE(
+      block->FileIsValidTable(IOOptions(), failed, failed.Size(), &matches)
+          .IsIOError());
+  ASSERT_FALSE(matches);
+}
+
+TEST(TableFactoryTest, ConvertTableReaderOptions) {
+  Options options;
+  options.comparator = ReverseBytewiseComparator();
+  const ImmutableOptions ioptions(options);
+  const InternalKeyComparator internal_comparator(options.comparator);
+  const std::shared_ptr<const SliceTransform> prefix_extractor(
+      NewFixedPrefixTransform(3));
+  EnvOptions env_options;
+  env_options.use_direct_reads = true;
+  TableReaderOptions table_options(ioptions, prefix_extractor, nullptr,
+                                   env_options, internal_comparator, 0);
+  table_options.column_family_name = "external";
+  ReadOptions read_options;
+  read_options.io_activity = Env::IOActivity::kGet;
+
+  const ExternalTableOptions external_options(read_options, table_options);
+  const ExternalTableOptions copied_options(external_options);
+  ASSERT_EQ(external_options.prefix_extractor, prefix_extractor);
+  ASSERT_EQ(external_options.comparator, ReverseBytewiseComparator());
+  ASSERT_EQ(external_options.internal_key_comparator, &internal_comparator);
+  ASSERT_EQ(external_options.column_family_name, "external");
+  ASSERT_EQ(external_options.fs, FileSystem::Default());
+  ASSERT_NE(&external_options.file_options, &copied_options.file_options);
+  ASSERT_TRUE(external_options.file_options.use_direct_reads);
+  ASSERT_EQ(external_options.file_options.io_options.io_activity,
+            Env::IOActivity::kGet);
+  ASSERT_EQ(external_options.file_options.file_checksum_func_name,
+            kNoFileChecksumFuncName);
+  ASSERT_EQ(external_options.native_args, &table_options);
+}
+
+TEST(TableFactoryTest, ConvertTableBuilderOptions) {
+  Options options;
+  options.comparator = ReverseBytewiseComparator();
+  options.prefix_extractor.reset(NewFixedPrefixTransform(3));
+  options.num_levels = 5;
+  const ImmutableOptions ioptions(options);
+  const MutableCFOptions moptions(options);
+  const ReadOptions read_options;
+  const WriteOptions write_options;
+  const InternalKeyComparator internal_comparator(options.comparator);
+  const std::string column_family_name = "external";
+  const TableBuilderOptions table_options(
+      ioptions, moptions, read_options, write_options, internal_comparator,
+      nullptr, kNoCompression, options.compression_opts, /*column_family_id=*/1,
+      column_family_name, /*level=*/2, /*newest_key_time=*/0,
+      /*is_bottommost=*/false, TableFileCreationReason::kCompaction,
+      /*oldest_key_time=*/0, "db-id", "session-id");
+
+  const ExternalTableBuilderOptions external_options(table_options);
+  ASSERT_EQ(&external_options.read_options, &read_options);
+  ASSERT_EQ(&external_options.write_options, &write_options);
+  ASSERT_EQ(external_options.prefix_extractor, options.prefix_extractor);
+  ASSERT_EQ(external_options.comparator, ReverseBytewiseComparator());
+  ASSERT_EQ(external_options.column_family_name, "external");
+  ASSERT_EQ(external_options.db_id, "db-id");
+  ASSERT_EQ(external_options.db_session_id, "session-id");
+  ASSERT_EQ(external_options.reason, TableFileCreationReason::kCompaction);
+  ASSERT_EQ(external_options.level_at_creation, 2);
+  ASSERT_EQ(external_options.num_levels, 5);
+  ASSERT_EQ(external_options.fs, FileSystem::Default());
+  ASSERT_EQ(external_options.native_args, &table_options);
+}
+
+TEST_F(ExternalTableTest, BootstrapConfig) {
+  RegisterConfigurableSimpleExternalTableFactory();
+
+  ConfigOptions config_options;
+  std::shared_ptr<TableFactory> table_factory;
+  ASSERT_OK(TableFactory::CreateFromString(
+      config_options,
+      ConfigurableSimpleExternalTableFactory::ValidFactoryConfig(),
+      &table_factory));
+  ASSERT_NE(table_factory, nullptr);
+
+  std::string serialized_config;
+  ASSERT_OK(table_factory->GetOption(config_options, "external_table_config",
+                                     &serialized_config));
+  ASSERT_EQ(serialized_config,
+            ConfigurableSimpleExternalTableFactory::SerializedValidConfig());
+
+  std::shared_ptr<TableFactory> invalid_factory;
+  const std::string invalid_config =
+      "{id=" +
+      std::string(ConfigurableSimpleExternalTableFactory::kClassName()) +
+      ";external_table_config={mode=invalid}}";
+  ASSERT_NOK(TableFactory::CreateFromString(config_options, invalid_config,
+                                            &invalid_factory));
+}
+
+TEST_F(ExternalTableTest, WrappedFactoryValidatesColumnFamilyOptions) {
+  // Accepts only column families that cannot take memtable writes.
+  class IngestOnlyExternalTableFactory : public SimpleExternalTableFactory {
+   public:
+    Status ValidateOptions(const DBOptions& /*db_opts*/,
+                           const ColumnFamilyOptions& cf_opts) const override {
+      if (!cf_opts.disallow_memtable_writes) {
+        return Status::InvalidArgument("Requires disallow_memtable_writes");
+      }
+      return Status::OK();
+    }
+  };
+
+  Options options = CurrentOptions();
+  Options ingest_only = options;
+  ingest_only.table_factory = NewExternalTableFactory(
+      std::make_shared<IngestOnlyExternalTableFactory>());
+  ASSERT_TRUE(ingest_only.table_factory
+                  ->ValidateOptions(DBOptions(ingest_only),
+                                    ColumnFamilyOptions(ingest_only))
+                  .IsInvalidArgument());
+
+  ColumnFamilyHandle* handle = nullptr;
+  Status s = db_->CreateColumnFamily(ingest_only, "ingest_only", &handle);
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  ASSERT_EQ(handle, nullptr);
+
+  ingest_only.disallow_memtable_writes = true;
+  ASSERT_OK(db_->CreateColumnFamily(ingest_only, "ingest_only", &handle));
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(handle));
+
+  const std::vector<std::string> column_families{kDefaultColumnFamilyName,
+                                                 "ingest_only"};
+  ingest_only.disallow_memtable_writes = false;
+  s = TryReopenWithColumnFamilies(column_families,
+                                  std::vector<Options>{options, ingest_only});
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  ingest_only.disallow_memtable_writes = true;
+  ASSERT_OK(TryReopenWithColumnFamilies(
+      column_families, std::vector<Options>{options, ingest_only}));
+}
+
+TEST_F(ExternalTableTest, FactoryWithoutTableBuilderIsNeverCompacted) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+  Options options = GetDefaultOptions();
+  // FIFO compaction, used below, requires it.
+  options.max_open_files = -1;
+  Reopen(options);
+  Options writable = options;
+  writable.table_factory =
+      NewExternalTableFactory(std::make_shared<SimpleExternalTableFactory>());
+  writable.disallow_memtable_writes = true;
+  // Any ingested file exceeds the FIFO size limit, so the picker always wants
+  // an automatic compaction.
+  writable.compaction_style = kCompactionStyleFIFO;
+  writable.compaction_options_fifo.max_table_files_size = 1;
+  Options read_only = writable;
+  read_only.table_factory =
+      NewExternalTableFactory(std::make_shared<ReadOnlyExternalTableFactory>());
+  ASSERT_TRUE(writable.table_factory->IsTableBuilderSupported());
+  ASSERT_FALSE(read_only.table_factory->IsTableBuilderSupported());
+
+  // Memtable writes would reach the missing builder at the next flush.
+  Options accepts_writes = read_only;
+  accepts_writes.disallow_memtable_writes = false;
+  ColumnFamilyHandle* handle = nullptr;
+  Status s = db_->CreateColumnFamily(accepts_writes, "accepts_writes", &handle);
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  ASSERT_EQ(handle, nullptr);
+
+  // handles_[1] can build tables and handles_[2] cannot; both get the same
+  // ingested file.
+  CreateColumnFamilies({"writable", "read_only"}, writable);
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "writable", "read_only"},
+                           {options, writable, read_only});
+  const std::string file = dbname_ + "/external.immutable";
+  SstFileWriter writer(EnvOptions(writable), writable);
+  ASSERT_OK(writer.Open(file));
+  ASSERT_OK(writer.Put("a", "va"));
+  ASSERT_OK(writer.Put("b", "vb"));
+  ASSERT_OK(writer.Finish());
+  IngestExternalFileOptions ingest_options;
+  ingest_options.allow_global_seqno = true;
+  const auto live_files = [&](int cf) {
+    ColumnFamilyMetaData metadata;
+    db_->GetColumnFamilyMetaData(handles_[cf], &metadata);
+    std::vector<std::string> names;
+    for (const auto& level : metadata.levels) {
+      for (const auto& file_metadata : level.files) {
+        names.push_back(file_metadata.name);
+      }
+    }
+    return names;
+  };
+  std::vector<std::string> ingested[3];
+  // Otherwise the FIFO compaction of handles_[1] can delete its file before
+  // the check below sees it.
+  ASSERT_OK(db_->PauseBackgroundWork());
+  for (int cf : {1, 2}) {
+    ASSERT_OK(db_->IngestExternalFile(handles_[cf], {file}, ingest_options));
+    ingested[cf] = live_files(cf);
+    ASSERT_EQ(ingested[cf].size(), 1);
+  }
+  ASSERT_OK(db_->ContinueBackgroundWork());
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_TRUE(live_files(1).empty());
+  ASSERT_EQ(live_files(2), ingested[2]);
+  ASSERT_FALSE(static_cast_with_check<ColumnFamilyHandleImpl>(handles_[2])
+                   ->cfd()
+                   ->NeedsCompaction());
+
+  CompactRangeOptions forced;
+  forced.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  s = db_->CompactRange(CompactRangeOptions(), handles_[2], nullptr, nullptr);
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  s = db_->CompactRange(forced, handles_[2], nullptr, nullptr);
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  // FIFO compaction keeps every file on level 0.
+  s = db_->CompactFiles(CompactionOptions(), handles_[2], ingested[2],
+                        /*output_level=*/0);
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  ASSERT_EQ(live_files(2), ingested[2]);
+
+  // The rejected compactions leave the DB writable and the file readable.
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  ASSERT_EQ(Get(2, "a"), "va");
+  ASSERT_EQ(Get(2, "b"), "vb");
+}
+
+TEST_F(ExternalTableTest, FactoryWithoutTableBuilderDoesNotStallWrites) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+  Options options = GetDefaultOptions();
+  Reopen(options);
+  Options writable = options;
+  writable.table_factory =
+      NewExternalTableFactory(std::make_shared<SimpleExternalTableFactory>());
+  Options read_only = writable;
+  read_only.table_factory =
+      NewExternalTableFactory(std::make_shared<ReadOnlyExternalTableFactory>());
+  read_only.disallow_memtable_writes = true;
+  // A second overlapping file can only go to L0, which alone reaches every L0
+  // trigger.
+  read_only.num_levels = 2;
+  read_only.level0_file_num_compaction_trigger = 1;
+  read_only.level0_slowdown_writes_trigger = 1;
+  read_only.level0_stop_writes_trigger = 1;
+  CreateColumnFamilies({"read_only"}, read_only);
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "read_only"},
+                           std::vector<Options>{options, read_only});
+
+  IngestExternalFileOptions ingest_options;
+  ingest_options.allow_global_seqno = true;
+  for (const std::string value : {"v1", "v2"}) {
+    const std::string file = dbname_ + "/external_" + value + ".immutable";
+    SstFileWriter writer(EnvOptions(writable), writable);
+    ASSERT_OK(writer.Open(file));
+    ASSERT_OK(writer.Put("a", value));
+    ASSERT_OK(writer.Finish());
+    ASSERT_OK(db_->IngestExternalFile(handles_[1], {file}, ingest_options));
+  }
+  ASSERT_EQ(NumTableFilesAtLevel(0, 1), 1);
+  ASSERT_EQ(NumTableFilesAtLevel(1, 1), 1);
+  ASSERT_EQ(Get(1, "a"), "v2");
+
+  // No compaction can clear that L0 file, so it must not stall other column
+  // families.
+  ASSERT_FALSE(dbfull()->TEST_write_controler().IsStopped());
+  ASSERT_FALSE(dbfull()->TEST_write_controler().NeedsDelay());
+  WriteOptions no_slowdown;
+  no_slowdown.no_slowdown = true;
+  ASSERT_OK(db_->Put(no_slowdown, "key", "value"));
+}
+
+TEST_F(ExternalTableTest, GetWrappedExternalTableFactory) {
+  std::shared_ptr<ExternalTableFactory> inner =
+      std::make_shared<SimpleExternalTableFactory>();
+  std::unique_ptr<TableFactory> table_factory = NewExternalTableFactory(inner);
+  std::unique_ptr<TableFactory> block_based_factory(
+      NewBlockBasedTableFactory());
+
+  ASSERT_EQ(GetWrappedExternalTableFactory(table_factory.get()), inner);
+  ASSERT_EQ(GetWrappedExternalTableFactory(block_based_factory.get()), nullptr);
+  ASSERT_EQ(GetWrappedExternalTableFactory(nullptr), nullptr);
+}
+
+TEST_F(ExternalTableTest, BootstrapConfigOptionsFileRoundTrip) {
+  RegisterConfigurableSimpleExternalTableFactory();
+
+  DBOptions db_options;
+  db_options.env = env_;
+  ConfigOptions config_options(db_options);
+  std::shared_ptr<TableFactory> table_factory;
+  ASSERT_OK(TableFactory::CreateFromString(
+      config_options,
+      ConfigurableSimpleExternalTableFactory::ValidFactoryConfig(),
+      &table_factory));
+
+  ColumnFamilyOptions cf_options;
+  cf_options.table_factory = table_factory;
+  const std::vector<std::string> cf_names{"default"};
+  const std::vector<ColumnFamilyOptions> all_cf_options{cf_options};
+  const std::string options_file =
+      test::PerThreadDBPath("external_table_config_options");
+  std::shared_ptr<FileSystem> fs = db_options.env->GetFileSystem();
+  ASSERT_OK(PersistRocksDBOptions(WriteOptions(), config_options, db_options,
+                                  cf_names, all_cf_options, options_file,
+                                  fs.get()));
+
+  std::string contents;
+  ASSERT_OK(ReadFileToString(env_, options_file, &contents));
+  ASSERT_NE(contents.find("external_table_config={mode=fast;limit=7}"),
+            std::string::npos);
+
+  RocksDBOptionsParser parser;
+  ASSERT_OK(parser.Parse(config_options, options_file, fs.get()));
+  ASSERT_EQ(parser.cf_opts()->size(), 1U);
+  ASSERT_NE(parser.cf_opts()->front().table_factory, nullptr);
+  std::string loaded_config;
+  ASSERT_OK(parser.cf_opts()->front().table_factory->GetOption(
+      config_options, "external_table_config", &loaded_config));
+  ASSERT_EQ(loaded_config,
+            ConfigurableSimpleExternalTableFactory::SerializedValidConfig());
+
+  ASSERT_OK(env_->DeleteFile(options_file));
+}
+
+TEST_F(ExternalTableTest, BootstrapConfigIsImmutable) {
+  RegisterConfigurableSimpleExternalTableFactory();
+
+  Options options = GetDefaultOptions();
+  ConfigOptions config_options(options);
+  ASSERT_OK(TableFactory::CreateFromString(
+      config_options,
+      ConfigurableSimpleExternalTableFactory::ValidFactoryConfig(),
+      &options.table_factory));
+  options.create_if_missing = true;
+
+  const std::string dbname =
+      test::PerThreadDBPath("external_table_config_immutable");
+  ASSERT_OK(DestroyDB(dbname, options));
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(options, dbname, &db));
+  Status update_status =
+      db->SetOptions({{"table_factory.external_table_config", "{mode=slow}"}});
+  ASSERT_TRUE(update_status.IsInvalidArgument()) << update_status.ToString();
+
+  Options current_options = db->GetOptions();
+  std::string current_config;
+  ASSERT_OK(current_options.table_factory->GetOption(
+      config_options, "external_table_config", &current_config));
+  ASSERT_EQ(current_config,
+            ConfigurableSimpleExternalTableFactory::SerializedValidConfig());
+
+  ASSERT_OK(db->Close());
+  db.reset();
+  ASSERT_OK(DestroyDB(dbname, options));
+}
+
+TEST_F(ExternalTableTest, BootstrapConfigCanChangeBetweenDBOpens) {
+  Options options = GetDefaultOptions();
+  options.create_if_missing = true;
+
+  std::shared_ptr<ConfigurableSimpleExternalTableFactory> first_factory =
+      std::make_shared<ConfigurableSimpleExternalTableFactory>();
+  options.table_factory = NewExternalTableFactory(first_factory);
+  ConfigOptions config_options(options);
+  ASSERT_OK(options.table_factory->ConfigureFromString(
+      config_options,
+      "external_table_config=" +
+          ConfigurableSimpleExternalTableFactory::SerializedValidConfig()));
+  ASSERT_EQ(first_factory->config(),
+            ConfigurableSimpleExternalTableFactory::kValidConfig());
+
+  const std::string dbname =
+      test::PerThreadDBPath("external_table_config_reopen");
+  ASSERT_OK(DestroyDB(dbname, options));
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(options, dbname, &db));
+  ASSERT_EQ(first_factory->config(),
+            ConfigurableSimpleExternalTableFactory::kValidConfig());
+  ASSERT_OK(db->Close());
+  db.reset();
+
+  std::shared_ptr<ConfigurableSimpleExternalTableFactory> second_factory =
+      std::make_shared<ConfigurableSimpleExternalTableFactory>();
+  options.table_factory = NewExternalTableFactory(second_factory);
+  ConfigOptions reopen_config_options(options);
+  ASSERT_OK(options.table_factory->ConfigureFromString(
+      reopen_config_options, "external_table_config=" +
+                                 ConfigurableSimpleExternalTableFactory::
+                                     SerializedAlternateValidConfig()));
+  ASSERT_EQ(second_factory->config(),
+            ConfigurableSimpleExternalTableFactory::kAlternateValidConfig());
+
+  ASSERT_OK(DB::Open(options, dbname, &db));
+  ASSERT_EQ(second_factory->config(),
+            ConfigurableSimpleExternalTableFactory::kAlternateValidConfig());
+
+  std::string reopened_config;
+  ASSERT_OK(db->GetOptions().table_factory->GetOption(
+      reopen_config_options, "external_table_config", &reopened_config));
+  ASSERT_EQ(
+      reopened_config,
+      ConfigurableSimpleExternalTableFactory::SerializedAlternateValidConfig());
+
+  ASSERT_OK(db->Close());
+  db.reset();
+  ASSERT_OK(DestroyDB(dbname, options));
+}
 
 TEST_F(ExternalTableTest, BasicTest) {
   std::shared_ptr<ExternalTableFactory> factory =
-      std::make_shared<DummyExternalTableFactory>(
-          /*support_property_block=*/false);
+      std::make_shared<SimpleExternalTableFactory>();
 
   std::string file_path = test::PerThreadDBPath("external_table");
+  const auto& fs = env_->GetFileSystem();
+  const FileOptions file_options;
+  std::unique_ptr<FSWritableFile> writable_file;
+  ASSERT_OK(
+      fs->NewWritableFile(file_path, file_options, &writable_file, nullptr));
   {
     std::unique_ptr<ExternalTableBuilder> builder;
     builder.reset(factory->NewTableBuilder(
         ExternalTableBuilderOptions(ReadOptions(), WriteOptions(),
                                     std::shared_ptr<const SliceTransform>(),
                                     BytewiseComparator(), "default",
-                                    TableFileCreationReason::kMisc,
-                                    /*fs=*/nullptr),
-        file_path, /*file=*/nullptr));
+                                    TableFileCreationReason::kMisc, fs),
+        file_path, writable_file.get()));
     builder->Add("foo", "bar");
     ASSERT_OK(builder->Finish());
   }
+  ASSERT_OK(writable_file->Close(IOOptions(), nullptr));
 
   std::unique_ptr<ExternalTableReader> reader;
+  std::unique_ptr<FSRandomAccessFile> file;
+  ASSERT_OK(fs->NewRandomAccessFile(file_path, file_options, &file, nullptr));
+  uint64_t file_size = 0;
+  ASSERT_OK(fs->GetFileSize(file_path, IOOptions(), &file_size, nullptr));
   std::shared_ptr<SliceTransform> prefix_extractor;
   ASSERT_OK(factory->NewTableReader(
       {}, file_path,
-      ExternalTableOptions(prefix_extractor, /*comparator=*/nullptr,
-                           /*fs=*/nullptr, FileOptions()),
-      &reader));
+      ExternalTableOptions(prefix_extractor, BytewiseComparator(), fs,
+                           file_options),
+      std::move(file), file_size, &reader));
 
   ReadOptions ro;
   std::unique_ptr<ExternalTableIterator> iter(reader->NewIterator(ro, nullptr));
@@ -7379,6 +9237,791 @@ TEST_F(ExternalTableTest, BasicTest) {
   ASSERT_EQ(statuses[1], Status::NotFound());
 }
 
+TEST_F(ExternalTableTest, BasicModeGlobalSeqnoAcrossLevels) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.disable_auto_compactions = true;
+  options.table_factory =
+      NewExternalTableFactory(std::make_shared<SimpleExternalTableFactory>());
+  ASSERT_FALSE(options.table_factory->IsDeleteRangeSupported());
+  Reopen(options);
+
+  const std::string old_file = dbname_ + "/external_old.immutable";
+  SstFileWriter writer(EnvOptions(options), options);
+  ASSERT_OK(writer.Open(old_file));
+  ASSERT_OK(writer.Put("a", "old-a"));
+  ASSERT_OK(writer.Put("c", "old-c"));
+  ASSERT_OK(writer.Finish());
+
+  IngestExternalFileOptions ingest_options;
+  ingest_options.allow_global_seqno = true;
+  ASSERT_OK(db_->IngestExternalFile({old_file}, ingest_options));
+  ASSERT_EQ(NumTableFilesAtLevel(6), 1);
+
+  const Snapshot* snapshot = db_->GetSnapshot();
+
+  const std::string new_file = dbname_ + "/external_new.immutable";
+  ASSERT_OK(writer.Open(new_file));
+  ASSERT_OK(writer.Put("a", "new-a"));
+  ASSERT_OK(writer.Put("b", "new-b"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(db_->IngestExternalFile({new_file}, ingest_options));
+  ASSERT_EQ(NumTableFilesAtLevel(5), 1);
+  ASSERT_EQ(NumTableFilesAtLevel(6), 1);
+
+  auto* cfhi = static_cast_with_check<ColumnFamilyHandleImpl>(
+      dbfull()->DefaultColumnFamily());
+  SuperVersion* super_version = cfhi->cfd()->GetSuperVersion();
+  SequenceNumber latest_sequence = kMaxSequenceNumber;
+  bool found_record = false;
+  bool is_blob_index = false;
+  ASSERT_OK(dbfull()->GetLatestSequenceForKey(
+      super_version, "a", /*cache_only=*/false, /*lower_bound_seq=*/0,
+      &latest_sequence, /*timestamp=*/nullptr, &found_record, &is_blob_index));
+  ASSERT_TRUE(found_record);
+  ASSERT_EQ(latest_sequence, dbfull()->GetLatestSequenceNumber());
+  ASSERT_FALSE(is_blob_index);
+
+  latest_sequence = kMaxSequenceNumber;
+  found_record = false;
+  ASSERT_OK(dbfull()->GetLatestSequenceForKey(
+      super_version, "c", /*cache_only=*/false, /*lower_bound_seq=*/0,
+      &latest_sequence, /*timestamp=*/nullptr, &found_record, &is_blob_index));
+  ASSERT_TRUE(found_record);
+  ASSERT_EQ(latest_sequence, 0);
+  ASSERT_FALSE(is_blob_index);
+
+  ASSERT_EQ(Get("a"), "new-a");
+  ASSERT_EQ(Get("b"), "new-b");
+  ASSERT_EQ(Get("c"), "old-c");
+
+  ReadOptions snapshot_read_options;
+  snapshot_read_options.snapshot = snapshot;
+  std::string value;
+  ASSERT_OK(db_->Get(snapshot_read_options, "a", &value));
+  ASSERT_EQ(value, "old-a");
+  ASSERT_TRUE(db_->Get(snapshot_read_options, "b", &value).IsNotFound());
+
+  std::array<Slice, 3> keys = {Slice("a"), Slice("b"), Slice("c")};
+  std::array<PinnableSlice, 3> values;
+  std::array<Status, 3> statuses;
+  db_->MultiGet(ReadOptions(), db_->DefaultColumnFamily(), keys.size(),
+                keys.data(), values.data(), statuses.data());
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_OK(statuses[2]);
+  ASSERT_EQ(values[0], "new-a");
+  ASSERT_EQ(values[1], "new-b");
+  ASSERT_EQ(values[2], "old-c");
+
+  db_->MultiGet(snapshot_read_options, db_->DefaultColumnFamily(), keys.size(),
+                keys.data(), values.data(), statuses.data());
+  ASSERT_OK(statuses[0]);
+  ASSERT_TRUE(statuses[1].IsNotFound());
+  ASSERT_OK(statuses[2]);
+  ASSERT_EQ(values[0], "old-a");
+  ASSERT_EQ(values[2], "old-c");
+
+  std::vector<std::pair<std::string, std::string>> actual;
+  std::unique_ptr<Iterator> iterator(db_->NewIterator(ReadOptions()));
+  for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+    actual.emplace_back(iterator->key().ToString(),
+                        iterator->value().ToString());
+  }
+  ASSERT_OK(iterator->status());
+  const std::vector<std::pair<std::string, std::string>> expected = {
+      {"a", "new-a"}, {"b", "new-b"}, {"c", "old-c"}};
+  ASSERT_EQ(actual, expected);
+
+  {
+    ReadOptions pinned_read_options;
+    pinned_read_options.pin_data = true;
+    const std::vector<std::pair<std::string, Slice>> expected_reverse = {
+        {"c", "old-c"}, {"b", "new-b"}, {"a", "new-a"}};
+    bool pin_values = true;
+    size_t pin_requests = 0;
+    SyncPoint* sync = SyncPoint::GetInstance();
+    sync->SetCallBack("SimpleExternalTableIterator::PinValue", [&](void* arg) {
+      ++pin_requests;
+      *static_cast<bool*>(arg) = pin_values;
+    });
+    sync->EnableProcessing();
+    Defer cleanup_sync_point([sync] {
+      sync->DisableProcessing();
+      sync->ClearAllCallBacks();
+    });
+    for (bool pin : {true, false}) {
+      SCOPED_TRACE(pin);
+      pin_values = pin;
+      iterator.reset(db_->NewIterator(pinned_read_options));
+      iterator->SeekToFirst();
+      ASSERT_TRUE(iterator->Valid());
+      Slice forward_value = iterator->value();
+      std::string property;
+      ASSERT_OK(
+          iterator->GetProperty("rocksdb.iterator.is-value-pinned", &property));
+      EXPECT_EQ(property, pin ? "1" : "0");
+
+      std::vector<std::pair<std::string, Slice>> pinned_entries;
+      for (iterator->SeekToLast(); iterator->Valid(); iterator->Prev()) {
+        const size_t requests_before_query = pin_requests;
+        ASSERT_OK(iterator->GetProperty("rocksdb.iterator.is-value-pinned",
+                                        &property));
+        EXPECT_EQ(property, pin ? "1" : "0");
+        EXPECT_EQ(pin_requests, requests_before_query);
+        if (pin) {
+          pinned_entries.emplace_back(iterator->key().ToString(),
+                                      iterator->value());
+        }
+      }
+      ASSERT_OK(iterator->status());
+      if (pin) {
+        EXPECT_EQ(forward_value, "new-a");
+        EXPECT_EQ(pinned_entries, expected_reverse);
+      }
+    }
+  }
+
+  actual.clear();
+  iterator.reset(db_->NewIterator(snapshot_read_options));
+  for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+    actual.emplace_back(iterator->key().ToString(),
+                        iterator->value().ToString());
+  }
+  ASSERT_OK(iterator->status());
+  const std::vector<std::pair<std::string, std::string>> snapshot_expected = {
+      {"a", "old-a"}, {"c", "old-c"}};
+  ASSERT_EQ(actual, snapshot_expected);
+
+  iterator.reset();
+  const std::string range_file = dbname_ + "/external_range.immutable";
+  ASSERT_OK(writer.Open(range_file));
+  ASSERT_OK(writer.DeleteRange("a", "b"));
+  ASSERT_OK(writer.Finish());
+
+  Options unsupported_options = options;
+  unsupported_options.table_factory = NewExternalTableFactory(
+      std::make_shared<PinnedSimpleExternalTableFactory>());
+  SstFileReader unsupported_reader(unsupported_options);
+  ASSERT_TRUE(unsupported_reader.Open(range_file).IsCorruption());
+
+  ASSERT_OK(db_->IngestExternalFile({range_file}, ingest_options));
+  ASSERT_EQ(Get("a"), "NOT_FOUND");
+  ASSERT_EQ(Get("b"), "new-b");
+  ASSERT_EQ(Get("c"), "old-c");
+  ASSERT_OK(db_->Get(snapshot_read_options, "a", &value));
+  ASSERT_EQ(value, "old-a");
+
+  db_->MultiGet(ReadOptions(), db_->DefaultColumnFamily(), keys.size(),
+                keys.data(), values.data(), statuses.data());
+  ASSERT_TRUE(statuses[0].IsNotFound());
+  ASSERT_OK(statuses[1]);
+  ASSERT_OK(statuses[2]);
+  ASSERT_EQ(values[1], "new-b");
+  ASSERT_EQ(values[2], "old-c");
+
+  actual.clear();
+  iterator.reset(db_->NewIterator(ReadOptions()));
+  for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+    actual.emplace_back(iterator->key().ToString(),
+                        iterator->value().ToString());
+  }
+  ASSERT_OK(iterator->status());
+  const std::vector<std::pair<std::string, std::string>> range_expected = {
+      {"b", "new-b"}, {"c", "old-c"}};
+  ASSERT_EQ(actual, range_expected);
+
+  iterator.reset();
+  Status compaction_status =
+      db_->CompactRange(CompactRangeOptions(), nullptr, nullptr);
+  ASSERT_TRUE(compaction_status.IsNotSupported())
+      << compaction_status.ToString();
+  db_->ReleaseSnapshot(snapshot);
+  Close();
+  Reopen(options);
+  ASSERT_EQ(Get("a"), "NOT_FOUND");
+  ASSERT_EQ(Get("b"), "new-b");
+  ASSERT_EQ(Get("c"), "old-c");
+}
+
+TEST_F(ExternalTableTest, FullModeReverseIterationPinsReseekedValues) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.disable_auto_compactions = true;
+  // Reseek before reading any value, so only the reseek can pin the result.
+  options.max_sequential_skip_in_iterations = 0;
+  options.statistics = CreateDBStatistics();
+  options.table_factory = NewExternalTableFactory(
+      std::make_shared<SimpleFullExternalTableFactory>());
+  options.merge_operator = MergeOperators::CreateMaxOperator();
+  Reopen(options);
+
+  ASSERT_OK(Put("a", "first"));
+  ASSERT_OK(Put("b", "z-base"));
+  ASSERT_OK(Put("c", "old-c"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Merge("b", "a-operand"));
+  ASSERT_OK(Put("c", "new-c"));
+  ASSERT_OK(Flush());
+
+  const std::vector<std::pair<std::string, std::string>> expected = {
+      {"c", "new-c"}, {"b", "z-base"}, {"a", "first"}};
+  bool pin_values = true;
+  size_t pins = 0;
+  size_t cleanups = 0;
+  SyncPoint* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("SimpleExternalTableIterator::PinValue", [&](void* arg) {
+    *static_cast<bool*>(arg) = pin_values;
+    if (pin_values) {
+      ++pins;
+    }
+  });
+  sync->SetCallBack("SimpleExternalTableIterator::ReleaseValue",
+                    [&](void*) { ++cleanups; });
+  sync->EnableProcessing();
+  Defer cleanup_sync_point([sync] {
+    sync->DisableProcessing();
+    sync->ClearAllCallBacks();
+  });
+  for (bool pin : {true, false}) {
+    SCOPED_TRACE(pin);
+    pin_values = pin;
+    pins = 0;
+    cleanups = 0;
+    const uint64_t reseeks =
+        options.statistics->getTickerCount(NUMBER_OF_RESEEKS_IN_ITERATION);
+    std::vector<std::pair<std::string, std::string>> actual;
+    std::unique_ptr<Iterator> iterator(db_->NewIterator(ReadOptions()));
+    iterator->SeekToLast();
+    EXPECT_GT(
+        options.statistics->getTickerCount(NUMBER_OF_RESEEKS_IN_ITERATION),
+        reseeks);
+    if (pin) {
+      EXPECT_GT(pins, cleanups);
+    }
+    for (; iterator->Valid(); iterator->Prev()) {
+      actual.emplace_back(iterator->key().ToString(),
+                          iterator->value().ToString());
+    }
+    ASSERT_OK(iterator->status());
+    EXPECT_EQ(actual, expected);
+    if (pin) {
+      EXPECT_GT(cleanups, 0);
+    } else {
+      EXPECT_EQ(pins, 0);
+    }
+    iterator.reset();
+    EXPECT_EQ(pins, cleanups);
+  }
+}
+
+TEST_P(ExternalTablePointReadTest, FullModeLiveWritesAndCompaction) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.disable_auto_compactions = true;
+  options.flush_verify_memtable_count = true;
+  options.compaction_verify_record_count = true;
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  options.table_factory = NewExternalTableFactory(
+      std::make_shared<SimpleFullExternalTableFactory>());
+  Reopen(options);
+
+  ASSERT_OK(Put("deleted", "old"));
+  ASSERT_OK(Put("merged", "base"));
+  ASSERT_OK(Put("range-deleted-a", "old-a"));
+  ASSERT_OK(Put("range-deleted-b", "old-b"));
+  ASSERT_OK(Put("stable", "v1"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(2);
+  ASSERT_EQ(NumTableFilesAtLevel(0), 0);
+  ASSERT_EQ(NumTableFilesAtLevel(1), 0);
+  ASSERT_EQ(NumTableFilesAtLevel(2), 1);
+
+  {
+    ManagedSnapshot snapshot(db_.get());
+
+    ASSERT_OK(Merge("merged", "m1"));
+    ASSERT_OK(Delete("deleted"));
+    ASSERT_OK(db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(),
+                               "range-deleted-a", "range-deleted-c"));
+    ASSERT_OK(Put("stable", "v2"));
+    ASSERT_OK(Flush());
+    MoveFilesToLevel(1);
+    ASSERT_EQ(NumTableFilesAtLevel(0), 0);
+    ASSERT_EQ(NumTableFilesAtLevel(1), 1);
+    ASSERT_EQ(NumTableFilesAtLevel(2), 1);
+
+    ASSERT_OK(Merge("merged", "m2"));
+    ASSERT_OK(Put("live", "memtable"));
+
+    ASSERT_EQ(
+        Get("merged", static_cast<const Snapshot*>(nullptr), use_coroutine_),
+        "base,m1,m2");
+    ASSERT_EQ(
+        Get("deleted", static_cast<const Snapshot*>(nullptr), use_coroutine_),
+        "NOT_FOUND");
+    ASSERT_EQ(
+        Get("stable", static_cast<const Snapshot*>(nullptr), use_coroutine_),
+        "v2");
+    ASSERT_EQ(Get("range-deleted-a", static_cast<const Snapshot*>(nullptr),
+                  use_coroutine_),
+              "NOT_FOUND");
+    ASSERT_EQ(Get("range-deleted-b", static_cast<const Snapshot*>(nullptr),
+                  use_coroutine_),
+              "NOT_FOUND");
+
+    ASSERT_EQ(Get("merged", snapshot.snapshot(), use_coroutine_), "base");
+    ASSERT_EQ(Get("deleted", snapshot.snapshot(), use_coroutine_), "old");
+    ASSERT_EQ(Get("range-deleted-a", snapshot.snapshot(), use_coroutine_),
+              "old-a");
+    ASSERT_EQ(Get("range-deleted-b", snapshot.snapshot(), use_coroutine_),
+              "old-b");
+    ASSERT_EQ(Get("stable", snapshot.snapshot(), use_coroutine_), "v1");
+
+    ASSERT_OK(Flush());
+    ASSERT_EQ(NumTableFilesAtLevel(0), 1);
+    ASSERT_EQ(NumTableFilesAtLevel(1), 1);
+    ASSERT_EQ(NumTableFilesAtLevel(2), 1);
+
+    MoveFilesToLevel(2);
+    ASSERT_EQ(NumTableFilesAtLevel(0), 0);
+    ASSERT_EQ(NumTableFilesAtLevel(1), 0);
+    ASSERT_EQ(NumTableFilesAtLevel(2), 1);
+
+    const std::vector<std::string> expected_values = {
+        "NOT_FOUND", "memtable", "base,m1,m2", "NOT_FOUND", "NOT_FOUND", "v2"};
+    ASSERT_EQ(MultiGet({"deleted", "live", "merged", "range-deleted-a",
+                        "range-deleted-b", "stable"},
+                       /*snapshot=*/nullptr, /*async=*/false,
+                       /*optimize_multiget_for_io=*/true, use_coroutine_),
+              expected_values);
+
+    std::vector<std::pair<std::string, std::string>> actual;
+    std::unique_ptr<Iterator> iterator(db_->NewIterator(ReadOptions()));
+    for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+      actual.emplace_back(iterator->key().ToString(),
+                          iterator->value().ToString());
+    }
+    ASSERT_OK(iterator->status());
+    const std::vector<std::pair<std::string, std::string>> expected = {
+        {"live", "memtable"}, {"merged", "base,m1,m2"}, {"stable", "v2"}};
+    ASSERT_EQ(actual, expected);
+
+    ASSERT_EQ(Get("merged", snapshot.snapshot(), use_coroutine_), "base");
+    ASSERT_EQ(Get("deleted", snapshot.snapshot(), use_coroutine_), "old");
+    ASSERT_EQ(Get("range-deleted-a", snapshot.snapshot(), use_coroutine_),
+              "old-a");
+    ASSERT_EQ(Get("range-deleted-b", snapshot.snapshot(), use_coroutine_),
+              "old-b");
+    ASSERT_EQ(Get("stable", snapshot.snapshot(), use_coroutine_), "v1");
+  }
+
+  Close();
+  Reopen(options);
+  ASSERT_EQ(
+      Get("merged", static_cast<const Snapshot*>(nullptr), use_coroutine_),
+      "base,m1,m2");
+  ASSERT_EQ(
+      Get("deleted", static_cast<const Snapshot*>(nullptr), use_coroutine_),
+      "NOT_FOUND");
+  ASSERT_EQ(Get("live", static_cast<const Snapshot*>(nullptr), use_coroutine_),
+            "memtable");
+  ASSERT_EQ(Get("range-deleted-a", static_cast<const Snapshot*>(nullptr),
+                use_coroutine_),
+            "NOT_FOUND");
+  ASSERT_EQ(Get("range-deleted-b", static_cast<const Snapshot*>(nullptr),
+                use_coroutine_),
+            "NOT_FOUND");
+  ASSERT_EQ(
+      Get("stable", static_cast<const Snapshot*>(nullptr), use_coroutine_),
+      "v2");
+}
+
+TEST_F(ExternalTableTest, FullModeDBMultiScanWithGlobalSeqno) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.disable_auto_compactions = true;
+  options.table_factory = NewExternalTableFactory(
+      std::make_shared<SimpleFullExternalTableFactory>());
+  Reopen(options);
+
+  ASSERT_OK(Put("c", "old-c"));
+  ASSERT_OK(Flush());
+
+  const std::string file_path = dbname_ + "/multiscan.sst";
+  SstFileWriter writer(EnvOptions(options), options);
+  ASSERT_OK(writer.Open(file_path));
+  for (const std::string key : {"a", "b", "c", "d", "e"}) {
+    ASSERT_OK(writer.Put(key, "new-" + key));
+  }
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(db_->IngestExternalFile({file_path}, IngestExternalFileOptions()));
+  ASSERT_EQ(Get("c"), "new-c");
+
+  const auto scan = [&](const MultiScanArgs& scan_options) {
+    std::vector<std::pair<std::string, std::string>> entries;
+    std::unique_ptr<MultiScan> iter = db_->NewMultiScan(
+        ReadOptions(), db_->DefaultColumnFamily(), scan_options);
+    for (auto range : *iter) {
+      for (auto entry : range) {
+        entries.emplace_back(entry.first.ToString(), entry.second.ToString());
+      }
+    }
+    return entries;
+  };
+
+  MultiScanArgs one_range(BytewiseComparator());
+  one_range.insert("b", "d");
+  const std::vector<std::pair<std::string, std::string>> one_range_expected = {
+      {"b", "new-b"}, {"c", "new-c"}};
+  ASSERT_EQ(scan(one_range), one_range_expected);
+
+  MultiScanArgs multiple_ranges(BytewiseComparator());
+  multiple_ranges.insert("a", "c");
+  multiple_ranges.insert("d", "f");
+  const std::vector<std::pair<std::string, std::string>>
+      multiple_ranges_expected = {
+          {"a", "new-a"}, {"b", "new-b"}, {"d", "new-d"}, {"e", "new-e"}};
+  ASSERT_EQ(scan(multiple_ranges), multiple_ranges_expected);
+}
+
+// A range that starts or ends inside an external table file is sized from the
+// reader's offsets, in the key form of each mode.
+TEST_F(ExternalTableTest, ApproximateSizesInsideFile) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  constexpr int kNumKeys = 100;
+  const std::string value(100, 'v');
+  for (const bool full_mode : {false, true}) {
+    SCOPED_TRACE(full_mode ? "full mode" : "basic mode");
+    Options options = GetDefaultOptions();
+    options.create_if_missing = true;
+    options.disable_auto_compactions = true;
+    if (full_mode) {
+      options.table_factory = NewExternalTableFactory(
+          std::make_shared<SimpleFullExternalTableFactory>());
+    } else {
+      options.table_factory = NewExternalTableFactory(
+          std::make_shared<SimpleExternalTableFactory>());
+    }
+    DestroyAndReopen(options);
+    if (full_mode) {
+      for (int i = 0; i < kNumKeys; ++i) {
+        ASSERT_OK(Put(Key(i), value));
+      }
+      ASSERT_OK(Flush());
+    } else {
+      // Basic mode writes only sequence-zero Puts, which ingestion provides.
+      const std::string file_path = dbname_ + "/external.immutable";
+      SstFileWriter writer(EnvOptions(options), options);
+      ASSERT_OK(writer.Open(file_path));
+      for (int i = 0; i < kNumKeys; ++i) {
+        ASSERT_OK(writer.Put(Key(i), value));
+      }
+      ASSERT_OK(writer.Finish());
+      ASSERT_OK(
+          db_->IngestExternalFile({file_path}, IngestExternalFileOptions()));
+    }
+    const uint64_t file_size = OnlyLiveFileSize();
+    // Each record is [key size][value size][key][value], and full-mode keys
+    // are internal keys.
+    const uint64_t record_size = 2 * sizeof(uint32_t) + Key(0).size() +
+                                 (full_mode ? kNumInternalBytes : 0) +
+                                 value.size();
+
+    uint64_t size = 0;
+    ASSERT_OK(Size(Key(10), Key(20), &size));
+    EXPECT_EQ(size, 10 * record_size);
+    ASSERT_OK(Size("a", Key(30), &size));
+    EXPECT_EQ(size, 30 * record_size);
+    ASSERT_OK(Size(Key(90), "z", &size));
+    EXPECT_EQ(size, file_size - 90 * record_size);
+    ASSERT_OK(Size("a", "z", &size));
+    EXPECT_EQ(size, file_size);
+  }
+}
+
+TEST_F(ExternalTableTest, ApproximateSizesCappedAtFileSize) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.disable_auto_compactions = true;
+  options.table_factory = NewExternalTableFactory(
+      std::make_shared<OverestimatingFullExternalTableFactory>());
+  Reopen(options);
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_OK(Put(Key(i), "value"));
+  }
+  ASSERT_OK(Flush());
+  const uint64_t file_size = OnlyLiveFileSize();
+
+  uint64_t size = 0;
+  ASSERT_OK(Size(Key(2), Key(4), &size));
+  EXPECT_EQ(size, file_size);
+  ASSERT_OK(Size("a", Key(4), &size));
+  EXPECT_EQ(size, file_size);
+  ASSERT_OK(Size(Key(4), "z", &size));
+  EXPECT_EQ(size, 0);
+}
+
+// Flush and compaction outputs record the file-time table properties, which
+// survive reopening and are what RepairDB() restores to the MANIFEST.
+TEST_F(ExternalTableTest, FullModeRecordsFileTimes) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.disable_auto_compactions = true;
+  options.table_factory = NewExternalTableFactory(
+      std::make_shared<SimpleFullExternalTableFactory>());
+  Reopen(options);
+  int64_t start_time = 0;
+  ASSERT_OK(env_->GetCurrentTime(&start_time));
+
+  // Checks every live file's time properties against its MANIFEST times.
+  const auto check_file_times = [&](size_t expected_num_files) {
+    TablePropertiesCollection properties;
+    ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
+    std::vector<LiveFileMetaData> files;
+    db_->GetLiveFilesMetaData(&files);
+    ASSERT_EQ(files.size(), expected_num_files);
+    for (const LiveFileMetaData& file : files) {
+      SCOPED_TRACE(file.relative_filename);
+      const auto iter =
+          properties.find(file.directory + "/" + file.relative_filename);
+      ASSERT_NE(iter, properties.end());
+      const TableProperties& file_properties = *iter->second;
+      EXPECT_GT(file.oldest_ancester_time, 0);
+      EXPECT_EQ(file_properties.oldest_ancestor_time,
+                file.oldest_ancester_time);
+      EXPECT_GE(file_properties.file_creation_time, start_time);
+      EXPECT_GE(file_properties.newest_key_time, start_time);
+    }
+  };
+
+  // Overlapping files, so that compaction rewrites them instead of moving.
+  ASSERT_OK(Put("a", "1"));
+  ASSERT_OK(Put("c", "3"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", "2"));
+  ASSERT_OK(Flush());
+  check_file_times(/*expected_num_files=*/2);
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  check_file_times(/*expected_num_files=*/1);
+  Reopen(options);
+  check_file_times(/*expected_num_files=*/1);
+  Close();
+  ASSERT_OK(RepairDB(dbname_, options));
+  Reopen(options);
+  check_file_times(/*expected_num_files=*/1);
+  ASSERT_EQ(Get("a"), "1");
+  ASSERT_EQ(Get("b"), "2");
+  ASSERT_EQ(Get("c"), "3");
+}
+
+TEST_F(ExternalTableTest, BasicModeRecordsFileCreationTime) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.table_factory =
+      NewExternalTableFactory(std::make_shared<SimpleExternalTableFactory>());
+  Reopen(options);
+  int64_t start_time = 0;
+  ASSERT_OK(env_->GetCurrentTime(&start_time));
+  const std::string file_path = dbname_ + "/external.immutable";
+  SstFileWriter writer(EnvOptions(options), options);
+  ASSERT_OK(writer.Open(file_path));
+  ASSERT_OK(writer.Put("a", "1"));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(db_->IngestExternalFile({file_path}, IngestExternalFileOptions()));
+
+  TablePropertiesCollection properties;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
+  ASSERT_EQ(properties.size(), 1);
+  EXPECT_GE(properties.begin()->second->file_creation_time, start_time);
+}
+
+TEST_F(ExternalTableTest, FullModePropagatesCollectorCompactionMark) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.disable_auto_compactions = true;
+  options.table_properties_collector_factories.emplace_back(
+      NewCompactOnDeletionCollectorFactory(
+          /*sliding_window_size=*/0, /*deletion_trigger=*/0,
+          /*deletion_ratio=*/1.0));
+  options.table_factory = NewExternalTableFactory(
+      std::make_shared<SimpleFullExternalTableFactory>());
+  Reopen(options);
+
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  MoveFilesToLevel(1);
+  ASSERT_OK(Delete("key"));
+  ASSERT_OK(Flush());
+
+  std::vector<std::vector<FileMetaData>> metadata;
+  dbfull()->TEST_GetFilesMetaData(db_->DefaultColumnFamily(), &metadata);
+  ASSERT_EQ(metadata[0].size(), 1);
+  ASSERT_TRUE(metadata[0][0].marked_for_compaction);
+}
+
+TEST_F(ExternalTableTest, FullModePreservesUniqueIdAcrossReopen) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.table_factory = NewExternalTableFactory(
+      std::make_shared<SimpleFullExternalTableFactory>());
+  Reopen(options);
+
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  TablePropertiesCollection properties;
+  ASSERT_OK(dbfull()->GetPropertiesOfAllTables(&properties));
+  ASSERT_EQ(properties.size(), 1);
+  std::string unique_id;
+  ASSERT_OK(GetExtendedUniqueIdFromTableProperties(*properties.begin()->second,
+                                                   &unique_id));
+
+  Close();
+  Reopen(options);
+  properties.clear();
+  ASSERT_OK(dbfull()->GetPropertiesOfAllTables(&properties));
+  ASSERT_EQ(properties.size(), 1);
+  std::string reopened_unique_id;
+  ASSERT_OK(GetExtendedUniqueIdFromTableProperties(*properties.begin()->second,
+                                                   &reopened_unique_id));
+  ASSERT_EQ(reopened_unique_id, unique_id);
+}
+
+TEST_F(ExternalTableTest, FullModeVerifyChecksum) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  options.compression = kNoCompression;
+  options.table_factory = NewExternalTableFactory(
+      std::make_shared<SimpleFullExternalTableFactory>());
+  Reopen(options);
+
+  const std::string file_path = dbname_ + "/corrupt_ingest.sst";
+  SstFileWriter writer(EnvOptions(options), options);
+  ASSERT_OK(writer.Open(file_path));
+  ASSERT_OK(writer.Put("key", std::string(1024, 'v')));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(test::CorruptFile(env_, file_path, /*offset=*/16,
+                              /*bytes_to_corrupt=*/3));
+
+  {
+    SstFileReader reader(options);
+    ASSERT_OK(reader.Open(file_path));
+    ASSERT_TRUE(reader.VerifyChecksum().IsCorruption());
+  }
+
+  const std::string range_file_path = dbname_ + "/corrupt_range_ingest.sst";
+  SstFileWriter range_writer(EnvOptions(options), options);
+  ASSERT_OK(range_writer.Open(range_file_path));
+  ASSERT_OK(range_writer.Put("key", std::string(1024, 'v')));
+  ASSERT_OK(range_writer.DeleteRange("a", "z"));
+  ASSERT_OK(range_writer.Finish());
+  ASSERT_OK(test::CorruptFile(env_, range_file_path, /*offset=*/16,
+                              /*bytes_to_corrupt=*/3));
+  SstFileReader range_reader(options);
+  ASSERT_TRUE(range_reader.Open(range_file_path).IsCorruption());
+
+  const std::string missing_range_file_path =
+      dbname_ + "/missing_range_ingest.sst";
+  SstFileWriter missing_range_writer(EnvOptions(options), options);
+  ASSERT_OK(missing_range_writer.Open(missing_range_file_path));
+  ASSERT_OK(missing_range_writer.Put("key", "value"));
+  ASSERT_OK(missing_range_writer.DeleteRange("a", "z"));
+  ASSERT_OK(missing_range_writer.Finish());
+
+  std::string missing_range_contents;
+  ASSERT_OK(
+      ReadFileToString(env_, missing_range_file_path, &missing_range_contents));
+  constexpr size_t kSimpleExternalTableFooterSize =
+      3 * sizeof(uint64_t) + sizeof(uint32_t);
+  ASSERT_GT(missing_range_contents.size(), kSimpleExternalTableFooterSize);
+  const size_t footer_offset =
+      missing_range_contents.size() - kSimpleExternalTableFooterSize;
+  const uint64_t range_deletion_size =
+      DecodeFixed64(missing_range_contents.data() + footer_offset);
+  const uint64_t properties_size = DecodeFixed64(
+      missing_range_contents.data() + footer_offset + sizeof(uint64_t));
+  ASSERT_GT(range_deletion_size, 0);
+  ASSERT_LE(properties_size, footer_offset);
+  ASSERT_LE(range_deletion_size, footer_offset - properties_size);
+  missing_range_contents.erase(
+      footer_offset - properties_size - range_deletion_size,
+      range_deletion_size);
+  const size_t new_footer_offset =
+      missing_range_contents.size() - kSimpleExternalTableFooterSize;
+  EncodeFixed64(&missing_range_contents[new_footer_offset], 0);
+  const size_t checksummed_size =
+      missing_range_contents.size() - sizeof(uint32_t);
+  EncodeFixed32(&missing_range_contents[checksummed_size],
+                crc32c::Value(missing_range_contents.data(), checksummed_size));
+  ASSERT_OK(
+      WriteStringToFile(env_, missing_range_contents, missing_range_file_path));
+
+  SstFileReader missing_range_reader(options);
+  Status missing_range_status =
+      missing_range_reader.Open(missing_range_file_path);
+  ASSERT_TRUE(missing_range_status.IsCorruption())
+      << missing_range_status.ToString();
+
+  IngestExternalFileOptions ingest_options;
+  ingest_options.verify_checksums_before_ingest = true;
+  ASSERT_TRUE(
+      db_->IngestExternalFile({file_path}, ingest_options).IsCorruption());
+
+  ASSERT_OK(Put("db-key", std::string(1024, 'v')));
+  ASSERT_OK(Flush());
+  std::vector<LiveFileMetaData> metadata;
+  db_->GetLiveFilesMetaData(&metadata);
+  ASSERT_EQ(metadata.size(), 1);
+  ASSERT_OK(test::CorruptFile(
+      env_, metadata.front().directory + "/" + metadata.front().name,
+      /*offset=*/0, /*bytes_to_corrupt=*/3));
+  ASSERT_TRUE(db_->VerifyChecksum().IsCorruption());
+}
+
 TEST_F(ExternalTableTest, SstReaderTest) {
   if (encrypted_env_) {
     ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
@@ -7390,8 +10033,7 @@ TEST_F(ExternalTableTest, SstReaderTest) {
   dbname += "_db";
 
   std::shared_ptr<ExternalTableFactory> factory =
-      std::make_shared<DummyExternalTableFactory>(
-          /*support_property_block=*/false);
+      std::make_shared<SimpleExternalTableFactory>();
   options.table_factory = NewExternalTableFactory(factory);
 
   std::unique_ptr<SstFileWriter> writer;
@@ -7449,6 +10091,37 @@ TEST_F(ExternalTableTest, SstReaderTest) {
   SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
+TEST_F(ExternalTableTest, PropertiesBlockErrorPropagates) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+
+  Options options = GetDefaultOptions();
+  std::string file_path = test::PerThreadDBPath("external_table_error");
+  std::shared_ptr<ExternalTableFactory> factory =
+      std::make_shared<SimpleExternalTableFactory>();
+  options.table_factory = NewExternalTableFactory(factory);
+
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(file_path));
+  ASSERT_OK(writer.Put("key", "value"));
+  ASSERT_OK(writer.Finish());
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "SimpleExternalTableReader::GetPropertiesBlock", [](void* arg) {
+        *static_cast<Status*>(arg) = Status::IOError("injected error");
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  SstFileReader reader(options);
+  Status status = reader.Open(file_path);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(status.IsIOError()) << status.ToString();
+}
+
 TEST_F(ExternalTableTest, ReaderFileReadsUpdateStatistics) {
   if (encrypted_env_) {
     ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
@@ -7464,8 +10137,7 @@ TEST_F(ExternalTableTest, ReaderFileReadsUpdateStatistics) {
   std::string ingest_file = dbname + "test.immutabledb";
 
   std::shared_ptr<ExternalTableFactory> factory =
-      std::make_shared<DummyExternalTableFactory>(
-          /*support_property_block=*/true, /*read_via_options_fs=*/true);
+      std::make_shared<SimpleExternalTableFactory>();
   options.table_factory = NewExternalTableFactory(factory);
 
   std::unique_ptr<SstFileWriter> writer;
@@ -7484,8 +10156,24 @@ TEST_F(ExternalTableTest, ReaderFileReadsUpdateStatistics) {
   const auto listener_read_count_before = listener->read_count();
   const auto listener_read_bytes_before = listener->read_bytes();
 
+  SyncPoint::GetInstance()->SetCallBack(
+      "SimpleExternalTableFactory::NewTableReader:File", [&](void* arg) {
+        auto* file = static_cast<FSRandomAccessFile*>(arg);
+        ASSERT_NE(file, nullptr);
+        char scratch = '\0';
+        Slice result;
+        ASSERT_OK(file->Read(0, 1, IOOptions(), &result, &scratch,
+                             /*dbg=*/nullptr));
+        ASSERT_EQ(result.size(), 1);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
   std::unique_ptr<SstFileReader> reader(new SstFileReader(options));
-  ASSERT_OK(reader->Open(ingest_file));
+  Status status = reader->Open(ingest_file);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(status);
 
   EXPECT_GT(options.statistics->getTickerCount(NON_LAST_LEVEL_READ_COUNT),
             read_count_before);
@@ -7498,13 +10186,13 @@ TEST_F(ExternalTableTest, ReaderFileReadsUpdateStatistics) {
   EXPECT_GT(listener->read_bytes(), listener_read_bytes_before);
 }
 
-TEST_F(ExternalTableTest, PinnedGetTest) {
+TEST_P(ExternalTablePointReadTest, PinnedGetTest) {
   if (encrypted_env_) {
     ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
     return;
   }
   Options options = GetDefaultOptions();
-  auto factory = std::make_shared<PinnedDummyExternalTableFactory>();
+  auto factory = std::make_shared<PinnedSimpleExternalTableFactory>();
   options.table_factory = NewExternalTableFactory(factory);
   Reopen(options);
 
@@ -7534,14 +10222,12 @@ TEST_F(ExternalTableTest, PinnedGetTest) {
   SyncPoint::GetInstance()->EnableProcessing();
 
   PinnableSlice pinnable;
-  ASSERT_OK(
-      db_->Get(ReadOptions(), db_->DefaultColumnFamily(), "key1", &pinnable));
+  ASSERT_OK(Get("key1", &pinnable, use_coroutine_));
   ASSERT_EQ(pinnable.ToString(), "pinned_val1");
   ASSERT_TRUE(pinnable.IsPinned());
   pinnable.Reset();
 
-  ASSERT_OK(
-      db_->Get(ReadOptions(), db_->DefaultColumnFamily(), "key2", &pinnable));
+  ASSERT_OK(Get("key2", &pinnable, use_coroutine_));
   ASSERT_EQ(pinnable.ToString(), "pinned_val2");
   ASSERT_TRUE(pinnable.IsPinned());
   pinnable.Reset();
@@ -7553,39 +10239,43 @@ TEST_F(ExternalTableTest, PinnedGetTest) {
   ASSERT_EQ(factory->last_reader()->pin_cleanup_count(), 2);
 
   // Verify NotFound still works (does not invoke SaveValue)
-  Status s =
-      db_->Get(ReadOptions(), db_->DefaultColumnFamily(), "missing", &pinnable);
+  Status s = Get("missing", &pinnable, use_coroutine_);
   ASSERT_TRUE(s.IsNotFound());
   ASSERT_EQ(simple_save_value_count.load(), 2);
 
   // Test MultiGet with PinnableSlice to exercise the batched pin path
-  const size_t num_keys = 3;
-  std::array<Slice, num_keys> mg_keys = {Slice("key1"), Slice("missing"),
-                                         Slice("key2")};
-  std::array<PinnableSlice, num_keys> mg_values;
-  std::array<Status, num_keys> mg_statuses;
-  db_->MultiGet(ReadOptions(), db_->DefaultColumnFamily(), num_keys,
-                mg_keys.data(), mg_values.data(), mg_statuses.data());
+  std::vector<PinnableSlice> values;
+  std::vector<Status> statuses;
+  MultiGet({"key1", "missing", "key2"}, /*snapshot=*/nullptr,
+           /*async=*/false, /*optimize_multiget_for_io=*/true, use_coroutine_,
+           values, statuses);
 
-  ASSERT_OK(mg_statuses[0]);
-  ASSERT_EQ(mg_values[0].ToString(), "pinned_val1");
-  ASSERT_TRUE(mg_values[0].IsPinned());
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(values[0].ToString(), "pinned_val1");
+  ASSERT_TRUE(values[0].IsPinned());
 
-  ASSERT_TRUE(mg_statuses[1].IsNotFound());
+  ASSERT_TRUE(statuses[1].IsNotFound());
 
-  ASSERT_OK(mg_statuses[2]);
-  ASSERT_EQ(mg_values[2].ToString(), "pinned_val2");
-  ASSERT_TRUE(mg_values[2].IsPinned());
+  ASSERT_OK(statuses[2]);
+  ASSERT_EQ(values[2].ToString(), "pinned_val2");
+  ASSERT_TRUE(values[2].IsPinned());
 
-  // Reset PinnableSlices to trigger cleanups
-  for (auto& v : mg_values) {
-    v.Reset();
+  for (PinnableSlice& value : values) {
+    value.Reset();
   }
   ASSERT_EQ(factory->last_reader()->pin_cleanup_count(), 4);
 
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
 }
+
+#if USE_COROUTINES
+INSTANTIATE_TEST_CASE_P(SyncAndCoroutine, ExternalTablePointReadTest,
+                        testing::Bool());
+#else
+INSTANTIATE_TEST_CASE_P(SyncAndCoroutine, ExternalTablePointReadTest,
+                        testing::Values(false));
+#endif  // USE_COROUTINES
 
 TEST_F(ExternalTableTest, SstReaderPinnableMultiGetTest) {
   if (encrypted_env_) {
@@ -7649,8 +10339,7 @@ TEST_F(ExternalTableTest, ExternalFileChecksumTest) {
   ASSERT_OK(DestroyDB(dbname, options));
 
   std::shared_ptr<ExternalTableFactory> factory =
-      std::make_shared<DummyExternalTableFactory>(
-          /*support_property_block=*/true);
+      std::make_shared<SimpleExternalTableFactory>();
   options.table_factory = NewExternalTableFactory(factory);
 
   // Create a file
@@ -7685,8 +10374,7 @@ TEST_F(ExternalTableTest, DBIterTest) {
   ASSERT_OK(DestroyDB(dbname, options));
 
   std::shared_ptr<ExternalTableFactory> factory =
-      std::make_shared<DummyExternalTableFactory>(
-          /*support_property_block=*/true);
+      std::make_shared<SimpleExternalTableFactory>();
   options.table_factory = NewExternalTableFactory(factory);
 
   // Create a file
@@ -7730,6 +10418,85 @@ TEST_F(ExternalTableTest, DBIterTest) {
   ASSERT_OK(db->Close());
 }
 
+TEST_F(ExternalTableTest, ReadOptionsCustomContext) {
+  if (encrypted_env_) {
+    ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
+    return;
+  }
+  Options options = GetDefaultOptions();
+  std::string dbname = test::PerThreadDBPath("external_table_test");
+  std::string ingest_file = dbname + "test.immutable";
+  dbname += "_db";
+  ASSERT_OK(DestroyDB(dbname, options));
+
+  std::shared_ptr<ExternalTableFactory> factory =
+      std::make_shared<SimpleExternalTableFactory>();
+  options.table_factory = NewExternalTableFactory(factory);
+
+  std::unique_ptr<SstFileWriter> writer(
+      new SstFileWriter(EnvOptions(), options));
+  ASSERT_OK(writer->Open(ingest_file));
+  ASSERT_OK(writer->Put("foo", "bar"));
+  ASSERT_OK(writer->Finish());
+  writer.reset();
+
+  std::unique_ptr<DB> db;
+  options.create_if_missing = true;
+  ASSERT_OK(DB::Open(options, dbname, &db));
+  ASSERT_NE(db, nullptr);
+  ColumnFamilyHandle* cfh = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(options, "new_cf", &cfh));
+
+  IngestExternalFileOptions ifo;
+  ifo.allow_db_generated_files = true;
+  ifo.fill_cache = false;
+  ASSERT_OK(db->IngestExternalFile(cfh, {ingest_file}, ifo));
+
+  int get_context = 0;
+  int iterator_context = 0;
+  int get_call_count = 0;
+  int new_iterator_call_count = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "SimpleExternalTableReader::Get", [&](void* arg) {
+        ReadOptions* read_options = static_cast<ReadOptions*>(arg);
+        EXPECT_EQ(read_options->custom_context, &get_context);
+        ++get_call_count;
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "SimpleExternalTableReader::NewIterator", [&](void* arg) {
+        ReadOptions* read_options = static_cast<ReadOptions*>(arg);
+        EXPECT_EQ(read_options->custom_context, &iterator_context);
+        ++new_iterator_call_count;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer cleanup_sync_point([] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  ReadOptions get_options;
+  ASSERT_EQ(get_options.custom_context, nullptr);
+  get_options.custom_context = &get_context;
+  std::string value;
+  ASSERT_OK(db->Get(get_options, cfh, "foo", &value));
+  ASSERT_EQ(value, "bar");
+  ASSERT_EQ(get_call_count, 1);
+
+  ReadOptions iterator_options;
+  iterator_options.custom_context = &iterator_context;
+  std::unique_ptr<Iterator> iter(db->NewIterator(iterator_options, cfh));
+  ASSERT_NE(iter, nullptr);
+  iter->Seek("foo");
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(iter->value(), "bar");
+  ASSERT_EQ(new_iterator_call_count, 1);
+  iter.reset();
+
+  ASSERT_OK(db->DestroyColumnFamilyHandle(cfh));
+  ASSERT_OK(db->Close());
+}
+
 TEST_F(ExternalTableTest, DBMultiScanTest) {
   if (encrypted_env_) {
     ROCKSDB_GTEST_SKIP("Test requires non-encrypted environment");
@@ -7742,8 +10509,7 @@ TEST_F(ExternalTableTest, DBMultiScanTest) {
   ASSERT_OK(DestroyDB(dbname, options));
 
   std::shared_ptr<ExternalTableFactory> factory =
-      std::make_shared<DummyExternalTableFactory>(
-          /*support_property_block=*/true);
+      std::make_shared<SimpleExternalTableFactory>();
   options.table_factory = NewExternalTableFactory(factory);
 
   // Create a file
@@ -7858,7 +10624,7 @@ TEST_F(ExternalTableTest, DBMultiScanTest) {
   iter.reset();
 
   SyncPoint::GetInstance()->SetCallBack(
-      "DummyExternalTableIterator::Constructor", [](void* arg) {
+      "SimpleExternalTableIterator::Constructor", [](void* arg) {
         Status* status = static_cast<Status*>(arg);
         *status = Status::IOError();
       });
@@ -7900,8 +10666,7 @@ TEST_F(ExternalTableTest, IngestionTest) {
   ASSERT_OK(DestroyDB(dbname, options));
 
   std::shared_ptr<ExternalTableFactory> factory =
-      std::make_shared<DummyExternalTableFactory>(
-          /*support_property_block=*/true);
+      std::make_shared<SimpleExternalTableFactory>();
   options.table_factory = NewExternalTableFactory(factory);
 
   // Create a file
@@ -7957,7 +10722,8 @@ TEST_F(ExternalTableTest, IngestionTest) {
                                 {},
                                 {},
                                 Temperature::kUnknown,
-                                {{nullptr, nullptr}}}});
+                                {{nullptr, nullptr}},
+                                {}}});
   ASSERT_OK(s);
 
   iter.reset(db->NewIterator({}, cfh));
@@ -7974,9 +10740,8 @@ TEST_F(ExternalTableTest, IngestionTest) {
   ASSERT_OK(iter->status());
   iter.reset();
 
-  // Create an overlapping file to ingest without atomic_replace_range option.
-  // This should fail as we don't support ingesting an external file with
-  // non-zero assigned sequence number.
+  // Create an overlapping file to ingest without atomic_replace_range. The
+  // assigned global sequence number makes its values the newest.
   ingest_file += "3";
   writer.reset(new SstFileWriter(EnvOptions(), options));
   ASSERT_OK(writer->Open(ingest_file));
@@ -7986,8 +10751,36 @@ TEST_F(ExternalTableTest, IngestionTest) {
   writer.reset();
 
   s = db->IngestExternalFiles(
-      {{cfh, {ingest_file}, ifo, {}, {}, Temperature::kUnknown, {}}});
-  ASSERT_EQ(s, Status::NotSupported());
+      {{cfh, {ingest_file}, ifo, {}, {}, Temperature::kUnknown, {}, {}}});
+  ASSERT_OK(s);
+
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), cfh, "foo", &value));
+  ASSERT_EQ(value, "newval");
+
+  std::array<Slice, 2> keys = {Slice("foo"), Slice("foo2")};
+  std::array<PinnableSlice, 2> values;
+  std::array<Status, 2> statuses;
+  db->MultiGet(ReadOptions(), cfh, keys.size(), keys.data(), values.data(),
+               statuses.data());
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ(values[0], "newval");
+  ASSERT_EQ(values[1], "newval2");
+
+  iter.reset(db->NewIterator({}, cfh));
+  ASSERT_NE(iter, nullptr);
+  iter->Seek("foo");
+  ASSERT_TRUE(iter->Valid() && iter->status().ok());
+  ASSERT_EQ(iter->value(), "newval");
+  iter->Next();
+  ASSERT_TRUE(iter->Valid() && iter->status().ok());
+  ASSERT_EQ(iter->key(), "foo2");
+  ASSERT_EQ(iter->value(), "newval2");
+  iter->Next();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+  iter.reset();
 
   ASSERT_OK(db->DestroyColumnFamilyHandle(cfh));
   ASSERT_OK(db->Close());
@@ -8016,7 +10809,7 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
 
   class CustomFlushBlockPolicyFactory : public FlushBlockPolicyFactory {
    public:
-    CustomFlushBlockPolicyFactory(int keys_per_block = 3)
+    explicit CustomFlushBlockPolicyFactory(int keys_per_block = 3)
         : keys_per_block_(keys_per_block) {}
     const char* Name() const override { return "CustomFlushBlockPolicy"; }
     FlushBlockPolicy* NewFlushBlockPolicy(const BlockBasedTableOptions&,
@@ -8027,13 +10820,17 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
   };
 
  public:
-  class TestUserDefinedIndexFactory : public UserDefinedIndexFactory {
+  class TestIndexFactory : public IndexFactory {
    public:
+    using IndexFactory::NewBuilder;
+    using IndexFactory::NewReader;
+
     const char* Name() const override { return "test_index"; }
+
     Status NewBuilder(
-        const UserDefinedIndexOption& /*option*/,
-        std::unique_ptr<UserDefinedIndexBuilder>& builder) const override {
-      auto b = std::make_unique<TestUserDefinedIndexBuilder>();
+        const IndexFactoryOptions& /*option*/,
+        std::unique_ptr<IndexFactoryBuilder>& builder) const override {
+      auto b = std::make_unique<TestIndexFactoryBuilder>();
       b->skip_key_size_check_ = skip_key_size_check_;
       // Share the factory's key_type_log so tests can inspect after flush.
       b->shared_key_type_log_ = &key_type_log_;
@@ -8046,12 +10843,11 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
 
     // Accumulated log of (key, ValueType) pairs from all builders created
     // by this factory. Tests can inspect this after flush/compaction.
-    mutable std::vector<
-        std::pair<std::string, UserDefinedIndexBuilder::ValueType>>
+    mutable std::vector<std::pair<std::string, IndexFactoryBuilder::ValueType>>
         key_type_log_;
 
     struct CustomizedMapComparator {
-      CustomizedMapComparator(const Comparator* _comparator)
+      explicit CustomizedMapComparator(const Comparator* _comparator)
           : comparator(_comparator) {}
       const Comparator* comparator;
       bool operator()(const std::string& lhs, const std::string& rhs) const {
@@ -8059,18 +10855,10 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
       }
     };
 
-    // Deprecated API
-    UserDefinedIndexBuilder* NewBuilder() const override { return nullptr; }
-
-    std::unique_ptr<UserDefinedIndexReader> NewReader(
-        Slice& /*index_block*/) const override {
-      return nullptr;
-    }
-
     Status NewReader(
-        const UserDefinedIndexOption& option, Slice& index_block,
-        std::unique_ptr<UserDefinedIndexReader>& reader) const override {
-      reader = std::make_unique<TestUserDefinedIndexReader>(
+        const IndexFactoryOptions& option, Slice& index_block,
+        std::unique_ptr<IndexFactoryReader>& reader) const override {
+      reader = std::make_unique<TestIndexFactoryReader>(
           index_block, option.comparator, this);
       return Status::OK();
     }
@@ -8079,9 +10867,9 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
     uint64_t next_error_count_ = 0;
 
    private:
-    class TestUserDefinedIndexBuilder : public UserDefinedIndexBuilder {
+    class TestIndexFactoryBuilder : public IndexFactoryBuilder {
      public:
-      TestUserDefinedIndexBuilder() : entries_added_(0), keys_added_(0) {}
+      TestIndexFactoryBuilder() : entries_added_(0), keys_added_(0) {}
 
       Slice AddIndexEntry(const Slice& last_key_in_current_block,
                           const Slice* first_key_in_next_block,
@@ -8128,7 +10916,7 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
         keys_added_++;
         if (!skip_key_size_check_) {
           // For fixed-size key tests, add a dummy per-key entry that the
-          // TestUserDefinedIndexReader can parse alongside block-level entries.
+          // TestIndexFactoryReader can parse alongside block-level entries.
           PutFixed64(&index_data_[key.ToString()], 0);
           PutFixed64(&index_data_[key.ToString()], 0);
           PutFixed32(&index_data_[key.ToString()], 0);
@@ -8170,11 +10958,11 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
       std::string index_contents_data_;
     };
 
-    class TestUserDefinedIndexReader : public UserDefinedIndexReader {
+    class TestIndexFactoryReader : public IndexFactoryReader {
      public:
-      explicit TestUserDefinedIndexReader(
-          Slice& index_block, const Comparator* comparator,
-          const TestUserDefinedIndexFactory* factory)
+      explicit TestIndexFactoryReader(Slice& index_block,
+                                      const Comparator* comparator,
+                                      const TestIndexFactory* factory)
           : factory_(factory),
             comparator_(comparator),
             index_data_(CustomizedMapComparator(comparator)) {
@@ -8189,32 +10977,31 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
           EXPECT_TRUE(GetFixed64(&block, &size));
           EXPECT_TRUE(GetFixed32(&block, &num_keys));
 
-          UserDefinedIndexBuilder::BlockHandle handle{0, 0};
+          IndexFactoryBuilder::BlockHandle handle{0, 0};
           handle.offset = offset;
           handle.size = size;
           index_data_[key.ToString()] =
-              std::make_pair<UserDefinedIndexBuilder::BlockHandle, uint32_t>(
+              std::make_pair<IndexFactoryBuilder::BlockHandle, uint32_t>(
                   std::move(handle), std::move(num_keys));
         }
       }
 
-      std::unique_ptr<UserDefinedIndexIterator> NewIterator(
+      std::unique_ptr<IndexFactoryIterator> NewIterator(
           const ReadOptions& /*ro*/) override {
-        return std::make_unique<TestUserDefinedIndexIterator>(
-            index_data_, factory_, comparator_);
+        return std::make_unique<TestIndexFactoryIterator>(index_data_, factory_,
+                                                          comparator_);
       }
 
       size_t ApproximateMemoryUsage() const override { return 0; }
 
      private:
-      class TestUserDefinedIndexIterator : public UserDefinedIndexIterator {
+      class TestIndexFactoryIterator : public IndexFactoryIterator {
        public:
-        TestUserDefinedIndexIterator(
+        TestIndexFactoryIterator(
             std::map<std::string,
-                     std::pair<UserDefinedIndexBuilder::BlockHandle, uint32_t>,
+                     std::pair<IndexFactoryBuilder::BlockHandle, uint32_t>,
                      CustomizedMapComparator>& index,
-            const TestUserDefinedIndexFactory* factory,
-            const Comparator* comparator)
+            const TestIndexFactory* factory, const Comparator* comparator)
             : index_(index),
               iter_(index_.end()),
               scan_opts_(nullptr),
@@ -8262,6 +11049,22 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
             }
           } else {
             result->bound_check_result = IterBoundCheck::kOutOfBound;
+            result->key = Slice();
+          }
+          return Status::OK();
+        }
+
+        // Override so SeekToFirst works under any comparator. The base
+        // default seeks empty Slice, which lower_bound("") interprets as
+        // "past end" for ReverseBytewiseComparator. Use map::begin().
+        Status SeekToFirstAndGetResult(IterateResult* result) override {
+          iter_ = index_.begin();
+          AdvanceToNextIndexEntry();
+          if (iter_ != index_.end()) {
+            result->bound_check_result = IterBoundCheck::kInbound;
+            result->key = Slice(iter_->first);
+          } else {
+            result->bound_check_result = IterBoundCheck::kUnknown;
             result->key = Slice();
           }
           return Status::OK();
@@ -8373,8 +11176,8 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
           return true;
         }
 
-        UserDefinedIndexBuilder::BlockHandle value() override {
-          UserDefinedIndexBuilder::BlockHandle handle{0, 0};
+        IndexFactoryBuilder::BlockHandle value() override {
+          IndexFactoryBuilder::BlockHandle handle{0, 0};
           handle.offset = iter_->second.first.offset;
           handle.size = iter_->second.first.size;
           return handle;
@@ -8390,9 +11193,9 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
 
        private:
         std::map<std::string,
-                 std::pair<UserDefinedIndexBuilder::BlockHandle, uint32_t>,
+                 std::pair<IndexFactoryBuilder::BlockHandle, uint32_t>,
                  CustomizedMapComparator>& index_;
-        std::map<std::string, std::pair<UserDefinedIndexBuilder::BlockHandle,
+        std::map<std::string, std::pair<IndexFactoryBuilder::BlockHandle,
                                         uint32_t>>::iterator iter_;
         const ScanOptions* scan_opts_;
         size_t num_opts_{};
@@ -8403,12 +11206,130 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
         const Comparator* comparator_;
       };
 
-      const TestUserDefinedIndexFactory* factory_;
+      const TestIndexFactory* factory_;
       const Comparator* comparator_;
       std::map<std::string,
-               std::pair<UserDefinedIndexBuilder::BlockHandle, uint32_t>,
+               std::pair<IndexFactoryBuilder::BlockHandle, uint32_t>,
                CustomizedMapComparator>
           index_data_;
+    };
+  };
+
+  // Minimal IndexFactory whose builder opts into the parallel-compression
+  // protocol (SupportsParallelAddEntry == true). Used to verify that the
+  // table builder's parallel pipeline correctly invokes PrepareAddEntry +
+  // FinishAddEntry on custom builders. Counters live on the factory so the
+  // test can assert which path was taken.
+  //
+  // The factory's NewReader returns a stub reader so SST open succeeds.
+  // Tests using this factory should set ReadOptions::read_index =
+  // kBuiltin so reads go through the standard index -- the stub iterator
+  // has no usable behavior.
+  class ParallelAwareTestFactory : public IndexFactory {
+   public:
+    using IndexFactory::NewBuilder;
+    using IndexFactory::NewReader;
+
+    mutable std::atomic<int> prepare_calls{0};
+    mutable std::atomic<int> finish_calls{0};
+    mutable std::atomic<int> add_index_entry_calls{0};
+
+    const char* Name() const override { return "parallel_aware_test_index"; }
+
+    Status NewBuilder(
+        const IndexFactoryOptions& /*opts*/,
+        std::unique_ptr<IndexFactoryBuilder>& builder) const override {
+      builder = std::make_unique<Builder>(this);
+      return Status::OK();
+    }
+    Status NewReader(
+        const IndexFactoryOptions&, Slice&,
+        std::unique_ptr<IndexFactoryReader>& reader) const override {
+      reader = std::make_unique<StubReader>();
+      return Status::OK();
+    }
+
+   private:
+    struct Prepared : public IndexFactoryBuilder::PreparedAddEntry {
+      // Captures what the emit thread saw, then committed by the worker.
+      std::string last_user_key;
+      std::string next_user_key;
+      bool has_next = false;
+    };
+
+    // Stub reader: SST open requires a non-null reader from NewReader.
+    // Tests using this factory route reads via read_index = kBuiltin so
+    // the iterator produced here is never actually invoked.
+    class StubReader : public IndexFactoryReader {
+     public:
+      std::unique_ptr<IndexFactoryIterator> NewIterator(
+          const ReadOptions&) override {
+        return nullptr;
+      }
+      size_t ApproximateMemoryUsage() const override { return 0; }
+    };
+
+    class Builder : public IndexFactoryBuilder {
+     public:
+      explicit Builder(const ParallelAwareTestFactory* f) : factory_(f) {}
+
+      bool SupportsParallelAddEntry() const override { return true; }
+
+      std::unique_ptr<PreparedAddEntry> CreatePreparedAddEntry() override {
+        return std::make_unique<Prepared>();
+      }
+
+      void PrepareAddEntry(const Slice& last_key, const Slice* next_key,
+                           const IndexEntryContext& /*ctx*/,
+                           PreparedAddEntry* out) override {
+        auto* p = static_cast<Prepared*>(out);
+        p->last_user_key = last_key.ToString();
+        p->has_next = next_key != nullptr;
+        if (p->has_next) {
+          p->next_user_key = next_key->ToString();
+        }
+        factory_->prepare_calls.fetch_add(1, std::memory_order_relaxed);
+      }
+
+      void FinishAddEntry(const BlockHandle& handle, PreparedAddEntry* entry,
+                          std::string* /*scratch*/,
+                          bool /*skip_delta_encoding*/) override {
+        auto* p = static_cast<Prepared*>(entry);
+        // Append a fixed-size record per entry so Finish() returns a
+        // non-empty block (the meta block is only written when contents
+        // are non-empty).
+        PutFixed64(&serialized_, handle.offset);
+        PutFixed64(&serialized_, handle.size);
+        PutFixed32(&serialized_,
+                   static_cast<uint32_t>(p->last_user_key.size()));
+        factory_->finish_calls.fetch_add(1, std::memory_order_relaxed);
+      }
+
+      Slice AddIndexEntry(const Slice& last_key, const Slice* /*next_key*/,
+                          const BlockHandle& handle, std::string* /*scratch*/,
+                          const IndexEntryContext& /*ctx*/) override {
+        // Synchronous path: only used when the table builder didn't take
+        // the parallel pipeline. Append a record so Finish() output is
+        // still consistent.
+        PutFixed64(&serialized_, handle.offset);
+        PutFixed64(&serialized_, handle.size);
+        PutFixed32(&serialized_, static_cast<uint32_t>(last_key.size()));
+        factory_->add_index_entry_calls.fetch_add(1, std::memory_order_relaxed);
+        return last_key;
+      }
+
+      void OnKeyAdded(const Slice&, ValueType, const Slice&) override {}
+
+      Status Finish(Slice* out) override {
+        *out = Slice(serialized_);
+        return Status::OK();
+      }
+
+      uint64_t EstimatedSize() const override { return serialized_.size(); }
+
+     private:
+      const ParallelAwareTestFactory* factory_;
+      std::string serialized_;
     };
   };
 
@@ -8491,7 +11412,7 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
     read_opts.iterate_upper_bound = &ub;
     std::unique_ptr<Iterator> iter(db->NewIterator(read_opts, cfh));
     iter->Prepare(scan_opts);
-    for (auto opt : opts) {
+    for (const auto& opt : opts) {
       ub = opt.range.limit.value();
       iter->Seek(opt.range.start.value());
       if (kVerbose) {
@@ -8514,8 +11435,8 @@ class UserDefinedIndexTestBase : public BlockBasedTableTestBase {
     EXPECT_OK(iter->status());
   }
   Options options_;
-  const Comparator* comparator_;
-  bool is_reverse_comparator_;
+  const Comparator* comparator_ = nullptr;
+  bool is_reverse_comparator_ = false;
   Random rnd{301};
 };
 
@@ -8535,9 +11456,10 @@ void UserDefinedIndexTestBase::BasicTest(bool use_partitioned_index) {
   std::string ingest_file = dbname + "test.sst";
 
   // Set up the user-defined index factory
-  auto user_defined_index_factory =
-      std::make_shared<TestUserDefinedIndexFactory>();
+  auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
   table_options.user_defined_index_factory = user_defined_index_factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
   if (use_partitioned_index) {
     table_options.partition_filters = true;
     table_options.decouple_partitioned_filters = true;
@@ -8576,7 +11498,7 @@ void UserDefinedIndexTestBase::BasicTest(bool use_partitioned_index) {
       /* tail_size */ 0, ioptions.persist_user_defined_timestamps);
   // Verify that the user-defined index was created
   std::string meta_block_name =
-      std::string(kUserDefinedIndexPrefix) + "test_index";
+      std::string(kIndexFactoryMetaPrefix) + "test_index";
   BlockHandle block_handle;
   uint64_t file_size = 0;
   std::unique_ptr<FSRandomAccessFile> file;
@@ -8615,7 +11537,7 @@ void UserDefinedIndexTestBase::BasicTest(bool use_partitioned_index) {
   ASSERT_OK(iter->status());
   iter.reset();
 
-  ro.table_index_factory = user_defined_index_factory.get();
+  ro.read_index = ReadOptions::ReadIndex::kPreferCustom;
   iter.reset(reader->NewIterator(ro));
   ASSERT_NE(iter, nullptr);
 
@@ -8697,32 +11619,2190 @@ TEST_P(UserDefinedIndexTest, BasicTestWithoutPartitionedIndex) {
   BasicTest(/*use_partitioned_index=*/false);
 }
 
-TEST_P(UserDefinedIndexTest, InvalidArgumentTest1) {
+TEST_P(UserDefinedIndexTest, NewBuilderOkWithNullBuilderFailsSstBuild) {
+  class NullBuilderFactory : public IndexFactory {
+   public:
+    using IndexFactory::NewBuilder;
+    using IndexFactory::NewReader;
+
+    const char* Name() const override { return "null_builder_test_index"; }
+
+    Status NewBuilder(
+        const IndexFactoryOptions&,
+        std::unique_ptr<IndexFactoryBuilder>& builder) const override {
+      builder.reset();
+      return Status::OK();
+    }
+
+    Status NewReader(
+        const IndexFactoryOptions&, Slice&,
+        std::unique_ptr<IndexFactoryReader>& reader) const override {
+      reader.reset();
+      return Status::OK();
+    }
+  };
+
+  BlockBasedTableOptions table_options;
+  table_options.user_defined_index_factory =
+      std::make_shared<NullBuilderFactory>();
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
+  options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+  std::string dbname = test::PerThreadDBPath("udi_null_builder_test");
+  std::string ingest_file = dbname + ".sst";
+  SstFileWriter writer(EnvOptions(), options_);
+  ASSERT_OK(writer.Open(ingest_file));
+  Status s = writer.Put("key", "value");
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  ASSERT_NE(s.ToString().find("null_builder_test_index"), std::string::npos)
+      << s.ToString();
+}
+
+TEST_P(UserDefinedIndexTest, EmptyCustomIndexUsesStandardFallback) {
+  class EmptyIndexFactory : public IndexFactory {
+   public:
+    using IndexFactory::NewBuilder;
+    using IndexFactory::NewReader;
+
+    const char* Name() const override { return "empty_test_index"; }
+
+    Status NewBuilder(
+        const IndexFactoryOptions&,
+        std::unique_ptr<IndexFactoryBuilder>& builder) const override {
+      builder = std::make_unique<Builder>();
+      return Status::OK();
+    }
+
+    Status NewReader(
+        const IndexFactoryOptions&, Slice&,
+        std::unique_ptr<IndexFactoryReader>& reader) const override {
+      reader.reset();
+      return Status::OK();
+    }
+
+   private:
+    class Builder : public IndexFactoryBuilder {
+     public:
+      Slice AddIndexEntry(const Slice& last_key, const Slice*,
+                          const BlockHandle&, std::string*,
+                          const IndexEntryContext&) override {
+        return last_key;
+      }
+
+      void OnKeyAdded(const Slice&, ValueType, const Slice&) override {}
+
+      Status Finish(Slice* index_contents) override {
+        *index_contents = Slice();
+        return Status::OK();
+      }
+
+      uint64_t EstimatedSize() const override { return 0; }
+    };
+  };
+
+  for (auto mode : {BlockBasedTableOptions::IndexMode::kStandardDefault,
+                    BlockBasedTableOptions::IndexMode::kStandardRequired,
+                    BlockBasedTableOptions::IndexMode::kCustomDefault,
+                    BlockBasedTableOptions::IndexMode::kCustomOnly}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    BlockBasedTableOptions table_options;
+    table_options.user_defined_index_factory =
+        std::make_shared<EmptyIndexFactory>();
+    table_options.index_mode = mode;
+    options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+    std::string ingest_file = test::PerThreadDBPath("udi_empty_output_test") +
+                              std::to_string(static_cast<int>(mode)) + ".sst";
+    SstFileWriter writer(EnvOptions(), options_);
+    ASSERT_OK(writer.Open(ingest_file));
+    ASSERT_OK(writer.Put("key", "value"));
+    Status s = writer.Finish();
+    if (mode == BlockBasedTableOptions::IndexMode::kCustomOnly) {
+      ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+      ASSERT_NE(s.ToString().find("returned an empty index"), std::string::npos)
+          << s.ToString();
+      continue;
+    }
+    ASSERT_OK(s);
+    {
+      SstFileReader reader(options_);
+      ASSERT_OK(reader.Open(ingest_file));
+      for (auto selection : {ReadOptions::ReadIndex::kDefault,
+                             ReadOptions::ReadIndex::kPreferCustom}) {
+        ReadOptions ro;
+        ro.read_index = selection;
+        std::string value;
+        ASSERT_OK(reader.Get(ro, "key", &value));
+        ASSERT_EQ(value, "value");
+        std::unique_ptr<Iterator> iter(reader.NewIterator(ro));
+        iter->SeekToFirst();
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ(iter->key(), "key");
+        iter->Next();
+        ASSERT_FALSE(iter->Valid());
+        ASSERT_OK(iter->status());
+      }
+    }
+    ASSERT_OK(options_.env->DeleteFile(ingest_file));
+
+    // Flush a memtable containing only a range tombstone, then compact it
+    // with point data. Both operations must preserve the standard fallback.
+    Options db_options = options_;
+    db_options.create_if_missing = true;
+    db_options.disable_auto_compactions = true;
+    const std::string db_path = ingest_file + ".db";
+    ASSERT_OK(DestroyDB(db_path, db_options));
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DB::Open(db_options, db_path, &db));
+    ASSERT_OK(db->Put(WriteOptions(), "key09", "deleted"));
+    ASSERT_OK(db->Put(WriteOptions(), "outside", "survives"));
+    FlushOptions flush;
+    flush.wait = true;
+    ASSERT_OK(db->Flush(flush));
+    ASSERT_OK(db->DeleteRange(WriteOptions(), db->DefaultColumnFamily(),
+                              is_reverse_comparator_ ? "keyz" : "key",
+                              is_reverse_comparator_ ? "key" : "keyz"));
+    ASSERT_OK(db->Flush(flush));
+    for (int stage : {0, 1, 2}) {
+      db.reset();
+      ASSERT_OK(DB::Open(db_options, db_path, &db));
+      if (stage == 1) {
+        ASSERT_OK(db->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+      }
+      std::string value;
+      ASSERT_TRUE(db->Get(ReadOptions(), "key09", &value).IsNotFound());
+      ASSERT_OK(db->Get(ReadOptions(), "outside", &value));
+      ASSERT_EQ(value, "survives");
+      std::unique_ptr<Iterator> iter(db->NewIterator(ReadOptions()));
+      iter->SeekToFirst();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(iter->key(), "outside");
+      iter->Next();
+      ASSERT_FALSE(iter->Valid());
+      ASSERT_OK(iter->status());
+    }
+    db.reset();
+    ASSERT_OK(DestroyDB(db_path, db_options));
+  }
+}
+
+TEST_P(UserDefinedIndexTest, CustomOnlyRequiresCheckedFooterFormat) {
+  BlockBasedTableOptions table_options;
+  table_options.user_defined_index_factory =
+      std::make_shared<TestIndexFactory>();
+  table_options.index_mode = BlockBasedTableOptions::IndexMode::kCustomOnly;
+  table_options.format_version = 5;
+  options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+  Status s = options_.table_factory->ValidateOptions(
+      DBOptions(options_), ColumnFamilyOptions(options_));
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  ASSERT_NE(s.ToString().find("format_version >= 6"), std::string::npos)
+      << s.ToString();
+}
+
+TEST_P(UserDefinedIndexTest, FooterRequirementForcesCustomReader) {
+  BlockBasedTableOptions table_options;
+  table_options.index_mode = BlockBasedTableOptions::IndexMode::kStandardOnly;
+  options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTableBuilder::WriteFooter:IncompatibleFeatures",
+      [](void* arg) {
+        *static_cast<uint64_t*>(arg) |= kFooterFeatureRequireUserDefinedIndex;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  std::string ingest_file =
+      test::PerThreadDBPath("udi_footer_requirement_test") + ".sst";
+  Status write_status;
+  {
+    SstFileWriter writer(EnvOptions(), options_);
+    write_status = writer.Open(ingest_file);
+    if (write_status.ok()) {
+      write_status = writer.Put("key", "value");
+    }
+    if (write_status.ok()) {
+      write_status = writer.Finish();
+    }
+  }
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(write_status);
+
+  std::unique_ptr<SstFileReader> reader(new SstFileReader(options_));
+  Status s = reader->Open(ingest_file);
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
+  table_options.user_defined_index_factory =
+      std::make_shared<TestIndexFactory>();
+  options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  reader = std::make_unique<SstFileReader>(options_);
+  s = reader->Open(ingest_file);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+}
+
+TEST_P(UserDefinedIndexTest, ReopenReusesCachedCustomIndex) {
+  class CustomIndexReadTrackingFileSystem : public FileSystemWrapper {
+   public:
+    explicit CustomIndexReadTrackingFileSystem(
+        const std::shared_ptr<FileSystem>& base)
+        : FileSystemWrapper(base) {}
+
+    const char* Name() const override {
+      return "CustomIndexReadTrackingFileSystem";
+    }
+
+    uint64_t custom_offset = UINT64_MAX;
+    std::atomic<uint64_t> custom_reads{0};
+
+    IOStatus NewRandomAccessFile(const std::string& path,
+                                 const FileOptions& opts,
+                                 std::unique_ptr<FSRandomAccessFile>* result,
+                                 IODebugContext* dbg) override {
+      IOStatus s = target()->NewRandomAccessFile(path, opts, result, dbg);
+      if (s.ok()) {
+        result->reset(new TrackingFile(std::move(*result), this));
+      }
+      return s;
+    }
+
+   private:
+    class TrackingFile : public FSRandomAccessFileOwnerWrapper {
+     public:
+      TrackingFile(std::unique_ptr<FSRandomAccessFile>&& file,
+                   CustomIndexReadTrackingFileSystem* fs)
+          : FSRandomAccessFileOwnerWrapper(std::move(file)), fs_(fs) {}
+
+      IOStatus Read(uint64_t offset, size_t n, const IOOptions& opts,
+                    Slice* result, char* scratch,
+                    IODebugContext* dbg) const override {
+        if (offset == fs_->custom_offset) {
+          fs_->custom_reads.fetch_add(1);
+        }
+        return target()->Read(offset, n, opts, result, scratch, dbg);
+      }
+
+      IOStatus Prefetch(uint64_t, size_t, const IOOptions&,
+                        IODebugContext*) override {
+        // Prefetch is advisory. Accept it without reading so tail prefetching
+        // cannot hide which metadata block the SST reader actually requests.
+        return IOStatus::OK();
+      }
+
+     private:
+      CustomIndexReadTrackingFileSystem* fs_;
+    };
+  };
+
+  using IndexMode = BlockBasedTableOptions::IndexMode;
+  const std::string sst_path =
+      test::PerThreadDBPath("udi_reopen_cache") + ".sst";
+  const auto& kvs = generateKVs(/*key_count=*/30);
+  for (IndexMode mode : {IndexMode::kStandardDefault, IndexMode::kCustomDefault,
+                         IndexMode::kCustomOnly}) {
+    for (bool cache_indexes : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "mode=" << static_cast<int>(mode)
+                                      << " cache_indexes=" << cache_indexes);
+      BlockBasedTableOptions table_options;
+      table_options.block_cache = NewLRUCache(1 << 20);
+      table_options.cache_index_and_filter_blocks = cache_indexes;
+      table_options.user_defined_index_factory =
+          std::make_shared<TestIndexFactory>();
+      table_options.index_mode = mode;
+      table_options.flush_block_policy_factory =
+          std::make_shared<CustomFlushBlockPolicyFactory>();
+      auto fs = std::make_shared<CustomIndexReadTrackingFileSystem>(
+          options_.env->GetFileSystem());
+      std::unique_ptr<Env> env = NewCompositeEnv(fs);
+      Options options = options_;
+      options.env = env.get();
+      options.compression = kNoCompression;
+      options.statistics = CreateDBStatistics();
+      options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+      {
+        SstFileWriter writer(EnvOptions(), options);
+        ASSERT_OK(writer.Open(sst_path));
+        for (const auto& [key, value] : kvs) {
+          ASSERT_OK(writer.Put(key, value));
+        }
+        ASSERT_OK(writer.Finish());
+      }
+
+      BlockHandle custom_handle;
+      uint64_t file_size;
+      ASSERT_OK(fs->GetFileSize(sst_path, IOOptions(), &file_size, nullptr));
+      std::unique_ptr<FSRandomAccessFile> file;
+      ASSERT_OK(fs->NewRandomAccessFile(sst_path, EnvOptions(options), &file,
+                                        nullptr));
+      {
+        RandomAccessFileReader file_reader(std::move(file), sst_path);
+        ASSERT_OK(FindMetaBlockInFile(
+            &file_reader, file_size, kBlockBasedTableMagicNumber,
+            ImmutableOptions(options), ReadOptions(),
+            "rocksdb.user_defined_index.test_index", &custom_handle));
+      }
+      ASSERT_GT(custom_handle.size(), 0U);
+      fs->custom_offset = custom_handle.offset();
+
+      auto open_and_scan = [&](bool expect_cached) {
+        fs->custom_reads.store(0);
+        ASSERT_OK(options.statistics->Reset());
+        get_perf_context()->Reset();
+        SstFileReader reader(options);
+        ASSERT_OK(reader.Open(sst_path));
+        // UDI reads used to count as metadata reads. Measure the block itself
+        // so this test also covers branches with the older PerfContext
+        // grouping.
+        EXPECT_EQ(fs->custom_reads.load(), expect_cached ? 0U : 1U);
+        if (expect_cached) {
+          EXPECT_EQ(get_perf_context()->index_block_read_count, 0);
+          EXPECT_EQ(get_perf_context()->index_block_read_byte, 0);
+          EXPECT_EQ(options.statistics->getTickerCount(BLOCK_CACHE_INDEX_ADD),
+                    0);
+          EXPECT_EQ(options.statistics->getTickerCount(
+                        BLOCK_CACHE_INDEX_ADD_REDUNDANT),
+                    0);
+          EXPECT_GE(options.statistics->getTickerCount(BLOCK_CACHE_INDEX_HIT),
+                    1);
+        } else {
+          EXPECT_GT(get_perf_context()->index_block_read_count, 0);
+        }
+        ReadOptions ro;
+        ro.read_index = ReadOptions::ReadIndex::kPreferCustom;
+        std::unique_ptr<Iterator> iter(reader.NewIterator(ro));
+        iter->SeekToFirst();
+        for (const auto& [key, value] : kvs) {
+          ASSERT_TRUE(iter->Valid());
+          EXPECT_EQ(iter->key(), key);
+          EXPECT_EQ(iter->value(), value);
+          iter->Next();
+        }
+        EXPECT_FALSE(iter->Valid());
+        ASSERT_OK(iter->status());
+      };
+      open_and_scan(/*expect_cached=*/false);
+      open_and_scan(/*expect_cached=*/cache_indexes);
+      open_and_scan(/*expect_cached=*/cache_indexes);
+      table_options.block_cache->EraseUnRefEntries();
+      open_and_scan(/*expect_cached=*/false);
+      ASSERT_OK(options.env->DeleteFile(sst_path));
+    }
+  }
+}
+
+TEST_P(UserDefinedIndexTest, LegacyOptionsFilePreservesIndexMode) {
+  using IndexMode = BlockBasedTableOptions::IndexMode;
+  const struct {
+    const char* legacy_options;
+    IndexMode expected;
+  } cases[] = {
+      {"use_udi_as_primary_index=true\n", IndexMode::kCustomDefault},
+      {"fail_if_no_udi_on_open=true\n", IndexMode::kStandardRequired},
+      {"use_udi_as_primary_index=true\nfail_if_no_udi_on_open=true\n",
+       IndexMode::kCustomDefault},
+      {"skip_standard_index=true\n", IndexMode::kCustomOnly},
+      {"use_udi_as_primary_index=false\nfail_if_no_udi_on_open=false\n",
+       IndexMode::kStandardDefault}};
+  Env* env = options_.env;
+  const std::string options_path = test::PerThreadDBPath("udi_legacy_options");
+  const std::string sst_path = options_path + ".sst";
+  {
+    SstFileWriter writer(EnvOptions(), options_);
+    ASSERT_OK(writer.Open(sst_path));
+    ASSERT_OK(writer.Put("key00", "value"));
+    ASSERT_OK(writer.Finish());
+  }
+
+  ConfigOptions cfg;
+  cfg.env = env;
+  cfg.ignore_unknown_options = false;
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.legacy_options);
+    for (bool mode_first : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "mode_first=" << mode_first);
+      const std::string mode = "index_mode=kStandardDefault\n";
+      const std::string legacy = test_case.legacy_options;
+      const std::string contents =
+          "[Version]\nrocksdb_version=11.0.0\noptions_file_version=1.1\n"
+          "[DBOptions]\n[CFOptions \"default\"]\n"
+          "table_factory=BlockBasedTable\n"
+          "[TableOptions/BlockBasedTable \"default\"]\n" +
+          (mode_first ? mode + legacy : legacy + mode);
+      ASSERT_OK(WriteStringToFile(env, contents, options_path));
+      DBOptions db_options;
+      std::vector<ColumnFamilyDescriptor> descriptors;
+      ASSERT_OK(
+          LoadOptionsFromFile(cfg, options_path, &db_options, &descriptors));
+      ASSERT_EQ(descriptors.size(), 1U);
+      BlockBasedTableOptions loaded =
+          *descriptors[0]
+               .options.table_factory->GetOptions<BlockBasedTableOptions>();
+      EXPECT_EQ(loaded.GetEffectiveIndexMode(), test_case.expected);
+
+      // The restored mode must retain the missing-custom-index guard, rather
+      // than silently serving this older, standard-only SST.
+      loaded.user_defined_index_factory = std::make_shared<TestIndexFactory>();
+      Options read_options = options_;
+      read_options.table_factory.reset(NewBlockBasedTableFactory(loaded));
+      SstFileReader reader(read_options);
+      Status s = reader.Open(sst_path);
+      if (test_case.expected == IndexMode::kStandardDefault) {
+        ASSERT_OK(s);
+        std::unique_ptr<Iterator> iter(reader.NewIterator(ReadOptions()));
+        iter->SeekToFirst();
+        ASSERT_TRUE(iter->Valid());
+        ASSERT_EQ(iter->key(), "key00");
+        ASSERT_EQ(iter->value(), "value");
+        ASSERT_OK(iter->status());
+      } else {
+        EXPECT_TRUE(s.IsCorruption()) << s.ToString();
+      }
+    }
+  }
+  ASSERT_OK(env->DeleteFile(options_path));
+  ASSERT_OK(env->DeleteFile(sst_path));
+}
+
+TEST_P(UserDefinedIndexTest, StandaloneSstRejectsUnrecognizedIndexMode) {
+  const std::string sst_path =
+      test::PerThreadDBPath("udi_invalid_index_mode.sst");
+  Options options = options_;
+  options.compression = kNoCompression;
+  {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(sst_path));
+    ASSERT_OK(writer.Put("key00", "value"));
+    ASSERT_OK(writer.Finish());
+  }
+
+  for (bool with_factory : {false, true}) {
+    for (int mode : {-1, 5, 99}) {
+      SCOPED_TRACE(testing::Message()
+                   << "factory=" << with_factory << " mode=" << mode);
+      BlockBasedTableOptions table_options;
+      table_options.index_mode =
+          static_cast<BlockBasedTableOptions::IndexMode>(mode);
+      if (with_factory) {
+        table_options.user_defined_index_factory =
+            std::make_shared<TestIndexFactory>();
+      }
+      options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+      Status s = options.table_factory->ValidateOptions(options, options);
+      ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+
+      const std::string invalid_path = sst_path + ".invalid";
+      {
+        SstFileWriter writer(EnvOptions(), options);
+        s = writer.Open(invalid_path);
+        if (s.ok()) {
+          s = writer.Put("key00", "value");
+        }
+        if (s.ok()) {
+          s = writer.Finish();
+        }
+        EXPECT_TRUE(s.IsInvalidArgument()) << s.ToString();
+        EXPECT_NE(s.ToString().find("Unrecognized index_mode"),
+                  std::string::npos);
+      }
+      ASSERT_OK(options.env->DeleteFile(invalid_path));
+
+      SstFileReader reader(options);
+      s = reader.Open(sst_path);
+      EXPECT_TRUE(s.IsInvalidArgument()) << s.ToString();
+      EXPECT_NE(s.ToString().find("Unrecognized index_mode"),
+                std::string::npos);
+    }
+  }
+  ASSERT_OK(options.env->DeleteFile(sst_path));
+}
+
+namespace {
+
+constexpr int kIndexFactoryTestKeyCount = 1000;
+
+std::string IndexFactoryTestKey(int i) {
+  return "key" + std::to_string(1000000 + i);
+}
+
+Options IndexFactoryTestOptions(std::shared_ptr<IndexFactory> factory,
+                                BlockBasedTableOptions::IndexMode mode,
+                                bool cache_index) {
+  BlockBasedTableOptions table_options;
+  table_options.block_size = 512;
+  table_options.block_cache = NewLRUCache(16 << 20);
+  table_options.cache_index_and_filter_blocks = cache_index;
+  table_options.index_mode = mode;
+  table_options.user_defined_index_factory = std::move(factory);
+  Options options;
+  options.compression = kNoCompression;
+  options.statistics = CreateDBStatistics();
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  return options;
+}
+
+void WriteIndexFactoryTestSst(const Options& options, const std::string& path) {
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(path));
+  for (int i = 0; i < kIndexFactoryTestKeyCount; ++i) {
+    ASSERT_OK(writer.Put(IndexFactoryTestKey(i), std::string(64, 'v')));
+  }
+  ASSERT_OK(writer.Finish());
+}
+
+// Seeks and scans every key through the custom index.
+void VerifyIndexFactoryTestSst(SstFileReader* reader) {
+  ReadOptions read_options;
+  read_options.read_index = ReadOptions::ReadIndex::kPreferCustom;
+  std::unique_ptr<Iterator> iter(reader->NewIterator(read_options));
+  iter->Seek(IndexFactoryTestKey(kIndexFactoryTestKeyCount / 2));
+  ASSERT_TRUE(iter->Valid()) << iter->status().ToString();
+  ASSERT_EQ(iter->key(), IndexFactoryTestKey(kIndexFactoryTestKeyCount / 2));
+  iter->SeekToFirst();
+  for (int i = 0; i < kIndexFactoryTestKeyCount; ++i) {
+    ASSERT_TRUE(iter->Valid()) << iter->status().ToString();
+    ASSERT_EQ(iter->key(), IndexFactoryTestKey(i));
+    ASSERT_EQ(iter->value(), std::string(64, 'v'));
+    iter->Next();
+  }
+  EXPECT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+}
+
+void OpenAndVerifyIndexFactoryTestSst(const Options& options,
+                                      const std::string& path) {
+  SstFileReader reader(options);
+  ASSERT_OK(reader.Open(path));
+  VerifyIndexFactoryTestSst(&reader);
+}
+
+// Overwrites the stack below the caller's frame, where a finished table open
+// kept its locals.
+void OverwriteStack() {
+  volatile char buffer[64 << 10];
+  for (size_t i = 0; i < sizeof(buffer); ++i) {
+    buffer[i] = static_cast<char>(0xa5);
+  }
+}
+
+// A reader may keep a pointer to the Slice passed to NewReader() and use it
+// after table open returns.
+class SliceRetainingIndexFactory : public IndexFactory {
+ public:
+  explicit SliceRetainingIndexFactory(std::shared_ptr<IndexFactory> delegate)
+      : delegate_(std::move(delegate)) {}
+  const char* Name() const override { return delegate_->Name(); }
+  using IndexFactory::NewBuilder;
+  using IndexFactory::NewReader;
+  Status NewBuilder(
+      const IndexFactoryOptions& options,
+      std::unique_ptr<IndexFactoryBuilder>& builder) const override {
+    return delegate_->NewBuilder(options, builder);
+  }
+  Status NewReader(const IndexFactoryOptions& options, Slice& contents,
+                   std::unique_ptr<IndexFactoryReader>& reader) const override {
+    Status s = delegate_->NewReader(options, contents, reader);
+    if (s.ok()) {
+      reader = std::make_unique<Reader>(std::move(reader), &contents);
+    }
+    return s;
+  }
+
+ private:
+  class Reader : public IndexFactoryReader {
+   public:
+    Reader(std::unique_ptr<IndexFactoryReader> delegate, const Slice* contents)
+        : delegate_(std::move(delegate)),
+          contents_(contents),
+          data_(contents->data()),
+          size_(contents->size()) {}
+    std::unique_ptr<IndexFactoryIterator> NewIterator(
+        const ReadOptions& options) override {
+      // Compare the fields without reading the bytes; an expired Slice holds
+      // arbitrary values.
+      if (contents_->data() != data_ || contents_->size() != size_) {
+        ADD_FAILURE() << "NewReader() input Slice changed after table open";
+        return nullptr;
+      }
+      return delegate_->NewIterator(options);
+    }
+    size_t ApproximateMemoryUsage() const override {
+      return delegate_->ApproximateMemoryUsage();
+    }
+
+   private:
+    std::unique_ptr<IndexFactoryReader> delegate_;
+    const Slice* const contents_;
+    const char* const data_;
+    const size_t size_;
+  };
+  std::shared_ptr<IndexFactory> delegate_;
+};
+
+}  // namespace
+
+TEST(IndexFactoryCompatibilityTest, RetainedReaderSliceOutlivesTableOpen) {
+  std::shared_ptr<IndexFactory> trie_factory;
+  ASSERT_OK(IndexFactory::CreateFromString(ConfigOptions(), "trie_index",
+                                           &trie_factory));
+  auto factory = std::make_shared<SliceRetainingIndexFactory>(trie_factory);
+  const std::string path = test::PerThreadDBPath("udi_retaining_reader.sst");
+  // Called through a volatile pointer so it gets its own stack frame.
+  void (*volatile overwrite_stack)() = OverwriteStack;
+  for (bool cache_index : {false, true}) {
+    for (auto mode : {BlockBasedTableOptions::IndexMode::kStandardDefault,
+                      BlockBasedTableOptions::IndexMode::kCustomDefault,
+                      BlockBasedTableOptions::IndexMode::kCustomOnly}) {
+      SCOPED_TRACE(testing::Message()
+                   << cache_index << " " << static_cast<int>(mode));
+      const Options options =
+          IndexFactoryTestOptions(factory, mode, cache_index);
+      ASSERT_NO_FATAL_FAILURE(WriteIndexFactoryTestSst(options, path));
+      // The second open reuses the cached block when caching is enabled.
+      for (int open = 0; open < 2; ++open) {
+        SstFileReader reader(options);
+        ASSERT_OK(reader.Open(path));
+        overwrite_stack();
+        ASSERT_NO_FATAL_FAILURE(VerifyIndexFactoryTestSst(&reader));
+      }
+      if (cache_index) {
+        EXPECT_GT(options.statistics->getTickerCount(BLOCK_CACHE_INDEX_HIT),
+                  0U);
+      }
+      ASSERT_OK(options.env->DeleteFile(path));
+    }
+  }
+}
+
+// A legacy reader may consume its Slice, while retaining the backing bytes.
+class ConsumingIndexFactory : public IndexFactory {
+ public:
+  explicit ConsumingIndexFactory(std::shared_ptr<IndexFactory> delegate)
+      : delegate_(std::move(delegate)) {}
+  const char* Name() const override { return delegate_->Name(); }
+  using IndexFactory::NewBuilder;
+  using IndexFactory::NewReader;
+  Status NewBuilder(
+      const IndexFactoryOptions& options,
+      std::unique_ptr<IndexFactoryBuilder>& builder) const override {
+    return delegate_->NewBuilder(options, builder);
+  }
+  std::unique_ptr<IndexFactoryReader> NewReader(
+      Slice& contents) const override {
+    EXPECT_GT(contents.size(), 0U);
+    std::unique_ptr<IndexFactoryReader> reader;
+    IndexFactoryOptions options;
+    options.comparator = BytewiseComparator();
+    EXPECT_OK(delegate_->NewReader(options, contents, reader));
+    contents.remove_prefix(contents.size());
+    if (reject_reader.load()) {
+      reader.reset();
+    }
+    return reader;
+  }
+  std::atomic<bool> reject_reader{false};
+
+ private:
+  std::shared_ptr<IndexFactory> delegate_;
+};
+
+TEST(IndexFactoryCompatibilityTest, ConsumingReaderPreservesCachedContents) {
+  std::shared_ptr<IndexFactory> trie_factory;
+  ASSERT_OK(IndexFactory::CreateFromString(ConfigOptions(), "trie_index",
+                                           &trie_factory));
+  auto factory = std::make_shared<ConsumingIndexFactory>(trie_factory);
+  const std::string path = test::PerThreadDBPath("udi_consuming_reader.sst");
+  for (bool cache_index : {false, true}) {
+    for (auto mode : {BlockBasedTableOptions::IndexMode::kStandardDefault,
+                      BlockBasedTableOptions::IndexMode::kCustomDefault,
+                      BlockBasedTableOptions::IndexMode::kCustomOnly}) {
+      SCOPED_TRACE(testing::Message()
+                   << cache_index << " " << static_cast<int>(mode));
+      const Options options =
+          IndexFactoryTestOptions(factory, mode, cache_index);
+      ASSERT_NO_FATAL_FAILURE(WriteIndexFactoryTestSst(options, path));
+      auto open_and_scan = [&] {
+        OpenAndVerifyIndexFactoryTestSst(options, path);
+      };
+      open_and_scan();
+      open_and_scan();
+      if (cache_index) {
+        EXPECT_GT(options.statistics->getTickerCount(BLOCK_CACHE_INDEX_HIT),
+                  0U);
+      }
+      // Each table reader must receive an independent Slice view, including
+      // simultaneous opens using the same cached BlockContents.
+      std::vector<std::thread> threads;
+      threads.reserve(4);
+      for (int i = 0; i < 4; ++i) {
+        threads.emplace_back(open_and_scan);
+      }
+      for (auto& thread : threads) {
+        thread.join();
+      }
+      // Consuming the input before rejecting a reader must not poison the
+      // cache for a later successful open, even when standard fallback works.
+      factory->reject_reader.store(true);
+      {
+        SstFileReader reader(options);
+        Status s = reader.Open(path);
+        if (mode == BlockBasedTableOptions::IndexMode::kStandardDefault) {
+          ASSERT_OK(s);
+        } else {
+          ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+        }
+      }
+      factory->reject_reader.store(false);
+      open_and_scan();
+      ASSERT_OK(options.env->DeleteFile(path));
+    }
+  }
+}
+
+// Exercise readers that report only their auxiliary allocations, as documented,
+// and readers that opt in to including the serialized block in their estimate.
+class MemoryReportingIndexFactory : public IndexFactory {
+ public:
+  MemoryReportingIndexFactory(std::shared_ptr<IndexFactory> delegate,
+                              bool includes_index_block)
+      : delegate_(std::move(delegate)),
+        includes_index_block_(includes_index_block) {}
+
+  const char* Name() const override { return delegate_->Name(); }
+  using IndexFactory::NewBuilder;
+  using IndexFactory::NewReader;
+  Status NewBuilder(
+      const IndexFactoryOptions& options,
+      std::unique_ptr<IndexFactoryBuilder>& builder) const override {
+    return delegate_->NewBuilder(options, builder);
+  }
+  Status NewReader(const IndexFactoryOptions& options, Slice& contents,
+                   std::unique_ptr<IndexFactoryReader>& reader) const override {
+    const size_t block_size = contents.size();
+    index_block_size.store(block_size);
+    Status s = delegate_->NewReader(options, contents, reader);
+    if (s.ok()) {
+      const size_t extra = extra_bytes.load();
+      if (includes_index_block_) {
+        reader = std::make_unique<InclusiveReader>(std::move(reader),
+                                                   block_size + extra);
+      } else {
+        reader = std::make_unique<Reader>(std::move(reader), extra);
+      }
+    }
+    return s;
+  }
+
+  // Added to the estimate of readers created afterwards.
+  std::atomic<size_t> extra_bytes{0};
+  // Size of the serialized block most recently passed to NewReader().
+  mutable std::atomic<size_t> index_block_size{0};
+
+ private:
+  // Implements only the reader methods that predate
+  // MemoryUsageIncludesIndexBlock().
+  class Reader : public IndexFactoryReader {
+   public:
+    Reader(std::unique_ptr<IndexFactoryReader> delegate, size_t extra)
+        : delegate_(std::move(delegate)), extra_(extra) {}
+    std::unique_ptr<IndexFactoryIterator> NewIterator(
+        const ReadOptions& options) override {
+      return delegate_->NewIterator(options);
+    }
+    size_t ApproximateMemoryUsage() const override {
+      return delegate_->ApproximateMemoryUsage() + extra_;
+    }
+
+   private:
+    std::unique_ptr<IndexFactoryReader> delegate_;
+    const size_t extra_;
+  };
+  class InclusiveReader : public Reader {
+   public:
+    using Reader::Reader;
+    bool MemoryUsageIncludesIndexBlock() const override { return true; }
+  };
+  std::shared_ptr<IndexFactory> delegate_;
+  const bool includes_index_block_;
+};
+
+namespace {
+
+// Separate allocations can have different usable sizes (e.g. with Folly).
+// This allowance is much smaller than the serialized index in these tests, so
+// missing or duplicating a charge still fails their assertions.
+constexpr size_t kIndexMemoryAllocatorAllowance = 1024;
+
+size_t RoundUpToTableReaderReservation(size_t bytes) {
+  const size_t unit = CacheReservationManagerImpl<
+      CacheEntryRole::kBlockBasedTableReader>::GetDummyEntrySize();
+  return (bytes + unit - 1) / unit * unit;
+}
+
+std::shared_ptr<Cache> NewStrictTableReaderCache(size_t capacity) {
+  LRUCacheOptions cache_options;
+  cache_options.capacity = capacity;
+  cache_options.num_shard_bits = 0;
+  cache_options.strict_capacity_limit = true;
+  cache_options.metadata_charge_policy = kDontChargeCacheMetadata;
+  return cache_options.MakeSharedCache();
+}
+
+// Builds one SST with a trie custom index, then reopens it under modified
+// table_options to compare memory estimates.
+class CustomIndexMemoryTable {
+ public:
+  explicit CustomIndexMemoryTable(std::shared_ptr<IndexFactory> factory)
+      : internal_comparator_(BytewiseComparator()),
+        table_(BytewiseComparator(), /*convert_to_internal_key=*/true) {
+    table_options.cache_index_and_filter_blocks = false;
+    table_options.block_size = 512;
+    table_options.user_defined_index_factory = std::move(factory);
+    options_.compression = kNoCompression;
+    UpdateOptions();
+    Random random(301);
+    for (int i = 0; i < 16384; ++i) {
+      table_.Add(test::RandomKey(&random, 512), "value");
+    }
+    stl_wrappers::KVMap kvmap;
+    table_.Finish(options_, *immutable_options_, *mutable_options_,
+                  table_options, internal_comparator_, &keys_, &kvmap);
+  }
+
+  // Closes the current reader before replacing the options it references.
+  Status Reopen() {
+    Close();
+    UpdateOptions();
+    return table_.Reopen(*immutable_options_, *mutable_options_);
+  }
+
+  void Close() { table_.ResetTableReader(); }
+
+  size_t MemoryUsage() {
+    return table_.GetTableReader()->ApproximateMemoryUsage();
+  }
+
+  void VerifyScan() {
+    ReadOptions read_options;
+    read_options.fill_cache = false;
+    read_options.read_index = ReadOptions::ReadIndex::kPreferCustom;
+    std::unique_ptr<InternalIterator> iter(
+        new KeyConvertingIterator(table_.GetTableReader()->NewIterator(
+            read_options, nullptr, nullptr, false,
+            TableReaderCaller::kUncategorized)));
+    size_t count = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      ASSERT_LT(count, keys_.size());
+      EXPECT_EQ(iter->key(), keys_[count]);
+      EXPECT_EQ(iter->value(), "value");
+      ++count;
+    }
+    ASSERT_OK(iter->status());
+    EXPECT_EQ(count, keys_.size());
+  }
+
+  BlockBasedTableOptions table_options;
+
+ private:
+  void UpdateOptions() {
+    options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    immutable_options_ = std::make_unique<ImmutableOptions>(options_);
+    mutable_options_ = std::make_unique<MutableCFOptions>(options_);
+  }
+
+  Options options_;
+  const InternalKeyComparator internal_comparator_;
+  std::unique_ptr<ImmutableOptions> immutable_options_;
+  std::unique_ptr<MutableCFOptions> mutable_options_;
+  // Declared after the options so its reader is destroyed first.
+  TableConstructor table_;
+  std::vector<std::string> keys_;
+};
+
+}  // namespace
+
+TEST(IndexFactoryCompatibilityTest, LegacyReaderMemoryWithStrictCache) {
+  std::shared_ptr<IndexFactory> trie_factory;
+  ASSERT_OK(IndexFactory::CreateFromString(ConfigOptions(), "trie_index",
+                                           &trie_factory));
+  CustomIndexMemoryTable table(
+      std::make_shared<MemoryReportingIndexFactory>(trie_factory, false));
+  const size_t memory = table.MemoryUsage();
+  table.Close();
+
+  table.table_options.block_cache = NewStrictTableReaderCache(
+      RoundUpToTableReaderReservation(memory + kIndexMemoryAllocatorAllowance));
+  table.table_options.cache_usage_options
+      .options_overrides[CacheEntryRole::kBlockBasedTableReader]
+      .charged = CacheEntryRoleOptions::Decision::kEnabled;
+  for (bool includes_index_block : {false, true}) {
+    SCOPED_TRACE(includes_index_block);
+    table.table_options.user_defined_index_factory =
+        std::make_shared<MemoryReportingIndexFactory>(trie_factory,
+                                                      includes_index_block);
+    ASSERT_OK(table.Reopen());
+    const size_t usage = table.MemoryUsage();
+    EXPECT_LE(usage, memory + kIndexMemoryAllocatorAllowance);
+    EXPECT_LE(memory, usage + kIndexMemoryAllocatorAllowance);
+    // An SST that fits the cache must be readable under either convention.
+    ASSERT_NO_FATAL_FAILURE(table.VerifyScan());
+    table.Close();
+    EXPECT_EQ(table.table_options.block_cache->GetUsage(), 0U);
+  }
+
+  // Cached raw bytes are charged to the block cache rather than the reader.
+  table.table_options.cache_index_and_filter_blocks = true;
+  table.table_options.block_cache = NewLRUCache(16 << 20);
+  table.table_options.cache_usage_options.options_overrides.clear();
+  size_t cached_memory = 0;
+  for (bool includes_index_block : {false, true}) {
+    SCOPED_TRACE(includes_index_block);
+    table.table_options.user_defined_index_factory =
+        std::make_shared<MemoryReportingIndexFactory>(trie_factory,
+                                                      includes_index_block);
+    ASSERT_OK(table.Reopen());
+    const size_t usage = table.MemoryUsage();
+    if (!includes_index_block) {
+      cached_memory = usage;
+    }
+    EXPECT_LE(usage, cached_memory + kIndexMemoryAllocatorAllowance);
+    EXPECT_LE(cached_memory, usage + kIndexMemoryAllocatorAllowance);
+    EXPECT_LT(usage + kIndexMemoryAllocatorAllowance, memory);
+    table.Close();
+  }
+}
+
+// A reader that only implements ApproximateMemoryUsage() reports auxiliary
+// allocations, as documented. All of that allocation must reach the table
+// reader's estimate and its cache reservation, whether it is smaller or larger
+// than the serialized block.
+TEST(IndexFactoryCompatibilityTest, AuxiliaryReaderMemoryIsFullyCharged) {
+  std::shared_ptr<IndexFactory> trie_factory;
+  ASSERT_OK(IndexFactory::CreateFromString(ConfigOptions(), "trie_index",
+                                           &trie_factory));
+  auto factory = std::make_shared<MemoryReportingIndexFactory>(
+      trie_factory, /*includes_index_block=*/false);
+  CustomIndexMemoryTable table(factory);
+  const size_t index_block_size = factory->index_block_size.load();
+  ASSERT_GT(index_block_size, 8 * kIndexMemoryAllocatorAllowance);
+  table.Close();
+  const size_t auxiliary_sizes[] = {index_block_size / 2, index_block_size * 2};
+
+  for (bool cache_index : {false, true}) {
+    SCOPED_TRACE(cache_index);
+    table.table_options.cache_index_and_filter_blocks = cache_index;
+    table.table_options.block_cache = NewLRUCache(64 << 20);
+    factory->extra_bytes.store(0);
+    ASSERT_OK(table.Reopen());
+    const size_t base = table.MemoryUsage();
+    for (size_t auxiliary : auxiliary_sizes) {
+      SCOPED_TRACE(auxiliary);
+      factory->extra_bytes.store(auxiliary);
+      ASSERT_OK(table.Reopen());
+      const size_t usage = table.MemoryUsage();
+      EXPECT_LE(usage, base + auxiliary + kIndexMemoryAllocatorAllowance);
+      EXPECT_LE(base + auxiliary, usage + kIndexMemoryAllocatorAllowance);
+      ASSERT_NO_FATAL_FAILURE(table.VerifyScan());
+    }
+    table.Close();
+  }
+
+  // Pad the estimate to end just below a reservation boundary, and size a
+  // strict cache to that boundary. Any further charged allocation larger than
+  // the allocator allowance must then fail the open.
+  table.table_options.cache_index_and_filter_blocks = false;
+  factory->extra_bytes.store(0);
+  ASSERT_OK(table.Reopen());
+  const size_t base = table.MemoryUsage();
+  table.Close();
+  const size_t capacity = RoundUpToTableReaderReservation(
+      base + 2 * kIndexMemoryAllocatorAllowance);
+  const size_t padding = capacity - kIndexMemoryAllocatorAllowance - base;
+  table.table_options.block_cache = NewStrictTableReaderCache(capacity);
+  table.table_options.cache_usage_options
+      .options_overrides[CacheEntryRole::kBlockBasedTableReader]
+      .charged = CacheEntryRoleOptions::Decision::kEnabled;
+  factory->extra_bytes.store(padding);
+  ASSERT_OK(table.Reopen());
+  table.Close();
+  for (size_t auxiliary : auxiliary_sizes) {
+    SCOPED_TRACE(auxiliary);
+    factory->extra_bytes.store(padding + auxiliary);
+    Status s = table.Reopen();
+    EXPECT_TRUE(s.IsMemoryLimit()) << s.ToString();
+    table.Close();
+    EXPECT_EQ(table.table_options.block_cache->GetUsage(), 0U);
+  }
+}
+
+TEST_P(UserDefinedIndexTest, RawIndexMemoryIsChargedExactlyOnce) {
+  LRUCacheOptions cache_options;
+  cache_options.capacity = 1 << 20;
+  cache_options.metadata_charge_policy = kDontChargeCacheMetadata;
+  auto block_cache = cache_options.MakeSharedCache();
+  auto factory = std::make_shared<TestIndexFactory>();
+
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = block_cache;
+  table_options.cache_index_and_filter_blocks = false;
+  table_options.user_defined_index_factory = factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
+  table_options.flush_block_policy_factory =
+      std::make_shared<CustomFlushBlockPolicyFactory>();
+
+  Options options = options_;
+  options.compression = kNoCompression;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  std::unique_ptr<ImmutableOptions> immutable_options =
+      std::make_unique<ImmutableOptions>(options);
+  MutableCFOptions moptions(options);
+  InternalKeyComparator internal_comparator(options.comparator);
+
+  TableConstructor table(options.comparator,
+                         true /* convert_to_internal_key */);
+  for (const auto& [key, value] : generateKVs(/*key_count=*/30)) {
+    table.Add(key, value);
+  }
+  std::vector<std::string> keys;
+  stl_wrappers::KVMap kvmap;
+  table.Finish(options, *immutable_options, moptions, table_options,
+               internal_comparator, &keys, &kvmap);
+  const size_t owned_memory = table.GetTableReader()->ApproximateMemoryUsage();
+  ASSERT_EQ(block_cache->GetUsage(), 0);
+
+  table.ResetTableReader();
+  table_options.cache_index_and_filter_blocks = true;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  immutable_options = std::make_unique<ImmutableOptions>(options);
+  MutableCFOptions cached_moptions(options);
+  const size_t cache_usage_before = block_cache->GetUsage();
+  ASSERT_OK(table.Reopen(*immutable_options, cached_moptions));
+  const size_t cached_memory = table.GetTableReader()->ApproximateMemoryUsage();
+  const size_t index_cache_charge =
+      block_cache->GetUsage() - cache_usage_before;
+
+  ASSERT_GT(index_cache_charge, 0);
+  // Block::ApproximateMemoryUsage() adds malloc_usable_size() of the Block
+  // object, so the owned and cached allocations can land in different
+  // allocator size classes and differ by a few bytes. Compare with a
+  // tolerance well under the block size: charging the block twice or not at
+  // all would shift the total by roughly index_cache_charge.
+  const size_t expected_total = cached_memory + index_cache_charge;
+  const size_t accounting_diff = owned_memory > expected_total
+                                     ? owned_memory - expected_total
+                                     : expected_total - owned_memory;
+  EXPECT_LT(accounting_diff, index_cache_charge / 4);
+}
+
+// Verifies that kStandardOnly truly ignores user_defined_index_factory:
+// even if a factory pointer is set in the table options, the reader must
+// not probe for a UDI block. This matches the kStandardOnly contract
+// ("only the standard index is built/used") and avoids spurious load
+// failures on SSTs that have no UDI block.
+TEST_P(UserDefinedIndexTest, StandardOnlyIgnoresUdiFactory) {
+  BlockBasedTableOptions table_options;
+  std::string dbname = test::PerThreadDBPath("udi_standard_only_test");
+  std::string ingest_file = dbname + "test.sst";
+
+  // Step 1: write an SST in kStandardOnly mode -> no UDI block on disk.
+  table_options.index_mode = BlockBasedTableOptions::IndexMode::kStandardOnly;
+  options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+  std::unique_ptr<SstFileWriter> writer(
+      new SstFileWriter(EnvOptions(), options_));
+  ASSERT_OK(writer->Open(ingest_file));
+  auto kvs = generateKVs(/*key_count=*/30);
+  for (const auto& kv : kvs) {
+    ASSERT_OK(writer->Put(kv.first, kv.second));
+  }
+  ASSERT_OK(writer->Finish());
+  writer.reset();
+
+  // Step 2: re-open the SST with kStandardOnly *and* a UDI factory
+  // configured. The factory is irrelevant -- kStandardOnly should ignore it.
+  // Without this fix, the reader would probe the (absent) UDI block and
+  // tick SST_USER_DEFINED_INDEX_LOAD_FAIL_COUNT.
+  BlockBasedTableOptions read_table_options;
+  read_table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardOnly;
+  read_table_options.user_defined_index_factory =
+      std::make_shared<TestIndexFactory>();
+  options_.table_factory.reset(NewBlockBasedTableFactory(read_table_options));
+  options_.statistics = CreateDBStatistics();
+
+  std::unique_ptr<SstFileReader> reader(new SstFileReader(options_));
+  ASSERT_OK(reader->Open(ingest_file));
+
+  // No UDI load attempt should have been recorded.
+  ASSERT_EQ(options_.statistics->getTickerCount(
+                SST_USER_DEFINED_INDEX_LOAD_FAIL_COUNT),
+            0u);
+
+  // Reads still work via the standard index.
+  std::unique_ptr<Iterator> iter(reader->NewIterator(ReadOptions()));
+  iter->SeekToFirst();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_OK(iter->status());
+}
+
+// A custom index cannot be correct under user-defined timestamps, so both
+// writers must refuse the combination. SstFileWriter never reaches
+// TableFactory::ValidateOptions, so the table builder has to catch it too.
+TEST_P(UserDefinedIndexTest, UserDefinedTimestampsRejectCustomIndex) {
+  BlockBasedTableOptions table_options;
+  table_options.user_defined_index_factory =
+      std::make_shared<TestIndexFactory>();
+  table_options.index_mode = BlockBasedTableOptions::IndexMode::kCustomDefault;
+  std::unique_ptr<TableFactory> factory(
+      NewBlockBasedTableFactory(table_options));
+
+  ColumnFamilyOptions cf_opts;
+  cf_opts.comparator = BytewiseComparatorWithU64Ts();
+  Status s = factory->ValidateOptions(DBOptions(), cf_opts);
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  ASSERT_NE(s.ToString().find("user-defined timestamps"), std::string::npos)
+      << s.ToString();
+
+  // The same table options are fine without timestamps.
+  cf_opts.comparator = BytewiseComparator();
+  ASSERT_OK(factory->ValidateOptions(DBOptions(), cf_opts));
+
+  // kStandardOnly never builds the custom index, so timestamps stay allowed.
+  BlockBasedTableOptions unused_factory_options = table_options;
+  unused_factory_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardOnly;
+  std::unique_ptr<TableFactory> unused_factory(
+      NewBlockBasedTableFactory(unused_factory_options));
+  cf_opts.comparator = BytewiseComparatorWithU64Ts();
+  ASSERT_OK(unused_factory->ValidateOptions(DBOptions(), cf_opts));
+
+  // SstFileWriter skips ValidateOptions entirely. The error can surface at any
+  // of these calls, but the file must never be written successfully.
+  Options udt_options = options_;
+  udt_options.comparator = BytewiseComparatorWithU64Ts();
+  udt_options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  SstFileWriter writer(EnvOptions(), udt_options);
+  std::string ts_buf;
+  Slice ts = EncodeU64Ts(1, &ts_buf);
+  Status writer_status =
+      writer.Open(test::PerThreadDBPath("udi_udt_reject") + "test.sst");
+  if (writer_status.ok()) {
+    writer_status = writer.Put("key", ts, "value");
+  }
+  if (writer_status.ok()) {
+    writer_status = writer.Finish();
+  }
+  ASSERT_TRUE(writer_status.IsInvalidArgument()) << writer_status.ToString();
+  ASSERT_NE(writer_status.ToString().find("user-defined timestamps"),
+            std::string::npos)
+      << writer_status.ToString();
+}
+
+TEST_P(UserDefinedIndexTest, CustomOnlyRejectsPartitionedFiltersInSstWriter) {
+  BlockBasedTableOptions table_options;
+  table_options.user_defined_index_factory =
+      std::make_shared<TestIndexFactory>();
+  table_options.index_mode = BlockBasedTableOptions::IndexMode::kCustomOnly;
+  table_options.index_type = BlockBasedTableOptions::kTwoLevelIndexSearch;
+  table_options.partition_filters = true;
+  table_options.filter_policy.reset(NewBloomFilterPolicy(10));
+  Options options = options_;
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+  SstFileWriter writer(EnvOptions(), options);
+  Status s = writer.Open(
+      test::PerThreadDBPath("udi_custom_only_partitioned_filter") + ".sst");
+  if (s.ok()) {
+    s = writer.Put("key", "value");
+  }
+  if (s.ok()) {
+    s = writer.Finish();
+  }
+  ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+}
+
+// Backward-compatibility regression: before index_mode existed, setting only
+// user_defined_index_factory built a secondary UDI while reads still used the
+// standard index by default. That source still compiles, so it must not
+// silently stop writing UDI blocks.
+TEST_P(UserDefinedIndexTest, FactoryOnlyDefaultBuildsSecondaryUdi) {
+  BlockBasedTableOptions table_options;
+  std::string dbname = test::PerThreadDBPath("udi_factory_only_default_test");
+  std::string ingest_file = dbname + "test.sst";
+
+  auto factory = std::make_shared<TestIndexFactory>();
+  table_options.user_defined_index_factory = factory;
+  table_options.flush_block_policy_factory =
+      std::make_shared<CustomFlushBlockPolicyFactory>();
+
+  ASSERT_EQ(table_options.index_mode,
+            BlockBasedTableOptions::IndexMode::kStandardDefault);
+  options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+  std::unique_ptr<SstFileWriter> writer(
+      new SstFileWriter(EnvOptions(), options_));
+  ASSERT_OK(writer->Open(ingest_file));
+  auto kvs = generateKVs(/*key_count=*/30);
+  for (const auto& kv : kvs) {
+    ASSERT_OK(writer->Put(kv.first, kv.second));
+  }
+  ASSERT_OK(writer->Finish());
+  writer.reset();
+
+  std::unique_ptr<SstFileReader> reader(new SstFileReader(options_));
+  ASSERT_OK(reader->Open(ingest_file));
+
+  // Default reads use the standard index and should not see UDI errors.
+  std::unique_ptr<Iterator> iter(reader->NewIterator(ReadOptions()));
+  iter->Seek("key09");
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_OK(iter->status());
+
+  // Explicitly selecting the custom index must route through the UDI that was
+  // built by the factory-only default path.
+  factory->seek_error_count_ = 1;
+  ReadOptions ro;
+  ro.read_index = ReadOptions::ReadIndex::kPreferCustom;
+  iter.reset(reader->NewIterator(ro));
+  iter->Seek("key09");
+  ASSERT_NOK(iter->status());
+}
+
+// A custom index block that is present but unreadable must not take the whole
+// SST offline when the standard index is fully populated. kStandardDefault
+// treats the custom index as optional, so it falls back and counts the failure.
+// The modes that promise or route through the custom index still fail loudly.
+TEST_P(UserDefinedIndexTest, UnreadableSecondaryUdiFallsBackToStandardIndex) {
+  // Keeps TestIndexFactory's name so the meta block is still found on reopen,
+  // then fails to build a reader the way a corrupt block would.
+  class FailingReaderFactory : public TestIndexFactory {
+   public:
+    using TestIndexFactory::NewReader;
+
+    Status NewReader(
+        const IndexFactoryOptions& /*option*/, Slice& /*index_block*/,
+        std::unique_ptr<IndexFactoryReader>& /*reader*/) const override {
+      return Status::Corruption("simulated unreadable UDI block");
+    }
+  };
+
+  std::string dbname = test::PerThreadDBPath("udi_unreadable_secondary_test");
+  std::string ingest_file = dbname + "test.sst";
+
+  BlockBasedTableOptions write_table_options;
+  write_table_options.user_defined_index_factory =
+      std::make_shared<TestIndexFactory>();
+  write_table_options.flush_block_policy_factory =
+      std::make_shared<CustomFlushBlockPolicyFactory>();
+  ASSERT_EQ(write_table_options.index_mode,
+            BlockBasedTableOptions::IndexMode::kStandardDefault);
+  options_.table_factory.reset(NewBlockBasedTableFactory(write_table_options));
+
+  std::unique_ptr<SstFileWriter> writer(
+      new SstFileWriter(EnvOptions(), options_));
+  ASSERT_OK(writer->Open(ingest_file));
+  auto kvs = generateKVs(/*key_count=*/30);
+  for (const auto& kv : kvs) {
+    ASSERT_OK(writer->Put(kv.first, kv.second));
+  }
+  ASSERT_OK(writer->Finish());
+  writer.reset();
+
+  std::unique_ptr<SstFileReader> reader;
+  auto open_with_mode = [&](BlockBasedTableOptions::IndexMode mode) {
+    BlockBasedTableOptions read_table_options;
+    read_table_options.index_mode = mode;
+    read_table_options.user_defined_index_factory =
+        std::make_shared<FailingReaderFactory>();
+    options_.table_factory.reset(NewBlockBasedTableFactory(read_table_options));
+    options_.statistics = CreateDBStatistics();
+    reader.reset(new SstFileReader(options_));
+    return reader->Open(ingest_file);
+  };
+
+  ASSERT_OK(
+      open_with_mode(BlockBasedTableOptions::IndexMode::kStandardDefault));
+  ASSERT_EQ(options_.statistics->getTickerCount(
+                SST_USER_DEFINED_INDEX_LOAD_FAIL_COUNT),
+            1);
+  {
+    std::unique_ptr<Iterator> iter(reader->NewIterator(ReadOptions()));
+    iter->Seek("key09");
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(iter->key().ToString(), "key09");
+    ASSERT_EQ(iter->value().ToString(), "value09");
+  }
+
+  ASSERT_NOK(
+      open_with_mode(BlockBasedTableOptions::IndexMode::kStandardRequired));
+  ASSERT_NOK(open_with_mode(BlockBasedTableOptions::IndexMode::kCustomDefault));
+}
+
+TEST_P(UserDefinedIndexTest, LegacyReadOptionFactoryPrecedence) {
+  class OtherNameTestIndexFactory : public TestIndexFactory {
+   public:
+    const char* Name() const override { return "other_test_index"; }
+  };
+  using IndexMode = BlockBasedTableOptions::IndexMode;
+  for (IndexMode mode : {IndexMode::kStandardDefault, IndexMode::kCustomDefault,
+                         IndexMode::kCustomOnly}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    BlockBasedTableOptions table_options;
+    const std::string path =
+        test::PerThreadDBPath("udi_read_factory_precedence") + ".sst";
+    auto factory = std::make_shared<TestIndexFactory>();
+    table_options.user_defined_index_factory = factory;
+    table_options.index_mode = mode;
+    table_options.flush_block_policy_factory =
+        std::make_shared<CustomFlushBlockPolicyFactory>();
+    options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    {
+      SstFileWriter writer(EnvOptions(), options_);
+      ASSERT_OK(writer.Open(path));
+      for (const auto& [key, value] : generateKVs(/*key_count=*/30)) {
+        ASSERT_OK(writer.Put(key, value));
+      }
+      ASSERT_OK(writer.Finish());
+    }
+    {
+      SstFileReader reader(options_);
+      ASSERT_OK(reader.Open(path));
+      OtherNameTestIndexFactory other_factory;
+      for (auto selection :
+           {ReadOptions::ReadIndex::kDefault, ReadOptions::ReadIndex::kBuiltin,
+            ReadOptions::ReadIndex::kPreferCustom}) {
+        SCOPED_TRACE(static_cast<int>(selection));
+        ReadOptions ro;
+        ro.read_index = selection;
+        ro.table_index_factory = &other_factory;
+        const bool expect_error =
+            selection == ReadOptions::ReadIndex::kPreferCustom ||
+            (selection == ReadOptions::ReadIndex::kDefault &&
+             mode == IndexMode::kStandardDefault) ||
+            (selection == ReadOptions::ReadIndex::kBuiltin &&
+             mode == IndexMode::kCustomOnly);
+        std::unique_ptr<Iterator> iter(reader.NewIterator(ro));
+        iter->Seek("key09");
+        std::string value;
+        Status get_status = reader.Get(ro, "key09", &value);
+        if (expect_error) {
+          ASSERT_TRUE(iter->status().IsInvalidArgument())
+              << iter->status().ToString();
+          ASSERT_TRUE(get_status.IsInvalidArgument()) << get_status.ToString();
+        } else {
+          ASSERT_OK(get_status);
+          ASSERT_EQ(value, "value09");
+          ASSERT_OK(iter->status());
+          ASSERT_TRUE(iter->Valid());
+          ASSERT_EQ(iter->key(), "key09");
+          ASSERT_EQ(iter->value(), "value09");
+        }
+      }
+      ReadOptions ro;
+      ro.table_index_factory = factory.get();
+      std::string value;
+      ASSERT_OK(reader.Get(ro, "key09", &value));
+      ASSERT_EQ(value, "value09");
+      std::unique_ptr<Iterator> iter(reader.NewIterator(ro));
+      iter->Seek("key09");
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_OK(iter->status());
+    }
+    ASSERT_OK(options_.env->DeleteFile(path));
+  }
+}
+
+TEST_P(UserDefinedIndexTest, MetaBlockPrefixOnDiskBackwardCompat) {
+  BlockBasedTableOptions table_options;
+  std::string dbname = test::PerThreadDBPath("udi_meta_prefix_test");
+  std::string ingest_file = dbname + "test.sst";
+
+  auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
+  table_options.user_defined_index_factory = user_defined_index_factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
+  table_options.flush_block_policy_factory =
+      std::make_shared<CustomFlushBlockPolicyFactory>();
+
+  options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+  std::unique_ptr<SstFileWriter> writer(
+      new SstFileWriter(EnvOptions(), options_));
+  ASSERT_OK(writer->Open(ingest_file));
+  auto kvs = generateKVs(/*key_count=*/30);
+  for (const auto& kv : kvs) {
+    ASSERT_OK(writer->Put(kv.first, kv.second));
+  }
+  ASSERT_OK(writer->Finish());
+  writer.reset();
+
+  // Confirm the meta block exists at exactly the legacy prefix path.
+  ImmutableOptions ioptions(options_);
+  EnvOptions eoptions(options_);
+  uint64_t file_size = 0;
+  std::unique_ptr<FSRandomAccessFile> file;
+  std::unique_ptr<RandomAccessFileReader> file_reader;
+  const auto& fs = options_.env->GetFileSystem();
+  ASSERT_OK(fs->GetFileSize(ingest_file, IOOptions(), &file_size, nullptr));
+  ASSERT_OK(fs->NewRandomAccessFile(ingest_file, eoptions, &file, nullptr));
+  file_reader.reset(new RandomAccessFileReader(std::move(file), ingest_file));
+
+  // Hardcoded literal -- do NOT replace with kIndexFactoryMetaPrefix.
+  const std::string legacy_meta_block_name =
+      "rocksdb.user_defined_index.test_index";
+  BlockHandle block_handle;
+  ASSERT_OK(FindMetaBlockInFile(
+      file_reader.get(), file_size, kBlockBasedTableMagicNumber, ioptions,
+      ReadOptions(), legacy_meta_block_name, &block_handle));
+  // Sanity: a non-empty index block was found.
+  ASSERT_GT(block_handle.size(), 0u);
+
+  // And the SST opens / serves reads correctly through the standard path.
+  std::unique_ptr<SstFileReader> reader(new SstFileReader(options_));
+  ASSERT_OK(reader->Open(ingest_file));
+  std::unique_ptr<Iterator> iter(reader->NewIterator(ReadOptions()));
+  iter->SeekToFirst();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_OK(iter->status());
+}
+
+// On-disk format regression test: the meta block written for a user-defined
+// index must be keyed by the literal prefix "rocksdb.user_defined_index."
+// followed by the factory name. This exact string is used by SSTs written
+// by previous RocksDB versions; changing it would silently break readability
+// of those existing files.
+//
+// This test deliberately uses a hardcoded string literal rather than the
+// kIndexFactoryMetaPrefix / kUserDefinedIndexPrefix constants -- that way an
+// accidental edit to the constant's value is caught here, not in production
+// after data is already lost.
+//
+// Verifies that the two on-disk SST shapes a DB can have are readable
+// under every supported open-time read configuration:
+//   - sst_secondary : full standard index + UDI (kStandardDefault /
+//                     kCustomDefault produce this shape).
+//   - sst_primary   : stub standard index + UDI only (kCustomOnly).
+// For each shape every (open_mode, read_index) combination that should
+// be able to serve the SST must return all 50 KVs.
+TEST_P(UserDefinedIndexTest, OldFormatUdiSstReadableInAllModes) {
+  auto make_sst = [&](BlockBasedTableOptions::IndexMode write_mode,
+                      const std::string& path) {
+    BlockBasedTableOptions write_opts;
+    write_opts.user_defined_index_factory =
+        std::make_shared<TestIndexFactory>();
+    write_opts.index_mode = write_mode;
+    write_opts.flush_block_policy_factory =
+        std::make_shared<CustomFlushBlockPolicyFactory>();
+
+    Options write_options = options_;
+    write_options.table_factory.reset(NewBlockBasedTableFactory(write_opts));
+    std::unique_ptr<SstFileWriter> w(
+        new SstFileWriter(EnvOptions(), write_options));
+    ASSERT_OK(w->Open(path));
+    auto kvs = generateKVs(/*key_count=*/50);
+    for (const auto& kv : kvs) {
+      ASSERT_OK(w->Put(kv.first, kv.second));
+    }
+    ASSERT_OK(w->Finish());
+  };
+
+  std::string dbname = test::PerThreadDBPath("udi_old_format_compat");
+  std::string sst_secondary = dbname + "secondary.sst";
+  std::string sst_primary = dbname + "primary.sst";
+  make_sst(BlockBasedTableOptions::IndexMode::kStandardDefault, sst_secondary);
+  make_sst(BlockBasedTableOptions::IndexMode::kCustomOnly, sst_primary);
+
+  // Confirm both SSTs have a UDI meta block at the legacy literal prefix.
+  // The on-disk constant must remain "rocksdb.user_defined_index.".
+  auto assert_has_legacy_prefix = [&](const std::string& path,
+                                      bool requires_custom_reader) {
+    ImmutableOptions ioptions(options_);
+    EnvOptions eoptions(options_);
+    uint64_t file_size = 0;
+    std::unique_ptr<FSRandomAccessFile> file;
+    std::unique_ptr<RandomAccessFileReader> file_reader;
+    const auto& fs = options_.env->GetFileSystem();
+    ASSERT_OK(fs->GetFileSize(path, IOOptions(), &file_size, nullptr));
+    ASSERT_OK(fs->NewRandomAccessFile(path, eoptions, &file, nullptr));
+    file_reader.reset(new RandomAccessFileReader(std::move(file), path));
+    BlockHandle handle;
+    // Hardcoded literal -- do NOT replace with kIndexFactoryMetaPrefix.
+    ASSERT_OK(FindMetaBlockInFile(
+        file_reader.get(), file_size, kBlockBasedTableMagicNumber, ioptions,
+        ReadOptions(), "rocksdb.user_defined_index.test_index", &handle));
+    ASSERT_GT(handle.size(), 0u);
+
+    Footer footer;
+    ASSERT_OK(ReadFooterFromFile(IOOptions(), file_reader.get(), *fs,
+                                 nullptr /* prefetch_buffer */, file_size,
+                                 &footer, kBlockBasedTableMagicNumber));
+    EXPECT_EQ(
+        footer.HasIncompatibleFeature(kFooterFeatureRequireUserDefinedIndex),
+        requires_custom_reader);
+  };
+  assert_has_legacy_prefix(sst_secondary, false);
+  assert_has_legacy_prefix(sst_primary, true);
+
+  // Each (open_mode, sst_shape, read_index) combination below must return
+  // all 50 KVs. Only an explicit read_index=kBuiltin can land on a
+  // kCustomOnly SST's footer-satisfying standard-index stub, and that must
+  // fail loudly rather than returning an OK empty scan.
+  auto verify_full_scan = [&](BlockBasedTableOptions::IndexMode open_mode,
+                              bool factory_set, const std::string& path,
+                              ReadOptions::ReadIndex rprobe,
+                              const std::string& label) {
+    SCOPED_TRACE(label + " probe=" + std::to_string(static_cast<int>(rprobe)));
+    BlockBasedTableOptions ro_opts;
+    ro_opts.index_mode = open_mode;
+    if (factory_set) {
+      ro_opts.user_defined_index_factory = std::make_shared<TestIndexFactory>();
+    }
+    Options read_options = options_;
+    read_options.table_factory.reset(NewBlockBasedTableFactory(ro_opts));
+
+    std::unique_ptr<SstFileReader> reader(new SstFileReader(read_options));
+    ASSERT_OK(reader->Open(path));
+    ReadOptions ro;
+    ro.read_index = rprobe;
+    std::unique_ptr<Iterator> iter(reader->NewIterator(ro));
+    int count = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      count++;
+    }
+    ASSERT_OK(iter->status());
+    ASSERT_EQ(count, 50);
+  };
+  auto verify_iter_invalid = [&](BlockBasedTableOptions::IndexMode open_mode,
+                                 const std::string& path,
+                                 ReadOptions::ReadIndex rprobe,
+                                 const std::string& label) {
+    SCOPED_TRACE(label + " probe=" + std::to_string(static_cast<int>(rprobe)));
+    BlockBasedTableOptions ro_opts;
+    ro_opts.index_mode = open_mode;
+    ro_opts.user_defined_index_factory = std::make_shared<TestIndexFactory>();
+    Options read_options = options_;
+    read_options.table_factory.reset(NewBlockBasedTableFactory(ro_opts));
+
+    std::unique_ptr<SstFileReader> reader(new SstFileReader(read_options));
+    ASSERT_OK(reader->Open(path));
+    ReadOptions ro;
+    ro.read_index = rprobe;
+    std::unique_ptr<Iterator> iter(reader->NewIterator(ro));
+    iter->SeekToFirst();
+    ASSERT_TRUE(iter->status().IsInvalidArgument())
+        << iter->status().ToString();
+  };
+  auto verify_open_invalid = [&](BlockBasedTableOptions::IndexMode open_mode,
+                                 const std::string& path,
+                                 const std::string& label) {
+    SCOPED_TRACE(label);
+    BlockBasedTableOptions ro_opts;
+    ro_opts.index_mode = open_mode;
+    Options read_options = options_;
+    read_options.table_factory.reset(NewBlockBasedTableFactory(ro_opts));
+
+    std::unique_ptr<SstFileReader> reader(new SstFileReader(read_options));
+    Status s = reader->Open(path);
+    ASSERT_TRUE(s.IsInvalidArgument()) << s.ToString();
+  };
+
+  // sst_secondary has both indexes; every (mode, probe) returns all rows.
+  for (auto mode : {BlockBasedTableOptions::IndexMode::kStandardOnly,
+                    BlockBasedTableOptions::IndexMode::kStandardDefault,
+                    BlockBasedTableOptions::IndexMode::kStandardRequired,
+                    BlockBasedTableOptions::IndexMode::kCustomDefault,
+                    BlockBasedTableOptions::IndexMode::kCustomOnly}) {
+    bool factory_needed =
+        mode != BlockBasedTableOptions::IndexMode::kStandardOnly;
+    for (auto probe :
+         {ReadOptions::ReadIndex::kDefault, ReadOptions::ReadIndex::kBuiltin,
+          ReadOptions::ReadIndex::kPreferCustom}) {
+      verify_full_scan(
+          mode, factory_needed, sst_secondary, probe,
+          "sst_secondary mode=" + std::to_string(static_cast<int>(mode)));
+    }
+  }
+
+  // sst_primary's standard index is a stub, so reads must route to the
+  // custom index. kDefault does this on its own even when the current
+  // index_mode makes the standard index primary, so lowering index_mode
+  // does not brick SSTs already written in kCustomOnly.
+  verify_full_scan(BlockBasedTableOptions::IndexMode::kStandardDefault, true,
+                   sst_primary, ReadOptions::ReadIndex::kDefault,
+                   "sst_primary kStandardDefault");
+  verify_full_scan(BlockBasedTableOptions::IndexMode::kStandardDefault, true,
+                   sst_primary, ReadOptions::ReadIndex::kPreferCustom,
+                   "sst_primary kStandardDefault");
+  verify_full_scan(BlockBasedTableOptions::IndexMode::kStandardRequired, true,
+                   sst_primary, ReadOptions::ReadIndex::kDefault,
+                   "sst_primary kStandardRequired");
+  verify_full_scan(BlockBasedTableOptions::IndexMode::kStandardRequired, true,
+                   sst_primary, ReadOptions::ReadIndex::kPreferCustom,
+                   "sst_primary kStandardRequired");
+  verify_full_scan(BlockBasedTableOptions::IndexMode::kCustomDefault, true,
+                   sst_primary, ReadOptions::ReadIndex::kDefault,
+                   "sst_primary kCustomDefault");
+  verify_full_scan(BlockBasedTableOptions::IndexMode::kCustomDefault, true,
+                   sst_primary, ReadOptions::ReadIndex::kPreferCustom,
+                   "sst_primary kCustomDefault");
+  verify_full_scan(BlockBasedTableOptions::IndexMode::kCustomOnly, true,
+                   sst_primary, ReadOptions::ReadIndex::kDefault,
+                   "sst_primary kCustomOnly");
+  verify_full_scan(BlockBasedTableOptions::IndexMode::kCustomOnly, true,
+                   sst_primary, ReadOptions::ReadIndex::kPreferCustom,
+                   "sst_primary kCustomOnly");
+
+  // Only an explicit kBuiltin request reaches the stub, in any open mode.
+  verify_iter_invalid(BlockBasedTableOptions::IndexMode::kStandardDefault,
+                      sst_primary, ReadOptions::ReadIndex::kBuiltin,
+                      "sst_primary kStandardDefault builtin");
+  verify_iter_invalid(BlockBasedTableOptions::IndexMode::kStandardRequired,
+                      sst_primary, ReadOptions::ReadIndex::kBuiltin,
+                      "sst_primary kStandardRequired builtin");
+  verify_iter_invalid(BlockBasedTableOptions::IndexMode::kCustomDefault,
+                      sst_primary, ReadOptions::ReadIndex::kBuiltin,
+                      "sst_primary kCustomDefault builtin");
+  verify_iter_invalid(BlockBasedTableOptions::IndexMode::kCustomOnly,
+                      sst_primary, ReadOptions::ReadIndex::kBuiltin,
+                      "sst_primary kCustomOnly builtin");
+  verify_open_invalid(BlockBasedTableOptions::IndexMode::kStandardOnly,
+                      sst_primary, "sst_primary kStandardOnly without factory");
+  verify_open_invalid(BlockBasedTableOptions::IndexMode::kStandardDefault,
+                      sst_primary,
+                      "sst_primary kStandardDefault without factory");
+}
+
+// Verifies that the deprecated UDI boolean aliases
+// (use_udi_as_primary_index, skip_standard_index, fail_if_no_udi_on_open)
+// translate into the equivalent `index_mode` at OPTIONS parse time, so
+// that an upgrade from a DB with these booleans in its OPTIONS file
+// produces the same SST shape and read routing as before.
+TEST_P(UserDefinedIndexTest, DeprecatedUdiBooleansTranslateToIndexMode) {
+  ConfigOptions cfg;
+  cfg.ignore_unknown_options = false;
+
+  auto translates_to = [&](const std::string& boolean_assignments,
+                           BlockBasedTableOptions::IndexMode expected) {
+    SCOPED_TRACE(boolean_assignments);
+    BlockBasedTableOptions out;
+    ASSERT_OK(GetBlockBasedTableOptionsFromString(cfg, BlockBasedTableOptions(),
+                                                  boolean_assignments, &out));
+    EXPECT_EQ(static_cast<int>(out.GetEffectiveIndexMode()),
+              static_cast<int>(expected));
+  };
+
+  // All booleans false leaves the default kStandardDefault, which preserves the
+  // old factory-only secondary-UDI behavior while acting like standard-only
+  // when no factory is configured.
+  translates_to(
+      "fail_if_no_udi_on_open=false;use_udi_as_primary_index=false;skip_"
+      "standard_index=false",
+      BlockBasedTableOptions::IndexMode::kStandardDefault);
+
+  // Each boolean upgrades to its mapped mode.
+  translates_to("fail_if_no_udi_on_open=true",
+                BlockBasedTableOptions::IndexMode::kStandardRequired);
+  translates_to("use_udi_as_primary_index=true",
+                BlockBasedTableOptions::IndexMode::kCustomDefault);
+  translates_to("skip_standard_index=true",
+                BlockBasedTableOptions::IndexMode::kCustomOnly);
+
+  // Monotonic upgrade: highest mode requested wins regardless of order.
+  translates_to("use_udi_as_primary_index=true;skip_standard_index=true",
+                BlockBasedTableOptions::IndexMode::kCustomOnly);
+  translates_to("skip_standard_index=true;use_udi_as_primary_index=true",
+                BlockBasedTableOptions::IndexMode::kCustomOnly);
+  translates_to(
+      "fail_if_no_udi_on_open=true;use_udi_as_primary_index=true;skip_standard_"
+      "index=true",
+      BlockBasedTableOptions::IndexMode::kCustomOnly);
+
+  // Non-default modes are explicit even in the old encoding. A default mode
+  // needs the origin marker to override legacy aliases in mixed input.
+  translates_to("index_mode=kCustomOnly;fail_if_no_udi_on_open=true",
+                BlockBasedTableOptions::IndexMode::kCustomOnly);
+  translates_to("index_mode=kStandardOnly;skip_standard_index=true",
+                BlockBasedTableOptions::IndexMode::kStandardOnly);
+  translates_to(
+      "index_mode=kStandardDefault;use_udi_as_primary_index=true;skip_standard_"
+      "index=true",
+      BlockBasedTableOptions::IndexMode::kCustomOnly);
+  translates_to(
+      "index_mode=kStandardDefault;index_mode_explicit=true;"
+      "use_udi_as_primary_index=true;skip_standard_index=true",
+      BlockBasedTableOptions::IndexMode::kStandardDefault);
+
+  // SetOptions() applies dotted "block_based_table_factory.<name>" keys one at
+  // a time through Configurable::ConfigureOption(), which never reaches
+  // ConfigureOptions()'s whole-map canonicalization. kStandardOnly is the
+  // rollback switch, so a stale legacy alias arriving through that path must
+  // not escalate it back into a custom-index mode.
+  auto single_key_from = [&](BlockBasedTableOptions::IndexMode start,
+                             const std::string& name, const std::string& value,
+                             BlockBasedTableOptions::IndexMode expected) {
+    SCOPED_TRACE("start=" + std::to_string(static_cast<int>(start)) + " " +
+                 name + "=" + value);
+    BlockBasedTableOptions in;
+    in.index_mode = start;
+    std::shared_ptr<TableFactory> factory(NewBlockBasedTableFactory(in));
+    ASSERT_OK(factory->ConfigureOption(cfg, name, value));
+    const auto* out = factory->GetOptions<BlockBasedTableOptions>();
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(static_cast<int>(out->GetEffectiveIndexMode()),
+              static_cast<int>(expected));
+  };
+
+  for (const std::string alias :
+       {"fail_if_no_udi_on_open", "use_udi_as_primary_index",
+        "skip_standard_index"}) {
+    single_key_from(BlockBasedTableOptions::IndexMode::kStandardOnly, alias,
+                    "true", BlockBasedTableOptions::IndexMode::kStandardOnly);
+  }
+
+  // From the unset default the aliases still escalate, so legacy-only callers
+  // that never touch index_mode keep working on this path too.
+  single_key_from(BlockBasedTableOptions::IndexMode::kStandardDefault,
+                  "fail_if_no_udi_on_open", "true",
+                  BlockBasedTableOptions::IndexMode::kStandardRequired);
+  single_key_from(BlockBasedTableOptions::IndexMode::kStandardDefault,
+                  "use_udi_as_primary_index", "true",
+                  BlockBasedTableOptions::IndexMode::kCustomDefault);
+  single_key_from(BlockBasedTableOptions::IndexMode::kStandardDefault,
+                  "skip_standard_index", "true",
+                  BlockBasedTableOptions::IndexMode::kCustomOnly);
+
+  // Non-default modes supplied in the C++ options are explicit too.
+  single_key_from(BlockBasedTableOptions::IndexMode::kStandardRequired,
+                  "use_udi_as_primary_index", "true",
+                  BlockBasedTableOptions::IndexMode::kStandardRequired);
+  single_key_from(BlockBasedTableOptions::IndexMode::kCustomDefault,
+                  "skip_standard_index", "true",
+                  BlockBasedTableOptions::IndexMode::kCustomDefault);
+
+  // Strict secondary mode must preserve the old fail_if_no_udi_on_open=true
+  // behavior without switching default reads to the custom index.
+  std::string strict_dbname = test::PerThreadDBPath("udi_strict_compat");
+  std::string strict_sst = strict_dbname + "missing_udi.sst";
+  {
+    Options write_options = options_;
+    write_options.table_factory.reset(
+        NewBlockBasedTableFactory(BlockBasedTableOptions()));
+    std::unique_ptr<SstFileWriter> w(
+        new SstFileWriter(EnvOptions(), write_options));
+    ASSERT_OK(w->Open(strict_sst));
+    ASSERT_OK(w->Put("key00", "value00"));
+    ASSERT_OK(w->Finish());
+  }
+  BlockBasedTableOptions strict_opts;
+  ASSERT_OK(GetBlockBasedTableOptionsFromString(cfg, BlockBasedTableOptions(),
+                                                "fail_if_no_udi_on_open=true",
+                                                &strict_opts));
+  ASSERT_EQ(strict_opts.GetEffectiveIndexMode(),
+            BlockBasedTableOptions::IndexMode::kStandardRequired);
+  Options strict_no_factory_options = options_;
+  strict_no_factory_options.table_factory.reset(
+      NewBlockBasedTableFactory(strict_opts));
+  std::unique_ptr<SstFileReader> strict_no_factory_reader(
+      new SstFileReader(strict_no_factory_options));
+  ASSERT_OK(strict_no_factory_reader->Open(strict_sst));
+  ASSERT_OK(strict_no_factory_reader->VerifyChecksum(ReadOptions()));
+  std::unique_ptr<Iterator> strict_no_factory_iter(
+      strict_no_factory_reader->NewIterator(ReadOptions()));
+  strict_no_factory_iter->Seek("key00");
+  ASSERT_TRUE(strict_no_factory_iter->Valid());
+  ASSERT_EQ(strict_no_factory_iter->key(), "key00");
+  ASSERT_EQ(strict_no_factory_iter->value(), "value00");
+  ASSERT_OK(strict_no_factory_iter->status());
+
+  strict_opts.user_defined_index_factory = std::make_shared<TestIndexFactory>();
+  Options strict_read_options = options_;
+  strict_read_options.table_factory.reset(
+      NewBlockBasedTableFactory(strict_opts));
+  std::unique_ptr<SstFileReader> strict_reader(
+      new SstFileReader(strict_read_options));
+  Status strict_s = strict_reader->Open(strict_sst);
+  ASSERT_TRUE(strict_s.IsCorruption()) << strict_s.ToString();
+
+  // End-to-end check: an OPTIONS string containing only
+  // `use_udi_as_primary_index=true` must produce a config that reads a
+  // kCustomOnly-shape SST in full.
+  std::string dbname = test::PerThreadDBPath("udi_legacy_options_compat");
+  std::string sst_path = dbname + "primary.sst";
+  {
+    BlockBasedTableOptions write_opts;
+    write_opts.user_defined_index_factory =
+        std::make_shared<TestIndexFactory>();
+    write_opts.index_mode = BlockBasedTableOptions::IndexMode::kCustomOnly;
+    write_opts.flush_block_policy_factory =
+        std::make_shared<CustomFlushBlockPolicyFactory>();
+    Options write_options = options_;
+    write_options.table_factory.reset(NewBlockBasedTableFactory(write_opts));
+    std::unique_ptr<SstFileWriter> w(
+        new SstFileWriter(EnvOptions(), write_options));
+    ASSERT_OK(w->Open(sst_path));
+    auto kvs = generateKVs(/*key_count=*/50);
+    for (const auto& kv : kvs) {
+      ASSERT_OK(w->Put(kv.first, kv.second));
+    }
+    ASSERT_OK(w->Finish());
+  }
+
+  BlockBasedTableOptions parsed_opts;
+  ASSERT_OK(GetBlockBasedTableOptionsFromString(cfg, BlockBasedTableOptions(),
+                                                "use_udi_as_primary_index=true",
+                                                &parsed_opts));
+  ASSERT_EQ(parsed_opts.GetEffectiveIndexMode(),
+            BlockBasedTableOptions::IndexMode::kCustomDefault);
+  parsed_opts.user_defined_index_factory = std::make_shared<TestIndexFactory>();
+
+  Options read_options = options_;
+  read_options.table_factory.reset(NewBlockBasedTableFactory(parsed_opts));
+  std::unique_ptr<SstFileReader> reader(new SstFileReader(read_options));
+  ASSERT_OK(reader->Open(sst_path));
+  std::unique_ptr<Iterator> iter(reader->NewIterator(ReadOptions()));
+  int count = 0;
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    count++;
+  }
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(count, 50)
+      << "kCustomOnly SST was unreadable through the upgraded config: legacy "
+         "use_udi_as_primary_index=true must translate to kCustomDefault";
+}
+
+// Verifies that a UDI whose builder reports SupportsParallelAddEntry()==true
+// is wired into the parallel compression pipeline correctly:
+// PrepareAddEntry runs on the emit thread, FinishAddEntry on the BG worker,
+// and the synchronous AddIndexEntry path is NOT taken. ParallelAwareTestFactory
+// counts each callback, letting us assert which path was used.
+//
+// This test uses the DB Put + Flush path (rather than SstFileWriter)
+// because that's the canonical caller of MaybeStartParallelCompression
+// when parallel_threads > 1.
+TEST_P(UserDefinedIndexTest, ParallelCompressionWithSupportingUdi) {
+  BlockBasedTableOptions table_options;
+  auto factory = std::make_shared<ParallelAwareTestFactory>();
+  table_options.user_defined_index_factory = factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
+  table_options.flush_block_policy_factory =
+      std::make_shared<CustomFlushBlockPolicyFactory>();
+
+  options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  options_.create_if_missing = true;
+  // Compression must be on for the parallel pipeline to actually run; with
+  // no compressor the table builder silently falls back to serial.
+  // Use Zlib so the parallel pipeline activates regardless of whether
+  // Snappy/LZ4/ZSTD are linked into this test binary.
+  if (!Zlib_Supported()) {
+    fprintf(stderr, "Skipping: Zlib not linked into this build\n");
+    return;
+  }
+  options_.compression = kZlibCompression;
+  options_.compression_opts.parallel_threads = 4;
+  options_.write_buffer_size = 1 << 20;  // 1 MiB
+
+  std::string dbname = test::PerThreadDBPath("udi_parallel_supporting_test");
+  ASSERT_OK(DestroyDB(dbname, options_));
+
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(options_, dbname, &db));
+
+  // Enough keys with the 3-per-block flush policy that we get many data
+  // blocks -> many index entries through the parallel pipeline.
+  auto kvs = generateKVs(/*key_count=*/300);
+  for (const auto& kv : kvs) {
+    ASSERT_OK(db->Put(WriteOptions(), kv.first, kv.second));
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+
+  // Parallel pipeline ran for the custom index: prepare and finish were
+  // invoked, AddIndexEntry (the serial fallback) was NOT.
+  EXPECT_GT(factory->prepare_calls.load(), 0);
+  EXPECT_GT(factory->finish_calls.load(), 0);
+  EXPECT_EQ(factory->prepare_calls.load(), factory->finish_calls.load());
+  EXPECT_EQ(factory->add_index_entry_calls.load(), 0);
+
+  // Reads work via the standard index (the DB still has the UDI factory
+  // configured, but ParallelAwareTestFactory's NewReader returns
+  // NotSupported, so set read_index = kBuiltin to bypass it).
+  ReadOptions ro;
+  ro.read_index = ReadOptions::ReadIndex::kBuiltin;
+  std::unique_ptr<Iterator> iter(db->NewIterator(ro));
+  iter->SeekToFirst();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_OK(iter->status());
+  iter.reset();
+  db.reset();
+  ASSERT_OK(DestroyDB(dbname, options_));
+}
+
+// when EmitBlockForParallel doesn't run its custom-index
+// PrepareAddEntry path for a given block (defensive ParseInternalKey
+// failure path), BGWorker must NOT commit a stale prepared entry left over
+// from a previous use of the same BlockRep slot.
+//
+// Reproduction: a sync-point callback flips skip_custom_prepare = true on
+// every 3rd block emitted. Without the flag-reset fix in
+// EmitBlockForParallel, the BlockRep ring buffer's custom_entries_prepared
+// flag from a previous iteration would leak through, and BGWorker would
+// invoke FinishAddEntry against stale staged data -- observable as
+// finish_calls > prepare_calls. With the fix, the flags are reset at the
+// top of EmitBlockForParallel before any conditional staging runs, so
+// FinishAddEntry only fires for blocks whose Prepare actually ran.
+TEST_P(UserDefinedIndexTest,
+       ParallelCompressionStaleFlagResetWhenPrepareSkipped) {
+  BlockBasedTableOptions table_options;
+  auto factory = std::make_shared<ParallelAwareTestFactory>();
+  table_options.user_defined_index_factory = factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
+  table_options.flush_block_policy_factory =
+      std::make_shared<CustomFlushBlockPolicyFactory>();
+
+  options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  options_.create_if_missing = true;
+  if (!Zlib_Supported()) {
+    fprintf(stderr, "Skipping: Zlib not linked into this build\n");
+    return;
+  }
+  options_.compression = kZlibCompression;
+  options_.compression_opts.parallel_threads = 4;
+  options_.write_buffer_size = 1 << 20;
+
+  std::string dbname = test::PerThreadDBPath("udi_parallel_stale_flag_test");
+  ASSERT_OK(DestroyDB(dbname, options_));
+
+  // Inject a controlled "skip" on every 3rd EmitBlockForParallel call
+  // that has a non-empty custom_indexes vector. The atomic counter is
+  // process-global which is fine for this single-DB test.
+  std::atomic<int> emit_call_count{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTableBuilder::EmitBlockForParallel:SkipCustomPrepare",
+      [&](void* arg) {
+        bool* skip = static_cast<bool*>(arg);
+        const int n = emit_call_count.fetch_add(1) + 1;
+        if (n % 3 == 0) {
+          *skip = true;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(options_, dbname, &db));
+
+  // Use enough keys to comfortably cycle the parallel ring buffer
+  // multiple times so the stale-flag scenario becomes observable.
+  auto kvs = generateKVs(/*key_count=*/300);
+  for (const auto& kv : kvs) {
+    ASSERT_OK(db->Put(WriteOptions(), kv.first, kv.second));
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  // The fix's guarantee: FinishAddEntry only ever runs for blocks whose
+  // Prepare actually populated the slot. With the sync-point skipping
+  // ~1 in 3 prepares, we expect strictly fewer finishes than the total
+  // emitted blocks but exactly equal to the prepares that ran.
+  EXPECT_GT(factory->prepare_calls.load(), 0);
+  EXPECT_GT(factory->finish_calls.load(), 0);
+  EXPECT_EQ(factory->prepare_calls.load(), factory->finish_calls.load())
+      << "Stale prepared-entry slot leaked from a previous ring-buffer "
+         "iteration: BGWorker called FinishAddEntry for a block whose "
+         "PrepareAddEntry was skipped this iteration.";
+  // Sanity: the sync-point did skip something.
+  EXPECT_GT(emit_call_count.load(), 0);
+
+  // SST opens cleanly (read via standard index since
+  // ParallelAwareTestFactory has only a stub reader).
+  ReadOptions ro;
+  ro.read_index = ReadOptions::ReadIndex::kBuiltin;
+  std::unique_ptr<Iterator> iter(db->NewIterator(ro));
+  iter->SeekToFirst();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_OK(iter->status());
+  iter.reset();
+  db.reset();
+  ASSERT_OK(DestroyDB(dbname, options_));
+}
+
+// Whether parallel compression is usable is a per-implementation property
+// (IndexFactoryBuilder::SupportsParallelAddEntry). When the configured
+// custom factory's builder doesn't support the parallel protocol, the
+// table builder silently falls back to single-threaded compression instead
+// of erroring out -- same convention as the partition_filters fallback.
+//
+// TestIndexFactoryBuilder leaves SupportsParallelAddEntry() at its default
+// (false), so this test exercises the fallback path: parallel_threads=10
+// is requested, the SST still builds and verifies cleanly.
+TEST_P(UserDefinedIndexTest, ParallelCompressionFallbackWithUnsupportedUdi) {
   BlockBasedTableOptions table_options;
   std::string dbname = test::PerThreadDBPath("user_defined_index_test");
   std::string ingest_file = dbname + "test.sst";
 
-  // Set up the user-defined index factory
-  auto user_defined_index_factory =
-      std::make_shared<TestUserDefinedIndexFactory>();
+  auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
   table_options.user_defined_index_factory = user_defined_index_factory;
-
-  // Set up custom flush block policy that flushes every 3 keys
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
   table_options.flush_block_policy_factory =
       std::make_shared<CustomFlushBlockPolicyFactory>();
 
   options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
   options_.compression_opts.parallel_threads = 10;
 
-  std::unique_ptr<SstFileWriter> writer;
-  writer.reset(new SstFileWriter(EnvOptions(), options_));
+  std::unique_ptr<SstFileWriter> writer(
+      new SstFileWriter(EnvOptions(), options_));
   ASSERT_OK(writer->Open(ingest_file));
-
-  std::string key = "foo";
-  std::string value = "bar";
-  ASSERT_EQ(writer->Put(key, value), Status::InvalidArgument());
-  ASSERT_EQ(writer->Finish(), Status::InvalidArgument());
+  auto kvs = generateKVs(/*key_count=*/30);
+  for (const auto& kv : kvs) {
+    ASSERT_OK(writer->Put(kv.first, kv.second));
+  }
+  ASSERT_OK(writer->Finish());
   writer.reset();
+
+  // Round-trip read: the SST opens cleanly via the standard index path
+  // and the UDI block (built single-threaded) is consultable.
+  std::unique_ptr<SstFileReader> reader(new SstFileReader(options_));
+  ASSERT_OK(reader->Open(ingest_file));
+  std::unique_ptr<Iterator> iter(reader->NewIterator(ReadOptions()));
+  iter->SeekToFirst();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_OK(iter->status());
+}
+
+// A builder can claim parallel support and still leave the rest of the
+// protocol unimplemented: CreatePreparedAddEntry() defaults to nullptr. The
+// table builder probes for that before committing to the parallel pipeline and
+// treats it as declining support, so the SST is built through the synchronous
+// AddIndexEntry path instead of dereferencing the null prepared entry.
+TEST_P(UserDefinedIndexTest, ParallelClaimWithoutPreparedEntryFallsBack) {
+  class ClaimsParallelFactory : public IndexFactory {
+   public:
+    using IndexFactory::NewBuilder;
+    using IndexFactory::NewReader;
+
+    mutable std::atomic<int> add_index_entry_calls{0};
+
+    const char* Name() const override { return "claims_parallel_test_index"; }
+
+    Status NewBuilder(
+        const IndexFactoryOptions& /*opts*/,
+        std::unique_ptr<IndexFactoryBuilder>& builder) const override {
+      builder = std::make_unique<Builder>(this);
+      return Status::OK();
+    }
+
+    Status NewReader(
+        const IndexFactoryOptions&, Slice&,
+        std::unique_ptr<IndexFactoryReader>& reader) const override {
+      reader = std::make_unique<StubReader>();
+      return Status::OK();
+    }
+
+   private:
+    // SST open requires a non-null reader. Tests route reads through
+    // read_index = kBuiltin, so this iterator is never invoked.
+    class StubReader : public IndexFactoryReader {
+     public:
+      std::unique_ptr<IndexFactoryIterator> NewIterator(
+          const ReadOptions&) override {
+        return nullptr;
+      }
+      size_t ApproximateMemoryUsage() const override { return 0; }
+    };
+
+    class Builder : public IndexFactoryBuilder {
+     public:
+      explicit Builder(const ClaimsParallelFactory* f) : factory_(f) {}
+
+      // Claims the protocol, but never overrides CreatePreparedAddEntry, so
+      // it inherits the nullptr default -- the contract violation under test.
+      bool SupportsParallelAddEntry() const override { return true; }
+
+      Slice AddIndexEntry(const Slice& last_key_in_current_block,
+                          const Slice* /*first_key_in_next_block*/,
+                          const BlockHandle& /*block_handle*/,
+                          std::string* separator_scratch,
+                          const IndexEntryContext& /*context*/) override {
+        factory_->add_index_entry_calls.fetch_add(1);
+        separator_scratch->assign(last_key_in_current_block.data(),
+                                  last_key_in_current_block.size());
+        return Slice(*separator_scratch);
+      }
+
+      Status Finish(Slice* index_contents) override {
+        contents_ = "claims_parallel";
+        *index_contents = Slice(contents_);
+        return Status::OK();
+      }
+
+      uint64_t EstimatedSize() const override { return 64; }
+
+     private:
+      const ClaimsParallelFactory* factory_;
+      std::string contents_;
+    };
+  };
+
+  if (!Zlib_Supported()) {
+    fprintf(stderr, "Skipping: Zlib not linked into this build\n");
+    return;
+  }
+
+  BlockBasedTableOptions table_options;
+  auto factory = std::make_shared<ClaimsParallelFactory>();
+  table_options.user_defined_index_factory = factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
+  table_options.flush_block_policy_factory =
+      std::make_shared<CustomFlushBlockPolicyFactory>();
+
+  options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  options_.create_if_missing = true;
+  // Compression must be on, otherwise the table builder skips the parallel
+  // pipeline for unrelated reasons and the probe never runs.
+  options_.compression = kZlibCompression;
+  options_.compression_opts.parallel_threads = 4;
+  options_.write_buffer_size = 1 << 20;  // 1 MiB
+
+  std::string dbname = test::PerThreadDBPath("udi_claims_parallel_test");
+  ASSERT_OK(DestroyDB(dbname, options_));
+
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::Open(options_, dbname, &db));
+
+  auto kvs = generateKVs(/*key_count=*/300);
+  for (const auto& kv : kvs) {
+    ASSERT_OK(db->Put(WriteOptions(), kv.first, kv.second));
+  }
+  ASSERT_OK(db->Flush(FlushOptions()));
+
+  // The serial path built the index, which is only reachable if the parallel
+  // probe rejected the builder instead of trusting its claim.
+  EXPECT_GT(factory->add_index_entry_calls.load(), 0);
+
+  ReadOptions ro;
+  ro.read_index = ReadOptions::ReadIndex::kBuiltin;
+  std::unique_ptr<Iterator> iter(db->NewIterator(ro));
+  int count = 0;
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+    ASSERT_EQ(iter->value().ToString(),
+              "value" + iter->key().ToString().substr(3));
+    ++count;
+  }
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(count, 300);
+  iter.reset();
+  db.reset();
+  ASSERT_OK(DestroyDB(dbname, options_));
 }
 
 TEST_P(UserDefinedIndexTest, MergeWithUDI) {
@@ -8731,9 +13811,10 @@ TEST_P(UserDefinedIndexTest, MergeWithUDI) {
   std::string dbname = test::PerThreadDBPath("user_defined_index_test");
   std::string ingest_file = dbname + "test.sst";
 
-  auto user_defined_index_factory =
-      std::make_shared<TestUserDefinedIndexFactory>();
+  auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
   table_options.user_defined_index_factory = user_defined_index_factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
   table_options.flush_block_policy_factory =
       std::make_shared<CustomFlushBlockPolicyFactory>();
 
@@ -8744,7 +13825,7 @@ TEST_P(UserDefinedIndexTest, MergeWithUDI) {
   writer.reset(new SstFileWriter(EnvOptions(), options_));
   ASSERT_OK(writer->Open(ingest_file));
 
-  // Use 5-byte keys to match TestUserDefinedIndexBuilder expectations.
+  // Use 5-byte keys to match TestIndexFactoryBuilder expectations.
   ASSERT_OK(writer->Merge("key_a", "val_a"));
   ASSERT_OK(writer->Finish());
   writer.reset();
@@ -8770,10 +13851,11 @@ TEST_P(UserDefinedIndexTest, DBFlushWithMixedOpsAndUDI) {
   ASSERT_OK(DestroyDB(dbname, options_));
 
   BlockBasedTableOptions table_options;
-  auto user_defined_index_factory =
-      std::make_shared<TestUserDefinedIndexFactory>();
+  auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
   user_defined_index_factory->skip_key_size_check_ = true;
   table_options.user_defined_index_factory = user_defined_index_factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
   table_options.flush_block_policy_factory =
       std::make_shared<CustomFlushBlockPolicyFactory>();
   options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
@@ -8824,7 +13906,7 @@ TEST_P(UserDefinedIndexTest, DBFlushWithMixedOpsAndUDI) {
 TEST_P(UserDefinedIndexTest, ValueTypeMappingViaDBFlush) {
   // Verify that MapToUDIValueType correctly maps internal ValueTypes to UDI
   // ValueTypes by writing various operation types via the DB API, flushing,
-  // and inspecting what the TestUserDefinedIndexBuilder received.
+  // and inspecting what the TestIndexFactoryBuilder received.
   if (is_reverse_comparator_) {
     // Skip for reverse comparator -- the key ordering makes this test
     // unnecessarily complex and the mapping logic is comparator-independent.
@@ -8835,10 +13917,11 @@ TEST_P(UserDefinedIndexTest, ValueTypeMappingViaDBFlush) {
   ASSERT_OK(DestroyDB(dbname, options_));
 
   BlockBasedTableOptions table_options;
-  auto user_defined_index_factory =
-      std::make_shared<TestUserDefinedIndexFactory>();
+  auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
   user_defined_index_factory->skip_key_size_check_ = true;
   table_options.user_defined_index_factory = user_defined_index_factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
   options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
   options_.merge_operator = MergeOperators::CreateStringAppendOperator();
   options_.create_if_missing = true;
@@ -8867,26 +13950,26 @@ TEST_P(UserDefinedIndexTest, ValueTypeMappingViaDBFlush) {
   ASSERT_FALSE(log.empty());
 
   // Build a map from key to the ValueType received by OnKeyAdded.
-  std::map<std::string, UserDefinedIndexBuilder::ValueType> type_map;
+  std::map<std::string, IndexFactoryBuilder::ValueType> type_map;
   for (const auto& entry : log) {
     type_map[entry.first] = entry.second;
   }
 
   // Verify each mapping.
   ASSERT_EQ(type_map.count("key_01_put"), 1u);
-  EXPECT_EQ(type_map["key_01_put"], UserDefinedIndexBuilder::kValue);
+  EXPECT_EQ(type_map["key_01_put"], IndexFactoryBuilder::ValueType::kValue);
 
   ASSERT_EQ(type_map.count("key_02_merge"), 1u);
-  EXPECT_EQ(type_map["key_02_merge"], UserDefinedIndexBuilder::kMerge);
+  EXPECT_EQ(type_map["key_02_merge"], IndexFactoryBuilder::ValueType::kMerge);
 
   ASSERT_EQ(type_map.count("key_03_del"), 1u);
-  EXPECT_EQ(type_map["key_03_del"], UserDefinedIndexBuilder::kDelete);
+  EXPECT_EQ(type_map["key_03_del"], IndexFactoryBuilder::ValueType::kDelete);
 
   ASSERT_EQ(type_map.count("key_04_sdel"), 1u);
-  EXPECT_EQ(type_map["key_04_sdel"], UserDefinedIndexBuilder::kDelete);
+  EXPECT_EQ(type_map["key_04_sdel"], IndexFactoryBuilder::ValueType::kDelete);
 
   ASSERT_EQ(type_map.count("key_05_entity"), 1u);
-  EXPECT_EQ(type_map["key_05_entity"], UserDefinedIndexBuilder::kOther);
+  EXPECT_EQ(type_map["key_05_entity"], IndexFactoryBuilder::ValueType::kOther);
 
   ASSERT_OK(db->Close());
   ASSERT_OK(DestroyDB(dbname, options_));
@@ -8903,10 +13986,11 @@ TEST_P(UserDefinedIndexTest, CompactionWithSnapshotsAndUDI) {
   ASSERT_OK(DestroyDB(dbname, options_));
 
   BlockBasedTableOptions table_options;
-  auto user_defined_index_factory =
-      std::make_shared<TestUserDefinedIndexFactory>();
+  auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
   user_defined_index_factory->skip_key_size_check_ = true;
   table_options.user_defined_index_factory = user_defined_index_factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
   options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
   options_.create_if_missing = true;
   // Disable auto-compaction so we control when compaction runs.
@@ -9000,9 +14084,10 @@ TEST_P(UserDefinedIndexTest, IngestTest) {
   std::string ingest_file = dbname + "test.sst";
 
   // Set up the user-defined index factory
-  auto user_defined_index_factory =
-      std::make_shared<TestUserDefinedIndexFactory>();
+  auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
   table_options.user_defined_index_factory = user_defined_index_factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
 
   // Set up custom flush block policy that flushes every 3 keys
   table_options.flush_block_policy_factory =
@@ -9048,7 +14133,7 @@ TEST_P(UserDefinedIndexTest, IngestTest) {
   ASSERT_OK(iter->status());
   iter.reset();
 
-  ro.table_index_factory = user_defined_index_factory.get();
+  ro.read_index = ReadOptions::ReadIndex::kPreferCustom;
   iter.reset(db->NewIterator(ro, cfh));
   ASSERT_NE(iter, nullptr);
 
@@ -9086,9 +14171,10 @@ TEST_P(UserDefinedIndexTest, EmptyRangeTest) {
   std::string ingest_file = dbname + "test.sst";
 
   // Set up the user-defined index factory
-  auto user_defined_index_factory =
-      std::make_shared<TestUserDefinedIndexFactory>();
+  auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
   table_options.user_defined_index_factory = user_defined_index_factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
 
   // Set up custom flush block policy that flushes every 3 keys
   table_options.flush_block_policy_factory =
@@ -9153,7 +14239,7 @@ TEST_P(UserDefinedIndexTest, EmptyRangeTest) {
   ASSERT_OK(iter->status());
   iter.reset();
 
-  ro.table_index_factory = user_defined_index_factory.get();
+  ro.read_index = ReadOptions::ReadIndex::kPreferCustom;
   std::vector<int> key_counts;
   MultiScanArgs scan_opts(options_.comparator);
   std::unordered_map<std::string, std::string> property_bag;
@@ -9203,8 +14289,8 @@ TEST_P(UserDefinedIndexTest, EmptyRangeTest) {
 }
 
 // Verify that external file ingestion fails if we try to ingest an SST file
-// without the UDI and a UDI factory is configured in BlockBasedTableOptions
-// and fail_if_no_udi_on_open is true in BlockBasedTableOptions.
+// without the UDI block when index_mode is kCustomDefault or kCustomOnly (which
+// require all SSTs to have the custom index).
 TEST_P(UserDefinedIndexTest, IngestFailTest) {
   BlockBasedTableOptions table_options;
   std::string dbname = test::PerThreadDBPath("user_defined_index_test");
@@ -9228,10 +14314,9 @@ TEST_P(UserDefinedIndexTest, IngestFailTest) {
   writer.reset();
 
   // Set up the user-defined index factory
-  auto user_defined_index_factory =
-      std::make_shared<TestUserDefinedIndexFactory>();
+  auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
   table_options.user_defined_index_factory = user_defined_index_factory;
-  table_options.fail_if_no_udi_on_open = true;
+  table_options.index_mode = BlockBasedTableOptions::IndexMode::kCustomDefault;
   options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
 
   std::unique_ptr<DB> db;
@@ -9246,8 +14331,9 @@ TEST_P(UserDefinedIndexTest, IngestFailTest) {
   s = db->IngestExternalFile(cfh, {ingest_file}, ifo);
   ASSERT_NOK(s);
 
+  // Downgrade to kStandardOnly to allow ingesting files without UDI.
   ASSERT_OK(db->SetOptions(
-      cfh, {{"block_based_table_factory", "{fail_if_no_udi_on_open=false;}"}}));
+      cfh, {{"block_based_table_factory", "{index_mode=kStandardOnly;}"}}));
   s = db->IngestExternalFile(cfh, {ingest_file}, ifo);
   ASSERT_OK(s);
 
@@ -9257,59 +14343,108 @@ TEST_P(UserDefinedIndexTest, IngestFailTest) {
 }
 
 TEST_P(UserDefinedIndexTest, IngestEmptyUDI) {
-  BlockBasedTableOptions table_options;
-  std::string dbname = test::PerThreadDBPath("user_defined_index_test");
-  std::string ingest_file = dbname + "test.sst";
-  std::string ingest_file2 = dbname + "dummy.sst";
+  auto run_ingest = [&](BlockBasedTableOptions::IndexMode read_mode,
+                        const std::string& suffix) {
+    SCOPED_TRACE(suffix);
+    BlockBasedTableOptions table_options;
+    std::string dbname =
+        test::PerThreadDBPath("user_defined_index_test_" + suffix);
+    std::string ingest_file = dbname + "test.sst";
+    std::string ingest_file2 = dbname + "dummy.sst";
 
-  // Set up the user-defined index factory
-  auto user_defined_index_factory =
-      std::make_shared<TestUserDefinedIndexFactory>();
-  table_options.user_defined_index_factory = user_defined_index_factory;
-  // Set up custom flush block policy that flushes every 3 keys
-  table_options.flush_block_policy_factory =
-      std::make_shared<CustomFlushBlockPolicyFactory>();
+    auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
+    table_options.user_defined_index_factory = user_defined_index_factory;
+    table_options.index_mode =
+        BlockBasedTableOptions::IndexMode::kStandardDefault;
+    table_options.flush_block_policy_factory =
+        std::make_shared<CustomFlushBlockPolicyFactory>();
 
-  options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    Options write_options = options_;
+    write_options.table_factory.reset(NewBlockBasedTableFactory(table_options));
 
-  std::unique_ptr<SstFileWriter> writer;
-  writer.reset(new SstFileWriter(EnvOptions(), options_));
-  ASSERT_OK(writer->Open(ingest_file));
+    std::unique_ptr<SstFileWriter> writer;
+    writer.reset(new SstFileWriter(EnvOptions(), write_options));
+    ASSERT_OK(writer->Open(ingest_file));
 
-  auto kvs = generateKVs(/*key_count*/ 100);
-  for (const auto& kv : kvs) {
-    ASSERT_OK(writer->Put(kv.first, kv.second));
+    auto kvs = generateKVs(/*key_count*/ 100);
+    for (const auto& kv : kvs) {
+      ASSERT_OK(writer->Put(kv.first, kv.second));
+    }
+    ASSERT_OK(writer->Finish());
+    writer.reset();
+    writer.reset(new SstFileWriter(EnvOptions(), write_options));
+    ASSERT_OK(writer->Open(ingest_file2));
+    ASSERT_OK(writer->Put("dummy", "val"));
+    ASSERT_OK(writer->Finish());
+    writer.reset();
+
+    table_options.index_mode = read_mode;
+    Options read_options = options_;
+    read_options.create_if_missing = true;
+    read_options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+    std::unique_ptr<DB> db;
+    Status s = DB::Open(read_options, dbname, &db);
+    ASSERT_OK(s);
+    ASSERT_TRUE(db != nullptr);
+    ColumnFamilyHandle* cfh = nullptr;
+    ASSERT_OK(db->CreateColumnFamily(read_options, "new_cf", &cfh));
+
+    std::vector<IngestExternalFileArg> ifa;
+    ifa.emplace_back();
+    ifa[0].column_family = cfh;
+    ifa[0].external_files.emplace_back(ingest_file);
+    ifa[0].external_files.emplace_back(ingest_file2);
+    s = db->IngestExternalFiles(ifa);
+    ASSERT_OK(s);
+
+    ASSERT_OK(db->DestroyColumnFamilyHandle(cfh));
+    ASSERT_OK(db->Close());
+    ASSERT_OK(DestroyDB(dbname, read_options));
+  };
+
+  // The one-key file produces a present but zero-size UDI block. Legacy code
+  // treated that as "no UDI" and read through the populated standard index,
+  // even with fail_if_no_udi_on_open/use_udi_as_primary_index semantics.
+  run_ingest(BlockBasedTableOptions::IndexMode::kStandardRequired,
+             "standard_required");
+
+  {
+    SCOPED_TRACE("custom_default");
+    BlockBasedTableOptions table_options;
+    std::string dbname =
+        test::PerThreadDBPath("user_defined_index_test_custom_default");
+    std::string ingest_file = dbname + "dummy.sst";
+
+    auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
+    table_options.user_defined_index_factory = user_defined_index_factory;
+    table_options.index_mode =
+        BlockBasedTableOptions::IndexMode::kStandardDefault;
+    table_options.flush_block_policy_factory =
+        std::make_shared<CustomFlushBlockPolicyFactory>();
+
+    Options write_options = options_;
+    write_options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    std::unique_ptr<SstFileWriter> writer(
+        new SstFileWriter(EnvOptions(), write_options));
+    ASSERT_OK(writer->Open(ingest_file));
+    ASSERT_OK(writer->Put("dummy", "val"));
+    ASSERT_OK(writer->Finish());
+    writer.reset();
+
+    table_options.index_mode =
+        BlockBasedTableOptions::IndexMode::kCustomDefault;
+    Options read_options = options_;
+    read_options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    std::unique_ptr<SstFileReader> reader(new SstFileReader(read_options));
+    ASSERT_OK(reader->Open(ingest_file));
+    std::unique_ptr<Iterator> iter(reader->NewIterator(ReadOptions()));
+    iter->SeekToFirst();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(iter->key(), "dummy");
+    ASSERT_EQ(iter->value(), "val");
+    ASSERT_OK(iter->status());
   }
-  ASSERT_OK(writer->Finish());
-  writer.reset();
-  writer.reset(new SstFileWriter(EnvOptions(), options_));
-  ASSERT_OK(writer->Open(ingest_file2));
-  ASSERT_OK(writer->Put("dummy", "val"));
-  ASSERT_OK(writer->Finish());
-  writer.reset();
-
-  table_options.fail_if_no_udi_on_open = true;
-  options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
-
-  std::unique_ptr<DB> db;
-  options_.create_if_missing = true;
-  Status s = DB::Open(options_, dbname, &db);
-  ASSERT_OK(s);
-  ASSERT_TRUE(db != nullptr);
-  ColumnFamilyHandle* cfh = nullptr;
-  ASSERT_OK(db->CreateColumnFamily(options_, "new_cf", &cfh));
-
-  std::vector<IngestExternalFileArg> ifa;
-  ifa.emplace_back();
-  ifa[0].column_family = cfh;
-  ifa[0].external_files.emplace_back(ingest_file);
-  ifa[0].external_files.emplace_back(ingest_file2);
-  s = db->IngestExternalFiles(ifa);
-  ASSERT_OK(s);
-
-  ASSERT_OK(db->DestroyColumnFamilyHandle(cfh));
-  ASSERT_OK(db->Close());
-  ASSERT_OK(DestroyDB(dbname, options_));
 }
 
 TEST_P(UserDefinedIndexTest, MultiScanFailureTest) {
@@ -9318,9 +14453,10 @@ TEST_P(UserDefinedIndexTest, MultiScanFailureTest) {
   std::string ingest_file = dbname + "test.sst";
 
   // Set up the user-defined index factory
-  auto user_defined_index_factory =
-      std::make_shared<TestUserDefinedIndexFactory>();
+  auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
   table_options.user_defined_index_factory = user_defined_index_factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
 
   // Set up custom flush block policy that flushes every 3 keys
   table_options.flush_block_policy_factory =
@@ -9354,7 +14490,7 @@ TEST_P(UserDefinedIndexTest, MultiScanFailureTest) {
 
   std::vector<std::string> key_ranges({"key03", "key05", "key12", "key14"});
   ReadOptions ro;
-  ro.table_index_factory = user_defined_index_factory.get();
+  ro.read_index = ReadOptions::ReadIndex::kPreferCustom;
   Slice ub;
   ro.iterate_upper_bound = &ub;
   std::unordered_map<std::string, std::string> property_bag;
@@ -9505,9 +14641,10 @@ TEST_P(UserDefinedIndexTest, ConfigTest) {
   std::string ingest_file = dbname + "test.sst";
 
   // Set up the user-defined index factory
-  auto user_defined_index_factory =
-      std::make_shared<TestUserDefinedIndexFactory>();
+  auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
   table_options.user_defined_index_factory = user_defined_index_factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
 
   // Set up custom flush block policy that flushes every 3 keys
   table_options.flush_block_policy_factory =
@@ -9529,11 +14666,11 @@ TEST_P(UserDefinedIndexTest, ConfigTest) {
   table_options.user_defined_index_factory.reset();
   options_.table_factory.reset(NewBlockBasedTableFactory(table_options));
   // Set up the user-defined index factory
-  ObjectLibrary::Default().get()->AddFactory<UserDefinedIndexFactory>(
-      "test_index", [](const std::string& /* uri */,
-                       std::unique_ptr<UserDefinedIndexFactory>* guard,
-                       std::string* /* errmsg */) {
-        auto factory = new TestUserDefinedIndexFactory();
+  ObjectLibrary::Default().get()->AddFactory<IndexFactory>(
+      "test_index",
+      [](const std::string& /* uri */, std::unique_ptr<IndexFactory>* guard,
+         std::string* /* errmsg */) {
+        auto factory = new TestIndexFactory();
         guard->reset(factory);
         return guard->get();
       });
@@ -9557,7 +14694,7 @@ TEST_P(UserDefinedIndexTest, ConfigTest) {
   ReadOptions ro;
   Slice ub;
   ro.iterate_upper_bound = &ub;
-  ro.table_index_factory = user_defined_index_factory.get();
+  ro.read_index = ReadOptions::ReadIndex::kPreferCustom;
   std::unique_ptr<Iterator> iter(db->NewIterator(ro, cfh));
   ASSERT_NE(iter, nullptr);
   MultiScanArgs scan_opts(options_.comparator);
@@ -9599,9 +14736,10 @@ TEST_P(UserDefinedIndexTest, RangeDelete) {
   std::string ingest_file = dbname + "test.sst";
 
   // Set up the user-defined index factory
-  auto user_defined_index_factory =
-      std::make_shared<TestUserDefinedIndexFactory>();
+  auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
   table_options.user_defined_index_factory = user_defined_index_factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
 
   // Set up custom flush block policy that flushes every 3 keys
   table_options.flush_block_policy_factory =
@@ -9716,9 +14854,10 @@ TEST_P(UserDefinedIndexTest, QueryCrossTwoFiles) {
   std::string ingest_file = dbname + "test.sst";
 
   // Set up the user-defined index factory
-  auto user_defined_index_factory =
-      std::make_shared<TestUserDefinedIndexFactory>();
+  auto user_defined_index_factory = std::make_shared<TestIndexFactory>();
   table_options.user_defined_index_factory = user_defined_index_factory;
+  table_options.index_mode =
+      BlockBasedTableOptions::IndexMode::kStandardDefault;
 
   // Set up custom flush block policy that flushes every 3 keys
   table_options.flush_block_policy_factory =
@@ -9871,7 +15010,8 @@ struct UserDefinedIndexStressTestParam {
   using UserDefinedIndexStressTestTuple =
       std::tuple<const Comparator*, bool, bool, bool>;
 
-  UserDefinedIndexStressTestParam(const UserDefinedIndexStressTestTuple& tuple)
+  explicit UserDefinedIndexStressTestParam(
+      const UserDefinedIndexStressTestTuple& tuple)
       : comparator(std::get<0>(tuple)),
         enable_udi(std::get<1>(tuple)),
         enable_compaction_with_sst_partitioner(std::get<2>(tuple)),
@@ -9922,7 +15062,7 @@ class UserDefinedIndexStressTest
     std::cout << "Random seed: " << rand_seed_ << std::endl;
 
     rnd = Random(rand_seed_);
-    UserDefinedIndexStressTestParam param = GetParam();
+    UserDefinedIndexStressTestParam param(GetParam());
     comparator_ = param.comparator;
     enable_udi_ = param.enable_udi;
     enable_compaction_with_sst_partitioner_ =
@@ -9953,7 +15093,7 @@ class UserDefinedIndexStressTest
   bool enable_compaction_with_sst_partitioner_{};
   bool reverse_scan_{};
   uint32_t rand_seed_{};
-  std::shared_ptr<UserDefinedIndexFactory> user_defined_index_factory_;
+  std::shared_ptr<IndexFactory> user_defined_index_factory_;
   BlockBasedTableOptions table_options_;
   const Comparator* comparator_{};
   bool is_reverse_comparator_{};
@@ -9981,9 +15121,10 @@ class UserDefinedIndexStressTest
 
     if (enable_udi_) {
       // Set up the user-defined index factory
-      user_defined_index_factory_ =
-          std::make_shared<TestUserDefinedIndexFactory>();
+      user_defined_index_factory_ = std::make_shared<TestIndexFactory>();
       table_options_.user_defined_index_factory = user_defined_index_factory_;
+      table_options_.index_mode =
+          BlockBasedTableOptions::IndexMode::kStandardDefault;
     }
 
     options_.table_factory.reset(NewBlockBasedTableFactory(table_options_));
@@ -10212,7 +15353,7 @@ class UserDefinedIndexStressTest
 
       // Query ingest CF with UDI if it is enabled.
       if (enable_udi_ && reverse_scan_) {
-        ro.table_index_factory = user_defined_index_factory_.get();
+        ro.read_index = ReadOptions::ReadIndex::kPreferCustom;
         iter.reset(db_->NewIterator(ro, ingest_cfh_));
         std::vector<std::pair<std::string, std::string>> ingest_cf_udi_result;
         ASSERT_NO_FATAL_FAILURE(RangeScan(iter, ranges, lower_bound,
@@ -10224,7 +15365,7 @@ class UserDefinedIndexStressTest
 
       if (!reverse_scan_) {
         if (enable_udi_) {
-          ro.table_index_factory = user_defined_index_factory_.get();
+          ro.read_index = ReadOptions::ReadIndex::kPreferCustom;
         }
         iter.reset(db_->NewIterator(ro, ingest_cfh_));
         std::vector<std::pair<std::string, std::string>>

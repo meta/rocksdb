@@ -7,10 +7,15 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 
+#include "port/port.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "table/multiget_context.h"
 #include "util/atomic.h"
+#include "util/fastrange.h"
 #include "util/hash.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -46,7 +51,7 @@ class DynamicBloom {
                         uint32_t num_probes = 6, size_t huge_page_tlb_size = 0,
                         Logger* logger = nullptr);
 
-  ~DynamicBloom() {}
+  ~DynamicBloom() = default;
 
   // Assuming single thread adding to the DynamicBloom
   void Add(const Slice& key);

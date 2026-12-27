@@ -9,7 +9,6 @@
 #include "table/block_based/block_based_table_reader.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cstdint>
 #include <limits>
@@ -36,6 +35,7 @@
 #include "logging/logging.h"
 #include "memory/memory_allocator_impl.h"
 #include "monitoring/perf_context_imp.h"
+#include "options/options_helper.h"
 #include "parsed_full_filter_block.h"
 #include "port/lang.h"
 #include "rocksdb/cache.h"
@@ -44,6 +44,7 @@
 #include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/filter_policy.h"
+#include "rocksdb/index_factory.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/options.h"
 #include "rocksdb/snapshot.h"
@@ -52,7 +53,6 @@
 #include "rocksdb/table.h"
 #include "rocksdb/table_properties.h"
 #include "rocksdb/trace_record.h"
-#include "rocksdb/user_defined_index.h"
 #include "table/block_based/binary_search_index_reader.h"
 #include "table/block_based/block.h"
 #include "table/block_based/block_based_table_factory.h"
@@ -364,6 +364,7 @@ void BlockBasedTable::UpdateCacheHitMetrics(BlockType block_type,
       break;
 
     case BlockType::kIndex:
+    case BlockType::kUserDefinedIndex:
       PERF_COUNTER_ADD(block_cache_index_hit_count, 1);
       PERF_COUNTER_ADD(block_cache_index_read_byte, usage);
 
@@ -374,6 +375,13 @@ void BlockBasedTable::UpdateCacheHitMetrics(BlockType block_type,
       }
       break;
 
+    case BlockType::kData:
+    case BlockType::kProperties:
+    case BlockType::kRangeDeletion:
+    case BlockType::kHashIndexPrefixes:
+    case BlockType::kHashIndexMetadata:
+    case BlockType::kMetaIndex:
+    case BlockType::kInvalid:
     default:
       // TODO: introduce dedicated tickers/statistics/counters
       // for range tombstones
@@ -420,6 +428,7 @@ void BlockBasedTable::UpdateCacheMissMetrics(BlockType block_type,
       break;
 
     case BlockType::kIndex:
+    case BlockType::kUserDefinedIndex:
       if (get_context) {
         ++get_context->get_context_stats_.num_cache_index_miss;
       } else {
@@ -427,6 +436,13 @@ void BlockBasedTable::UpdateCacheMissMetrics(BlockType block_type,
       }
       break;
 
+    case BlockType::kData:
+    case BlockType::kProperties:
+    case BlockType::kRangeDeletion:
+    case BlockType::kHashIndexPrefixes:
+    case BlockType::kHashIndexMetadata:
+    case BlockType::kMetaIndex:
+    case BlockType::kInvalid:
     default:
       // TODO: introduce dedicated tickers/statistics/counters
       // for range tombstones
@@ -495,6 +511,7 @@ void BlockBasedTable::UpdateCacheInsertionMetrics(
       break;
 
     case BlockType::kIndex:
+    case BlockType::kUserDefinedIndex:
       if (get_context) {
         ++get_context->get_context_stats_.num_cache_index_add;
         if (redundant) {
@@ -510,6 +527,13 @@ void BlockBasedTable::UpdateCacheInsertionMetrics(
       }
       break;
 
+    case BlockType::kData:
+    case BlockType::kProperties:
+    case BlockType::kRangeDeletion:
+    case BlockType::kHashIndexPrefixes:
+    case BlockType::kHashIndexMetadata:
+    case BlockType::kMetaIndex:
+    case BlockType::kInvalid:
     default:
       // TODO: introduce dedicated tickers/statistics/counters
       // for range tombstones
@@ -547,86 +571,6 @@ bool IsFeatureSupported(const TableProperties& table_properties,
     }
   }
   return true;
-}
-
-// Caller has to ensure seqno is not nullptr.
-// Set *seqno to the global sequence number for reading this file.
-Status GetGlobalSequenceNumber(const TableProperties& table_properties,
-                               SequenceNumber largest_seqno,
-                               SequenceNumber* seqno) {
-  const auto& props = table_properties.user_collected_properties;
-  const auto version_pos = props.find(ExternalSstFilePropertyNames::kVersion);
-  const auto seqno_pos = props.find(ExternalSstFilePropertyNames::kGlobalSeqno);
-
-  *seqno = kDisableGlobalSequenceNumber;
-  if (version_pos == props.end()) {
-    if (seqno_pos != props.end()) {
-      std::array<char, 200> msg_buf;
-      // This is not an external sst file, global_seqno is not supported.
-      snprintf(
-          msg_buf.data(), msg_buf.max_size(),
-          "A non-external sst file have global seqno property with value %s",
-          seqno_pos->second.c_str());
-      return Status::Corruption(msg_buf.data());
-    }
-    return Status::OK();
-  }
-
-  uint32_t version = DecodeFixed32(version_pos->second.c_str());
-  if (version != 2) {
-    std::array<char, 200> msg_buf;
-    if (version != 1) {
-      snprintf(msg_buf.data(), msg_buf.max_size(),
-               "An external sst file has corrupted version %u.", version);
-      return Status::Corruption(msg_buf.data());
-    }
-    if (seqno_pos != props.end()) {
-      // This is a v1 external sst file, global_seqno is not supported.
-      snprintf(msg_buf.data(), msg_buf.max_size(),
-               "An external sst file with version %u has global seqno "
-               "property with value %s",
-               version, seqno_pos->second.c_str());
-      return Status::Corruption(msg_buf.data());
-    }
-    return Status::OK();
-  }
-
-  // Since we have a plan to deprecate global_seqno, we do not return failure
-  // if seqno_pos == props.end(). We rely on version_pos to detect whether the
-  // SST is external.
-  SequenceNumber global_seqno(0);
-  if (seqno_pos != props.end()) {
-    global_seqno = DecodeFixed64(seqno_pos->second.c_str());
-  }
-  // SstTableReader open table reader with kMaxSequenceNumber as largest_seqno
-  // to denote it is unknown.
-  if (largest_seqno < kMaxSequenceNumber) {
-    if (global_seqno == 0) {
-      global_seqno = largest_seqno;
-    }
-    if (global_seqno != largest_seqno) {
-      std::array<char, 200> msg_buf;
-      snprintf(
-          msg_buf.data(), msg_buf.max_size(),
-          "An external sst file with version %u have global seqno property "
-          "with value %s, while largest seqno in the file is %llu",
-          version, seqno_pos->second.c_str(),
-          static_cast<unsigned long long>(largest_seqno));
-      return Status::Corruption(msg_buf.data());
-    }
-  }
-  *seqno = global_seqno;
-
-  if (global_seqno > kMaxSequenceNumber) {
-    std::array<char, 200> msg_buf;
-    snprintf(msg_buf.data(), msg_buf.max_size(),
-             "An external sst file with version %u have global seqno property "
-             "with value %llu, which is greater than kMaxSequenceNumber",
-             version, static_cast<unsigned long long>(global_seqno));
-    return Status::Corruption(msg_buf.data());
-  }
-
-  return Status::OK();
 }
 
 Status GetDecompressor(const std::string& compression_name,
@@ -800,6 +744,7 @@ Status BlockBasedTable::Open(
     uint8_t block_protection_bytes_per_key,
     std::unique_ptr<TableReader>* table_reader, uint64_t tail_size,
     std::shared_ptr<CacheReservationManager> table_reader_cache_res_mgr,
+    std::shared_ptr<AtomicCacheReservationManager> readahead_cache_res_mgr,
     const std::shared_ptr<const SliceTransform>& prefix_extractor,
     UnownedPtr<CompressionManager> compression_manager,
     const bool prefetch_index_and_filter_in_cache, const bool skip_filters,
@@ -813,7 +758,10 @@ Status BlockBasedTable::Open(
     const bool avoid_shared_metadata_cache, BlobSource* blob_source) {
   table_reader->reset();
 
-  Status s;
+  Status s = ValidateIndexMode(table_options.GetEffectiveIndexMode());
+  if (!s.ok()) {
+    return s;
+  }
   Footer footer;
   std::unique_ptr<FilePrefetchBuffer> prefetch_buffer;
 
@@ -839,7 +787,7 @@ Status BlockBasedTable::Open(
     s = PrefetchTail(ro, ioptions, file.get(), file_size, force_direct_prefetch,
                      tail_prefetch_stats, prefetch_all, preload_all,
                      &prefetch_buffer, ioptions.stats, tail_size,
-                     ioptions.logger);
+                     ioptions.logger, readahead_cache_res_mgr);
     // Return error in prefetch path to users.
     if (!s.ok()) {
       return s;
@@ -887,6 +835,7 @@ Status BlockBasedTable::Open(
   rep->file = std::move(file);
   rep->footer = footer;
   rep->blob_source_ = blob_source;
+  rep->readahead_cache_res_mgr = std::move(readahead_cache_res_mgr);
 
   // For fully portable/stable cache keys, we need to read the properties
   // block before setting up cache keys. TODO: consider setting up a bootstrap
@@ -917,6 +866,26 @@ Status BlockBasedTable::Open(
   if (!s.ok()) {
     return s;
   }
+  if ((table_options.GetEffectiveIndexMode() ==
+           BlockBasedTableOptions::IndexMode::kCustomDefault ||
+       table_options.GetEffectiveIndexMode() ==
+           BlockBasedTableOptions::IndexMode::kCustomOnly) &&
+      table_options.user_defined_index_factory == nullptr) {
+    return Status::InvalidArgument(
+        "index_mode kCustomDefault/kCustomOnly requires "
+        "user_defined_index_factory");
+  }
+  const bool requires_custom_reader =
+      footer.HasIncompatibleFeature(kFooterFeatureRequireUserDefinedIndex) ||
+      rep->table_properties->standard_index_is_stub != 0;
+  if (requires_custom_reader &&
+      (table_options.GetEffectiveIndexMode() ==
+           BlockBasedTableOptions::IndexMode::kStandardOnly ||
+       table_options.user_defined_index_factory == nullptr)) {
+    return Status::InvalidArgument(
+        "SST has only a stub standard index; configure the matching "
+        "user_defined_index_factory to read it");
+  }
 
   // Read compression metadata and configure decompressor
   s = GetDecompressor(
@@ -932,8 +901,17 @@ Status BlockBasedTable::Open(
       &rep->table_options, &rep->ioptions, rep->ioptions.stats,
       rep->decompressor.get(), block_protection_bytes_per_key,
       rep->internal_comparator.user_comparator(), rep->index_value_is_full,
-      rep->index_has_first_key, rep->data_block_restart_interval,
-      rep->index_block_restart_interval);
+      rep->index_has_first_key,
+      FormatVersionUsesValueDeltaEscape(rep->footer.format_version()),
+      rep->data_block_restart_interval, rep->index_block_restart_interval);
+  // Blocks written by RocksDB 11.10 through 11.13 with
+  // ReverseBytewiseComparator can need full-key seeks (see
+  // BlockCreateContext::check_common_prefix).
+  if (rep->internal_comparator.user_comparator() ==
+      ReverseBytewiseComparator()) {
+    rep->create_context.check_common_prefix = true;
+    rep->create_context.index_key_includes_seq = rep->index_key_includes_seq;
+  }
 
   // Check expected unique id if provided
   if (expected_unique_id != kNullUniqueId64x2) {
@@ -1065,7 +1043,9 @@ Status BlockBasedTable::PrefetchTail(
     bool force_direct_prefetch, TailPrefetchStats* tail_prefetch_stats,
     const bool prefetch_all, const bool preload_all,
     std::unique_ptr<FilePrefetchBuffer>* prefetch_buffer, Statistics* stats,
-    uint64_t tail_size, Logger* const logger) {
+    uint64_t tail_size, Logger* const logger,
+    const std::shared_ptr<AtomicCacheReservationManager>&
+        readahead_cache_res_mgr) {
   assert(tail_size <= file_size);
 
   size_t tail_prefetch_size = 0;
@@ -1075,7 +1055,7 @@ Status BlockBasedTable::PrefetchTail(
     // Fallback for SST files, for which tail size is not recorded in the
     // manifest. Eventually, this fallback might be removed, so it's
     // better to make sure that such SST files get compacted.
-    // See https://github.com/facebook/rocksdb/issues/12664
+    // See https://github.com/meta/rocksdb/issues/12664
     if (tail_prefetch_stats != nullptr) {
       // Multiple threads may get a 0 (no history) when running in parallel,
       // but it will get cleared after the first of them finishes.
@@ -1137,6 +1117,9 @@ Status BlockBasedTable::PrefetchTail(
       ioptions.fs.get() /* fs */, nullptr /* clock */, stats,
       /* readahead_cb */ nullptr,
       FilePrefetchBufferUsage::kTableOpenPrefetchTail));
+  if (readahead_cache_res_mgr) {
+    (*prefetch_buffer)->SetCacheReservationManager(readahead_cache_res_mgr);
+  }
 
   if (s.ok()) {
     s = (*prefetch_buffer)->Prefetch(opts, file, prefetch_off, prefetch_len);
@@ -1239,9 +1222,9 @@ bool BlockBasedTable::HasEmbeddedBlobRecords() const {
   return rep_->has_embedded_blobs;
 }
 
-Status BlockBasedTable::ValidateEmbeddedBlobIndex(
-    const ReadOptions& read_options, const BlobIndex& blob_index,
-    size_t* payload_size, size_t* record_size) const {
+Status BlockBasedTable::ValidateEmbeddedBlobIndex(const BlobIndex& blob_index,
+                                                  size_t* payload_size,
+                                                  size_t* record_size) const {
   assert(payload_size != nullptr);
   assert(record_size != nullptr);
   if (!blob_index.IsSameFile()) {
@@ -1254,10 +1237,6 @@ Status BlockBasedTable::ValidateEmbeddedBlobIndex(
   if (!rep_->has_embedded_blobs) {
     return Status::Corruption(
         "Same-file blob index found without embedded blob records");
-  }
-  if (read_options.read_tier == kBlockCacheTier) {
-    return Status::Incomplete(
-        "Cannot read embedded blob in block-cache-only mode");
   }
 
   const uint64_t payload_size_u64 = blob_index.size();
@@ -1288,10 +1267,14 @@ Status BlockBasedTable::ResolveEmbeddedBlob(const ReadOptions& read_options,
   assert(value != nullptr);
   size_t payload_size = 0;
   size_t record_size = 0;
-  Status s = ValidateEmbeddedBlobIndex(read_options, blob_index, &payload_size,
-                                       &record_size);
+  Status s = ValidateEmbeddedBlobIndex(blob_index, &payload_size, &record_size);
   if (!s.ok()) {
     return s;
+  }
+  // Direct file read (no blob cache): a block-cache-only read cannot be served.
+  if (read_options.read_tier == kBlockCacheTier) {
+    return Status::Incomplete(
+        "Cannot read embedded blob in block-cache-only mode");
   }
   // Read the record (payload + trailer) directly into `value`, then drop the
   // trailer with a shrink (no extra copy on the common non-mmap path).
@@ -1314,10 +1297,14 @@ Status BlockBasedTable::ResolveEmbeddedBlobPinned(
   assert(value != nullptr);
   size_t payload_size = 0;
   size_t record_size = 0;
-  Status s = ValidateEmbeddedBlobIndex(read_options, blob_index, &payload_size,
-                                       &record_size);
+  Status s = ValidateEmbeddedBlobIndex(blob_index, &payload_size, &record_size);
   if (!s.ok()) {
     return s;
+  }
+  // Direct file read (no blob cache): a block-cache-only read cannot be served.
+  if (read_options.read_tier == kBlockCacheTier) {
+    return Status::Incomplete(
+        "Cannot read embedded blob in block-cache-only mode");
   }
   // Read into a heap buffer owned by `value` via a registered cleanup, so the
   // payload can be pinned (no copy) and outlive this reader. The trailer just
@@ -1343,8 +1330,7 @@ Status BlockBasedTable::ResolveEmbeddedBlobCached(
   assert(rep_->blob_source_ != nullptr);
   size_t payload_size = 0;
   size_t record_size = 0;
-  Status s = ValidateEmbeddedBlobIndex(read_options, blob_index, &payload_size,
-                                       &record_size);
+  Status s = ValidateEmbeddedBlobIndex(blob_index, &payload_size, &record_size);
   if (!s.ok()) {
     return s;
   }
@@ -1362,16 +1348,128 @@ Status BlockBasedTable::ResolveEmbeddedBlobCached(
 
 Status BlockBasedTable::GetSameFileBlob(const ReadOptions& read_options,
                                         const BlobIndex& blob_index,
+                                        uint64_t range_offset,
+                                        size_t range_length,
+                                        BlobVerifyPolicy verify_policy,
                                         PinnableSlice* value) const {
-  // Mirror the whole-value same-file path in MaybeResolveEmbeddedValue: prefer
-  // the blob-cache-backed read (BLOB_DB_* stats) when a BlobSource is wired,
-  // otherwise a direct pinned read (SstFileReader/sst_dump/repair). Both pin
-  // the payload zero-copy and run ValidateEmbeddedBlobIndex (which enforces
-  // read_tier == kBlockCacheTier -> Incomplete and record bounds).
-  if (rep_->blob_source_ != nullptr) {
-    return ResolveEmbeddedBlobCached(read_options, blob_index, value);
+  if (range_length != kWholeBlobLength) {
+    // Byte-range embedded read: value bytes only, no whole-record checksum, no
+    // cache fill (see ResolveEmbeddedBlobRangeCached). Only issued while
+    // resolving a lazy result, which always runs against an open column family
+    // (so a BlobSource is wired) and never forces verification of a strict
+    // sub-range. Reaching here without a BlobSource means a same-file reference
+    // was routed from an unexpected context (a corrupt index can produce the
+    // file_number 0 same-file sentinel), so report corruption -- mirroring
+    // Version::GetBlobRange's "Invalid blob file number".
+    assert(verify_policy != BlobVerifyPolicy::kVerifyIfPresent);
+    assert(rep_->blob_source_ != nullptr);
+    if (rep_->blob_source_ == nullptr) {
+      return Status::Corruption(
+          "Invalid same-file blob reference (no BlobSource for range read)");
+    }
+    return ResolveEmbeddedBlobRangeCached(read_options, blob_index,
+                                          range_offset, range_length, value);
   }
-  return ResolveEmbeddedBlobPinned(read_options, blob_index, value);
+
+  // Whole-value read: prefer the blob-cache-backed read (BLOB_DB_* stats) when
+  // a BlobSource is wired, otherwise a direct pinned read
+  // (SstFileReader/sst_dump/repair). For kVerifyIfPresent, force whole-record
+  // checksum verification even when ReadOptions::verify_checksums is off.
+  if (verify_policy == BlobVerifyPolicy::kVerifyIfPresent &&
+      !read_options.verify_checksums) {
+    ReadOptions verify_read_options = read_options;
+    verify_read_options.verify_checksums = true;
+    return rep_->blob_source_ != nullptr
+               ? ResolveEmbeddedBlobCached(verify_read_options, blob_index,
+                                           value)
+               : ResolveEmbeddedBlobPinned(verify_read_options, blob_index,
+                                           value);
+  }
+  return rep_->blob_source_ != nullptr
+             ? ResolveEmbeddedBlobCached(read_options, blob_index, value)
+             : ResolveEmbeddedBlobPinned(read_options, blob_index, value);
+}
+
+Status BlockBasedTable::ResolveEmbeddedBlobRangeCached(
+    const ReadOptions& read_options, const BlobIndex& blob_index,
+    uint64_t range_offset, size_t range_length, PinnableSlice* value) const {
+  assert(value != nullptr);
+  assert(rep_->blob_source_ != nullptr);
+  size_t payload_size = 0;
+  size_t record_size = 0;
+  // A block-cache-only read is handled after the blob-cache probe inside
+  // GetSimpleGen2BlobRange (a cached whole payload can still serve a sub-range;
+  // only a genuine miss yields Incomplete), matching the separate-file
+  // GetBlobRange path.
+  Status s = ValidateEmbeddedBlobIndex(blob_index, &payload_size, &record_size);
+  if (!s.ok()) {
+    return s;
+  }
+
+  return rep_->blob_source_->GetSimpleGen2BlobRange(
+      read_options, rep_->base_cache_key, rep_->file.get(), blob_index.offset(),
+      payload_size, rep_->footer.checksum_type(),
+      rep_->footer.base_context_checksum(), blob_index.compression(),
+      range_offset, range_length, value, /*bytes_read=*/nullptr);
+}
+
+void BlockBasedTable::MultiGetSameFileBlob(
+    const ReadOptions& read_options, size_t num_reads,
+    SameFileBlobReadRequest* reqs) const {
+  // Partition the requests into coalesceable whole-record and sub-range groups
+  // (dispatched to BlobSource as one MultiRead each). Force-verify reads
+  // (kVerifyIfPresent) and the no-BlobSource fallback go through the scalar
+  // GetSameFileBlob path since they cannot share the batch's single verify flag
+  // / BlobSource-backed cache path.
+  std::vector<SimpleGen2BlobReadRequest> whole_reqs;
+  std::vector<SimpleGen2BlobRangeReadRequest> range_reqs;
+
+  for (size_t i = 0; i < num_reads; ++i) {
+    SameFileBlobReadRequest& req = reqs[i];
+    assert(req.blob_index);
+    assert(req.result);
+    assert(req.status);
+
+    if (req.verify_policy == BlobVerifyPolicy::kVerifyIfPresent ||
+        rep_->blob_source_ == nullptr) {
+      *req.status =
+          GetSameFileBlob(read_options, *req.blob_index, req.range_offset,
+                          req.range_length, req.verify_policy, req.result);
+      continue;
+    }
+
+    size_t payload_size = 0;
+    size_t record_size = 0;
+    const Status vs =
+        ValidateEmbeddedBlobIndex(*req.blob_index, &payload_size, &record_size);
+    if (!vs.ok()) {
+      *req.status = vs;
+      continue;
+    }
+
+    if (req.range_length == kWholeBlobLength) {
+      whole_reqs.push_back(SimpleGen2BlobReadRequest{
+          req.blob_index->offset(), payload_size, req.blob_index->compression(),
+          req.result, req.status});
+    } else {
+      range_reqs.push_back(SimpleGen2BlobRangeReadRequest{
+          req.blob_index->offset(), payload_size, req.range_offset,
+          req.range_length, req.blob_index->compression(), req.result,
+          req.status});
+    }
+  }
+
+  if (!whole_reqs.empty()) {
+    rep_->blob_source_->MultiGetSimpleGen2Blob(
+        read_options, rep_->base_cache_key, rep_->file.get(),
+        rep_->footer.checksum_type(), rep_->footer.base_context_checksum(),
+        whole_reqs.size(), whole_reqs.data());
+  }
+  if (!range_reqs.empty()) {
+    rep_->blob_source_->MultiGetSimpleGen2BlobRange(
+        read_options, rep_->base_cache_key, rep_->file.get(), range_reqs.size(),
+        range_reqs.data());
+  }
 }
 
 Status BlockBasedTable::MaybeResolveEmbeddedValue(
@@ -1730,6 +1828,10 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
   // WART: this might be redundant (unnecessary cache hit) if !pin_index,
   // depending on prepopulate_block_cache option
   const bool prefetch_index = prefetch_all || pin_index;
+  const bool requires_custom_reader =
+      rep_->footer.HasIncompatibleFeature(
+          kFooterFeatureRequireUserDefinedIndex) ||
+      rep_->table_properties->standard_index_is_stub != 0;
 
   std::unique_ptr<IndexReader> index_reader;
   s = new_table->CreateIndexReader(ro, prefetch_buffer, meta_iter, use_cache,
@@ -1738,20 +1840,41 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
   if (!s.ok()) {
     return s;
   }
-  if (table_options.user_defined_index_factory != nullptr) {
+  // kStandardOnly behaves exactly like "no factory configured" by contract,
+  // so we skip UDI block probing entirely in that mode even if a factory
+  // pointer happens to be set in the table options. This avoids spurious
+  // disk reads, log spam, and statistics noise.
+  bool custom_reader_installed = false;
+  if (table_options.GetEffectiveIndexMode() !=
+          BlockBasedTableOptions::IndexMode::kStandardOnly &&
+      table_options.user_defined_index_factory != nullptr) {
     std::string udi_name(table_options.user_defined_index_factory->Name());
     BlockHandle udi_block_handle;
 
+    // kStandardDefault is the only mode left here that treats the custom index
+    // as optional. kStandardRequired promises it is present, kCustomDefault and
+    // kCustomOnly route reads through it, and a file written in kCustomOnly has
+    // no usable standard index to fall back to. kStandardOnly never gets here,
+    // which is what lets this compare against kStandardDefault alone.
+    assert(table_options.GetEffectiveIndexMode() !=
+           BlockBasedTableOptions::IndexMode::kStandardOnly);
+    const bool custom_index_required =
+        table_options.GetEffectiveIndexMode() !=
+            BlockBasedTableOptions::IndexMode::kStandardDefault ||
+        requires_custom_reader;
+
     // Use FindMetaBlock (not FindOptionalMetaBlock) so we get a non-OK status
-    // when the block is missing, allowing the fail_if_no_udi_on_open logic
-    // below to decide whether to error or warn.
-    s = FindMetaBlock(meta_iter, kUserDefinedIndexPrefix + udi_name,
+    // when the block is missing, allowing the index_mode logic below to
+    // decide whether to error or warn.
+    s = FindMetaBlock(meta_iter, kIndexFactoryMetaPrefix + udi_name,
                       &udi_block_handle);
     if (!s.ok()) {
       RecordTick(rep_->ioptions.statistics.get(),
                  SST_USER_DEFINED_INDEX_LOAD_FAIL_COUNT);
-      if (table_options.fail_if_no_udi_on_open ||
-          table_options.use_udi_as_primary_index) {
+      if (custom_index_required) {
+        // kStandardRequired preserves the legacy fail_if_no_udi_on_open=true
+        // behavior. kCustomDefault and kCustomOnly route all reads through the
+        // UDI, so a missing UDI block is also a hard error.
         ROCKS_LOG_ERROR(rep_->ioptions.logger,
                         "Failed to find the UDI block %s in file %s; %s",
                         udi_name.c_str(), rep_->file->file_name().c_str(),
@@ -1760,7 +1883,10 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
         s = Status::Corruption(s.ToString(), rep_->file->file_name());
         return s;
       } else {
-        // Emit a warning, but ignore the error status
+        // kStandardDefault: the custom index is optional. Fall back to
+        // the standard index for this SST and log a warning so operators
+        // can identify SSTs missing the custom block (e.g., still pending
+        // compaction after enabling the factory).
         ROCKS_LOG_WARN(rep_->ioptions.logger,
                        "Failed to find the UDI block %s in file %s; %s",
                        udi_name.c_str(), rep_->file->file_name().c_str(),
@@ -1769,38 +1895,75 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
       }
     }
 
-    // If the UDI block size is 0, that means there's effectively no user
-    // defined index. In that case, skip setting up the reader.
+    // A zero-size UDI block means no user-defined index for this SST. Older UDI
+    // builds treated this as "effectively no UDI" even with
+    // fail_if_no_udi_on_open=true or use_udi_as_primary_index=true, so keep
+    // opening these files through the standard index when one is populated.
+    // kCustomOnly has only a footer-satisfying standard-index stub, so it must
+    // still fail loudly instead of exposing an OK empty scan.
+    if (s.ok() && udi_block_handle.size() == 0 && requires_custom_reader) {
+      RecordTick(rep_->ioptions.statistics.get(),
+                 SST_USER_DEFINED_INDEX_LOAD_FAIL_COUNT);
+      ROCKS_LOG_ERROR(rep_->ioptions.logger,
+                      "UDI block %s in file %s has size 0; cannot serve "
+                      "reads in the configured index_mode",
+                      udi_name.c_str(), rep_->file->file_name().c_str());
+      return Status::Corruption(
+          "UDI block " + udi_name + " has size 0 in " +
+          rep_->file->file_name() +
+          " -- cannot serve reads in the configured index_mode");
+    }
     if (udi_block_handle.size() > 0) {
       // Read the block, and allocate on heap or pin in cache. The UDI block is
       // not compressed. RetrieveBlock will verify the checksum.
       if (s.ok()) {
+        PERF_TIMER_GUARD(read_index_block_nanos);
         s = RetrieveBlock(prefetch_buffer, ro, udi_block_handle,
                           rep_->decompressor.get(), &rep_->udi_block,
                           /*get_context=*/nullptr, lookup_context,
                           /*for_compaction=*/false, use_cache,
                           /*async_read=*/false,
-                          /*use_block_cache_for_lookup=*/false);
+                          /*use_block_cache_for_lookup=*/true);
       }
       if (s.ok()) {
         assert(!rep_->udi_block.IsEmpty());
-
-        std::unique_ptr<UserDefinedIndexReader> udi_reader;
-        UserDefinedIndexOption udi_option;
+        // Release-build guard: a null value here would SIGSEGV on .data.
+        // Route it through the shared accounting/fallback path below rather
+        // than returning, so kStandardDefault can still fall back.
+        if (UNLIKELY(rep_->udi_block.GetValue() == nullptr)) {
+          s = Status::Corruption("UDI block read returned null contents for " +
+                                 udi_name + " in " + rep_->file->file_name());
+        }
+      }
+      if (s.ok()) {
+        std::unique_ptr<IndexFactoryReader> udi_reader;
+        // NewReader() may advance its Slice, or keep a pointer to it for the
+        // reader's lifetime. Give it this table's copy so a cached block
+        // shared with other table readers keeps its full view.
+        rep_->udi_index_contents = rep_->udi_block.GetValue()->data;
+        const size_t index_block_size = rep_->udi_index_contents.size();
+        IndexFactoryOptions udi_option;
         udi_option.comparator = rep_->internal_comparator.user_comparator();
         s = table_options.user_defined_index_factory->NewReader(
-            udi_option, rep_->udi_block.GetValue()->data, udi_reader);
+            udi_option, rep_->udi_index_contents, udi_reader);
         if (s.ok()) {
           if (udi_reader) {
             // Primary UDI mode is purely config-driven. The
             // udi_is_primary_index table property is informational only
             // (for diagnostics / sst_dump) and does not affect routing.
-            // This keeps rollback simple: setting
-            // use_udi_as_primary_index=false immediately reverts all SSTs
-            // to standard-index reads without needing compaction.
-            index_reader = std::make_unique<UserDefinedIndexReaderWrapper>(
+            // This keeps rollback simple: lowering index_mode sends reads
+            // back to the standard index without waiting for compaction.
+            // SSTs written in kCustomOnly are the exception -- they have no
+            // standard index, so the wrapper keeps routing them to the
+            // custom index (see standard_index_is_stub in NewIterator).
+            index_reader = std::make_unique<IndexFactoryReaderWrapper>(
                 udi_name, std::move(index_reader), std::move(udi_reader),
-                table_options.use_udi_as_primary_index);
+                table_options.GetEffectiveIndexMode() ==
+                        BlockBasedTableOptions::IndexMode::kCustomDefault ||
+                    table_options.GetEffectiveIndexMode() ==
+                        BlockBasedTableOptions::IndexMode::kCustomOnly,
+                requires_custom_reader, index_block_size);
+            custom_reader_installed = true;
           } else {
             s = Status::Corruption("Failed to create UDI reader for " +
                                    udi_name + " in file " +
@@ -1809,8 +1972,59 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
         }
       }
     }
+
+    // A custom index block the factory cannot use gets the same treatment as a
+    // missing one: in kStandardDefault the file is still fully indexed by the
+    // standard index, so keep it readable instead of taking it offline. Only
+    // statuses that mean "these bytes are unusable" qualify. An IOError or a
+    // block cache limit is transient or environmental, so it propagates instead
+    // of permanently downgrading this reader to the standard index.
+    //
+    // The ERROR log is the actionable signal here. The ticker is shared with
+    // the missing-block case above, which is expected and noisy while a factory
+    // is being rolled out, so it cannot single this case out on its own.
+    if (!s.ok()) {
+      // Tick whether or not this reader can fall back, so the counter means
+      // "SSTs that could not use their custom index" instead of "SSTs that
+      // fell back". A non-OK status here always means the block was located
+      // but could not be read or parsed; every missing-block path above either
+      // ticked already or returned.
+      RecordTick(rep_->ioptions.statistics.get(),
+                 SST_USER_DEFINED_INDEX_LOAD_FAIL_COUNT);
+      if (!custom_index_required &&
+          (s.IsCorruption() || s.IsNotSupported() || s.IsInvalidArgument())) {
+        ROCKS_LOG_ERROR(rep_->ioptions.logger,
+                        "Failed to load the UDI block %s in file %s, falling "
+                        "back to the standard index; %s",
+                        udi_name.c_str(), rep_->file->file_name().c_str(),
+                        s.ToString().c_str());
+        rep_->udi_index_contents.clear();
+        rep_->udi_block.Reset();
+        s = Status::OK();
+      } else {
+        ROCKS_LOG_ERROR(rep_->ioptions.logger,
+                        "Failed to load the UDI block %s in file %s; the "
+                        "configured index_mode has no usable fallback; %s",
+                        udi_name.c_str(), rep_->file->file_name().c_str(),
+                        s.ToString().c_str());
+      }
+    }
   }
 
+  if (requires_custom_reader && !custom_reader_installed) {
+    if (!s.ok()) {
+      return s;
+    }
+    return Status::Corruption(
+        "SST requires a matching user_defined_index_factory reader: " +
+        rep_->file->file_name());
+  }
+
+  if (!custom_reader_installed &&
+      rep_->index_type == BlockBasedTableOptions::kTwoLevelIndexSearch) {
+    rep_->partition_index_reader =
+        static_cast_with_check<PartitionIndexReader>(index_reader.get());
+  }
   rep_->index_reader = std::move(index_reader);
 
   // The partitions of partitioned index are always stored in cache. They
@@ -1852,7 +2066,7 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
     }
   }
 
-  // NOTE: before the fix to https://github.com/facebook/rocksdb/issues/12409, a
+  // NOTE: before the fix to https://github.com/meta/rocksdb/issues/12409, a
   // file could have a (de)compression dictionary block without a configured
   // compression, so we need to ignore the dictionary in that case.
   if (!rep_->compression_dict_handle.IsNull() && rep_->decompressor) {
@@ -1900,6 +2114,12 @@ size_t BlockBasedTable::ApproximateMemoryUsage() const {
   }
   if (rep_->table_properties) {
     usage += rep_->table_properties->ApproximateMemoryUsage();
+  }
+  // Cached block memory is charged to the block cache. Count the retained raw
+  // custom-index block here only when the table reader owns it directly.
+  if (rep_->udi_block.GetOwnValue()) {
+    assert(rep_->udi_block.GetValue() != nullptr);
+    usage += rep_->udi_block.GetValue()->ApproximateMemoryUsage();
   }
   return usage;
 }
@@ -2085,6 +2305,7 @@ std::unique_ptr<FilterBlockReader> BlockBasedTable::CreateFilterBlockReader(
       return FullFilterBlockReader::Create(this, ro, prefetch_buffer, use_cache,
                                            prefetch, pin, lookup_context);
 
+    case Rep::FilterType::kNoFilter:
     default:
       // filter_type is either kNoFilter (exited the function at the first if),
       // or it must be covered in this switch block
@@ -2131,7 +2352,8 @@ IndexBlockIter* BlockBasedTable::InitBlockIterator<IndexBlockIter>(
       /* total_order_seek */ true, rep->index_has_first_key,
       rep->index_key_includes_seq, rep->index_value_is_full,
       block_contents_pinned, rep->user_defined_timestamps_persisted,
-      nullptr /* prefix_index */, rep->table_options.index_block_search_type);
+      nullptr /* prefix_index */, rep->table_options.index_block_search_type,
+      FormatVersionUsesValueDeltaEscape(rep->footer.format_version()));
 }
 
 // Right now only called for Data blocks.
@@ -2299,6 +2521,11 @@ BlockBasedTable::SaveLookupContextOrTraceRecord(
     case BlockType::kUserDefinedIndex:
       trace_block_type = TraceType::kBlockTraceIndexBlock;
       break;
+    case BlockType::kProperties:
+    case BlockType::kHashIndexPrefixes:
+    case BlockType::kHashIndexMetadata:
+    case BlockType::kMetaIndex:
+    case BlockType::kInvalid:
     default:
       // This cannot happen.
       assert(false);
@@ -2486,7 +2713,9 @@ BlockBasedTable::PartitionedIndexIteratorState::NewSecondaryIterator(
       rep->get_global_seqno(BlockType::kIndex), nullptr, kNullStats, true,
       rep->index_has_first_key, rep->index_key_includes_seq,
       rep->index_value_is_full, /*block_contents_pinned=*/false,
-      rep->user_defined_timestamps_persisted);
+      rep->user_defined_timestamps_persisted, nullptr /* prefix_index */,
+      BlockBasedTableOptions::kBinary,
+      FormatVersionUsesValueDeltaEscape(rep->footer.format_version()));
 }
 
 // This will be broken if the user specifies an unusual implementation
@@ -2567,19 +2796,59 @@ InternalIterator* BlockBasedTable::NewIterator(
     const ReadOptions& read_options, const SliceTransform* prefix_extractor,
     Arena* arena, bool skip_filters, TableReaderCaller caller,
     size_t compaction_readahead_size, bool allow_unprepared_value) {
+  return NewIteratorImpl(read_options, prefix_extractor, arena, skip_filters,
+                         caller, compaction_readahead_size,
+                         allow_unprepared_value, /*seek_target=*/nullptr);
+}
+
+InternalIterator* BlockBasedTable::NewIteratorForSeek(
+    const ReadOptions& read_options, const SliceTransform* prefix_extractor,
+    Arena* arena, bool skip_filters, TableReaderCaller caller,
+    size_t compaction_readahead_size, bool allow_unprepared_value,
+    const Slice& seek_target) {
+  return NewIteratorImpl(read_options, prefix_extractor, arena, skip_filters,
+                         caller, compaction_readahead_size,
+                         allow_unprepared_value, &seek_target);
+}
+
+InternalIterator* BlockBasedTable::NewIteratorImpl(
+    const ReadOptions& read_options, const SliceTransform* prefix_extractor,
+    Arena* arena, bool skip_filters, TableReaderCaller caller,
+    size_t compaction_readahead_size, bool allow_unprepared_value,
+    const Slice* seek_target) {
   BlockCacheLookupContext lookup_context{caller};
   bool need_upper_bound_check =
       read_options.auto_prefix_mode || PrefixExtractorChanged(prefix_extractor);
+  bool check_filter =
+      !skip_filters &&
+      GetIteratorPrefixMode(read_options, prefix_extractor != nullptr) !=
+          IteratorPrefixMode::kTotalOrder;
+  // Runs the check that the iterator's first Seek() would run, with the same
+  // arguments.
+  auto first_seek_prefix_check =
+      BlockBasedTableIterator::FirstSeekPrefixCheck::kNotRun;
+  if (seek_target != nullptr && check_filter &&
+      rep_->fragmented_range_dels == nullptr) {
+    bool filter_checked = false;
+    if (!PrefixRangeMayMatch(*seek_target, read_options, prefix_extractor,
+                             need_upper_bound_check, &lookup_context,
+                             &filter_checked)) {
+      RecordTick(rep_->ioptions.stats, IsLastLevel()
+                                           ? LAST_LEVEL_SEEK_FILTERED
+                                           : NON_LAST_LEVEL_SEEK_FILTERED);
+      return nullptr;
+    }
+    first_seek_prefix_check =
+        filter_checked
+            ? BlockBasedTableIterator::FirstSeekPrefixCheck::kPassedFilter
+            : BlockBasedTableIterator::FirstSeekPrefixCheck::
+                  kPassedWithoutFilter;
+  }
   std::unique_ptr<InternalIteratorBase<IndexValue>> index_iter(NewIndexIterator(
       read_options,
       /*disable_prefix_seek=*/need_upper_bound_check &&
           rep_->index_type == BlockBasedTableOptions::kHashSearch,
       /*input_iter=*/nullptr, /*get_context=*/nullptr, &lookup_context));
-  bool check_filter =
-      !skip_filters &&
-      (!read_options.total_order_seek || read_options.auto_prefix_mode ||
-       read_options.prefix_same_as_start) &&
-      prefix_extractor != nullptr;
   // Same-file ("embedded") blob references are resolved by a wrapper iterator
   // so the block-based iterator never exposes an unresolved BlobIndex. The SST
   // dump tool must keep seeing raw BlobIndex values, so it is excluded.
@@ -2595,7 +2864,8 @@ InternalIterator* BlockBasedTable::NewIterator(
     auto* iter = new BlockBasedTableIterator(
         this, read_options, rep_->internal_comparator, std::move(index_iter),
         check_filter, need_upper_bound_check, prefix_extractor, caller,
-        compaction_readahead_size, inner_allow_unprepared_value);
+        first_seek_prefix_check, compaction_readahead_size,
+        inner_allow_unprepared_value);
     if (!resolve_embedded_values) {
       return iter;
     }
@@ -2610,7 +2880,8 @@ InternalIterator* BlockBasedTable::NewIterator(
     auto* iter = new (mem) BlockBasedTableIterator(
         this, read_options, rep_->internal_comparator, std::move(index_iter),
         check_filter, need_upper_bound_check, prefix_extractor, caller,
-        compaction_readahead_size, inner_allow_unprepared_value);
+        first_seek_prefix_check, compaction_readahead_size,
+        inner_allow_unprepared_value);
     if (!resolve_embedded_values) {
       return iter;
     }
@@ -2877,8 +3148,8 @@ Status BlockBasedTable::Prefetch(const ReadOptions& read_options,
     const bool is_user_key = !rep_->index_key_includes_seq;
     if (end &&
         ((!is_user_key && comparator.Compare(iiter->key(), *end) >= 0) ||
-         (is_user_key &&
-          user_comparator.Compare(iiter->key(), ExtractUserKey(*end)) >= 0))) {
+         (is_user_key && user_comparator.Compare(iiter->user_key(),
+                                                 ExtractUserKey(*end)) >= 0))) {
       if (prefetching_boundary_page) {
         break;
       }
@@ -2960,6 +3231,9 @@ Status BlockBasedTable::VerifyChecksumInBlocks(
   readahead_params.max_readahead_size = readahead_size;
   FilePrefetchBuffer prefetch_buffer(
       readahead_params, !rep_->ioptions.allow_mmap_reads /* enable */);
+  if (rep_->readahead_cache_res_mgr) {
+    prefetch_buffer.SetCacheReservationManager(rep_->readahead_cache_res_mgr);
+  }
 
   for (index_iter->SeekToFirst(); index_iter->Valid(); index_iter->Next()) {
     s = index_iter->status();
@@ -3021,7 +3295,7 @@ BlockType BlockBasedTable::GetBlockTypeForMetaBlockByName(
     return BlockType::kIndex;
   }
 
-  if (meta_block_name.starts_with(kUserDefinedIndexPrefix)) {
+  if (meta_block_name.starts_with(kIndexFactoryMetaPrefix)) {
     return BlockType::kUserDefinedIndex;
   }
 
@@ -3308,6 +3582,265 @@ uint64_t BlockBasedTable::ApproximateSize(const ReadOptions& read_options,
                                static_cast<double>(rep_->file_size));
 }
 
+bool BlockBasedTable::ApproximateDataBlockRangeBytes(
+    const ReadOptions& read_options, const BlockHandle& handle,
+    uint64_t block_span, const Slice* start, const Slice* end,
+    bool block_cache_only, BlockCacheLookupContext* lookup_context,
+    double* out_bytes, Status* out_status) const {
+  assert(out_bytes != nullptr);
+  assert(start != nullptr || end != nullptr);
+
+  DataBlockIter biter;
+  Status s;
+  NewDataBlockIterator<DataBlockIter>(
+      read_options, handle, &biter, BlockType::kData,
+      /*get_context=*/nullptr, lookup_context,
+      /*prefetch_buffer=*/nullptr, /*for_compaction=*/false,
+      /*async_read=*/false, s, /*use_block_cache_for_lookup=*/true);
+  // With fill_cache = false, NewDataBlockIterator() can set `s` to a
+  // placeholder cache insertion error (e.g. on a full strict_capacity_limit
+  // cache) even though the data block was read and `biter` is valid.
+  // NewDataBlockIterator() already checks `s` on every path, so judge
+  // block-read success by `biter.status()`.
+  const Status iter_status = biter.status();
+  if (!iter_status.ok()) {
+    if (out_status != nullptr &&
+        !(block_cache_only && iter_status.IsIncomplete())) {
+      *out_status = iter_status;
+    }
+    return false;
+  }
+
+  const uint32_t block_data_size = biter.GetDataSize();
+  if (block_data_size == 0) {
+    *out_bytes = 0.0;
+    return true;
+  }
+
+  uint32_t pos_start = 0;
+  if (start != nullptr) {
+    biter.Seek(*start);
+    if (!biter.status().ok()) {
+      if (out_status != nullptr) {
+        *out_status = biter.status();
+      }
+      return false;
+    }
+    pos_start = std::min(biter.CurrentDataOffset(), block_data_size);
+  }
+
+  uint32_t pos_end = block_data_size;
+  if (end != nullptr) {
+    biter.Seek(*end);
+    if (!biter.status().ok()) {
+      if (out_status != nullptr) {
+        *out_status = biter.status();
+      }
+      return false;
+    }
+    pos_end = std::min(biter.CurrentDataOffset(), block_data_size);
+  }
+
+  if (pos_end <= pos_start) {
+    *out_bytes = 0.0;
+    return true;
+  }
+
+  const double fraction = static_cast<double>(pos_end - pos_start) /
+                          static_cast<double>(block_data_size);
+  *out_bytes = fraction * static_cast<double>(block_span);
+  return true;
+}
+
+bool BlockBasedTable::ApproximateSizeSubBlock(
+    const ReadOptions& read_options, const Slice& start, const Slice& end,
+    TableReaderCaller caller, bool block_cache_only, bool end_past_file,
+    uint64_t* out_size, Status* out_status) {
+  assert(out_size != nullptr);
+  assert(rep_->internal_comparator.Compare(start, end) <= 0);
+
+  if (rep_->internal_comparator.Compare(start, end) == 0) {
+    *out_size = 0;
+    return true;
+  }
+  const uint64_t data_size = GetApproximateDataSize();
+  if (UNLIKELY(data_size == 0)) {
+    *out_size = rep_->file_size;
+    return true;
+  }
+
+  BlockCacheLookupContext context(caller);
+  IndexBlockIter iiter_on_stack;
+  InternalIteratorBase<IndexValue>* index_iter =
+      NewIndexIterator(read_options, /*disable_prefix_seek=*/true,
+                       /*input_iter=*/&iiter_on_stack, /*get_context=*/nullptr,
+                       /*lookup_context=*/&context);
+  std::unique_ptr<InternalIteratorBase<IndexValue>> iiter_unique_ptr;
+  if (index_iter != &iiter_on_stack) {
+    iiter_unique_ptr.reset(index_iter);
+  }
+
+  index_iter->Seek(start);
+  if (!index_iter->status().ok()) {
+    return false;
+  }
+  if (!index_iter->Valid()) {
+    *out_size = 0;
+    return true;
+  }
+  const BlockHandle start_handle = index_iter->value().handle;
+  const uint64_t start_offset = start_handle.offset();
+
+  index_iter->Next();
+  if (!index_iter->status().ok()) {
+    return false;
+  }
+  const bool has_next_after_start = index_iter->Valid();
+  const BlockHandle next_after_start_handle =
+      has_next_after_start ? index_iter->value().handle
+                           : BlockHandle::NullBlockHandle();
+  const uint64_t next_after_start_offset =
+      has_next_after_start ? next_after_start_handle.offset() : data_size;
+
+  bool end_valid = false;
+  BlockHandle end_handle = BlockHandle::NullBlockHandle();
+  uint64_t end_offset = data_size;
+  if (!end_past_file) {
+    index_iter->Seek(end);
+    if (!index_iter->status().ok()) {
+      return false;
+    }
+    end_valid = index_iter->Valid();
+    if (end_valid) {
+      end_handle = index_iter->value().handle;
+      end_offset = end_handle.offset();
+    }
+  }
+
+  auto prorate_file_bytes = [data_size, this](double data_bytes) -> uint64_t {
+    if (data_bytes <= 0.0) {
+      return 0;
+    }
+    const double size_ratio = data_bytes / static_cast<double>(data_size);
+    const uint64_t file_bytes = static_cast<uint64_t>(
+        size_ratio * static_cast<double>(rep_->file_size));
+    // A non-empty refined range reports at least 1 byte so callers (such as
+    // query planners) can distinguish it from an empty range.
+    return std::max<uint64_t>(1, file_bytes);
+  };
+
+  auto index_block_estimate = [&]() -> uint64_t {
+    assert(end_offset >= start_offset);
+    if (end_past_file) {
+      // Match VersionSet::ApproximateSize()'s suffix branch
+      // (`file_size - ApproximateOffsetOf(start)`) to the exact byte.
+      const uint64_t start_file_offset = static_cast<uint64_t>(
+          (static_cast<double>(start_offset) / static_cast<double>(data_size)) *
+          static_cast<double>(rep_->file_size));
+      return rep_->file_size >= start_file_offset
+                 ? rep_->file_size - start_file_offset
+                 : 0;
+    }
+    const double size_ratio = static_cast<double>(end_offset - start_offset) /
+                              static_cast<double>(data_size);
+    return static_cast<uint64_t>(size_ratio *
+                                 static_cast<double>(rep_->file_size));
+  };
+
+  ReadOptions data_ro = read_options;
+  data_ro.fill_cache = false;
+  if (block_cache_only) {
+    data_ro.read_tier = kBlockCacheTier;
+  }
+
+  // Case 1: Both bounds land in the same data block.
+  if (end_valid && end_handle.offset() == start_handle.offset() &&
+      end_handle.size() == start_handle.size()) {
+    const uint64_t start_block_span =
+        next_after_start_offset > start_offset
+            ? next_after_start_offset - start_offset
+            : start_handle.size();
+    double refined_bytes = 0.0;
+    if (!ApproximateDataBlockRangeBytes(data_ro, start_handle, start_block_span,
+                                        &start, &end, block_cache_only,
+                                        &context, &refined_bytes, out_status)) {
+      if (out_status != nullptr && !out_status->ok()) {
+        *out_size = 0;
+        return true;
+      }
+      // On a cache miss, fall back to index_block_estimate() (0 for one block).
+      *out_size = index_block_estimate();
+      return true;
+    }
+    *out_size = prorate_file_bytes(refined_bytes);
+    return true;
+  }
+
+  // Case 2: Start is in the last data block and end is past the file or past
+  // the last index key.
+  if (!end_valid && !has_next_after_start) {
+    const uint64_t start_block_span = data_size > start_offset
+                                          ? data_size - start_offset
+                                          : start_handle.size();
+    double refined_bytes = 0.0;
+    if (!ApproximateDataBlockRangeBytes(
+            data_ro, start_handle, start_block_span, &start, /*end=*/nullptr,
+            block_cache_only, &context, &refined_bytes, out_status)) {
+      if (out_status != nullptr && !out_status->ok()) {
+        *out_size = 0;
+        return true;
+      }
+      *out_size = index_block_estimate();
+      return true;
+    }
+    *out_size = prorate_file_bytes(refined_bytes);
+    return true;
+  }
+
+  // Case 3: Start and end land in two adjacent data blocks.
+  if (end_valid && has_next_after_start &&
+      end_handle.offset() == next_after_start_handle.offset() &&
+      end_handle.size() == next_after_start_handle.size()) {
+    const uint64_t start_block_span = end_offset > start_offset
+                                          ? end_offset - start_offset
+                                          : start_handle.size();
+    index_iter->Next();
+    if (!index_iter->status().ok()) {
+      return false;
+    }
+    const uint64_t next_after_end_offset =
+        index_iter->Valid() ? index_iter->value().handle.offset() : data_size;
+    const uint64_t end_block_span = next_after_end_offset > end_offset
+                                        ? next_after_end_offset - end_offset
+                                        : end_handle.size();
+
+    double tail_bytes = 0.0;
+    double head_bytes = 0.0;
+    if (!ApproximateDataBlockRangeBytes(
+            data_ro, start_handle, start_block_span, &start, /*end=*/nullptr,
+            block_cache_only, &context, &tail_bytes, out_status) ||
+        !ApproximateDataBlockRangeBytes(data_ro, end_handle, end_block_span,
+                                        /*start=*/nullptr, &end,
+                                        block_cache_only, &context, &head_bytes,
+                                        out_status)) {
+      if (out_status != nullptr && !out_status->ok()) {
+        *out_size = 0;
+        return true;
+      }
+      *out_size = index_block_estimate();
+      return true;
+    }
+    *out_size = prorate_file_bytes(tail_bytes + head_bytes);
+    return true;
+  }
+
+  // Case 4: One or more full data blocks lie between the start and end blocks
+  // (or start is in the second-to-last block or earlier with end past the
+  // file/index); keep the index-block estimate with zero data-block access.
+  *out_size = index_block_estimate();
+  return true;
+}
+
 bool BlockBasedTable::TEST_FilterBlockInCache() const {
   assert(rep_ != nullptr);
   return rep_->filter_type != Rep::FilterType::kNoFilter &&
@@ -3369,8 +3902,7 @@ Status BlockBasedTable::GetKVPairsFromDataBlocks(
       std::string key_copy = std::string(key.data(), key.size());
       std::string value_copy = std::string(value.data(), value.size());
 
-      kv_pair_block.push_back(
-          std::make_pair(std::move(key_copy), std::move(value_copy)));
+      kv_pair_block.emplace_back(std::move(key_copy), std::move(value_copy));
     }
     kv_pair_blocks->push_back(std::move(kv_pair_block));
   }
@@ -3540,9 +4072,8 @@ void BlockBasedTable::DumpBlockChecksumInfo(const BlockHandle& block_handle,
   IODebugContext dbg;
   IOStatus io_s = rep_->file->PrepareIOOptions(read_options, opts, &dbg);
   if (io_s.ok()) {
-    io_s =
-        rep_->file->Read(opts, block_handle.offset(), block_size_with_trailer,
-                         &raw_block_slice, raw_block.get(), nullptr, &dbg);
+    io_s = rep_->file->Read(block_handle.offset(), block_size_with_trailer,
+                            opts, &raw_block_slice, raw_block.get(), &dbg);
   }
   if (io_s.ok() && raw_block_slice.size() == block_size_with_trailer) {
     const char* data = raw_block_slice.data();
@@ -3733,7 +4264,8 @@ void BlockBasedTable::DumpKeyValue(const Slice& key, const Slice& value,
 
   std::string str_key = result.user_key.ToString();
   std::string str_value = value.ToString();
-  std::string res_key, res_value;
+  std::string res_key;
+  std::string res_value;
   char cspace = ' ';
   for (size_t i = 0; i < str_key.size(); i++) {
     if (str_key[i] == '\0') {

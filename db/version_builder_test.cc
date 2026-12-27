@@ -7,6 +7,7 @@
 
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -45,7 +46,8 @@ class VersionBuilderTest : public testing::Test {
         vstorage_(&icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel,
                   nullptr, false, EpochNumberRequirement::kMustPresent,
                   ioptions_.clock, options_.bottommost_file_compaction_delay,
-                  OffpeakTimeOption(options_.daily_offpeak_time_utc)),
+                  OffpeakTimeOption(options_.daily_offpeak_time_utc),
+                  PeriodicCompactionPhaseParams{}),
         file_num_(1) {
     mutable_cf_options_.RefreshDerivedOptions(ioptions_);
     size_being_compacted_.resize(options_.num_levels);
@@ -79,7 +81,7 @@ class VersionBuilderTest : public testing::Test {
         file_number, path_id, file_size, GetInternalKey(smallest, smallest_seq),
         GetInternalKey(largest, largest_seq), smallest_seqno, largest_seqno,
         /* marked_for_compact */ false, Temperature::kUnknown,
-        oldest_blob_file_number, kUnknownOldestAncesterTime,
+        oldest_blob_file_number, kUnknownOldestAncestorTime,
         kUnknownFileCreationTime, epoch_number, kUnknownFileChecksum,
         kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0, 0,
         /* user_defined_timestamps_persisted */ true, /* min timestamp */ "",
@@ -144,7 +146,7 @@ class VersionBuilderTest : public testing::Test {
         level, table_file_number, path_id, file_size, GetInternalKey(smallest),
         GetInternalKey(largest), smallest_seqno, largest_seqno,
         marked_for_compaction, Temperature::kUnknown, blob_file_number,
-        kUnknownOldestAncesterTime, kUnknownFileCreationTime, epoch_number,
+        kUnknownOldestAncestorTime, kUnknownFileCreationTime, epoch_number,
         kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2,
         0, 0, /* user_defined_timestamps_persisted */ true);
   }
@@ -313,7 +315,7 @@ TEST_F(VersionBuilderTest, ApplyAndSaveTo) {
   version_edit.AddFile(
       2, 666, 0, 100U, GetInternalKey("301"), GetInternalKey("350"), 200, 200,
       false, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
   version_edit.DeleteFile(3, 27U);
@@ -328,7 +330,8 @@ TEST_F(VersionBuilderTest, ApplyAndSaveTo) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, nullptr, false,
       EpochNumberRequirement::kMightMissing, nullptr, 0,
-      OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
   ASSERT_OK(version_builder.Apply(&version_edit));
   ASSERT_OK(version_builder.SaveTo(&new_vstorage));
 
@@ -363,7 +366,7 @@ TEST_F(VersionBuilderTest, ApplyAndSaveToDynamic) {
   version_edit.AddFile(
       3, 666, 0, 100U, GetInternalKey("301"), GetInternalKey("350"), 200, 200,
       false, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
 
@@ -380,7 +383,8 @@ TEST_F(VersionBuilderTest, ApplyAndSaveToDynamic) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, nullptr, false,
       EpochNumberRequirement::kMightMissing, nullptr, 0,
-      OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
   ASSERT_OK(version_builder.Apply(&version_edit));
   ASSERT_OK(version_builder.SaveTo(&new_vstorage));
 
@@ -417,7 +421,7 @@ TEST_F(VersionBuilderTest, ApplyAndSaveToDynamic2) {
   version_edit.AddFile(
       4, 666, 0, 100U, GetInternalKey("301"), GetInternalKey("350"), 200, 200,
       false, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
   version_edit.DeleteFile(0, 1U);
@@ -436,7 +440,8 @@ TEST_F(VersionBuilderTest, ApplyAndSaveToDynamic2) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, nullptr, false,
       EpochNumberRequirement::kMightMissing, nullptr, 0,
-      OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
   ASSERT_OK(version_builder.Apply(&version_edit));
   ASSERT_OK(version_builder.SaveTo(&new_vstorage));
 
@@ -456,31 +461,31 @@ TEST_F(VersionBuilderTest, ApplyMultipleAndSaveTo) {
   version_edit.AddFile(
       2, 666, 0, 100U, GetInternalKey("301"), GetInternalKey("350"), 200, 200,
       false, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
   version_edit.AddFile(
       2, 676, 0, 100U, GetInternalKey("401"), GetInternalKey("450"), 200, 200,
       false, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
   version_edit.AddFile(
       2, 636, 0, 100U, GetInternalKey("601"), GetInternalKey("650"), 200, 200,
       false, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
   version_edit.AddFile(
       2, 616, 0, 100U, GetInternalKey("501"), GetInternalKey("550"), 200, 200,
       false, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
   version_edit.AddFile(
       2, 606, 0, 100U, GetInternalKey("701"), GetInternalKey("750"), 200, 200,
       false, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
 
@@ -494,7 +499,8 @@ TEST_F(VersionBuilderTest, ApplyMultipleAndSaveTo) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, nullptr, false,
       EpochNumberRequirement::kMightMissing, nullptr, 0,
-      OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
   ASSERT_OK(version_builder.Apply(&version_edit));
   ASSERT_OK(version_builder.SaveTo(&new_vstorage));
 
@@ -518,37 +524,38 @@ TEST_F(VersionBuilderTest, ApplyDeleteAndSaveTo) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, nullptr, false,
       EpochNumberRequirement::kMightMissing, nullptr, 0,
-      OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   VersionEdit version_edit;
   version_edit.AddFile(
       2, 666, 0, 100U, GetInternalKey("301"), GetInternalKey("350"), 200, 200,
       false, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
   version_edit.AddFile(
       2, 676, 0, 100U, GetInternalKey("401"), GetInternalKey("450"), 200, 200,
       false, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
   version_edit.AddFile(
       2, 636, 0, 100U, GetInternalKey("601"), GetInternalKey("650"), 200, 200,
       false, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
   version_edit.AddFile(
       2, 616, 0, 100U, GetInternalKey("501"), GetInternalKey("550"), 200, 200,
       false, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
   version_edit.AddFile(
       2, 606, 0, 100U, GetInternalKey("701"), GetInternalKey("750"), 200, 200,
       false, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
   ASSERT_OK(version_builder.Apply(&version_edit));
@@ -557,7 +564,7 @@ TEST_F(VersionBuilderTest, ApplyDeleteAndSaveTo) {
   version_edit.AddFile(
       2, 808, 0, 100U, GetInternalKey("901"), GetInternalKey("950"), 200, 200,
       false, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
   version_edit2.DeleteFile(2, 616);
@@ -565,7 +572,7 @@ TEST_F(VersionBuilderTest, ApplyDeleteAndSaveTo) {
   version_edit.AddFile(
       2, 806, 0, 100U, GetInternalKey("801"), GetInternalKey("850"), 200, 200,
       false, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
 
@@ -677,7 +684,7 @@ TEST_F(VersionBuilderTest, ApplyFileDeletionAndAddition) {
       GetInternalKey(smallest, smallest_seq),
       GetInternalKey(largest, largest_seq), smallest_seqno, largest_seqno,
       marked_for_compaction, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
 
@@ -687,7 +694,8 @@ TEST_F(VersionBuilderTest, ApplyFileDeletionAndAddition) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, &vstorage_,
       force_consistency_checks, EpochNumberRequirement::kMightMissing, nullptr,
-      0, OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      0, OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   ASSERT_OK(builder.SaveTo(&new_vstorage));
 
@@ -696,6 +704,45 @@ TEST_F(VersionBuilderTest, ApplyFileDeletionAndAddition) {
   ASSERT_EQ(new_vstorage.GetFileLocation(file_number).GetLevel(), level);
 
   UnrefFilesInVersion(&new_vstorage);
+}
+
+// A level reaches the builder from a decoded MANIFEST record or from caller-
+// supplied import metadata, and indexes the builder's per-level state directly.
+TEST_F(VersionBuilderTest, ApplyRejectsNegativeLevel) {
+  UpdateVersionStorageInfo();
+
+  EnvOptions env_options;
+  constexpr TableCache* table_cache = nullptr;
+  constexpr VersionSet* version_set = nullptr;
+  constexpr uint64_t file_number = 2345;
+
+  {
+    VersionBuilder builder(env_options, &ioptions_, table_cache, &vstorage_,
+                           version_set);
+    VersionEdit edit;
+    edit.AddFile(std::numeric_limits<int>::min(), file_number, /*path_id=*/0,
+                 /*file_size=*/100, GetInternalKey("bar"),
+                 GetInternalKey("foo"), /*smallest_seqno=*/100,
+                 /*largest_seqno=*/1000, /*marked_for_compaction=*/false,
+                 Temperature::kUnknown, kInvalidBlobFileNumber,
+                 kUnknownOldestAncestorTime, kUnknownFileCreationTime,
+                 kUnknownEpochNumber, kUnknownFileChecksum,
+                 kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0, 0,
+                 /* user_defined_timestamps_persisted */ true);
+    const Status s = builder.Apply(&edit);
+    ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  }
+
+  {
+    // -1 is also the "not in the LSM tree" level, so for a file the builder has
+    // never seen it slips past the level-mismatch check.
+    VersionBuilder builder(env_options, &ioptions_, table_cache, &vstorage_,
+                           version_set);
+    VersionEdit edit;
+    edit.DeleteFile(-1, file_number);
+    const Status s = builder.Apply(&edit);
+    ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  }
 }
 
 TEST_F(VersionBuilderTest, ApplyFileAdditionAlreadyInBase) {
@@ -728,7 +775,7 @@ TEST_F(VersionBuilderTest, ApplyFileAdditionAlreadyInBase) {
       new_level, file_number, path_id, file_size, GetInternalKey(smallest),
       GetInternalKey(largest), smallest_seqno, largest_seqno,
       marked_for_compaction, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
 
@@ -765,7 +812,7 @@ TEST_F(VersionBuilderTest, ApplyFileAdditionAlreadyApplied) {
       level, file_number, path_id, file_size, GetInternalKey(smallest),
       GetInternalKey(largest), smallest_seqno, largest_seqno,
       marked_for_compaction, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
 
@@ -779,7 +826,7 @@ TEST_F(VersionBuilderTest, ApplyFileAdditionAlreadyApplied) {
       new_level, file_number, path_id, file_size, GetInternalKey(smallest),
       GetInternalKey(largest), smallest_seqno, largest_seqno,
       marked_for_compaction, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
 
@@ -816,7 +863,7 @@ TEST_F(VersionBuilderTest, ApplyFileAdditionAndDeletion) {
       level, file_number, path_id, file_size, GetInternalKey(smallest),
       GetInternalKey(largest), smallest_seqno, largest_seqno,
       marked_for_compaction, Temperature::kUnknown, kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, kUnknownEpochNumber,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, kUnknownEpochNumber,
       kUnknownFileChecksum, kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0,
       0, /* user_defined_timestamps_persisted */ true);
 
@@ -832,7 +879,8 @@ TEST_F(VersionBuilderTest, ApplyFileAdditionAndDeletion) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, &vstorage_,
       force_consistency_checks, EpochNumberRequirement::kMightMissing, nullptr,
-      0, OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      0, OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   ASSERT_OK(builder.SaveTo(&new_vstorage));
 
@@ -877,7 +925,8 @@ TEST_F(VersionBuilderTest, ApplyBlobFileAddition) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, &vstorage_,
       force_consistency_checks, EpochNumberRequirement::kMightMissing, nullptr,
-      0, OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      0, OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   ASSERT_OK(builder.SaveTo(&new_vstorage));
 
@@ -1017,7 +1066,8 @@ TEST_F(VersionBuilderTest, ApplyBlobFileGarbageFileInBase) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, &vstorage_,
       force_consistency_checks, EpochNumberRequirement::kMightMissing, nullptr,
-      0, OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      0, OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   ASSERT_OK(builder.SaveTo(&new_vstorage));
 
@@ -1091,7 +1141,8 @@ TEST_F(VersionBuilderTest, ApplyBlobFileGarbageFileAdditionApplied) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, &vstorage_,
       force_consistency_checks, EpochNumberRequirement::kMightMissing, nullptr,
-      0, OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      0, OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   ASSERT_OK(builder.SaveTo(&new_vstorage));
 
@@ -1141,6 +1192,88 @@ TEST_F(VersionBuilderTest, ApplyBlobFileGarbageFileNotFound) {
   const Status s = builder.Apply(&edit);
   ASSERT_TRUE(s.IsCorruption());
   ASSERT_TRUE(std::strstr(s.getState(), "Blob file #1234 not found"));
+}
+
+TEST_F(VersionBuilderTest, DroppedBlobFiles) {
+  // Table file 1 references blob file 10, which is in the base version.
+  AddBlob(/* blob_file_number */ 10, /* total_blob_count */ 100,
+          /* total_blob_bytes */ 1000, /* checksum_method */ std::string(),
+          /* checksum_value */ std::string(), BlobFileMetaData::LinkedSsts{1},
+          /* garbage_blob_count */ 0, /* garbage_blob_bytes */ 0);
+  AddDummyFile(/* table_file_number */ 1, /* blob_file_number */ 10,
+               /* epoch_number */ 1);
+  UpdateVersionStorageInfo();
+
+  EnvOptions env_options;
+  constexpr TableCache* table_cache = nullptr;
+  constexpr VersionSet* version_set = nullptr;
+  constexpr bool force_consistency_checks = false;
+
+  auto save_new_version = [&](VersionBuilder* builder,
+                              VersionStorageInfo* base_vstorage) {
+    auto vstorage = std::make_unique<VersionStorageInfo>(
+        &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel,
+        base_vstorage, force_consistency_checks,
+        EpochNumberRequirement::kMightMissing, nullptr, 0,
+        OffpeakTimeOption(options_.daily_offpeak_time_utc),
+        PeriodicCompactionPhaseParams{});
+    EXPECT_OK(builder->SaveTo(vstorage.get()));
+    UpdateVersionStorageInfo(vstorage.get());
+    return vstorage;
+  };
+
+  // Blob file 5 is older than every blob file a table file references and
+  // blob file 10 is in the version, so only blob files 12 and 15 stay
+  // dropped.
+  VersionBuilder builder(env_options, &ioptions_, table_cache, &vstorage_,
+                         version_set);
+  VersionEdit edit;
+  for (const uint64_t blob_file_number :
+       std::vector<uint64_t>{15, 5, 12, 10, 12}) {
+    edit.AddDroppedBlobFile(blob_file_number);
+  }
+  ASSERT_OK(builder.Apply(&edit));
+  const std::unique_ptr<VersionStorageInfo> new_vstorage =
+      save_new_version(&builder, &vstorage_);
+  ASSERT_EQ(new_vstorage->GetDroppedBlobFiles(),
+            (std::vector<uint64_t>{12, 15}));
+  ASSERT_TRUE(new_vstorage->IsDroppedBlobFile(12));
+  ASSERT_TRUE(new_vstorage->IsDroppedBlobFile(15));
+  ASSERT_FALSE(new_vstorage->IsDroppedBlobFile(10));
+
+  // Dropped blob files carry over while a table file can reference them.
+  VersionBuilder second_builder(env_options, &ioptions_, table_cache,
+                                new_vstorage.get(), version_set);
+  VersionEdit second_edit;
+  AddDummyFileToEdit(&second_edit, /* table_file_number */ 2,
+                     /* blob_file_number */ 10, /* epoch_number */ 2);
+  ASSERT_OK(second_builder.Apply(&second_edit));
+  const std::unique_ptr<VersionStorageInfo> second_vstorage =
+      save_new_version(&second_builder, new_vstorage.get());
+  ASSERT_EQ(second_vstorage->GetDroppedBlobFiles(),
+            (std::vector<uint64_t>{12, 15}));
+
+  // Once every table file only references newer blob files, blob files 12
+  // and 15 can no longer be referenced and are forgotten.
+  VersionBuilder third_builder(env_options, &ioptions_, table_cache,
+                               second_vstorage.get(), version_set);
+  VersionEdit third_edit;
+  third_edit.DeleteFile(/* level */ 0, /* file_number */ 1);
+  third_edit.DeleteFile(/* level */ 0, /* file_number */ 2);
+  third_edit.AddBlobFile(/* blob_file_number */ 20, /* total_blob_count */ 100,
+                         /* total_blob_bytes */ 1000,
+                         /* checksum_method */ std::string(),
+                         /* checksum_value */ std::string());
+  AddDummyFileToEdit(&third_edit, /* table_file_number */ 3,
+                     /* blob_file_number */ 20, /* epoch_number */ 3);
+  ASSERT_OK(third_builder.Apply(&third_edit));
+  const std::unique_ptr<VersionStorageInfo> third_vstorage =
+      save_new_version(&third_builder, second_vstorage.get());
+  ASSERT_TRUE(third_vstorage->GetDroppedBlobFiles().empty());
+
+  UnrefFilesInVersion(third_vstorage.get());
+  UnrefFilesInVersion(second_vstorage.get());
+  UnrefFilesInVersion(new_vstorage.get());
 }
 
 TEST_F(VersionBuilderTest, BlobFileGarbageOverflow) {
@@ -1272,7 +1405,8 @@ TEST_F(VersionBuilderTest, SaveBlobFilesTo) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, &vstorage_,
       force_consistency_checks, EpochNumberRequirement::kMightMissing, nullptr,
-      0, OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      0, OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   ASSERT_OK(builder.SaveTo(&new_vstorage));
 
@@ -1321,7 +1455,8 @@ TEST_F(VersionBuilderTest, SaveBlobFilesTo) {
   VersionStorageInfo new_vstorage_2(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, &new_vstorage,
       force_consistency_checks, EpochNumberRequirement::kMightMissing, nullptr,
-      0, OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      0, OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   ASSERT_OK(second_builder.SaveTo(&new_vstorage_2));
 
@@ -1349,7 +1484,8 @@ TEST_F(VersionBuilderTest, SaveBlobFilesTo) {
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel,
       &new_vstorage_2, force_consistency_checks,
       EpochNumberRequirement::kMightMissing, nullptr, 0,
-      OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   ASSERT_OK(third_builder.SaveTo(&new_vstorage_3));
 
@@ -1360,6 +1496,63 @@ TEST_F(VersionBuilderTest, SaveBlobFilesTo) {
   UnrefFilesInVersion(&new_vstorage_3);
   UnrefFilesInVersion(&new_vstorage_2);
   UnrefFilesInVersion(&new_vstorage);
+}
+
+TEST_F(VersionBuilderTest, SaveBlobFilesToWithMissingOldestReference) {
+  AddDummyFile(/*table_file_number=*/9, /*blob_file_number=*/7,
+               /*epoch_number=*/2);
+  AddDummyFile(/*table_file_number=*/1, /*blob_file_number=*/3,
+               /*epoch_number=*/1);
+  AddBlob(3, 10, 1000, std::string(), std::string(),
+          BlobFileMetaData::LinkedSsts{1}, 0, 0);
+  AddBlob(11, 10, 1000, std::string(), std::string(),
+          BlobFileMetaData::LinkedSsts{}, 0, 0);
+  AddBlob(12, 10, 1000, std::string(), std::string(),
+          BlobFileMetaData::LinkedSsts{}, 0, 0);
+  UpdateVersionStorageInfo();
+
+  EnvOptions env_options;
+  VersionBuilder builder(env_options, &ioptions_, nullptr, &vstorage_, nullptr);
+  VersionEdit edit;
+  edit.DeleteFile(/*level=*/0, /*file_number=*/1);
+  edit.AddBlobFileGarbage(3, 10, 1000);
+  edit.AddBlobFileGarbage(12, 10, 1000);
+  ASSERT_OK(builder.Apply(&edit));
+
+  VersionStorageInfo retained(
+      &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, &vstorage_,
+      /*force_consistency_checks=*/true, EpochNumberRequirement::kMightMissing,
+      nullptr, 0, OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
+  ASSERT_OK(builder.SaveTo(&retained));
+  UpdateVersionStorageInfo(&retained);
+  ASSERT_EQ(retained.GetBlobFiles().size(), 1);
+  ASSERT_EQ(retained.GetBlobFileMetaData(3), nullptr);
+  ASSERT_EQ(retained.GetBlobFileMetaData(7), nullptr);
+  ASSERT_EQ(retained.GetBlobFileMetaData(12), nullptr);
+  const std::shared_ptr<BlobFileMetaData> healthy =
+      retained.GetBlobFileMetaData(11);
+  ASSERT_NE(healthy, nullptr);
+  ASSERT_TRUE(healthy->GetLinkedSsts().empty());
+  ASSERT_EQ(healthy->GetGarbageBlobCount(), 0);
+  ASSERT_EQ(healthy->GetGarbageBlobBytes(), 0);
+
+  VersionBuilder cleanup_builder(env_options, &ioptions_, nullptr, &retained,
+                                 nullptr);
+  VersionEdit cleanup;
+  cleanup.DeleteFile(/*level=*/0, /*file_number=*/9);
+  ASSERT_OK(cleanup_builder.Apply(&cleanup));
+
+  VersionStorageInfo unreferenced(
+      &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, &retained,
+      /*force_consistency_checks=*/true, EpochNumberRequirement::kMightMissing,
+      nullptr, 0, OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
+  ASSERT_OK(cleanup_builder.SaveTo(&unreferenced));
+  ASSERT_TRUE(unreferenced.GetBlobFiles().empty());
+
+  UnrefFilesInVersion(&unreferenced);
+  UnrefFilesInVersion(&retained);
 }
 
 TEST_F(VersionBuilderTest, SaveBlobFilesToConcurrentJobs) {
@@ -1419,7 +1612,7 @@ TEST_F(VersionBuilderTest, SaveBlobFilesToConcurrentJobs) {
       level, table_file_number, path_id, file_size, GetInternalKey(smallest),
       GetInternalKey(largest), smallest_seqno, largest_seqno,
       marked_for_compaction, Temperature::kUnknown, blob_file_number,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime, 2 /*epoch_number*/,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime, 2 /*epoch_number*/,
       checksum_value, checksum_method, kNullUniqueId64x2, 0, 0,
       /* user_defined_timestamps_persisted */ true);
   edit.AddBlobFile(blob_file_number, total_blob_count, total_blob_bytes,
@@ -1431,7 +1624,8 @@ TEST_F(VersionBuilderTest, SaveBlobFilesToConcurrentJobs) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, &vstorage_,
       force_consistency_checks, EpochNumberRequirement::kMightMissing, nullptr,
-      0, OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      0, OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   ASSERT_OK(builder.SaveTo(&new_vstorage));
 
@@ -1507,7 +1701,7 @@ TEST_F(VersionBuilderTest, CheckConsistencyForBlobFiles) {
                /* largest */ GetInternalKey("750"), /* smallest_seqno */ 200,
                /* largest_seqno */ 200, /* marked_for_compaction */ false,
                Temperature::kUnknown,
-               /* oldest_blob_file_number */ 16, kUnknownOldestAncesterTime,
+               /* oldest_blob_file_number */ 16, kUnknownOldestAncestorTime,
                kUnknownFileCreationTime, kUnknownEpochNumber,
                kUnknownFileChecksum, kUnknownFileChecksumFuncName,
                kNullUniqueId64x2, 0, 0,
@@ -1518,7 +1712,7 @@ TEST_F(VersionBuilderTest, CheckConsistencyForBlobFiles) {
                /* largest */ GetInternalKey("850"), /* smallest_seqno */ 200,
                /* largest_seqno */ 200, /* marked_for_compaction */ false,
                Temperature::kUnknown,
-               /* oldest_blob_file_number */ 1000, kUnknownOldestAncesterTime,
+               /* oldest_blob_file_number */ 1000, kUnknownOldestAncestorTime,
                kUnknownFileCreationTime, kUnknownEpochNumber,
                kUnknownFileChecksum, kUnknownFileChecksumFuncName,
                kNullUniqueId64x2, 0, 0,
@@ -1535,7 +1729,8 @@ TEST_F(VersionBuilderTest, CheckConsistencyForBlobFiles) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, &vstorage_,
       force_consistency_checks, EpochNumberRequirement::kMightMissing, nullptr,
-      0, OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      0, OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   ASSERT_OK(builder.SaveTo(&new_vstorage));
 
@@ -1575,7 +1770,8 @@ TEST_F(VersionBuilderTest, CheckConsistencyForBlobFilesInconsistentLinks) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, &vstorage_,
       force_consistency_checks, EpochNumberRequirement::kMightMissing, nullptr,
-      0, OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      0, OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   const Status s = builder.SaveTo(&new_vstorage);
   ASSERT_TRUE(s.IsCorruption());
@@ -1617,7 +1813,8 @@ TEST_F(VersionBuilderTest, CheckConsistencyForBlobFilesAllGarbage) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, &vstorage_,
       force_consistency_checks, EpochNumberRequirement::kMightMissing, nullptr,
-      0, OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      0, OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   const Status s = builder.SaveTo(&new_vstorage);
   ASSERT_TRUE(s.IsCorruption());
@@ -1667,7 +1864,8 @@ TEST_F(VersionBuilderTest, CheckConsistencyForBlobFilesAllGarbageLinkedSsts) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, &vstorage_,
       force_consistency_checks, EpochNumberRequirement::kMightMissing, nullptr,
-      0, OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      0, OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   const Status s = builder.SaveTo(&new_vstorage);
   ASSERT_TRUE(s.IsCorruption());
@@ -1745,7 +1943,7 @@ TEST_F(VersionBuilderTest, MaintainLinkedSstsForBlobFiles) {
       /* largest */ GetInternalKey("21", 2100), /* smallest_seqno */ 2100,
       /* largest_seqno */ 2100, /* marked_for_compaction */ false,
       Temperature::kUnknown,
-      /* oldest_blob_file_number */ 1, kUnknownOldestAncesterTime,
+      /* oldest_blob_file_number */ 1, kUnknownOldestAncestorTime,
       kUnknownFileCreationTime, kUnknownEpochNumber, kUnknownFileChecksum,
       kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0, 0,
       /* user_defined_timestamps_persisted */ true);
@@ -1756,7 +1954,7 @@ TEST_F(VersionBuilderTest, MaintainLinkedSstsForBlobFiles) {
       /* file_size */ 100, /* smallest */ GetInternalKey("22", 2200),
       /* largest */ GetInternalKey("22", 2200), /* smallest_seqno */ 2200,
       /* largest_seqno */ 2200, /* marked_for_compaction */ false,
-      Temperature::kUnknown, kInvalidBlobFileNumber, kUnknownOldestAncesterTime,
+      Temperature::kUnknown, kInvalidBlobFileNumber, kUnknownOldestAncestorTime,
       kUnknownFileCreationTime, kUnknownEpochNumber, kUnknownFileChecksum,
       kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0, 0,
       /* user_defined_timestamps_persisted */ true);
@@ -1779,7 +1977,7 @@ TEST_F(VersionBuilderTest, MaintainLinkedSstsForBlobFiles) {
                /* smallest_seqno */ 300,
                /* largest_seqno */ 300, /* marked_for_compaction */ false,
                Temperature::kUnknown,
-               /* oldest_blob_file_number */ 3, kUnknownOldestAncesterTime,
+               /* oldest_blob_file_number */ 3, kUnknownOldestAncestorTime,
                kUnknownFileCreationTime, kUnknownEpochNumber,
                kUnknownFileChecksum, kUnknownFileChecksumFuncName,
                kNullUniqueId64x2, 0, 0,
@@ -1793,7 +1991,7 @@ TEST_F(VersionBuilderTest, MaintainLinkedSstsForBlobFiles) {
                /* smallest_seqno */ 1300,
                /* largest_seqno */ 1300, /* marked_for_compaction */ false,
                Temperature::kUnknown, kInvalidBlobFileNumber,
-               kUnknownOldestAncesterTime, kUnknownFileCreationTime,
+               kUnknownOldestAncestorTime, kUnknownFileCreationTime,
                kUnknownEpochNumber, kUnknownFileChecksum,
                kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0, 0,
                /* user_defined_timestamps_persisted */ true);
@@ -1807,7 +2005,7 @@ TEST_F(VersionBuilderTest, MaintainLinkedSstsForBlobFiles) {
                /* smallest_seqno */ 2300,
                /* largest_seqno */ 2300, /* marked_for_compaction */ false,
                Temperature::kUnknown,
-               /* oldest_blob_file_number */ 5, kUnknownOldestAncesterTime,
+               /* oldest_blob_file_number */ 5, kUnknownOldestAncestorTime,
                kUnknownFileCreationTime, kUnknownEpochNumber,
                kUnknownFileChecksum, kUnknownFileChecksumFuncName,
                kNullUniqueId64x2, 0, 0,
@@ -1831,7 +2029,8 @@ TEST_F(VersionBuilderTest, MaintainLinkedSstsForBlobFiles) {
   VersionStorageInfo new_vstorage(
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, &vstorage_,
       force_consistency_checks, EpochNumberRequirement::kMightMissing, nullptr,
-      0, OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      0, OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   ASSERT_OK(builder.SaveTo(&new_vstorage));
 
@@ -1884,7 +2083,8 @@ TEST_F(VersionBuilderTest, CheckConsistencyForFileDeletedTwice) {
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, nullptr,
       true /* force_consistency_checks */,
       EpochNumberRequirement::kMightMissing, nullptr, 0,
-      OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
   ASSERT_OK(version_builder.Apply(&version_edit));
   ASSERT_OK(version_builder.SaveTo(&new_vstorage));
 
@@ -1896,7 +2096,8 @@ TEST_F(VersionBuilderTest, CheckConsistencyForFileDeletedTwice) {
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel, nullptr,
       true /* force_consistency_checks */,
       EpochNumberRequirement::kMightMissing, nullptr, 0,
-      OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
   ASSERT_NOK(version_builder2.Apply(&version_edit));
 
   UnrefFilesInVersion(&new_vstorage);
@@ -1915,7 +2116,7 @@ TEST_F(VersionBuilderTest, CheckConsistencyForL0FilesSortedByEpochNumber) {
       /* largest_seqno */ 3, /* marked_for_compaction */ false,
       Temperature::kUnknown,
       /* oldest_blob_file_number */ kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime,
       1 /* epoch_number */, kUnknownFileChecksum, kUnknownFileChecksumFuncName,
       kNullUniqueId64x2, 0, 0, /* user_defined_timestamps_persisted */ true);
   version_edit_1.AddFile(
@@ -1925,7 +2126,7 @@ TEST_F(VersionBuilderTest, CheckConsistencyForL0FilesSortedByEpochNumber) {
       /* largest_seqno */ 4, /* marked_for_compaction */ false,
       Temperature::kUnknown,
       /* oldest_blob_file_number */ kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime,
       1 /* epoch_number */, kUnknownFileChecksum, kUnknownFileChecksumFuncName,
       kNullUniqueId64x2, 0, 0, /* user_defined_timestamps_persisted */ true);
 
@@ -1936,7 +2137,8 @@ TEST_F(VersionBuilderTest, CheckConsistencyForL0FilesSortedByEpochNumber) {
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel,
       nullptr /* src_vstorage */, true /* force_consistency_checks */,
       EpochNumberRequirement::kMightMissing, nullptr, 0,
-      OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   ASSERT_OK(version_builder_1.Apply(&version_edit_1));
   s = version_builder_1.SaveTo(&new_vstorage_1);
@@ -1954,7 +2156,7 @@ TEST_F(VersionBuilderTest, CheckConsistencyForL0FilesSortedByEpochNumber) {
       /* largest_seqno */ 1, /* marked_for_compaction */ false,
       Temperature::kUnknown,
       /* oldest_blob_file_number */ kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime,
       1 /* epoch_number */, kUnknownFileChecksum, kUnknownFileChecksumFuncName,
       kNullUniqueId64x2, 0, 0, /* user_defined_timestamps_persisted */ true);
   version_edit_2.AddFile(
@@ -1964,7 +2166,7 @@ TEST_F(VersionBuilderTest, CheckConsistencyForL0FilesSortedByEpochNumber) {
       /* largest_seqno */ 2, /* marked_for_compaction */ false,
       Temperature::kUnknown,
       /* oldest_blob_file_number */ kInvalidBlobFileNumber,
-      kUnknownOldestAncesterTime, kUnknownFileCreationTime,
+      kUnknownOldestAncestorTime, kUnknownFileCreationTime,
       2 /* epoch_number */, kUnknownFileChecksum, kUnknownFileChecksumFuncName,
       kNullUniqueId64x2, 0, 0, /* user_defined_timestamps_persisted */ true);
 
@@ -1975,7 +2177,8 @@ TEST_F(VersionBuilderTest, CheckConsistencyForL0FilesSortedByEpochNumber) {
       &icmp_, ucmp_, options_.num_levels, kCompactionStyleLevel,
       nullptr /* src_vstorage */, true /* force_consistency_checks */,
       EpochNumberRequirement::kMightMissing, nullptr, 0,
-      OffpeakTimeOption(options_.daily_offpeak_time_utc));
+      OffpeakTimeOption(options_.daily_offpeak_time_utc),
+      PeriodicCompactionPhaseParams{});
 
   ASSERT_OK(version_builder_2.Apply(&version_edit_2));
   s = version_builder_2.SaveTo(&new_vstorage_2);

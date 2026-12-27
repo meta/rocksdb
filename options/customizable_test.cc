@@ -9,28 +9,45 @@
 
 #include "rocksdb/customizable.h"
 
-#include <cctype>
-#include <cinttypes>
+#include <cstddef>
+#include <cstdio>
 #include <cstring>
+#include <functional>
+#include <memory>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "db/db_test_util.h"
 #include "memory/jemalloc_nodump_allocator.h"
 #include "memory/memkind_kmem_allocator.h"
-#include "options/options_helper.h"
+#include "monitoring/statistics_impl.h"
 #include "options/options_parser.h"
 #include "port/stack_trace.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/compaction_filter.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/env_encryption.h"
 #include "rocksdb/file_checksum.h"
+#include "rocksdb/file_system.h"
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/flush_block_policy.h"
+#include "rocksdb/listener.h"
 #include "rocksdb/memory_allocator.h"
+#include "rocksdb/memtablerep.h"
+#include "rocksdb/merge_operator.h"
+#include "rocksdb/options.h"
 #include "rocksdb/secondary_cache.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
 #include "rocksdb/sst_partitioner.h"
 #include "rocksdb/statistics.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
 #include "rocksdb/utilities/customizable_util.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
@@ -40,9 +57,7 @@
 #include "test_util/mock_time_env.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
-#include "util/file_checksum_helper.h"
 #include "util/string_util.h"
-#include "utilities/compaction_filters/remove_emptyvalue_compactionfilter.h"
 #include "utilities/memory_allocators.h"
 #include "utilities/merge_operators/bytesxor.h"
 #include "utilities/merge_operators/sortlist.h"
@@ -59,24 +74,9 @@ DEFINE_bool(enable_print, false, "Print options generated to console.");
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
-class StringLogger : public Logger {
- public:
-  using Logger::Logv;
-  void Logv(const char* format, va_list ap) override {
-    char buffer[1000];
-    vsnprintf(buffer, sizeof(buffer), format, ap);
-    string_.append(buffer);
-  }
-  const std::string& str() const { return string_; }
-  void clear() { string_.clear(); }
-
- private:
-  std::string string_;
-};
-
 class TestCustomizable : public Customizable {
  public:
-  TestCustomizable(const std::string& name) : name_(name) {}
+  explicit TestCustomizable(const std::string& name) : name_(name) {}
   // Method to allow CheckedCast to work for this class
   static const char* kClassName() { return "TestCustomizable"; }
 
@@ -216,11 +216,6 @@ class SimpleConfigurable : public Configurable {
 
  public:
   SimpleConfigurable() { RegisterOptions(&simple_, &simple_option_info); }
-
-  explicit SimpleConfigurable(
-      const std::unordered_map<std::string, OptionTypeInfo>* map) {
-    RegisterOptions(&simple_, map);
-  }
 };
 
 static void GetMapFromProperties(
@@ -394,7 +389,8 @@ TEST_F(CustomizableTest, AreEquivalentOptionsTest) {
 
 // Tests that we can initialize a customizable from its options
 TEST_F(CustomizableTest, ConfigureStandaloneCustomTest) {
-  std::unique_ptr<TestCustomizable> base, copy;
+  std::unique_ptr<TestCustomizable> base;
+  std::unique_ptr<TestCustomizable> copy;
   const auto& registry = config_options_.registry;
   ASSERT_OK(registry->NewUniqueObject<TestCustomizable>("A", &base));
   ASSERT_OK(registry->NewUniqueObject<TestCustomizable>("A", &copy));
@@ -519,7 +515,7 @@ TEST_F(CustomizableTest, IsInstanceOfTest) {
   ASSERT_EQ(tc->CheckedCast<TestCustomizable>(), tc.get());
   ASSERT_EQ(tc->CheckedCast<BCustomizable>(), nullptr);
 
-  tc.reset(new BCustomizable("B"));
+  tc = std::make_shared<BCustomizable>("B");
   ASSERT_TRUE(tc->IsInstanceOf("B"));
   ASSERT_TRUE(tc->IsInstanceOf("TestCustomizable"));
   ASSERT_FALSE(tc->IsInstanceOf("A"));
@@ -844,24 +840,24 @@ TEST_F(CustomizableTest, NewEmptySharedTest) {
   SimpleOptions* simple = base->GetOptions<SimpleOptions>();
   ASSERT_NE(simple, nullptr);
   ASSERT_EQ(simple->cs, nullptr);
-  simple->cs.reset(new BCustomizable("B"));
+  simple->cs = std::make_shared<BCustomizable>("B");
 
   ASSERT_OK(base->ConfigureFromString(config_options_, "shared={id=}"));
   ASSERT_NE(simple, nullptr);
   ASSERT_EQ(simple->cs, nullptr);
-  simple->cs.reset(new BCustomizable("B"));
+  simple->cs = std::make_shared<BCustomizable>("B");
 
   ASSERT_OK(base->ConfigureFromString(config_options_, "shared={id=nullptr}"));
   ASSERT_EQ(simple->cs, nullptr);
-  simple->cs.reset(new BCustomizable("B"));
+  simple->cs = std::make_shared<BCustomizable>("B");
 
   ASSERT_OK(base->ConfigureFromString(config_options_, "shared.id="));
   ASSERT_EQ(simple->cs, nullptr);
-  simple->cs.reset(new BCustomizable("B"));
+  simple->cs = std::make_shared<BCustomizable>("B");
 
   ASSERT_OK(base->ConfigureFromString(config_options_, "shared.id=nullptr"));
   ASSERT_EQ(simple->cs, nullptr);
-  simple->cs.reset(new BCustomizable("B"));
+  simple->cs = std::make_shared<BCustomizable>("B");
 
   ASSERT_OK(base->ConfigureFromString(config_options_, "shared=nullptr"));
   ASSERT_EQ(simple->cs, nullptr);
@@ -906,14 +902,17 @@ class VectorConfigurable : public SimpleConfigurable {
 }  // namespace
 
 TEST_F(CustomizableTest, VectorConfigTest) {
-  VectorConfigurable orig, copy;
-  std::shared_ptr<TestCustomizable> c1, c2;
+  VectorConfigurable orig;
+  VectorConfigurable copy;
+  std::shared_ptr<TestCustomizable> c1;
+  std::shared_ptr<TestCustomizable> c2;
   ASSERT_OK(TestCustomizable::CreateFromString(config_options_, "A", &c1));
   ASSERT_OK(TestCustomizable::CreateFromString(config_options_, "B", &c2));
   orig.cv.push_back(c1);
   orig.cv.push_back(c2);
   ASSERT_OK(orig.ConfigureFromString(config_options_, "unique=A2"));
-  std::string opt_str, mismatch;
+  std::string opt_str;
+  std::string mismatch;
   ASSERT_OK(orig.GetOptionString(config_options_, &opt_str));
   ASSERT_OK(copy.ConfigureFromString(config_options_, opt_str));
   ASSERT_TRUE(orig.AreEquivalent(config_options_, &copy, &mismatch));
@@ -922,13 +921,15 @@ TEST_F(CustomizableTest, VectorConfigTest) {
 TEST_F(CustomizableTest, NoNameTest) {
   // If Customizables are created without names, they are not
   // part of the serialization (since they cannot be recreated)
-  VectorConfigurable orig, copy;
+  VectorConfigurable orig;
+  VectorConfigurable copy;
   auto sopts = orig.GetOptions<SimpleOptions>();
   auto copts = copy.GetOptions<SimpleOptions>();
   sopts->cu.reset(new ACustomizable(""));
   orig.cv.push_back(std::make_shared<ACustomizable>(""));
   orig.cv.push_back(std::make_shared<ACustomizable>("A_1"));
-  std::string opt_str, mismatch;
+  std::string opt_str;
+  std::string mismatch;
   ASSERT_OK(orig.GetOptionString(config_options_, &opt_str));
   ASSERT_OK(copy.ConfigureFromString(config_options_, opt_str));
   ASSERT_EQ(copy.cv.size(), 1U);
@@ -1019,7 +1020,8 @@ TEST_F(CustomizableTest, MutableOptionsTest) {
     }
     const char* Name() const override { return "MutableCustomizable"; }
   };
-  MutableCustomizable mc, mc2;
+  MutableCustomizable mc;
+  MutableCustomizable mc2;
   std::string mismatch;
   std::string opt_str;
 
@@ -1089,7 +1091,8 @@ TEST_F(CustomizableTest, MutableOptionsTest) {
 }
 
 TEST_F(CustomizableTest, CustomManagedObjects) {
-  std::shared_ptr<TestCustomizable> object1, object2;
+  std::shared_ptr<TestCustomizable> object1;
+  std::shared_ptr<TestCustomizable> object2;
   ASSERT_OK(LoadManagedObject<TestCustomizable>(
       config_options_, "id=A_1;int=1;bool=true", &object1));
   ASSERT_NE(object1, nullptr);
@@ -1141,7 +1144,10 @@ TEST_F(CustomizableTest, CreateManagedObjects) {
             return guard->get();
           });
 
-  std::shared_ptr<ManagedCustomizable> mc1, mc2, mc3, obj;
+  std::shared_ptr<ManagedCustomizable> mc1;
+  std::shared_ptr<ManagedCustomizable> mc2;
+  std::shared_ptr<ManagedCustomizable> mc3;
+  std::shared_ptr<ManagedCustomizable> obj;
   // Create a "deadbeef" customizable
   std::string deadbeef =
       std::string(ManagedCustomizable::kClassName()) + "@0xdeadbeef#0001";

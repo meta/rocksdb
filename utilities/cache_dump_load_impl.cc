@@ -5,17 +5,20 @@
 
 #include "utilities/cache_dump_load_impl.h"
 
-#include <limits>
+#include <sstream>
+#include <unordered_map>
+#include <vector>
 
 #include "cache/cache_entry_roles.h"
 #include "cache/cache_key.h"
 #include "file/writable_file_writer.h"
-#include "port/lang.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/db.h"
 #include "rocksdb/env.h"
-#include "rocksdb/file_system.h"
 #include "rocksdb/utilities/ldb_cmd.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/format.h"
+#include "trace_replay/trace_replay.h"
 #include "util/crc32c.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -151,6 +154,16 @@ CacheDumperImpl::DumpOneBlockCallBack(std::string& buf) {
       case CacheEntryRole::kIndexBlock:
         type = CacheDumpUnitType::kIndex;
         break;
+      case CacheEntryRole::kDeprecatedFilterBlock:
+      case CacheEntryRole::kOtherBlock:
+      case CacheEntryRole::kWriteBuffer:
+      case CacheEntryRole::kCompressionDictionaryBuildingBuffer:
+      case CacheEntryRole::kFilterConstruction:
+      case CacheEntryRole::kBlockBasedTableReader:
+      case CacheEntryRole::kFileMetadata:
+      case CacheEntryRole::kBlobValue:
+      case CacheEntryRole::kBlobCache:
+      case CacheEntryRole::kMisc:
       default:
         // Filter out other entries
         // FIXME? Do we need the CacheDumpUnitTypes? UncompressionDict?
@@ -204,7 +217,7 @@ IOStatus CacheDumperImpl::WriteBlock(CacheDumpUnitType type, const Slice& key,
   // Second, create the metadata, which contains a sequence number, the dump
   // unit string checksum and the string size. The sequence number monotonically
   // increases from 0.
-  DumpUnitMeta unit_meta;
+  DumpUnitMeta unit_meta{};
   unit_meta.sequence_num = sequence_num_;
   sequence_num_++;
   unit_meta.dump_unit_checksum =
@@ -341,7 +354,7 @@ IOStatus CacheDumpedLoaderImpl::ReadDumpUnit(size_t len, std::string* data,
 // Read the header
 IOStatus CacheDumpedLoaderImpl::ReadHeader(std::string* data,
                                            DumpUnit* dump_unit) {
-  DumpUnitMeta header_meta;
+  DumpUnitMeta header_meta{};
   header_meta.reset();
   std::string meta_string;
   IOStatus io_s = ReadDumpUnitMeta(&meta_string, &header_meta);
@@ -364,7 +377,7 @@ IOStatus CacheDumpedLoaderImpl::ReadHeader(std::string* data,
 IOStatus CacheDumpedLoaderImpl::ReadCacheBlock(std::string* data,
                                                DumpUnit* dump_unit) {
   // According to the write process, we read the dump_unit_metadata first
-  DumpUnitMeta unit_meta;
+  DumpUnitMeta unit_meta{};
   unit_meta.reset();
   std::string unit_string;
   IOStatus io_s = ReadDumpUnitMeta(&unit_string, &unit_meta);

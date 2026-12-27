@@ -8,6 +8,10 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #pragma once
 
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -16,8 +20,14 @@
 #include "port/likely.h"
 #include "port/malloc.h"
 #include "port/port.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 #include "util/autovector.h"
 #include "util/distributed_mutex.h"
+#include "util/hash.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace lru_cache {
@@ -86,6 +96,10 @@ struct LRUHandle : public Cache::Handle {
     // Marks result handles that should not be inserted into cache
     IM_IS_STANDALONE = (1 << 2),
   };
+
+  // total_charge sentinel for a standalone entry that added nothing to usage_
+  // (strict cache full, created with allow_uncharged).
+  static constexpr size_t kUnchargedStandaloneTotalCharge = 0;
 
   // Beginning of the key (MUST BE THE LAST FIELD IN THIS STRUCT!)
   char key_data[1];
@@ -196,6 +210,10 @@ struct LRUHandle : public Cache::Handle {
 
   inline size_t GetCharge(
       CacheMetadataChargePolicy metadata_charge_policy) const {
+    if (IsStandalone() && total_charge == kUnchargedStandaloneTotalCharge) {
+      // Documented to report 0; no metadata was charged.
+      return 0;
+    }
     size_t meta_charge = CalcuMetaCharge(metadata_charge_policy);
     assert(total_charge >= meta_charge);
     return total_charge - meta_charge;

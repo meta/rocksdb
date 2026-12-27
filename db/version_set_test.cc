@@ -10,6 +10,14 @@
 #include "db/version_set.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <future>
+#include <memory>
+#include <set>
+#include <tuple>
+#include <utility>
 
 #include "db/blob/blob_log_writer.h"
 #include "db/db_impl/db_impl.h"
@@ -54,7 +62,7 @@ class GenerateLevelFilesBriefTest : public testing::Test {
         InternalKey(smallest, smallest_seq, kTypeValue),
         InternalKey(largest, largest_seq, kTypeValue), smallest_seq,
         largest_seq, /* marked_for_compact */ false, Temperature::kUnknown,
-        kInvalidBlobFileNumber, kUnknownOldestAncesterTime,
+        kInvalidBlobFileNumber, kUnknownOldestAncestorTime,
         kUnknownFileCreationTime, kUnknownEpochNumber, kUnknownFileChecksum,
         kUnknownFileChecksumFuncName, kNullUniqueId64x2, 0, 0,
         /* user_defined_timestamps_persisted */ true, /* min timestamp */ "",
@@ -139,7 +147,7 @@ class VersionStorageInfoTestBase : public testing::Test {
                   /*_force_consistency_checks=*/false,
                   EpochNumberRequirement::kMustPresent, ioptions_.clock,
                   mutable_cf_options_.bottommost_file_compaction_delay,
-                  OffpeakTimeOption()) {}
+                  OffpeakTimeOption(), PeriodicCompactionPhaseParams{}) {}
 
   ~VersionStorageInfoTestBase() override {
     for (int i = 0; i < vstorage_.num_levels(); ++i) {
@@ -171,7 +179,7 @@ class VersionStorageInfoTestBase : public testing::Test {
         file_number, 0, file_size, smallest, largest, /* smallest_seq */ 0,
         /* largest_seq */ 0, /* marked_for_compact */ false,
         Temperature::kUnknown, oldest_blob_file_number,
-        kUnknownOldestAncesterTime, kUnknownFileCreationTime,
+        kUnknownOldestAncestorTime, kUnknownFileCreationTime,
         kUnknownEpochNumber, kUnknownFileChecksum, kUnknownFileChecksumFuncName,
         kNullUniqueId64x2, compensated_range_deletion_size, 0,
         /* user_defined_timestamps_persisted */ true, /* min timestamp */ "",
@@ -240,7 +248,7 @@ TEST_F(VersionStorageInfoTest, MaxBytesForLevelStatic) {
   ASSERT_EQ(0, logger_->log_count);
 }
 
-TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic_1) {
+TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic1) {
   ioptions_.level_compaction_dynamic_level_bytes = true;
   mutable_cf_options_.max_bytes_for_level_base = 1000;
   mutable_cf_options_.max_bytes_for_level_multiplier = 5;
@@ -253,7 +261,7 @@ TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic_1) {
   ASSERT_EQ(vstorage_.base_level(), 5);
 }
 
-TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic_2) {
+TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic2) {
   ioptions_.level_compaction_dynamic_level_bytes = true;
   mutable_cf_options_.max_bytes_for_level_base = 1000;
   mutable_cf_options_.max_bytes_for_level_multiplier = 5;
@@ -268,7 +276,7 @@ TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic_2) {
   ASSERT_EQ(vstorage_.base_level(), 4);
 }
 
-TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic_3) {
+TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic3) {
   ioptions_.level_compaction_dynamic_level_bytes = true;
   mutable_cf_options_.max_bytes_for_level_base = 1000;
   mutable_cf_options_.max_bytes_for_level_multiplier = 5;
@@ -284,7 +292,7 @@ TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic_3) {
   ASSERT_EQ(vstorage_.base_level(), 4);
 }
 
-TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic_4) {
+TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic4) {
   ioptions_.level_compaction_dynamic_level_bytes = true;
   mutable_cf_options_.max_bytes_for_level_base = 1000;
   mutable_cf_options_.max_bytes_for_level_multiplier = 5;
@@ -303,7 +311,7 @@ TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic_4) {
   ASSERT_EQ(vstorage_.base_level(), 3);
 }
 
-TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic_5) {
+TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamic5) {
   ioptions_.level_compaction_dynamic_level_bytes = true;
   mutable_cf_options_.max_bytes_for_level_base = 1000;
   mutable_cf_options_.max_bytes_for_level_multiplier = 5;
@@ -369,7 +377,7 @@ TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamicLargeLevel) {
   ASSERT_EQ(0, logger_->log_count);
 }
 
-TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamicWithLargeL0_1) {
+TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamicWithLargeL0Case1) {
   ioptions_.level_compaction_dynamic_level_bytes = true;
   mutable_cf_options_.max_bytes_for_level_base = 40000;
   mutable_cf_options_.max_bytes_for_level_multiplier = 5;
@@ -400,7 +408,7 @@ TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamicWithLargeL0_1) {
   ASSERT_EQ(vstorage_.CompactionScoreLevel(0), 0);
 }
 
-TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamicWithLargeL0_2) {
+TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamicWithLargeL0Case2) {
   ioptions_.level_compaction_dynamic_level_bytes = true;
   mutable_cf_options_.max_bytes_for_level_base = 10000;
   mutable_cf_options_.max_bytes_for_level_multiplier = 5;
@@ -435,7 +443,7 @@ TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamicWithLargeL0_2) {
   ASSERT_EQ(4, vstorage_.CompactionScoreLevel(1));
 }
 
-TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamicWithLargeL0_3) {
+TEST_F(VersionStorageInfoTest, MaxBytesForLevelDynamicWithLargeL0Case3) {
   ioptions_.level_compaction_dynamic_level_bytes = true;
   mutable_cf_options_.max_bytes_for_level_base = 20000;
   mutable_cf_options_.max_bytes_for_level_multiplier = 5;
@@ -1160,7 +1168,7 @@ class VersionSetTestBase {
   const static std::string kColumnFamilyName2;
   const static std::string kColumnFamilyName3;
   const static int kNumColumnFamilies = 4;
-  int num_initial_edits_;
+  int num_initial_edits_ = 0;
 
   explicit VersionSetTestBase(const std::string& name)
       : env_(nullptr),
@@ -1175,6 +1183,7 @@ class VersionSetTestBase {
         shutting_down_(false),
         table_factory_(std::make_shared<mock::MockTableFactory>()) {
     EXPECT_OK(test::CreateEnvFromSystem(ConfigOptions(), &env_, &env_guard_));
+    // NOLINTNEXTLINE(concurrency-mt-unsafe)
     if (env_ == Env::Default() && getenv("MEM_ENV")) {
       env_guard_.reset(NewMemEnv(Env::Default()));
       env_ = env_guard_.get();
@@ -1194,22 +1203,23 @@ class VersionSetTestBase {
     cf_options_.table_factory = table_factory_;
     mutable_cf_options_.table_factory = table_factory_;
 
-    versions_.reset(new VersionSet(
+    versions_ = std::make_shared<VersionSet>(
         dbname_, &imm_db_options_, mutable_db_options_, env_options_,
         table_cache_.get(), &write_buffer_manager_, &write_controller_,
         /*block_cache_tracer=*/nullptr, /*io_tracer=*/nullptr,
         /*db_id=*/"", /*db_session_id=*/"", /*daily_offpeak_time_utc=*/"",
-        /*error_handler=*/nullptr, /*read_only=*/false));
+        /*error_handler=*/nullptr, /*read_only=*/false);
     reactive_versions_ = std::make_shared<ReactiveVersionSet>(
         dbname_, &imm_db_options_, mutable_db_options_, env_options_,
         table_cache_.get(), &write_buffer_manager_, &write_controller_,
-        /*io_tracer=*/nullptr, /*db_id=*/"", /*db_session_id=*/"");
+        /*io_tracer=*/nullptr, /*db_id=*/"", /*db_session_id=*/"",
+        /*defer_sst_file_opening=*/false);
     imm_db_options_.db_paths.emplace_back(dbname_,
                                           std::numeric_limits<uint64_t>::max());
   }
 
   virtual ~VersionSetTestBase() {
-    if (getenv("KEEP_DB")) {
+    if (getenv("KEEP_DB")) {  // NOLINT(concurrency-mt-unsafe)
       fprintf(stdout, "DB is still at %s\n", dbname_.c_str());
     } else {
       Options options;
@@ -1390,12 +1400,12 @@ class VersionSetTestBase {
   }
 
   void ReopenDB() {
-    versions_.reset(new VersionSet(
+    versions_ = std::make_shared<VersionSet>(
         dbname_, &imm_db_options_, mutable_db_options_, env_options_,
         table_cache_.get(), &write_buffer_manager_, &write_controller_,
         /*block_cache_tracer=*/nullptr, /*io_tracer=*/nullptr,
         /*db_id=*/"", /*db_session_id=*/"", /*daily_offpeak_time_utc=*/"",
-        /*error_handler=*/nullptr, /*read_only=*/false));
+        /*error_handler=*/nullptr, /*read_only=*/false);
     EXPECT_OK(versions_->Recover(column_families_, false));
   }
 
@@ -1474,7 +1484,7 @@ class VersionSetTestBase {
     return cfd;
   }
 
-  Env* mem_env_;
+  Env* mem_env_ = nullptr;
   Env* env_;
   std::shared_ptr<Env> env_guard_;
   std::shared_ptr<FileSystem> fs_;
@@ -1509,6 +1519,48 @@ class VersionSetTest : public VersionSetTestBase, public testing::Test {
   VersionSetTest() : VersionSetTestBase("version_set_test") {}
 };
 
+// A secondary's ReactiveVersionSet must never write a MANIFEST record. The
+// column family add path calls LogAndApplyImpl() directly, past the
+// LogAndApply() override, so ReactiveVersionSet overrides the add path too. A
+// column family add on a ReactiveVersionSet returns NotSupported, adds no
+// column family and leaves CURRENT unchanged.
+TEST_F(VersionSetTest, ReactiveVersionSetRejectsColumnFamilyAdd) {
+  NewDB();
+  std::unique_ptr<log::FragmentBufferedReader> manifest_reader;
+  std::unique_ptr<log::Reader::Reporter> manifest_reporter;
+  std::unique_ptr<Status> manifest_reader_status;
+  ASSERT_OK(reactive_versions_->Recover(column_families_, &manifest_reader,
+                                        &manifest_reporter,
+                                        &manifest_reader_status));
+  std::string current_before;
+  ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current_before));
+
+  VersionEdit new_cf;
+  new_cf.AddColumnFamily("new_cf");
+  new_cf.SetColumnFamily(
+      reactive_versions_->GetColumnFamilySet()->GetNextColumnFamilyID());
+  new_cf.SetLogNumber(0);
+  new_cf.SetComparatorName(cf_options_.comparator->Name());
+  // VersionEdit::EncodeTo() asserts that an edit with a comparator name also
+  // sets this field.
+  new_cf.SetPersistUserDefinedTimestamps(true);
+  // The override is private in ReactiveVersionSet, so the test calls it
+  // through the VersionSet interface, as DBImpl does.
+  VersionSet* versions = reactive_versions_.get();
+  mutex_.Lock();
+  Status s = versions->LogAndApplyColumnFamilyAddWithSanitizedOptions(
+      read_options_, write_options_, &new_cf, &mutex_,
+      /*dir_contains_current_file=*/nullptr, cf_options_);
+  mutex_.Unlock();
+
+  ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+  ASSERT_EQ(nullptr, reactive_versions_->GetColumnFamilySet()->GetColumnFamily(
+                         "new_cf"));
+  std::string current_after;
+  ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current_after));
+  ASSERT_EQ(current_before, current_after);
+}
+
 TEST_F(VersionSetTest, SameColumnFamilyGroupCommit) {
   NewDB();
   const int kGroupSize = 5;
@@ -1530,20 +1582,395 @@ TEST_F(VersionSetTest, SameColumnFamilyGroupCommit) {
 
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
-  int count = 0;
+  int reuse_count = 0;
+  int consistency_checks = 0;
   SyncPoint::GetInstance()->SetCallBack(
       "VersionSet::ProcessManifestWrites:SameColumnFamily", [&](void* arg) {
         uint32_t* cf_id = static_cast<uint32_t*>(arg);
         EXPECT_EQ(0u, *cf_id);
-        ++count;
+        EXPECT_EQ(1, consistency_checks);
+        ++reuse_count;
       });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionBuilder::CheckConsistencyBeforeReturn",
+      [&](void*) { ++consistency_checks; });
   SyncPoint::GetInstance()->EnableProcessing();
   mutex_.Lock();
   Status s = versions_->LogAndApply(cfds, read_options, write_options,
                                     edit_lists, &mutex_, nullptr);
   mutex_.Unlock();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
   EXPECT_OK(s);
-  EXPECT_EQ(kGroupSize - 1, count);
+  EXPECT_EQ(kGroupSize - 1, reuse_count);
+  // One check of the base and two of the destination (before and after build).
+  EXPECT_EQ(3, consistency_checks);
+}
+
+namespace {
+// Runs `fn` on its own thread and aborts if it does not return in time. A
+// LogAndApply queued behind a stranded writer is never woken, and the
+// VersionSet cannot be torn down while it waits.
+Status RunOrAbortOnHang(const std::function<Status()>& fn) {
+  std::promise<Status> result;
+  std::future<Status> finished = result.get_future();
+  port::Thread runner([&] { result.set_value(fn()); });
+  if (finished.wait_for(std::chrono::seconds(30)) !=
+      std::future_status::ready) {
+    fprintf(stderr, "LogAndApply did not finish: stranded manifest writer\n");
+    abort();
+  }
+  runner.join();
+  return finished.get();
+}
+}  // namespace
+
+// A batch that fails before the MANIFEST write must still take its writers off
+// the queue. They live on the failed caller's stack, so a stranded one leaves
+// the next LogAndApply waiting behind a writer that no longer exists.
+TEST_F(VersionSetTest, FailedEditReleasesEveryWriterInTheBatch) {
+  NewDB();
+
+  // Three writers from one call. The first deletes a file that is not in the
+  // LSM tree, which fails while the batch is still being assembled. Both
+  // followers must fail with it: a caller returns as soon as its first writer
+  // is done.
+  autovector<VersionEdit> edits;
+  edits.emplace_back();
+  edits.back().DeleteFile(/*level=*/1, /*file_number=*/12345);
+  edits.emplace_back();
+  edits.back().SetDBId("db_id_1");
+  edits.emplace_back();
+  edits.back().SetDBId("db_id_2");
+  autovector<ColumnFamilyData*> cfds;
+  autovector<autovector<VersionEdit*>> edit_lists;
+  for (VersionEdit& edit : edits) {
+    cfds.emplace_back(versions_->GetColumnFamilySet()->GetDefault());
+    edit_lists.emplace_back(autovector<VersionEdit*>{&edit});
+  }
+  // Each writer's callback must also run, with the batch's error: a flush
+  // install relies on it to restore the flags of the memtables it marked.
+  std::vector<int> callback_calls(edits.size(), 0);
+  std::vector<Status::Code> callback_codes(edits.size(), Status::kOk);
+  std::vector<std::function<void(const Status&)>> manifest_wcbs;
+  manifest_wcbs.reserve(edits.size());
+  for (size_t i = 0; i < edits.size(); ++i) {
+    manifest_wcbs.emplace_back([&, i](const Status& cb_status) {
+      ++callback_calls[i];
+      callback_codes[i] = cb_status.code();
+    });
+  }
+  mutex_.Lock();
+  const Status s = versions_->LogAndApply(
+      cfds, read_options_, write_options_, edit_lists, &mutex_,
+      /*dir_contains_current_file=*/nullptr, /*new_descriptor_log=*/false,
+      /*new_cf_options=*/nullptr, manifest_wcbs);
+  mutex_.Unlock();
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  for (size_t i = 0; i < edits.size(); ++i) {
+    EXPECT_EQ(1, callback_calls[i]) << "writer " << i;
+    EXPECT_EQ(Status::kCorruption, callback_codes[i]) << "writer " << i;
+  }
+
+  ASSERT_OK(RunOrAbortOnHang([&] {
+    VersionEdit next;
+    next.SetDBId("next_db_id");
+    return LogAndApplyToDefaultCF(next);
+  }));
+}
+
+TEST_F(VersionSetTest, FailedBatchSignalsWriterFromAnotherCaller) {
+  NewDB();
+
+  std::promise<void> first_manifest_write_started;
+  std::future<void> first_manifest_write_started_future =
+      first_manifest_write_started.get_future();
+  std::promise<void> release_first_manifest_write;
+  std::future<void> release_first_manifest_write_future =
+      release_first_manifest_write.get_future();
+  std::promise<void> failing_writer_queued;
+  std::future<void> failing_writer_queued_future =
+      failing_writer_queued.get_future();
+  std::promise<void> external_writer_queued;
+  std::future<void> external_writer_queued_future =
+      external_writer_queued.get_future();
+  std::atomic<int> queued_writers{0};
+  std::atomic<bool> block_first_manifest_write{true};
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void*) {
+        const int num_queued =
+            queued_writers.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (num_queued == 2) {
+          failing_writer_queued.set_value();
+        } else if (num_queued == 3) {
+          external_writer_queued.set_value();
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifestStart", [&](void*) {
+        if (block_first_manifest_write.exchange(false,
+                                                std::memory_order_relaxed)) {
+          first_manifest_write_started.set_value();
+          release_first_manifest_write_future.wait();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  Status leader_status;
+  Status failing_status;
+  Status external_status;
+  int external_callback_calls = 0;
+  Status::Code external_callback_code = Status::kOk;
+  ASSERT_OK(RunOrAbortOnHang([&] {
+    VersionEdit leader_edit;
+    leader_edit.SetDBId("leader_db_id");
+    port::Thread leader(
+        [&] { leader_status = LogAndApplyToDefaultCF(leader_edit); });
+    first_manifest_write_started_future.wait();
+
+    VersionEdit failing_edit;
+    failing_edit.DeleteFile(/*level=*/1, /*file_number=*/12345);
+    port::Thread failing(
+        [&] { failing_status = LogAndApplyToDefaultCF(failing_edit); });
+    failing_writer_queued_future.wait();
+
+    VersionEdit external_edit;
+    external_edit.SetDBId("external_db_id");
+    port::Thread external([&] {
+      mutex_.Lock();
+      external_status = versions_->LogAndApply(
+          versions_->GetColumnFamilySet()->GetDefault(), read_options_,
+          write_options_, &external_edit, &mutex_,
+          /*dir_contains_current_file=*/nullptr,
+          /*new_descriptor_log=*/false,
+          /*column_family_options=*/nullptr, [&](const Status& cb_status) {
+            ++external_callback_calls;
+            external_callback_code = cb_status.code();
+          });
+      mutex_.Unlock();
+    });
+    external_writer_queued_future.wait();
+
+    release_first_manifest_write.set_value();
+    leader.join();
+    failing.join();
+    external.join();
+    return Status::OK();
+  }));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_OK(leader_status);
+  ASSERT_TRUE(failing_status.IsCorruption()) << failing_status.ToString();
+  ASSERT_TRUE(external_status.IsCorruption()) << external_status.ToString();
+  EXPECT_EQ(1, external_callback_calls);
+  EXPECT_EQ(Status::kCorruption, external_callback_code);
+
+  ASSERT_OK(RunOrAbortOnHang([&] {
+    VersionEdit next;
+    next.SetDBId("next_db_id");
+    return LogAndApplyToDefaultCF(next);
+  }));
+}
+
+// An edit marked with MarkNoGroupCommit() commits in a batch of its own. The
+// test holds a first writer in its MANIFEST write and queues three more
+// writers behind it: one that fails while its batch is assembled (it deletes
+// a file that is not in the LSM tree), then a marked empty edit, then a
+// normal edit. Without the mark, the three would form one batch, and all
+// three would get the Corruption of the failing writer. The test checks that
+// only the failing writer fails, and that the marked edit and the normal edit
+// write the MANIFEST in two separate batches.
+TEST_F(VersionSetTest, NoGroupCommitEditCommitsAlone) {
+  NewDB();
+
+  std::promise<void> first_manifest_write_started;
+  std::future<void> first_manifest_write_started_future =
+      first_manifest_write_started.get_future();
+  std::promise<void> release_first_manifest_write;
+  std::future<void> release_first_manifest_write_future =
+      release_first_manifest_write.get_future();
+  // writer_queued[i] is set when the writer with index i is queued. Index 0
+  // is the first writer, and 1, 2, 3 are the writers queued behind it.
+  std::promise<void> writer_queued[4];
+  std::future<void> writer_queued_future[4];
+  for (int i = 0; i < 4; ++i) {
+    writer_queued_future[i] = writer_queued[i].get_future();
+  }
+  std::atomic<int> queued_writers{0};
+  std::atomic<int> manifest_writes{0};
+  std::atomic<bool> block_first_manifest_write{true};
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:BeforeWriterWaiting", [&](void*) {
+        const int index = queued_writers.fetch_add(1);
+        if (index < 4) {
+          writer_queued[index].set_value();
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifestStart", [&](void*) {
+        manifest_writes.fetch_add(1);
+        if (block_first_manifest_write.exchange(false)) {
+          first_manifest_write_started.set_value();
+          release_first_manifest_write_future.wait();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  Status leader_status;
+  Status failing_status;
+  Status marked_status;
+  Status normal_status;
+  ASSERT_OK(RunOrAbortOnHang([&] {
+    VersionEdit leader_edit;
+    leader_edit.SetDBId("leader_db_id");
+    port::Thread leader(
+        [&] { leader_status = LogAndApplyToDefaultCF(leader_edit); });
+    first_manifest_write_started_future.wait();
+
+    // Each writer is queued before the next one starts, so the queue order
+    // is fixed.
+    VersionEdit failing_edit;
+    failing_edit.DeleteFile(/*level=*/1, /*file_number=*/12345);
+    port::Thread failing(
+        [&] { failing_status = LogAndApplyToDefaultCF(failing_edit); });
+    writer_queued_future[1].wait();
+    VersionEdit marked_edit;
+    marked_edit.MarkNoGroupCommit();
+    port::Thread marked(
+        [&] { marked_status = LogAndApplyToDefaultCF(marked_edit); });
+    writer_queued_future[2].wait();
+    VersionEdit normal_edit;
+    normal_edit.SetDBId("normal_db_id");
+    port::Thread normal(
+        [&] { normal_status = LogAndApplyToDefaultCF(normal_edit); });
+    writer_queued_future[3].wait();
+
+    release_first_manifest_write.set_value();
+    leader.join();
+    failing.join();
+    marked.join();
+    normal.join();
+    return Status::OK();
+  }));
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_OK(leader_status);
+  EXPECT_EQ(Status::Code::kCorruption, failing_status.code());
+  EXPECT_OK(marked_status);
+  EXPECT_OK(normal_status);
+  // The first writer, the marked edit, and the normal edit each wrote the
+  // MANIFEST in their own batch. The failing batch wrote nothing.
+  EXPECT_EQ(3, manifest_writes.load());
+}
+
+TEST_F(VersionSetTest, FailedBaseCheckReleasesTheBatch) {
+  NewDB();
+  ColumnFamilyData* cfd = versions_->GetColumnFamilySet()->GetDefault();
+  VersionEdit first;
+  VersionEdit second;
+  const autovector<ColumnFamilyData*> cfds{cfd, cfd};
+  const autovector<autovector<VersionEdit*>> edits{{&first}, {&second}};
+
+  int consistency_checks = 0;
+  int builder_reuses = 0;
+  SyncPoint* sync = SyncPoint::GetInstance();
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+  sync->SetCallBack("VersionBuilder::CheckConsistencyBeforeReturn",
+                    [&](void* arg) {
+                      if (++consistency_checks == 1) {
+                        *static_cast<Status*>(arg) =
+                            Status::Corruption("Injected base check failure");
+                      }
+                    });
+  sync->SetCallBack("VersionSet::ProcessManifestWrites:SameColumnFamily",
+                    [&](void*) { ++builder_reuses; });
+  sync->EnableProcessing();
+  mutex_.Lock();
+  const Status s = versions_->LogAndApply(cfds, read_options_, write_options_,
+                                          edits, &mutex_, nullptr);
+  mutex_.Unlock();
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+
+  ASSERT_EQ(Status::kCorruption, s.code()) << s.ToString();
+  EXPECT_EQ(1, consistency_checks);
+  EXPECT_EQ(0, builder_reuses);
+  ASSERT_OK(RunOrAbortOnHang([&] {
+    VersionEdit next;
+    return LogAndApplyToDefaultCF(next);
+  }));
+}
+
+TEST_F(VersionSetTest, FailedVersionBuildReleasesTheBatch) {
+  NewDB();
+
+  VersionEdit edit;
+  for (const auto& [file_number, smallest, largest] :
+       {std::make_tuple(uint64_t{100}, "a", "b"),
+        std::make_tuple(uint64_t{101}, "c", "d")}) {
+    edit.AddFile(/*level=*/1, file_number, /*file_path_id=*/0,
+                 /*file_size=*/100, InternalKey(smallest, 1, kTypeValue),
+                 InternalKey(largest, 1, kTypeValue), /*smallest_seqno=*/1,
+                 /*largest_seqno=*/1, /*marked_for_compaction=*/false,
+                 Temperature::kUnknown, kInvalidBlobFileNumber,
+                 kUnknownOldestAncestorTime, kUnknownFileCreationTime,
+                 /*epoch_number=*/file_number, kUnknownFileChecksum,
+                 kUnknownFileChecksumFuncName, kNullUniqueId64x2,
+                 /*compensated_range_deletion_size=*/0, /*tail_size=*/0,
+                 /*user_defined_timestamps_persisted=*/true);
+  }
+
+  // The file-pair hook fires only for a level holding two files, which here is
+  // the Version this batch builds and never the empty base, so the injected
+  // failure lands in SaveTo() after the batch is assembled.
+  bool armed = false;
+  bool injected = false;
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack("VersionBuilder::CheckConsistency1",
+                                        [&](void*) { armed = !injected; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionBuilder::CheckConsistencyBeforeReturn", [&](void* arg) {
+        if (armed) {
+          *static_cast<Status*>(arg) = Status::Corruption("Inject corruption");
+          armed = false;
+          injected = true;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  int callback_calls = 0;
+  Status::Code callback_code = Status::kOk;
+  mutex_.Lock();
+  const Status s = versions_->LogAndApply(
+      versions_->GetColumnFamilySet()->GetDefault(), read_options_,
+      write_options_, &edit, &mutex_, /*dir_contains_current_file=*/nullptr,
+      /*new_descriptor_log=*/false, /*column_family_options=*/nullptr,
+      [&](const Status& cb_status) {
+        ++callback_calls;
+        callback_code = cb_status.code();
+      });
+  mutex_.Unlock();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_TRUE(injected);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  EXPECT_EQ(1, callback_calls);
+  EXPECT_EQ(Status::kCorruption, callback_code);
+
+  ASSERT_OK(RunOrAbortOnHang([&] {
+    VersionEdit next;
+    next.SetDBId("next_db_id");
+    return LogAndApplyToDefaultCF(next);
+  }));
 }
 
 TEST_F(VersionSetTest, PersistBlobFileStateInNewManifest) {
@@ -1627,6 +2054,132 @@ TEST_F(VersionSetTest, PersistBlobFileStateInNewManifest) {
 
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// ManifestTailer relies on this layout to know when a new MANIFEST has listed
+// a column family's files, and when it has listed every column family.
+TEST_F(VersionSetTest, NewManifestListsColumnFamilyFilesInRecordSettingLog) {
+  NewDB();
+
+  std::vector<SstInfo> file_infos;
+  uint64_t file_number = 100;
+  for (const auto& cf : column_families_) {
+    for (const char* key : {"a", "b"}) {
+      file_infos.emplace_back(file_number, cf.name, key, /*lvl=*/1,
+                              /*_epoch_number=*/file_number);
+      ++file_number;
+    }
+  }
+  std::vector<FileMetaData> file_metas;
+  CreateDummyTableFiles(file_infos, &file_metas);
+
+  std::map<uint32_t, std::set<uint64_t>> live_files;
+  for (size_t i = 0; i < file_infos.size(); ++i) {
+    ColumnFamilyData* cfd = versions_->GetColumnFamilySet()->GetColumnFamily(
+        file_infos[i].column_family);
+    ASSERT_NE(nullptr, cfd);
+    VersionEdit edit;
+    edit.SetColumnFamily(cfd->GetID());
+    edit.AddFile(file_infos[i].level, file_metas[i]);
+    mutex_.Lock();
+    const Status s = versions_->LogAndApply(cfd, read_options_, write_options_,
+                                            &edit, &mutex_, nullptr);
+    mutex_.Unlock();
+    ASSERT_OK(s);
+    live_files[cfd->GetID()].insert(file_infos[i].file_number);
+  }
+
+  CreateNewManifest();
+
+  std::string manifest_path;
+  GetManifestPath(&manifest_path);
+  std::unique_ptr<SequentialFileReader> file_reader;
+  ASSERT_OK(SequentialFileReader::Create(fs_, manifest_path, FileOptions(),
+                                         &file_reader, /*dbg=*/nullptr,
+                                         /*rate_limiter=*/nullptr));
+  log::Reader reader(/*info_log=*/nullptr, std::move(file_reader),
+                     /*reporter=*/nullptr, /*checksum=*/true, /*log_num=*/0);
+  std::map<uint32_t, std::set<uint64_t>> listed_files;
+  bool snapshot_ended = false;
+  Slice record;
+  std::string scratch;
+  while (!snapshot_ended && reader.ReadRecord(&record, &scratch)) {
+    VersionEdit edit;
+    ASSERT_OK(edit.DecodeFrom(record));
+    snapshot_ended = edit.HasNextFile();
+    const uint32_t cf_id = edit.GetColumnFamily();
+    if (snapshot_ended || edit.IsColumnFamilyAdd() || !edit.HasLogNumber() ||
+        listed_files.count(cf_id) > 0) {
+      continue;
+    }
+    std::set<uint64_t>& files = listed_files[cf_id];
+    for (const auto& [level, meta] : edit.GetNewFiles()) {
+      files.insert(meta.fd.GetNumber());
+    }
+  }
+  ASSERT_TRUE(snapshot_ended);
+  ASSERT_EQ(live_files, listed_files);
+}
+
+// A new MANIFEST file must record the largest column family ID ever used, so
+// that a reopen does not give the ID of a dropped column family to a new one.
+// Here an atomic group writes to two column families, and the first of them
+// (the one with the largest ID) is dropped before the write. In a DB, this
+// happens while the write waits in the MANIFEST write queue. The write leaves
+// out the edit of the dropped column family and starts a new MANIFEST file.
+TEST_F(VersionSetTest, NewManifestKeepsMaxColumnFamilyOfDroppedFirstWriter) {
+  NewDB();
+
+  ColumnFamilySet* cf_set = versions_->GetColumnFamilySet();
+  ColumnFamilyData* dropped_cfd = cf_set->GetColumnFamily(kColumnFamilyName3);
+  ColumnFamilyData* live_cfd = cf_set->GetColumnFamily(kColumnFamilyName1);
+  ASSERT_NE(nullptr, dropped_cfd);
+  ASSERT_NE(nullptr, live_cfd);
+  const uint32_t max_cf_id = dropped_cfd->GetID();
+  ASSERT_EQ(max_cf_id, cf_set->GetMaxColumnFamily());
+  ASSERT_LT(live_cfd->GetID(), max_cf_id);
+
+  // A queued writer holds a reference to its column family, which keeps the
+  // ColumnFamilyData alive after the drop.
+  dropped_cfd->Ref();
+  VersionEdit drop_edit;
+  drop_edit.DropColumnFamily();
+  drop_edit.SetColumnFamily(max_cf_id);
+  mutex_.Lock();
+  Status s = versions_->LogAndApply(dropped_cfd, read_options_, write_options_,
+                                    &drop_edit, &mutex_,
+                                    /*dir_contains_current_file=*/nullptr);
+  mutex_.Unlock();
+  ASSERT_OK(s);
+  ASSERT_TRUE(dropped_cfd->IsDropped());
+
+  VersionEdit dropped_cf_edit;
+  dropped_cf_edit.SetColumnFamily(max_cf_id);
+  dropped_cf_edit.MarkAtomicGroup(/*remaining_entries=*/1);
+  VersionEdit live_cf_edit;
+  live_cf_edit.SetColumnFamily(live_cfd->GetID());
+  live_cf_edit.MarkAtomicGroup(/*remaining_entries=*/0);
+  const autovector<ColumnFamilyData*> cfds = {dropped_cfd, live_cfd};
+  const autovector<autovector<VersionEdit*>> edit_lists = {{&dropped_cf_edit},
+                                                           {&live_cf_edit}};
+  const uint64_t old_manifest_file_number = versions_->manifest_file_number();
+  mutex_.Lock();
+  s = versions_->LogAndApply(cfds, read_options_, write_options_, edit_lists,
+                             &mutex_, /*dir_contains_current_file=*/nullptr,
+                             /*new_descriptor_log=*/true);
+  mutex_.Unlock();
+  ASSERT_OK(s);
+  ASSERT_GT(versions_->manifest_file_number(), old_manifest_file_number);
+  dropped_cfd->UnrefAndTryDelete();
+
+  // Recovery reads only the new MANIFEST file, which does not list the dropped
+  // column family. So remove that column family from the list that ReopenDB()
+  // opens.
+  ASSERT_EQ(kColumnFamilyName3, column_families_.back().name);
+  column_families_.pop_back();
+  CloseDB();
+  ReopenDB();
+  ASSERT_EQ(max_cf_id, versions_->GetColumnFamilySet()->GetMaxColumnFamily());
 }
 
 TEST_F(VersionSetTest, AddLiveBlobFiles) {
@@ -1756,7 +2309,8 @@ TEST_F(VersionSetTest, ObsoleteBlobFile) {
     constexpr uint64_t min_pending_output = blob_file_number;
 
     versions_->GetObsoleteFiles(&table_files, &blob_files, &manifest_files,
-                                min_pending_output);
+                                min_pending_output,
+                                std::numeric_limits<uint64_t>::max());
 
     ASSERT_TRUE(blob_files.empty());
   }
@@ -1770,7 +2324,8 @@ TEST_F(VersionSetTest, ObsoleteBlobFile) {
     constexpr uint64_t min_pending_output = blob_file_number + 1;
 
     versions_->GetObsoleteFiles(&table_files, &blob_files, &manifest_files,
-                                min_pending_output);
+                                min_pending_output,
+                                std::numeric_limits<uint64_t>::max());
 
     ASSERT_EQ(blob_files.size(), 1);
     ASSERT_EQ(blob_files[0].GetBlobFileNumber(), blob_file_number);
@@ -1784,7 +2339,8 @@ TEST_F(VersionSetTest, ObsoleteBlobFile) {
     constexpr uint64_t min_pending_output = blob_file_number + 1;
 
     versions_->GetObsoleteFiles(&table_files, &blob_files, &manifest_files,
-                                min_pending_output);
+                                min_pending_output,
+                                std::numeric_limits<uint64_t>::max());
 
     ASSERT_TRUE(blob_files.empty());
   }
@@ -2933,7 +3489,7 @@ class VersionSetAtomicGroupTest : public VersionSetTestBase,
 
  protected:
   std::vector<ColumnFamilyDescriptor> column_families_;
-  SequenceNumber last_seqno_;
+  SequenceNumber last_seqno_ = 0;
   std::vector<VersionEdit> edits_;
   bool first_in_atomic_group_ = false;
   bool last_in_atomic_group_ = false;
@@ -3002,6 +3558,70 @@ TEST_F(VersionSetAtomicGroupTest,
   EXPECT_TRUE(reactive_versions_->TEST_read_edits_in_atomic_group() == 0);
   EXPECT_TRUE(reactive_versions_->replay_buffer().size() == 0);
   EXPECT_EQ(kAtomicGroupSize, num_recovered_edits_);
+}
+
+TEST_F(VersionSetAtomicGroupTest,
+       ReactiveVersionSetResetsManifestAppendBoundaryOnSwitch) {
+  CreateCurrentFile();
+  std::unique_ptr<log::FragmentBufferedReader> manifest_reader;
+  std::unique_ptr<log::Reader::Reporter> manifest_reporter;
+  std::unique_ptr<Status> manifest_reader_status;
+  ASSERT_OK(reactive_versions_->Recover(column_families_, &manifest_reader,
+                                        &manifest_reporter,
+                                        &manifest_reader_status));
+
+  uint64_t old_manifest_end = 0;
+  ASSERT_OK(reactive_versions_->GetManifestAppendBoundary(&old_manifest_end));
+  ASSERT_GT(old_manifest_end, 0);
+  log_writer_.reset();
+
+  constexpr uint64_t kNewManifestFileNumber = 2;
+  const std::string new_manifest_path =
+      DescriptorFileName(dbname_, kNewManifestFileNumber);
+  std::unique_ptr<WritableFileWriter> file_writer;
+  ASSERT_OK(WritableFileWriter::Create(
+      fs_, new_manifest_path, fs_->OptimizeForManifestWrite(env_options_),
+      &file_writer, nullptr));
+  log::Writer new_manifest_writer(std::move(file_writer), /*log_number=*/0,
+                                  /*recycle_log_files=*/false);
+
+  edits_.emplace_back();
+  VersionEdit& incomplete_edit = edits_.back();
+  incomplete_edit.SetLogNumber(0);
+  incomplete_edit.SetNextFile(kNewManifestFileNumber + 1);
+  incomplete_edit.SetLastSequence(last_seqno_++);
+  incomplete_edit.SetDBId(std::string(2 * log::kBlockSize, 'x'));
+  incomplete_edit.MarkAtomicGroup(1);
+  std::string record;
+  ASSERT_TRUE(incomplete_edit.EncodeTo(&record, 0));
+  ASSERT_OK(new_manifest_writer.AddRecord(WriteOptions(), record));
+  ASSERT_OK(new_manifest_writer.Close(WriteOptions()));
+
+  uint64_t new_manifest_size = 0;
+  ASSERT_OK(fs_->GetFileSize(new_manifest_path, IOOptions(), &new_manifest_size,
+                             nullptr));
+  ASSERT_GE(new_manifest_size, old_manifest_end);
+  ASSERT_OK(SetCurrentFile(WriteOptions(), fs_.get(), dbname_,
+                           kNewManifestFileNumber, Temperature::kUnknown,
+                           /*dir_contains_current_file=*/nullptr));
+
+  InstrumentedMutex mu;
+  std::unordered_set<ColumnFamilyData*> cfds_changed;
+  uint64_t new_manifest_end = 0;
+  Status boundary_status;
+  mu.Lock();
+  Status read_status = reactive_versions_->ReadAndApply(
+      &mu, &manifest_reader, manifest_reader_status.get(), &cfds_changed,
+      /*files_to_delete=*/nullptr);
+  if (read_status.ok()) {
+    boundary_status =
+        reactive_versions_->GetManifestAppendBoundary(&new_manifest_end);
+  }
+  mu.Unlock();
+
+  ASSERT_OK(read_status);
+  ASSERT_EQ(1, reactive_versions_->TEST_read_edits_in_atomic_group());
+  ASSERT_TRUE(boundary_status.IsCorruption()) << boundary_status.ToString();
 }
 
 TEST_F(VersionSetAtomicGroupTest,
@@ -3658,7 +4278,7 @@ TEST_P(VersionSetTestDropOneCF, HandleDroppedColumnFamilyInAtomicGroup) {
   // Drop one column family
   VersionEdit drop_cf_edit;
   drop_cf_edit.DropColumnFamily();
-  const std::string cf_to_drop_name(GetParam());
+  const std::string& cf_to_drop_name(GetParam());
   auto cfd_to_drop =
       versions_->GetColumnFamilySet()->GetColumnFamily(cf_to_drop_name);
   ASSERT_NE(nullptr, cfd_to_drop);
@@ -3848,6 +4468,7 @@ TEST_P(VersionSetTestEmptyDb, OpenFromIncompleteManifest0) {
   const std::vector<std::string> cf_names = std::get<2>(GetParam());
 
   std::vector<ColumnFamilyDescriptor> column_families;
+  column_families.reserve(cf_names.size());
   for (const auto& cf_name : cf_names) {
     column_families.emplace_back(cf_name, cf_options_);
   }
@@ -3890,6 +4511,7 @@ TEST_P(VersionSetTestEmptyDb, OpenFromIncompleteManifest1) {
   bool read_only = std::get<1>(GetParam());
   const std::vector<std::string>& cf_names = std::get<2>(GetParam());
   std::vector<ColumnFamilyDescriptor> column_families;
+  column_families.reserve(cf_names.size());
   for (const auto& cf_name : cf_names) {
     column_families.emplace_back(cf_name, cf_options_);
   }
@@ -3936,6 +4558,7 @@ TEST_P(VersionSetTestEmptyDb, OpenFromInCompleteManifest2) {
   bool read_only = std::get<1>(GetParam());
   const std::vector<std::string>& cf_names = std::get<2>(GetParam());
   std::vector<ColumnFamilyDescriptor> column_families;
+  column_families.reserve(cf_names.size());
   for (const auto& cf_name : cf_names) {
     column_families.emplace_back(cf_name, cf_options_);
   }
@@ -3993,6 +4616,7 @@ TEST_P(VersionSetTestEmptyDb, OpenManifestWithUnknownCF) {
   bool read_only = std::get<1>(GetParam());
   const std::vector<std::string>& cf_names = std::get<2>(GetParam());
   std::vector<ColumnFamilyDescriptor> column_families;
+  column_families.reserve(cf_names.size());
   for (const auto& cf_name : cf_names) {
     column_families.emplace_back(cf_name, cf_options_);
   }
@@ -4049,6 +4673,7 @@ TEST_P(VersionSetTestEmptyDb, OpenCompleteManifest) {
   bool read_only = std::get<1>(GetParam());
   const std::vector<std::string>& cf_names = std::get<2>(GetParam());
   std::vector<ColumnFamilyDescriptor> column_families;
+  column_families.reserve(cf_names.size());
   for (const auto& cf_name : cf_names) {
     column_families.emplace_back(cf_name, cf_options_);
   }
@@ -4216,7 +4841,7 @@ class VersionSetTestMissingFiles : public VersionSetTestBase,
 
   std::shared_ptr<InternalKeyComparator> internal_comparator_;
   std::vector<ColumnFamilyDescriptor> column_families_;
-  SequenceNumber last_seqno_;
+  SequenceNumber last_seqno_ = 0;
   std::unique_ptr<log::Writer> log_writer_;
 };
 
@@ -4355,6 +4980,7 @@ TEST_F(VersionSetTestMissingFiles, NoFileMissing) {
 
   PrepareManifest(&column_families_, &last_seqno_, &log_writer_);
   std::vector<std::pair<int, FileMetaData>> added_files;
+  added_files.reserve(file_metas.size());
   for (const auto& meta : file_metas) {
     added_files.emplace_back(0, meta);
   }
@@ -4432,8 +5058,8 @@ class BestEffortsRecoverIncompleteVersionTest
              std::string _blob)
         : file_number(_file_number),
           file_missing(_file_missing),
-          key(_key),
-          blob(_blob) {}
+          key(std::move(_key)),
+          blob(std::move(_blob)) {}
   };
 
   void CreateDummyBlobFiles(const std::vector<BlobInfo>& infos,

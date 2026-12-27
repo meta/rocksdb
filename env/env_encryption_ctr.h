@@ -5,15 +5,24 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "rocksdb/env.h"
 #include "rocksdb/env_encryption.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
 // CTRCipherStream implements BlockAccessCipherStream using an
 // Counter operations mode.
 // See https://en.wikipedia.org/wiki/Block_cipher_mode_of_operation
 //
-// Note: This is a possible implementation of BlockAccessCipherStream,
-// it is considered suitable for use.
+// Note: This is a demo implementation of BlockAccessCipherStream that has not
+// been evaluated by security professionals.
 class CTRCipherStream final : public BlockAccessCipherStream {
  private:
   std::shared_ptr<BlockCipher> cipher_;
@@ -24,7 +33,7 @@ class CTRCipherStream final : public BlockAccessCipherStream {
   CTRCipherStream(const std::shared_ptr<BlockCipher>& c, const char* iv,
                   uint64_t initialCounter)
       : cipher_(c), iv_(iv, c->BlockSize()), initialCounter_(initialCounter) {}
-  virtual ~CTRCipherStream() {}
+  ~CTRCipherStream() override = default;
 
   size_t BlockSize() override { return cipher_->BlockSize(); }
 
@@ -39,8 +48,8 @@ class CTRCipherStream final : public BlockAccessCipherStream {
 // This encryption provider uses a CTR cipher stream, with a given block cipher
 // and IV.
 //
-// Note: This is a possible implementation of EncryptionProvider,
-// it is considered suitable for use, provided a safe BlockCipher is used.
+// Note: This is a demo implementation of EncryptionProvider that has not been
+// evaluated by security professionals.
 class CTREncryptionProvider : public EncryptionProvider {
  private:
   std::shared_ptr<BlockCipher> cipher_;
@@ -54,7 +63,7 @@ class CTREncryptionProvider : public EncryptionProvider {
  public:
   explicit CTREncryptionProvider(
       const std::shared_ptr<BlockCipher>& c = nullptr);
-  virtual ~CTREncryptionProvider() {}
+  ~CTREncryptionProvider() override = default;
 
   static const char* kClassName() { return "CTR"; }
   const char* Name() const override { return kClassName(); }

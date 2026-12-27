@@ -5,12 +5,19 @@
 
 #include "utilities/blob_db/blob_compaction_filter.h"
 
+#include <cassert>
 #include <cinttypes>
 
+#include "db/blob/blob_log_format.h"
 #include "db/dbformat.h"
 #include "logging/logging.h"
+#include "monitoring/statistics_impl.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/status.h"
 #include "rocksdb/system_clock.h"
 #include "test_util/sync_point.h"
+#include "util/mutexlock.h"
+#include "utilities/blob_db/blob_db.h"
 
 namespace ROCKSDB_NAMESPACE::blob_db {
 

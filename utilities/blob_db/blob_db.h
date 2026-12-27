@@ -5,12 +5,18 @@
 
 #pragma once
 
+#include <cassert>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <string>
 #include <vector>
 
 #include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 #include "rocksdb/utilities/stackable_db.h"
 
@@ -174,7 +180,7 @@ class BlobDB : public StackableDB {
                      std::vector<ColumnFamilyHandle*>* handles,
                      BlobDB** blob_db);
 
-  ~BlobDB() override {}
+  ~BlobDB() override = default;
 
  protected:
   explicit BlobDB();

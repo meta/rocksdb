@@ -9,6 +9,7 @@
 
 #include "rocksdb/merge_operator.h"
 
+#include <cstddef>
 #include <type_traits>
 
 #include "db/wide/wide_columns_helper.h"

@@ -7,9 +7,17 @@
 #pragma once
 
 #include <cassert>
+#include <cstddef>
+#include <memory>
+#include <utility>
 
+#include "file/file_prefetch_buffer.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
 #include "table/block_based/cachable_entry.h"
 #include "table/format.h"
+#include "util/compression.h"
 
 namespace ROCKSDB_NAMESPACE {
 

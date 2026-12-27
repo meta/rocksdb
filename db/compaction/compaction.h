@@ -9,11 +9,32 @@
 
 #pragma once
 
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "db/dbformat.h"
 #include "db/snapshot_checker.h"
+#include "db/version_edit.h"
 #include "db/version_set.h"
 #include "memory/arena.h"
 #include "options/cf_options.h"
+#include "options/db_options.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/db.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/options.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/sst_partitioner.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table_properties.h"
+#include "rocksdb/types.h"
 #include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -114,6 +135,8 @@ class Compaction {
   // No copying allowed
   Compaction(const Compaction&) = delete;
   void operator=(const Compaction&) = delete;
+  Compaction(Compaction&&) = delete;
+  void operator=(Compaction&&) = delete;
 
   ~Compaction();
 
@@ -149,6 +172,14 @@ class Compaction {
   // Returns input version of the compaction
   Version* input_version() const { return input_version_; }
 
+  bool skip_missing_blob_files() const { return skip_missing_blob_files_; }
+
+  // Set before registering or running this compaction.
+  void SetSkipMissingBlobFiles(bool skip_missing_blob_files) {
+    assert(is_manual_compaction_ || !skip_missing_blob_files);
+    skip_missing_blob_files_ = skip_missing_blob_files;
+  }
+
   // Returns the ColumnFamilyData associated with the compaction.
   ColumnFamilyData* column_family_data() const { return cfd_; }
 
@@ -161,9 +192,17 @@ class Compaction {
     return inputs_[compaction_input_level][i];
   }
 
+  // Returns the atomic compaction unit boundary of each file in
+  // input_levels(compaction_input_level), in the same order. The list is empty
+  // for L0, which has no atomic compaction units. The LevelIterator that reads
+  // a non-L0 input level indexes this list with a position in input_levels(),
+  // so the two lists must stay in step when files are filtered out.
   const std::vector<AtomicCompactionUnitBoundary>* boundaries(
       size_t compaction_input_level) const {
     assert(compaction_input_level < inputs_.size());
+    if (!kept_input_boundaries_.empty()) {
+      return &kept_input_boundaries_[compaction_input_level];
+    }
     return &inputs_[compaction_input_level].atomic_compaction_unit_boundaries;
   }
 
@@ -269,6 +308,13 @@ class Compaction {
   // Does this compaction include all sst files?
   bool is_full_compaction() const { return is_full_compaction_; }
 
+  bool separate_remote_compaction_pool_selected() const {
+    return separate_remote_compaction_pool_selected_;
+  }
+  void SetSeparateRemoteCompactionPoolSelected(bool selected) {
+    separate_remote_compaction_pool_selected_ = selected;
+  }
+
   // Was this compaction triggered manually by the client?
   bool is_manual_compaction() const { return is_manual_compaction_; }
 
@@ -345,6 +391,16 @@ class Compaction {
   // PRE: input version has been set.
   bool DoesInputReferenceBlobFiles() const;
 
+  // Returns true iff this compaction replaces references to blob files missing
+  // from its input Version (see MissingBlobRepairIterator): with
+  // skip_missing_blob_files(), references to any such blob file; otherwise
+  // references to blob files recorded as dropped in the input Version (see
+  // VersionStorageInfo::GetDroppedBlobFiles()), when an input file might
+  // reference one.
+  //
+  // PRE: input version has been set.
+  bool RepairsMissingBlobReferences() const;
+
   // test function to validate the functionality of IsBottommostLevel()
   // function -- determines if compaction with inputs and storage is bottommost
   static bool TEST_IsBottommostLevel(
@@ -397,7 +453,8 @@ class Compaction {
   // Both smallest_key and largest_key include timestamps if user-defined
   // timestamp is enabled.
   bool OverlapProximalLevelOutputRange(const Slice& smallest_key,
-                                       const Slice& largest_key) const;
+                                       const Slice& largest_key,
+                                       bool range_limit_exclusive) const;
 
   // For testing purposes, check that a key is within proximal level
   // output range for per_key_placement feature, which is safe to place the key
@@ -420,6 +477,18 @@ class Compaction {
   // 3. Default write temperature
   Temperature GetOutputTemperature(bool is_proximal_level = false) const;
 
+  // The output temperature of a compaction with these options and output
+  // temperature override (kUnknown for none), by the rules above.
+  // `last_level_output` is whether the output goes to the last level and not
+  // to the proximal level.
+  static Temperature ComputeOutputTemperature(
+      const MutableCFOptions& mutable_cf_options,
+      Temperature output_temperature_override, bool last_level_output);
+
+  Temperature output_temperature_override() const {
+    return output_temperature_override_;
+  }
+
   uint32_t max_subcompactions() const { return max_subcompactions_; }
 
   bool enable_blob_garbage_collection() const {
@@ -437,8 +506,8 @@ class Compaction {
                                      const InternalKey* end) const;
 
   // start and end are sub compact range. Null if no boundary.
-  // This is used to filter out some input files' ancester's time range.
-  uint64_t MinInputFileOldestAncesterTime(const InternalKey* start,
+  // This is used to filter out some input files' ancestor's time range.
+  uint64_t MinInputFileOldestAncestorTime(const InternalKey* start,
                                           const InternalKey* end) const;
   // Return the minimum epoch number among
   // input files' associated with this compaction
@@ -528,7 +597,7 @@ class Compaction {
 
   // Get the atomic file boundaries for all files in the compaction. Necessary
   // in order to avoid the scenario described in
-  // https://github.com/facebook/rocksdb/pull/4432#discussion_r221072219 and
+  // https://github.com/meta/rocksdb/pull/4432#discussion_r221072219 and
   // plumb down appropriate key boundaries to RangeDelAggregator during
   // compaction.
   static std::vector<CompactionInputFiles> PopulateWithAtomicBoundaries(
@@ -600,15 +669,25 @@ class Compaction {
   // All files from inputs_ that are filtered.
   std::vector<std::vector<FileMetaData*>> filtered_input_levels_;
 
+  // The atomic compaction unit boundaries of the kept files of each input
+  // level, in the order of input_levels_. Each kept file keeps the boundary of
+  // its unit in inputs_. FilterInputsForCompactionIterator() fills one list per
+  // input level when it checks files against a standalone range deletion. The
+  // vector is empty when that check does not run, and boundaries() then returns
+  // the lists in inputs_.
+  std::vector<std::vector<AtomicCompactionUnitBoundary>> kept_input_boundaries_;
+
   const double score_;  // score that was used to pick this compaction.
 
   // Is this compaction creating a file in the bottom most level?
   const bool bottommost_level_;
   // Does this compaction include all sst files?
   const bool is_full_compaction_;
+  bool separate_remote_compaction_pool_selected_ = false;
 
   // Is this compaction requested by the client?
   const bool is_manual_compaction_;
+  bool skip_missing_blob_files_ = false;
 
   // The data with timestamp > trim_ts_ will be removed
   const std::string trim_ts_;

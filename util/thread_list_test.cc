@@ -5,6 +5,7 @@
 
 #include <condition_variable>
 #include <mutex>
+#include <string>
 
 #include "monitoring/thread_status_updater.h"
 #include "rocksdb/db.h"

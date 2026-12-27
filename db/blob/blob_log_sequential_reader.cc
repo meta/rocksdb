@@ -6,8 +6,16 @@
 
 #include "db/blob/blob_log_sequential_reader.h"
 
+#include <cassert>
+#include <cstddef>
+#include <utility>
+
 #include "file/random_access_file_reader.h"
 #include "monitoring/statistics_impl.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/system_clock.h"
 #include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -18,6 +26,7 @@ BlobLogSequentialReader::BlobLogSequentialReader(
     : file_(std::move(file_reader)),
       clock_(clock),
       statistics_(statistics),
+      header_buf_(),
       next_byte_(0) {}
 
 BlobLogSequentialReader::~BlobLogSequentialReader() = default;
@@ -29,7 +38,7 @@ Status BlobLogSequentialReader::ReadSlice(uint64_t size, Slice* slice,
 
   StopWatch read_sw(clock_, statistics_, BLOB_DB_BLOB_FILE_READ_MICROS);
   // TODO: rate limit `BlobLogSequentialReader` reads (it appears unused?)
-  Status s = file_->Read(IOOptions(), next_byte_, static_cast<size_t>(size),
+  Status s = file_->Read(next_byte_, static_cast<size_t>(size), IOOptions(),
                          slice, buf, nullptr);
   next_byte_ += size;
   if (!s.ok()) {

@@ -5,7 +5,15 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
 #include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
+#include "rocksdb/types.h"
 #include "util/gflags_compat.h"
 #include "util/random.h"
 

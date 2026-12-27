@@ -5,11 +5,13 @@
 
 #pragma once
 
+#include <cstdarg>
 #include <ctime>
 
 #include "memory/arena.h"
 #include "port/sys_time.h"
 #include "rocksdb/env.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {

@@ -46,6 +46,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "db/column_family.h"
@@ -231,16 +232,30 @@ WriteBatch::WriteBatch(WriteBatch&& src) noexcept
 
 WriteBatch& WriteBatch::operator=(const WriteBatch& src) {
   if (&src != this) {
-    this->~WriteBatch();
-    new (this) WriteBatch(src);
+    *this = WriteBatch(src);
   }
   return *this;
 }
 
-WriteBatch& WriteBatch::operator=(WriteBatch&& src) {
+WriteBatch& WriteBatch::operator=(WriteBatch&& src) noexcept {
   if (&src != this) {
-    this->~WriteBatch();
-    new (this) WriteBatch(std::move(src));
+    // Same end state as WriteBatch(WriteBatch&&), which leaves the other
+    // members at their defaults.
+    save_points_ = std::move(src.save_points_);
+    wal_term_point_ = src.wal_term_point_;
+    is_latest_persistent_state_ = false;
+    needs_in_place_update_ts_ = false;
+    has_key_with_ts_ = false;
+    content_flags_.store(src.content_flags_.load(std::memory_order_relaxed),
+                         std::memory_order_relaxed);
+    max_bytes_ = src.max_bytes_;
+    prot_info_ = std::move(src.prot_info_);
+    default_cf_ts_sz_ = src.default_cf_ts_sz_;
+    track_timestamp_size_ = false;
+    cf_id_to_ts_sz_.clear();
+    // Not `rep_ = std::move(src.rep_)`, which can keep the old buffer in
+    // `rep_` or hand it to `src`. The temporary frees it.
+    std::string(std::move(src.rep_)).swap(rep_);
   }
   return *this;
 }
@@ -534,7 +549,10 @@ Status WriteBatchInternal::Iterate(const WriteBatch* wb,
   bool whole_batch =
       (begin == WriteBatchInternal::kHeader) && (end == wb->rep_.size());
 
-  Slice key, value, blob, xid;
+  Slice key;
+  Slice value;
+  Slice blob;
+  Slice xid;
   uint64_t write_unix_time = 0;
 
   // Sometimes a sub-batch starts with a Noop. We want to exclude such Noops as
@@ -1090,7 +1108,7 @@ Status WriteBatchInternal::PutEntity(WriteBatch* b, uint32_t column_family_id,
   WideColumnsHelper::SortColumns(sorted_columns);
 
   std::string entity;
-  const Status s = WideColumnSerialization::Serialize(sorted_columns, entity);
+  Status s = WideColumnSerialization::Serialize(sorted_columns, entity);
   if (!s.ok()) {
     return s;
   }
@@ -1869,8 +1887,8 @@ void WriteBatch::SetSavePoint() {
     save_points_.reset(new SavePoints());
   }
   // Record length and count of current batch of writes.
-  save_points_->stack.push(SavePoint(
-      GetDataSize(), Count(), content_flags_.load(std::memory_order_relaxed)));
+  save_points_->stack.emplace(GetDataSize(), Count(),
+                              content_flags_.load(std::memory_order_relaxed));
 }
 
 Status WriteBatch::RollbackToSavePoint() {
@@ -1930,7 +1948,10 @@ Status WriteBatch::VerifyChecksum() const {
   }
   Slice input(rep_.data() + WriteBatchInternal::kHeader,
               rep_.size() - WriteBatchInternal::kHeader);
-  Slice key, value, blob, xid;
+  Slice key;
+  Slice value;
+  Slice blob;
+  Slice xid;
   char tag = 0;
   uint32_t column_family = 0;  // default
   Status s;
@@ -2037,6 +2058,8 @@ class MemTableInserter : public WriteBatch::Handler {
   size_t prot_info_idx_;
 
   bool* has_valid_writes_;
+  // Optional; see WriteBatchInternal::InsertInto() for the contract.
+  std::unordered_set<uint32_t>* selected_cf_ids_;
   // On some (!) platforms just default creating
   // a map is too expensive in the Write() path as they
   // cause memory allocations though unused.
@@ -2138,7 +2161,8 @@ class MemTableInserter : public WriteBatch::Handler {
                    bool concurrent_memtable_writes,
                    const WriteBatch::ProtectionInfo* prot_info,
                    bool* has_valid_writes = nullptr, bool seq_per_batch = false,
-                   bool batch_per_txn = true, bool hint_per_batch = false)
+                   bool batch_per_txn = true, bool hint_per_batch = false,
+                   std::unordered_set<uint32_t>* selected_cf_ids = nullptr)
       : sequence_(_sequence),
         cf_mems_(cf_mems),
         flush_scheduler_(flush_scheduler),
@@ -2152,6 +2176,7 @@ class MemTableInserter : public WriteBatch::Handler {
         prot_info_(prot_info),
         prot_info_idx_(0),
         has_valid_writes_(has_valid_writes),
+        selected_cf_ids_(selected_cf_ids),
         rebuilding_trx_(nullptr),
         rebuilding_trx_seq_(0),
         seq_per_batch_(seq_per_batch),
@@ -2189,6 +2214,8 @@ class MemTableInserter : public WriteBatch::Handler {
 
   MemTableInserter(const MemTableInserter&) = delete;
   MemTableInserter& operator=(const MemTableInserter&) = delete;
+  MemTableInserter(MemTableInserter&&) = delete;
+  MemTableInserter& operator=(MemTableInserter&&) = delete;
 
   // The batch seq is regularly restarted; In normal mode it is set when
   // MemTableInserter is constructed in the write thread and in recovery mode it
@@ -2262,6 +2289,11 @@ class MemTableInserter : public WriteBatch::Handler {
 
     if (has_valid_writes_ != nullptr) {
       *has_valid_writes_ = true;
+    }
+
+    // Recovery only; null on the write path.
+    if (UNLIKELY(selected_cf_ids_ != nullptr)) {
+      selected_cf_ids_->insert(column_family_id);
     }
 
     if (log_number_ref_ > 0) {
@@ -3330,12 +3362,14 @@ Status WriteBatchInternal::InsertInto(
     TrimHistoryScheduler* trim_history_scheduler,
     bool ignore_missing_column_families, uint64_t log_number, DB* db,
     bool concurrent_memtable_writes, SequenceNumber* next_seq,
-    bool* has_valid_writes, bool seq_per_batch, bool batch_per_txn) {
+    bool* has_valid_writes, bool seq_per_batch, bool batch_per_txn,
+    std::unordered_set<uint32_t>* selected_cf_ids) {
   MemTableInserter inserter(Sequence(batch), memtables, flush_scheduler,
                             trim_history_scheduler,
                             ignore_missing_column_families, log_number, db,
                             concurrent_memtable_writes, batch->prot_info_.get(),
-                            has_valid_writes, seq_per_batch, batch_per_txn);
+                            has_valid_writes, seq_per_batch, batch_per_txn,
+                            false /* hint_per_batch */, selected_cf_ids);
   Status s = batch->Iterate(&inserter);
   if (next_seq != nullptr) {
     *next_seq = inserter.sequence();

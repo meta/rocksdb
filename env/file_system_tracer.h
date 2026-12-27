@@ -5,7 +5,16 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/system_clock.h"
 #include "trace_replay/io_tracer.h"
 
@@ -25,10 +34,16 @@ class FileSystemTracingWrapper : public FileSystemWrapper {
         io_tracer_(io_tracer),
         clock_(SystemClock::Default().get()) {}
 
-  ~FileSystemTracingWrapper() override {}
+  ~FileSystemTracingWrapper() override = default;
 
   static const char* kClassName() { return "FileSystemTracing"; }
   const char* Name() const override { return kClassName(); }
+
+  // Tracing does not change what the target does with a file, so this wrapper
+  // keeps every property of FileOpenContract::kAtomicReplaceOnClose.
+  bool SupportsAtomicReplaceOnClose() const override {
+    return target()->SupportsAtomicReplaceOnClose();
+  }
 
   IOStatus NewSequentialFile(const std::string& fname,
                              const FileOptions& file_opts,
@@ -144,7 +159,7 @@ class FSSequentialFileTracingWrapper : public FSSequentialFileOwnerWrapper {
         clock_(SystemClock::Default().get()),
         file_name_(file_name) {}
 
-  ~FSSequentialFileTracingWrapper() override {}
+  ~FSSequentialFileTracingWrapper() override = default;
 
   IOStatus Read(size_t n, const IOOptions& options, Slice* result,
                 char* scratch, IODebugContext* dbg) override;
@@ -214,7 +229,7 @@ class FSRandomAccessFileTracingWrapper : public FSRandomAccessFileOwnerWrapper {
         clock_(SystemClock::Default().get()),
         file_name_(file_name) {}
 
-  ~FSRandomAccessFileTracingWrapper() override {}
+  ~FSRandomAccessFileTracingWrapper() override = default;
 
   IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
                 Slice* result, char* scratch,
@@ -305,7 +320,7 @@ class FSWritableFileTracingWrapper : public FSWritableFileOwnerWrapper {
         clock_(SystemClock::Default().get()),
         file_name_(file_name) {}
 
-  ~FSWritableFileTracingWrapper() override {}
+  ~FSWritableFileTracingWrapper() override = default;
 
   IOStatus Append(const Slice& data, const IOOptions& options,
                   IODebugContext* dbg) override;
@@ -402,7 +417,7 @@ class FSRandomRWFileTracingWrapper : public FSRandomRWFileOwnerWrapper {
         clock_(SystemClock::Default().get()),
         file_name_(file_name) {}
 
-  ~FSRandomRWFileTracingWrapper() override {}
+  ~FSRandomRWFileTracingWrapper() override = default;
 
   IOStatus Write(uint64_t offset, const Slice& data, const IOOptions& options,
                  IODebugContext* dbg) override;

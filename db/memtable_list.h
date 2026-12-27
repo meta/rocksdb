@@ -5,24 +5,47 @@
 //
 #pragma once
 
+#include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <limits>
 #include <list>
+#include <memory>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
+#include "db/dbformat.h"
 #include "db/logs_with_prep_tracker.h"
+#include "db/lookup_key.h"
 #include "db/memtable.h"
+#include "db/merge_context.h"
 #include "db/range_del_aggregator.h"
+#include "db/read_callback.h"
+#include "db/seqno_to_time_mapping.h"
+#include "db/version_edit.h"
 #include "file/filename.h"
 #include "logging/log_buffer.h"
+#include "memory/arena.h"
 #include "monitoring/instrumented_mutex.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
+#include "rocksdb/file_system.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/status.h"
 #include "rocksdb/types.h"
+#include "rocksdb/wide_columns.h"
+#include "table/get_context.h"
+#include "table/internal_iterator.h"
 #include "util/autovector.h"
+#include "util/cast_util.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -285,6 +308,12 @@ class MemTableList {
     current_->Ref();
   }
 
+  // No copying allowed
+  MemTableList(const MemTableList&) = delete;
+  MemTableList& operator=(const MemTableList&) = delete;
+  MemTableList(MemTableList&&) = delete;
+  MemTableList& operator=(MemTableList&&) = delete;
+
   // Should not delete MemTableList without making sure MemTableList::current()
   // is Unref()'d.
   ~MemTableList() {
@@ -399,14 +428,22 @@ class MemTableList {
   // the unflushed mem-tables.
   size_t ApproximateUnflushedMemTablesMemoryUsage();
 
+  // Returns the memory charged to the WriteBufferManager by unflushed
+  // memtables.
+  size_t WBMTrackedUnflushedMemTablesMemoryUsage() const;
+
+  // Returns WBM-tracked memory for immutable memtables whose flush has not
+  // started. Requires the DB mutex, like the other MemTableList accessors.
+  size_t WBMTrackedUnstartedMemTablesMemoryUsage() const;
+
   // Returns an estimate of the timestamp of the earliest key.
   uint64_t ApproximateOldestKeyTime() const;
 
-  // Request a flush of all existing memtables to storage.  This will
-  // cause future calls to IsFlushPending() to return true if this list is
-  // non-empty (regardless of the min_write_buffer_number_to_merge
-  // parameter). This flush request will persist until the next time
-  // PickMemtablesToFlush() is called.
+  // Request a flush of all existing memtables to storage. This will cause
+  // future calls to IsFlushPending() to return true if this list is non-empty
+  // (regardless of the min_write_buffer_number_to_merge parameter). This flush
+  // request will persist until PickMemtablesToFlush() has picked all unstarted
+  // memtables.
   void FlushRequested() {
     flush_requested_ = true;
     // If there are some memtables stored in imm() that don't trigger
@@ -436,19 +473,27 @@ class MemTableList {
         expected, false, std::memory_order_relaxed, std::memory_order_relaxed);
   }
 
-  // Copying allowed
-  // MemTableList(const MemTableList&);
-  // void operator=(const MemTableList&);
-
   size_t* current_memory_usage() { return &current_memory_usage_; }
 
   // Returns the WAL number of the oldest WAL that contains a prepared
-  // transaction that corresponds to the content in this MemTableList,
-  // after memtables listed in `memtables_to_flush` are flushed and their
-  // status is persisted in manifest.
+  // transaction that corresponds to the content in this MemTableList, skipping
+  // memtables counted as committed by `newest_committed_memtables` (see
+  // HasMemTableNotCommitted()).
   uint64_t PrecomputeMinLogContainingPrepSection(
-      const std::unordered_set<ReadOnlyMemTable*>* memtables_to_flush =
-          nullptr) const;
+      const autovector<const ReadOnlyMemTable*>& newest_committed_memtables)
+      const;
+
+  // Returns whether a memtable in the list does not have its flush committed
+  // to the MANIFEST, counting as committed the memtables up to and including
+  // one in `newest_committed_memtables`. Memtables commit oldest first, so if
+  // one of them is committed, so are the older ones. A memtable whose flush
+  // has completed but is not committed can still hold data that needs a WAL,
+  // even when it was sealed in the same WAL as the memtable before it. For
+  // example, a 2PC commit written without the WAL needs the WAL of its
+  // prepare.
+  // REQUIRES: db mutex held.
+  bool HasMemTableNotCommitted(const autovector<const ReadOnlyMemTable*>&
+                                   newest_committed_memtables) const;
 
   uint64_t GetEarliestMemTableID() const {
     auto& memlist = current_->memlist_;
@@ -510,18 +555,25 @@ class MemTableList {
     }
   }
 
-  // Used only by DBImplSecondary during log replay.
-  // Remove memtables whose data were written before the WAL with log_number
-  // was created, i.e. mem->GetNextLogNumber() <= log_number. The memtables are
-  // not freed, but put into a vector for future deref and reclamation.
+  // Used only by secondary and follower instances, which collect memtables by
+  // the log number that follows their contents rather than by flushing them.
+  // Scanning from the oldest memtable, removes those with
+  // mem->GetNextLogNumber() <= log_number and stops at the first one without,
+  // so a memtable is kept while an older one is. The memtables are not freed,
+  // but put into a vector for future deref and reclamation.
   void RemoveOldMemTables(uint64_t log_number,
                           autovector<ReadOnlyMemTable*>* to_delete);
 
-  // This API is only used by atomic date replacement. To get an edit for
-  // dropping the current `MemTableListVersion`.
-  VersionEdit GetEditForDroppingCurrentVersion(
-      const ColumnFamilyData* cfd, VersionSet* vset,
-      LogsWithPrepTracker* prep_tracker) const;
+  // Returns whether RemoveOldMemTables(log_number) would remove anything, so
+  // that a caller can skip the call and the bookkeeping that follows it. O(1):
+  // the scan stops at the oldest memtable that does not qualify, so only the
+  // oldest one can decide this.
+  //
+  // REQUIRES: db mutex held.
+  bool HasOldMemTablesToRemove(uint64_t log_number) const {
+    const auto& memlist = current_->memlist_;
+    return !memlist.empty() && memlist.back()->GetNextLogNumber() <= log_number;
+  }
 
  private:
   friend Status InstallMemtableAtomicFlushResults(

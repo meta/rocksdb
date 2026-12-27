@@ -10,9 +10,15 @@
 
 #pragma once
 
+#include <vector>
+
 #include "db/compaction/compaction.h"
 #include "db/compaction/subcompaction_state.h"
 #include "db/internal_stats.h"
+#include "rocksdb/compaction_job_stats.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
 
 // Data structures used for compaction_job and compaction_service_job which has
 // the list of sub_compact_states and the aggregated information for the

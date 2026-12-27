@@ -6,8 +6,13 @@
 
 #include "util/udt_util.h"
 
+#include <optional>
+
 #include "db/dbformat.h"
+#include "db/wide/wide_column_serialization.h"
+#include "db/write_batch_internal.h"
 #include "rocksdb/types.h"
+#include "rocksdb/wide_columns.h"
 #include "util/coding.h"
 #include "util/write_batch_util.h"
 
@@ -446,7 +451,8 @@ void GetU64CutoffTsFromFullHistoryTsLow(Slice* full_history_ts_low,
 std::tuple<OptSlice, OptSlice> MaybeAddTimestampsToRange(
     const OptSlice& start, const OptSlice& end, size_t ts_sz,
     std::string* start_with_ts, std::string* end_with_ts, bool exclusive_end) {
-  OptSlice ret_start, ret_end;
+  OptSlice ret_start;
+  OptSlice ret_end;
   if (start) {
     if (ts_sz == 0) {
       ret_start = *start;

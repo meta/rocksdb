@@ -18,15 +18,228 @@
 #include "file/random_access_file_reader.h"
 #include "logging/logging.h"
 #include "monitoring/statistics_impl.h"
+#include "options/options_helper.h"
 #include "table/merging_iterator.h"
 #include "table/prepared_file_info.h"
 #include "table/sst_file_writer_collectors.h"
 #include "table/table_builder.h"
 #include "table/unique_id_impl.h"
 #include "test_util/sync_point.h"
+#include "util/cast_util.h"
 #include "util/udt_util.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+uint64_t ResolveExternalFileTime(const std::string& file_path,
+                                 const char* time_name, uint64_t carried_time,
+                                 uint64_t now, Logger* info_log) {
+  if (carried_time == 0) {
+    return now;
+  }
+  if (now != 0 && carried_time > now) {
+    ROCKS_LOG_WARN(info_log,
+                   "External file %s has %s %" PRIu64
+                   " later than current time %" PRIu64 "; using current time",
+                   file_path.c_str(), time_name, carried_time, now);
+    return now;
+  }
+  return carried_time;
+}
+}  // namespace
+
+void ResolveExternalFileTimes(const std::string& file_path,
+                              uint64_t carried_file_creation_time,
+                              uint64_t carried_oldest_ancestor_time,
+                              uint64_t now, Logger* info_log,
+                              uint64_t* file_creation_time,
+                              uint64_t* oldest_ancestor_time) {
+  *file_creation_time =
+      ResolveExternalFileTime(file_path, "file_creation_time",
+                              carried_file_creation_time, now, info_log);
+  if (carried_oldest_ancestor_time == kUnknownOldestAncestorTime) {
+    *oldest_ancestor_time = *file_creation_time;
+  } else {
+    *oldest_ancestor_time =
+        ResolveExternalFileTime(file_path, "oldest ancestor time",
+                                carried_oldest_ancestor_time, now, info_log);
+  }
+}
+
+Status CheckExternalFileNotTooOld(const std::string& file_path,
+                                  uint64_t file_creation_time,
+                                  const TableProperties& table_properties,
+                                  uint64_t now,
+                                  CompactionStyle compaction_style,
+                                  const MutableCFOptions& mutable_cf_options,
+                                  Logger* info_log) {
+  const char* limit_name;
+  uint64_t max_age;
+  const char* judged_time_name = "file_creation_time";
+  uint64_t judged_time = file_creation_time;
+  switch (compaction_style) {
+    case kCompactionStyleLevel:
+    case kCompactionStyleUniversal:
+      limit_name = "periodic_compaction_seconds";
+      max_age = mutable_cf_options.periodic_compaction_seconds;
+      break;
+    case kCompactionStyleFIFO:
+      limit_name = "ttl";
+      max_age = mutable_cf_options.ttl;
+      // Estimate when the newest data was written, as FIFO TTL compaction
+      // does (FIFOCompactionPicker::PickTTLCompaction()), so that a file it
+      // would treat as expired is rejected
+      if (table_properties.newest_key_time != kUnknownNewestKeyTime) {
+        judged_time_name = "newest_key_time";
+        judged_time = table_properties.newest_key_time;
+      } else if (table_properties.oldest_ancestor_time !=
+                 kUnknownOldestAncestorTime) {
+        judged_time_name = "oldest_ancestor_time";
+        judged_time = table_properties.oldest_ancestor_time;
+      }
+      break;
+    default:
+      return Status::OK();
+  }
+  if (judged_time == 0 || judged_time >= now) {
+    return Status::OK();
+  }
+  const uint64_t age = now - judged_time;
+  if (max_age == 0 || age <= max_age) {
+    return Status::OK();
+  }
+  std::string msg =
+      "External file " + file_path + " is too old: " + judged_time_name +
+      " is " + std::to_string(age) + " seconds ago, exceeding " + limit_name +
+      "=" + std::to_string(max_age) + " (reject_too_old_file)";
+  ROCKS_LOG_WARN(info_log, "%s", msg.c_str());
+  return Status::InvalidArgument(msg);
+}
+
+bool ExternalSstFileIngestionJob::SupportsAtomicReplaceRangeTombstone() const {
+  return cfd_->is_delete_range_supported() &&
+         cfd_->ioptions().compaction_style == kCompactionStyleUniversal &&
+         ingestion_options_.allow_global_seqno &&
+         !ingestion_options_.allow_db_generated_files &&
+         !ingestion_options_.snapshot_consistency &&
+         ucmp_->timestamp_size() == 0;
+}
+
+bool ExternalSstFileIngestionJob::CanUseAtomicReplaceRangeTombstone(
+    const std::optional<RangeOpt>& atomic_replace_range) const {
+  return atomic_replace_range.has_value() &&
+         atomic_replace_range->start.has_value() &&
+         atomic_replace_range->limit.has_value() &&
+         SupportsAtomicReplaceRangeTombstone() &&
+         !ingestion_options_.fail_if_not_bottommost_level;
+}
+
+bool ExternalSstFileIngestionJob::HasPartialOverlap(
+    const VersionStorageInfo* vstorage) const {
+  assert(vstorage != nullptr);
+  assert(atomic_replace_range_.has_value());
+  assert(!atomic_replace_range_->unset());
+  for (int level = 0; level < cfd_->NumberLevels(); ++level) {
+    for (const auto* file : vstorage->LevelFiles(level)) {
+      if (file_range_checker_.Overlaps(*atomic_replace_range_, file->smallest,
+                                       file->largest) &&
+          !file_range_checker_.Contains(*atomic_replace_range_, file->smallest,
+                                        file->largest)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+size_t ExternalSstFileIngestionJob::NumFilesToPrepare(
+    size_t num_external_files,
+    const std::optional<RangeOpt>& atomic_replace_range) const {
+  return num_external_files +
+         static_cast<size_t>(
+             CanUseAtomicReplaceRangeTombstone(atomic_replace_range));
+}
+
+Status ExternalSstFileIngestionJob::PrepareAtomicReplaceRangeTombstone(
+    const Slice& start, const Slice& limit, uint64_t file_number,
+    SuperVersion* super_version) {
+  assert(cfd_->is_delete_range_supported());
+  assert(cfd_->ioptions().compaction_style == kCompactionStyleUniversal);
+  assert(ingestion_options_.allow_global_seqno);
+  assert(!ingestion_options_.allow_db_generated_files);
+  assert(!ingestion_options_.fail_if_not_bottommost_level);
+  assert(!ingestion_options_.snapshot_consistency);
+  assert(ucmp_->timestamp_size() == 0);
+
+  const uint32_t path_id = 0;
+  const std::string file_path =
+      TableFileName(cfd_->ioptions().cf_paths, file_number, path_id);
+  ExternalSstFileInfo external_file_info;
+  Status status;
+  {
+    Options options(
+        BuildDBOptions(db_options_, mutable_db_options_),
+        BuildColumnFamilyOptions(cfd_->initial_cf_options(),
+                                 super_version->mutable_cf_options));
+    SstFileWriter writer(env_options_, options, ucmp_);
+    status = writer.Open(
+        file_path, super_version->mutable_cf_options.default_write_temperature);
+    if (status.ok()) {
+      status = writer.DeleteRange(start, limit);
+    }
+    if (status.ok()) {
+      status = writer.Finish(&external_file_info);
+    }
+  }
+  if (!status.ok()) {
+    fs_->DeleteFile(file_path, IOOptions(), nullptr).PermitUncheckedError();
+    return status;
+  }
+
+  IngestedFileInfo tombstone;
+  tombstone.file_temperature =
+      super_version->mutable_cf_options.default_write_temperature;
+  tombstone.prefetch_lmax_index_and_filter_blocks =
+      ingestion_options_.prefetch_lmax_index_and_filter_blocks;
+  status = GetIngestedFileInfo(file_path, file_number,
+                               external_file_info.prepared_file_info.get(),
+                               &tombstone, super_version);
+  if (!status.ok()) {
+    fs_->DeleteFile(file_path, IOOptions(), nullptr).PermitUncheckedError();
+    return status;
+  }
+
+  tombstone.internal_file_path = file_path;
+  // Written by this job directly into the DB directory
+  int64_t now = 0;
+  if (clock_->GetCurrentTime(&now).ok()) {
+    tombstone.db_ownership_start_time = lossless_cast<uint64_t>(now);
+  }
+  tombstone.copy_file = true;
+  tombstone.generated_for_ingestion = true;
+  tombstone.file_checksum = external_file_info.file_checksum;
+  tombstone.file_checksum_func_name =
+      external_file_info.file_checksum_func_name;
+  atomic_replace_range_tombstone_.emplace(std::move(tombstone));
+  return Status::OK();
+}
+
+void ExternalSstFileIngestionJob::ActivateAtomicReplaceRangeTombstone() {
+  assert(atomic_replace_range_tombstone_.has_value());
+  // Prepare rejects an empty external file list and verifies every input file
+  // is contained in the replacement range. The covering tombstone must
+  // therefore overlap at least one input file.
+  assert(!files_to_ingest_.empty());
+  file_batches_to_ingest_.clear();
+  files_to_ingest_.emplace_back(std::move(*atomic_replace_range_tombstone_));
+  std::rotate(files_to_ingest_.begin(), files_to_ingest_.end() - 1,
+              files_to_ingest_.end());
+  atomic_replace_range_tombstone_.reset();
+  atomic_replace_range_tombstone_active_ = true;
+  files_overlap_ = ComputeFilesOverlap(files_to_ingest_);
+  assert(files_overlap_);
+  DivideInputFilesIntoBatches();
+}
 
 Status ExternalSstFileIngestionJob::Prepare(
     const std::vector<std::string>& external_files_paths,
@@ -77,6 +290,21 @@ Status ExternalSstFileIngestionJob::Prepare(
       return Status::Corruption("Generated table have corrupted keys");
     }
 
+    if (ingestion_options_.reject_too_old_file) {
+      int64_t now = 0;
+      if (!clock_->GetCurrentTime(&now).ok()) {
+        now = 0;
+      }
+      status = CheckExternalFileNotTooOld(
+          file_path, file_to_ingest.table_properties.file_creation_time,
+          file_to_ingest.table_properties, lossless_cast<uint64_t>(now),
+          cfd_->ioptions().compaction_style, sv->mutable_cf_options,
+          db_options_.info_log.get());
+      if (!status.ok()) {
+        return status;
+      }
+    }
+
     files_to_ingest_.emplace_back(std::move(file_to_ingest));
   }
 
@@ -92,9 +320,15 @@ Status ExternalSstFileIngestionJob::Prepare(
     atomic_replace_range_.emplace();
 
     if (atomic_replace_range->start && atomic_replace_range->limit) {
+      if (ucmp_->CompareWithoutTimestamp(*atomic_replace_range->start,
+                                         *atomic_replace_range->limit) >= 0) {
+        return Status::InvalidArgument(
+            "Atomic replace range limit must be greater than start");
+      }
       // User keys to internal keys (with timestamps)
       const size_t ts_sz = ucmp_->timestamp_size();
-      std::string start_with_ts, limit_with_ts;
+      std::string start_with_ts;
+      std::string limit_with_ts;
       auto [start, limit] = MaybeAddTimestampsToRange(
           atomic_replace_range->start, atomic_replace_range->limit, ts_sz,
           &start_with_ts, &limit_with_ts);
@@ -102,8 +336,8 @@ Status ExternalSstFileIngestionJob::Prepare(
       assert(limit.has_value());
       atomic_replace_range_->smallest_internal_key.Set(
           *start, kMaxSequenceNumber, kValueTypeForSeek);
-      atomic_replace_range_->largest_internal_key.Set(
-          *limit, kMaxSequenceNumber, kValueTypeForSeek);
+      atomic_replace_range_->largest_internal_key =
+          RangeTombstone(*start, *limit, kMaxSequenceNumber).SerializeEndKey();
       // Check files to ingest against replace range
       for (size_t i = 0; i < num_files; i++) {
         if (!file_range_checker_.Contains(*atomic_replace_range_,
@@ -226,10 +460,28 @@ Status ExternalSstFileIngestionJob::Prepare(
       break;
     }
     f.internal_file_path = path_inside_db;
+    int64_t now = 0;
+    if (clock_->GetCurrentTime(&now).ok()) {
+      f.db_ownership_start_time = lossless_cast<uint64_t>(now);
+    }
     // Initialize the checksum information of ingested files.
     f.file_checksum = kUnknownFileChecksum;
     f.file_checksum_func_name = kUnknownFileChecksumFuncName;
     ingestion_path_ids.insert(f.fd.GetPathId());
+  }
+
+  if (status.ok() && CanUseAtomicReplaceRangeTombstone(atomic_replace_range) &&
+      HasPartialOverlap(sv->current->storage_info())) {
+    assert(atomic_replace_range->start.has_value());
+    assert(atomic_replace_range->limit.has_value());
+    status = PrepareAtomicReplaceRangeTombstone(*atomic_replace_range->start,
+                                                *atomic_replace_range->limit,
+                                                next_file_number, sv);
+    if (status.ok()) {
+      assert(atomic_replace_range_tombstone_.has_value());
+      ingestion_path_ids.insert(
+          atomic_replace_range_tombstone_->fd.GetPathId());
+    }
   }
 
   TEST_SYNC_POINT("ExternalSstFileIngestionJob::BeforeSyncDir");
@@ -249,28 +501,23 @@ Status ExternalSstFileIngestionJob::Prepare(
   }
   TEST_SYNC_POINT("ExternalSstFileIngestionJob::AfterSyncDir");
 
-  // Generate and check the sst file checksum. Note that, if
-  // IngestExternalFileOptions::write_global_seqno is true, we will not update
-  // the checksum information in the files_to_ingests_ here, since the file is
-  // updated with the new global_seqno. After global_seqno is updated, DB will
-  // generate the new checksum and store it in the Manifest. In all other cases
-  // if ingestion_options_.write_global_seqno == true and
-  // verify_file_checksum is false, we only check the checksum function name.
+  // Generate and check the SST file checksum.
   if (status.ok() && db_options_.file_checksum_gen_factory != nullptr) {
+    bool need_generate_file_checksum;
     if (ingestion_options_.verify_file_checksum == false &&
         files_checksums.size() == files_to_ingest_.size() &&
         files_checksum_func_names.size() == files_to_ingest_.size()) {
       // Only when verify_file_checksum == false and the checksum for ingested
       // files are provided, DB will use the provided checksum and does not
       // generate the checksum for ingested files.
-      need_generate_file_checksum_ = false;
+      need_generate_file_checksum = false;
     } else {
-      need_generate_file_checksum_ = true;
+      need_generate_file_checksum = true;
     }
     std::vector<std::string> generated_checksums;
     std::vector<std::string> generated_checksum_func_names;
     // Step 1: generate the checksum for ingested sst file.
-    if (need_generate_file_checksum_) {
+    if (need_generate_file_checksum) {
       for (size_t i = 0; i < files_to_ingest_.size(); i++) {
         std::string generated_checksum;
         std::string generated_checksum_func_name;
@@ -310,11 +557,9 @@ Status ExternalSstFileIngestionJob::Prepare(
                          status.ToString().c_str());
           break;
         }
-        if (ingestion_options_.write_global_seqno == false) {
-          files_to_ingest_[i].file_checksum = generated_checksum;
-          files_to_ingest_[i].file_checksum_func_name =
-              generated_checksum_func_name;
-        }
+        files_to_ingest_[i].file_checksum = generated_checksum;
+        files_to_ingest_[i].file_checksum_func_name =
+            generated_checksum_func_name;
         generated_checksums.push_back(generated_checksum);
         generated_checksum_func_names.push_back(generated_checksum_func_name);
       }
@@ -487,15 +732,19 @@ Status ExternalSstFileIngestionJob::NeedsFlush(bool* flush_needed,
   if (atomic_replace_range_.has_value() && atomic_replace_range_->unset()) {
     // For replacing whole CF, we can simply check whether memtable is empty
     *flush_needed = !super_version->mem->IsEmpty();
+    if (keep_replaced_version_) {
+      // The replaced Version must hold every write of this column family
+      // below the cutoff, and no flush of older data may install into the
+      // new Version later. So data in immutable memtables needs a flush too.
+      *flush_needed |= super_version->imm->NumNotFlushed() > 0;
+    }
   } else {
     autovector<UserKeyRange> ranges;
     if (atomic_replace_range_.has_value()) {
       assert(!atomic_replace_range_->smallest_internal_key.unset());
       assert(!atomic_replace_range_->largest_internal_key.unset());
       // NOTE: we already checked in Prepare() that the atomic_replace_range
-      // covers all the files_to_ingest
-      // FIXME: need to make upper bound key exclusive (not easy here because
-      // the existing internal APIs deal in inclusive upper bound user keys)
+      // covers all the files_to_ingest.
       ranges.emplace_back(
           atomic_replace_range_->smallest_internal_key.user_key(),
           atomic_replace_range_->largest_internal_key.user_key());
@@ -507,7 +756,8 @@ Status ExternalSstFileIngestionJob::NeedsFlush(bool* flush_needed,
       }
     }
     status = cfd_->RangesOverlapWithMemtables(
-        ranges, super_version, db_options_.allow_data_in_errors, flush_needed);
+        ranges, super_version, db_options_.allow_data_in_errors, flush_needed,
+        atomic_replace_range_.has_value() && !atomic_replace_range_->unset());
     if (!status.ok()) {
       ROCKS_LOG_WARN(db_options_.info_log,
                      "Failed to check ranges overlap with memtables: %s",
@@ -535,8 +785,12 @@ Status ExternalSstFileIngestionJob::Run() {
   // If column family is flushed after Prepare and before Run, we should have a
   // specific state of Memtables. The mutable Memtable should be empty, and the
   // immutable Memtable list should be empty.
-  if (flushed_before_run_ && (super_version->imm->NumNotFlushed() != 0 ||
-                              !super_version->mem->IsEmpty())) {
+  // A replacement that keeps the replaced Version needs empty memtables here
+  // even when no flush ran: the replaced Version must hold every write of
+  // this column family below the cutoff (see NeedsFlush()).
+  if ((flushed_before_run_ || keep_replaced_version_) &&
+      (super_version->imm->NumNotFlushed() != 0 ||
+       !super_version->mem->IsEmpty())) {
     return Status::TryAgain(
         "Inconsistent memtable state detected when flushed before run.");
   }
@@ -560,18 +814,45 @@ Status ExternalSstFileIngestionJob::Run() {
 
   bool force_global_seqno = false;
 
-  if (ingestion_options_.snapshot_consistency && !db_snapshots_->empty()) {
+  if (ingestion_options_.snapshot_consistency && !keep_replaced_version_) {
     // We need to assign a global sequence number to all the files even
-    // if the don't overlap with any ranges since we have snapshots
-    force_global_seqno = true;
+    // if they don't overlap with any ranges since we have snapshots. Snapshots
+    // whose readers detect a concurrent ingestion by themselves do not count
+    // (see SnapshotImpl::ignored_by_ingestion_).
+    force_global_seqno = db_snapshots_->AnySnapshotWhileNewBlocked();
   }
-  // It is safe to use this instead of LastAllocatedSequence since we are
-  // the only active writer, and hence they are equal
+  // No allocated sequence number is above this: the caller stopped all writes
+  // and, where writes allocate sequence numbers before they complete, synced
+  // LastSequence() with LastAllocatedSequence().
   SequenceNumber last_seqno = versions_->LastSequence();
   edit_.SetColumnFamily(cfd_->GetID());
+  if (keep_replaced_version_) {
+    // Every replacement reserves one new sequence number as its cutoff, also
+    // when no snapshot exists now. A snapshot can still be taken before the
+    // install: LogAndApply() releases the DB mutex for the MANIFEST write, and
+    // GetSnapshot() then gets the old last sequence number. That snapshot must
+    // read the old state after the install, so it needs an entry whose cutoff
+    // is above it. The files keep the base sequence number assignment of a
+    // whole-CF replacement: 0, unless they overlap each other, and then numbers
+    // after the cutoff. Routed reads at old snapshots never read the new files
+    // (see ColumnFamilyData::AddReplacedVersion()), so the files need no global
+    // sequence number, and files that do not overlap need no later bottommost
+    // compaction to zero their numbers. The MANIFEST edit records at least the
+    // cutoff as the last sequence number (AddFile() raises it for files with
+    // numbers after the cutoff), so the cutoff survives a reopen.
+    assert(atomic_replace_range_.has_value() && atomic_replace_range_->unset());
+    assert(!force_global_seqno);
+    replace_cutoff_ = last_seqno + 1;
+    last_seqno = replace_cutoff_;
+    edit_.SetLastSequence(replace_cutoff_);
+  }
 
   if (atomic_replace_range_.has_value()) {
-    auto* vstorage = super_version->current->storage_info();
+    // A grouped MANIFEST write can advance current before publishing its SV.
+    files_to_replace_version_ = cfd_->current();
+    files_to_replace_version_->Ref();
+    auto* vstorage = files_to_replace_version_->storage_info();
+    files_to_replace_.clear();
     if (atomic_replace_range_->unset()) {
       if (cfd_->compaction_picker()->IsCompactionInProgress()) {
         return Status::InvalidArgument(
@@ -579,17 +860,21 @@ Status ExternalSstFileIngestionJob::Run() {
       }
       for (int lvl = 0; lvl < cfd_->NumberLevels(); lvl++) {
         for (auto file : vstorage->LevelFiles(lvl)) {
-          // Set up to delete file to be replaced
-          edit_.DeleteFile(lvl, file->fd.GetNumber());
+          status = AddFileToReplace(lvl, file);
+          if (!status.ok()) {
+            return status;
+          }
         }
       }
     } else {
       assert(!atomic_replace_range_->smallest_internal_key.unset());
       assert(!atomic_replace_range_->largest_internal_key.unset());
+      bool has_partial_overlap = false;
       for (int lvl = 0; lvl < cfd_->NumberLevels(); lvl++) {
         if (cfd_->RangeOverlapWithCompaction(
                 atomic_replace_range_->smallest_internal_key.user_key(),
-                atomic_replace_range_->largest_internal_key.user_key(), lvl)) {
+                atomic_replace_range_->largest_internal_key.user_key(), lvl,
+                /*range_limit_exclusive=*/true)) {
           return Status::InvalidArgument(
               "Atomic replace range overlaps with pending compaction");
         }
@@ -598,27 +883,45 @@ Status ExternalSstFileIngestionJob::Run() {
                                            file->smallest, file->largest)) {
             if (file_range_checker_.Contains(*atomic_replace_range_,
                                              file->smallest, file->largest)) {
-              // Set up to delete file to be replaced
-              edit_.DeleteFile(lvl, file->fd.GetNumber());
+              status = AddFileToReplace(lvl, file);
+              if (!status.ok()) {
+                return status;
+              }
             } else {
-              // TODO: generate and ingest a tombstone file also
-              return Status::InvalidArgument(
-                  "Atomic replace range partially overlaps with existing file");
+              has_partial_overlap = true;
             }
           }
         }
+      }
+      if (has_partial_overlap) {
+        if (ingestion_options_.fail_if_not_bottommost_level &&
+            SupportsAtomicReplaceRangeTombstone()) {
+          return Status::TryAgain(
+              "Atomic replace range partially overlaps with an existing file, "
+              "so replacement files cannot all be ingested to Lmax");
+        }
+        if (!atomic_replace_range_tombstone_.has_value()) {
+          if (SupportsAtomicReplaceRangeTombstone()) {
+            return Status::TryAgain(
+                "Atomic replace range acquired a partial overlap after "
+                "preparation; retry ingestion");
+          }
+          return Status::InvalidArgument(
+              "Atomic replace range partially overlaps with existing file");
+        }
+        ActivateAtomicReplaceRangeTombstone();
       }
     }
   }
 
   // Find levels to ingest into
   std::optional<int> prev_batch_uppermost_level;
-  // batches at the front of file_batches_to_ingest_ contains older updates and
-  // are placed in smaller levels.
+  // Batches at the front contain older updates and are placed deeper in the
+  // LSM tree than later overlapping batches.
   for (auto& batch : file_batches_to_ingest_) {
     int batch_uppermost_level = 0;
-    status = AssignLevelsForOneBatch(batch, super_version, force_global_seqno,
-                                     &last_seqno, &batch_uppermost_level,
+    status = AssignLevelsForOneBatch(batch, force_global_seqno, &last_seqno,
+                                     &batch_uppermost_level,
                                      prev_batch_uppermost_level);
     if (!status.ok()) {
       ROCKS_LOG_WARN(db_options_.info_log,
@@ -635,9 +938,8 @@ Status ExternalSstFileIngestionJob::Run() {
 }
 
 Status ExternalSstFileIngestionJob::AssignLevelsForOneBatch(
-    FileBatchInfo& batch, SuperVersion* super_version, bool force_global_seqno,
-    SequenceNumber* last_seqno, int* batch_uppermost_level,
-    std::optional<int> prev_batch_uppermost_level) {
+    FileBatchInfo& batch, bool force_global_seqno, SequenceNumber* last_seqno,
+    int* batch_uppermost_level, std::optional<int> prev_batch_uppermost_level) {
   Status status;
   assert(batch_uppermost_level);
   *batch_uppermost_level = std::numeric_limits<int>::max();
@@ -648,15 +950,16 @@ Status ExternalSstFileIngestionJob::AssignLevelsForOneBatch(
       status = CheckLevelForIngestedBehindFile(file);
     } else {
       status = AssignLevelAndSeqnoForIngestedFile(
-          super_version, force_global_seqno, cfd_->ioptions().compaction_style,
-          *last_seqno, file, &assigned_seqno, prev_batch_uppermost_level);
+          force_global_seqno, cfd_->ioptions().compaction_style, *last_seqno,
+          file, &assigned_seqno, prev_batch_uppermost_level);
     }
 
     // Modify the smallest/largest internal key to include the sequence number
     // that we just learned. Only overwrite sequence number zero. There could
     // be a nonzero sequence number already to indicate a range tombstone's
     // exclusive endpoint.
-    ParsedInternalKey smallest_parsed, largest_parsed;
+    ParsedInternalKey smallest_parsed;
+    ParsedInternalKey largest_parsed;
     if (status.ok()) {
       status = ParseInternalKey(*(file->smallest_internal_key.rep()),
                                 &smallest_parsed, false /* log_err_key */);
@@ -704,23 +1007,17 @@ Status ExternalSstFileIngestionJob::AssignLevelsForOneBatch(
     }
     max_assigned_seqno_ = std::max(max_assigned_seqno_, assigned_seqno);
 
-    status = GenerateChecksumForIngestedFile(file);
-    if (!status.ok()) {
-      ROCKS_LOG_WARN(db_options_.info_log,
-                     "Failed to generate checksum for ingested file: %s",
-                     status.ToString().c_str());
-      return status;
-    }
-
-    // We use the import time as the ancester time. This is the time the data
-    // is written to the database.
     int64_t temp_current_time = 0;
-    uint64_t current_time = kUnknownFileCreationTime;
-    uint64_t oldest_ancester_time = kUnknownOldestAncesterTime;
+    uint64_t current_time = 0;
     if (clock_->GetCurrentTime(&temp_current_time).ok()) {
-      current_time = oldest_ancester_time =
-          static_cast<uint64_t>(temp_current_time);
+      current_time = static_cast<uint64_t>(temp_current_time);
     }
+    uint64_t file_creation_time = kUnknownFileCreationTime;
+    uint64_t oldest_ancestor_time = kUnknownOldestAncestorTime;
+    ResolveExternalFileTimes(
+        file->external_file_path, file->table_properties.file_creation_time,
+        file->table_properties.oldest_ancestor_time, current_time,
+        db_options_.info_log.get(), &file_creation_time, &oldest_ancestor_time);
     uint64_t tail_size = FileMetaData::CalculateTailSize(
         file->fd.GetFileSize(), file->table_properties);
 
@@ -742,7 +1039,7 @@ Status ExternalSstFileIngestionJob::AssignLevelsForOneBatch(
         file->fd.GetNumber(), file->fd.GetPathId(), file->fd.GetFileSize(),
         file->smallest_internal_key, file->largest_internal_key, smallest_seqno,
         largest_seqno, false, file->file_temperature, kInvalidBlobFileNumber,
-        oldest_ancester_time, current_time,
+        oldest_ancestor_time, file_creation_time,
         ingestion_options_.ingest_behind
             ? kReservedEpochNumberForFileIngestedBehind
             : cfd_->NewEpochNumber(),  // orders files ingested to L0
@@ -750,6 +1047,9 @@ Status ExternalSstFileIngestionJob::AssignLevelsForOneBatch(
         tail_size, file->user_defined_timestamps_persisted, "", "");
     f_metadata.temperature = file->file_temperature;
     f_metadata.marked_for_compaction = marked_for_compaction;
+    f_metadata.db_ownership_start_time = file->db_ownership_start_time;
+    f_metadata.data_file_provenance =
+        DataFileProvenanceForOrigin(DataFileProvenance::Origin::kIngestion);
     f_metadata.skip_index_and_filter_blocks_prefetch =
         !file->prefetch_lmax_index_and_filter_blocks &&
         file->picked_level == cfd_->NumberLevels() - 1;
@@ -842,13 +1142,42 @@ void ExternalSstFileIngestionJob::CreateEquivalentFileIngestingCompactions() {
   }
 }
 
+Status ExternalSstFileIngestionJob::AddFileToReplace(int level,
+                                                     FileMetaData* file) {
+  // Range checks against registered compactions do not cover every input
+  // file, e.g. inputs of a compaction outputting to a different level or
+  // files marked by DeleteFilesInRanges().
+  if (file->being_compacted) {
+    return Status::InvalidArgument(
+        "Atomic replace range overlaps with pending compaction");
+  }
+  edit_.DeleteFile(level, file->fd.GetNumber());
+  files_to_replace_.push_back(file);
+  return Status::OK();
+}
+
 void ExternalSstFileIngestionJob::RegisterRange() {
   for (const auto& c : file_ingesting_compactions_) {
     cfd_->compaction_picker()->RegisterCompaction(c);
   }
+  // Compaction pickers only skip files marked as being compacted. Universal
+  // compaction does not check range overlap for L0 outputs, so without this a
+  // compaction picked while LogAndApply() has released the DB mutex can take
+  // a replaced file as input and later fail to delete it from the LSM tree.
+  for (FileMetaData* f : files_to_replace_) {
+    assert(!f->being_compacted);
+    f->being_compacted = true;
+  }
+  files_to_replace_marked_ = true;
+  if (!files_to_replace_.empty()) {
+    cfd_->current()
+        ->storage_info()
+        ->RemoveFilesBeingCompactedFromCompactionCandidates();
+  }
 }
 
-void ExternalSstFileIngestionJob::UnregisterRange() {
+void ExternalSstFileIngestionJob::UnregisterRange(
+    bool restore_compaction_candidates) {
   for (const auto& c : file_ingesting_compactions_) {
     cfd_->compaction_picker()->UnregisterCompaction(c);
     delete c;
@@ -859,6 +1188,24 @@ void ExternalSstFileIngestionJob::UnregisterRange() {
     delete f;
   }
   compaction_input_metdatas_.clear();
+
+  if (files_to_replace_marked_) {
+    for (FileMetaData* f : files_to_replace_) {
+      assert(f->being_compacted);
+      f->being_compacted = false;
+    }
+    files_to_replace_marked_ = false;
+    if (restore_compaction_candidates && !files_to_replace_.empty()) {
+      cfd_->current()->storage_info()->ComputeCompactionScore(
+          cfd_->ioptions(), cfd_->GetLatestMutableCFOptions(),
+          cfd_->GetFullHistoryTsLow());
+    }
+  }
+  files_to_replace_.clear();
+  if (files_to_replace_version_ != nullptr) {
+    files_to_replace_version_->Unref();
+    files_to_replace_version_ = nullptr;
+  }
 }
 
 void ExternalSstFileIngestionJob::UpdateStats() {
@@ -927,9 +1274,27 @@ void ExternalSstFileIngestionJob::Cleanup(const Status& status) {
     // remove all the files we copied
     DeleteInternalFiles();
     files_overlap_ = false;
-  } else if (status.ok() && ingestion_options_.move_files) {
+  } else {
+    if (atomic_replace_range_tombstone_.has_value()) {
+      Status s =
+          fs_->DeleteFile(atomic_replace_range_tombstone_->internal_file_path,
+                          io_opts, nullptr);
+      if (!s.ok()) {
+        ROCKS_LOG_WARN(
+            db_options_.info_log,
+            "Failed to remove unused atomic replace range tombstone %s: %s",
+            atomic_replace_range_tombstone_->internal_file_path.c_str(),
+            s.ToString().c_str());
+      }
+      atomic_replace_range_tombstone_.reset();
+    }
+  }
+  if (status.ok() && ingestion_options_.move_files) {
     // The files were moved and added successfully, remove original file links
     for (IngestedFileInfo& f : files_to_ingest_) {
+      if (f.generated_for_ingestion) {
+        continue;
+      }
       Status s = fs_->DeleteFile(f.external_file_path, io_opts, nullptr);
       if (!s.ok()) {
         ROCKS_LOG_WARN(
@@ -955,6 +1320,19 @@ void ExternalSstFileIngestionJob::DeleteInternalFiles() {
                      f.internal_file_path.c_str(), s.ToString().c_str());
     }
   }
+  if (atomic_replace_range_tombstone_.has_value() &&
+      !atomic_replace_range_tombstone_->internal_file_path.empty()) {
+    Status s = fs_->DeleteFile(
+        atomic_replace_range_tombstone_->internal_file_path, io_opts, nullptr);
+    if (!s.ok()) {
+      ROCKS_LOG_WARN(
+          db_options_.info_log,
+          "AddFile() clean up for generated tombstone file %s failed : %s",
+          atomic_replace_range_tombstone_->internal_file_path.c_str(),
+          s.ToString().c_str());
+    }
+    atomic_replace_range_tombstone_.reset();
+  }
 }
 
 Status ExternalSstFileIngestionJob::ResetTableReader(
@@ -965,6 +1343,7 @@ Status ExternalSstFileIngestionJob::ResetTableReader(
   std::unique_ptr<FSRandomAccessFile> sst_file;
   FileOptions fo{env_options_};
   fo.temperature = file_to_ingest->file_temperature;
+  fo.file_checksum_func_name = kNoFileChecksumFuncName;
   Status status =
       fs_->NewRandomAccessFile(external_file, fo, &sst_file, nullptr);
   if (!status.ok()) {
@@ -1037,17 +1416,6 @@ Status ExternalSstFileIngestionJob::SanityCheckTableProperties(
 
     // Set the global sequence number
     file_to_ingest->original_seqno = DecodeFixed64(seqno_iter->second.c_str());
-    file_to_ingest->global_seqno_offset =
-        static_cast<size_t>(props.external_sst_file_global_seqno_offset);
-    // The on-disk offset is only needed if we will write the global seqno back
-    // into the file (write_global_seqno). The metadata fast-path does not open
-    // the file, and its in-memory table properties do not carry the offset
-    // (it is only computed while reading the file back); that is fine as long
-    // as write_global_seqno is not requested.
-    if (ingestion_options_.write_global_seqno &&
-        file_to_ingest->global_seqno_offset == 0) {
-      return Status::Corruption("Was not able to find file global seqno field");
-    }
   } else if (file_to_ingest->version == 1) {
     // SST file V1 should not have global seqno field
     assert(seqno_iter == uprops.end());
@@ -1061,7 +1429,6 @@ Status ExternalSstFileIngestionJob::SanityCheckTableProperties(
     // allow_db_generated_files is true
     assert(seqno_iter == uprops.end());
     file_to_ingest->original_seqno = 0;
-    file_to_ingest->global_seqno_offset = 0;
   } else {
     return Status::InvalidArgument("External file version " +
                                    std::to_string(file_to_ingest->version) +
@@ -1460,7 +1827,7 @@ Status ExternalSstFileIngestionJob::GetIngestedFileInfo(
 }
 
 Status ExternalSstFileIngestionJob::AssignLevelAndSeqnoForIngestedFile(
-    SuperVersion* sv, bool force_global_seqno, CompactionStyle compaction_style,
+    bool force_global_seqno, CompactionStyle compaction_style,
     SequenceNumber last_seqno, IngestedFileInfo* file_to_ingest,
     SequenceNumber* assigned_seqno,
     std::optional<int> prev_batch_uppermost_level) {
@@ -1511,17 +1878,23 @@ Status ExternalSstFileIngestionJob::AssignLevelAndSeqnoForIngestedFile(
       ingestion_options_.allow_db_generated_files
           ? cfd_->NumberLevels()
           : assigned_level_exclusive_end;
+  const bool is_generated_range_tombstone =
+      atomic_replace_range_tombstone_active_ &&
+      file_to_ingest->generated_for_ingestion;
   for (int lvl = 0; lvl < overlap_checking_exclusive_end; lvl++) {
     if (lvl > 0 && lvl < vstorage->base_level()) {
       continue;
     }
     if (lvl < assigned_level_exclusive_end &&
-        atomic_replace_range_.has_value()) {
+        atomic_replace_range_.has_value() &&
+        !atomic_replace_range_tombstone_active_) {
       target_level = lvl;
       continue;
     }
     if (cfd_->RangeOverlapWithCompaction(file_to_ingest->start_ukey,
-                                         file_to_ingest->limit_ukey, lvl)) {
+                                         file_to_ingest->limit_ukey, lvl,
+                                         /*range_limit_exclusive=*/
+                                         is_generated_range_tombstone)) {
       // We must use L0 or any level higher than `lvl` to be able to overwrite
       // the compaction output keys that we overlap with in this level, We also
       // need to assign this file a seqno to overwrite the compaction output
@@ -1530,7 +1903,7 @@ Status ExternalSstFileIngestionJob::AssignLevelAndSeqnoForIngestedFile(
       break;
     } else if (vstorage->NumLevelFiles(lvl) > 0) {
       bool overlap_with_level = false;
-      status = sv->current->OverlapWithLevelIterator(
+      status = cfd_->current()->OverlapWithLevelIterator(
           ro, env_options_, file_to_ingest->start_ukey,
           file_to_ingest->limit_ukey, lvl, &overlap_with_level);
       if (!status.ok()) {
@@ -1621,105 +1994,18 @@ Status ExternalSstFileIngestionJob::AssignGlobalSeqnoForIngestedFile(
     assert(seqno == 0);
     assert(file_to_ingest->original_seqno == 0);
   }
-  if (file_to_ingest->original_seqno == seqno) {
-    // This file already has the correct global seqno.
-    return Status::OK();
-  } else if (!ingestion_options_.allow_global_seqno) {
-    return Status::InvalidArgument("Global seqno is required, but disabled");
-  } else if (ingestion_options_.write_global_seqno &&
-             file_to_ingest->global_seqno_offset == 0) {
-    return Status::InvalidArgument(
-        "Trying to set global seqno for a file that don't have a global seqno "
-        "field");
-  }
-
-  if (ingestion_options_.write_global_seqno) {
-    // Determine if we can write global_seqno to a given offset of file.
-    // If the file system does not support random write, then we should not.
-    // Otherwise we should.
-    std::unique_ptr<FSRandomRWFile> rwfile;
-    Status status = fs_->NewRandomRWFile(file_to_ingest->internal_file_path,
-                                         env_options_, &rwfile, nullptr);
-    TEST_SYNC_POINT_CALLBACK("ExternalSstFileIngestionJob::NewRandomRWFile",
-                             &status);
-    if (status.ok()) {
-      FSRandomRWFilePtr fsptr(std::move(rwfile), io_tracer_,
-                              file_to_ingest->internal_file_path);
-      std::string seqno_val;
-      PutFixed64(&seqno_val, seqno);
-      status = fsptr->Write(file_to_ingest->global_seqno_offset, seqno_val,
-                            IOOptions(), nullptr);
-      if (!status.ok()) {
-        ROCKS_LOG_WARN(db_options_.info_log,
-                       "Failed to write global seqno to %s: %s",
-                       file_to_ingest->internal_file_path.c_str(),
-                       status.ToString().c_str());
-        return status;
-      }
-
-      if (status.ok()) {
-        TEST_SYNC_POINT("ExternalSstFileIngestionJob::BeforeSyncGlobalSeqno");
-        status = SyncIngestedFile(fsptr.get());
-        TEST_SYNC_POINT("ExternalSstFileIngestionJob::AfterSyncGlobalSeqno");
-        if (!status.ok()) {
-          ROCKS_LOG_WARN(db_options_.info_log,
-                         "Failed to sync ingested file %s after writing global "
-                         "sequence number: %s",
-                         file_to_ingest->internal_file_path.c_str(),
-                         status.ToString().c_str());
-        }
-      }
-      if (!status.ok()) {
-        return status;
-      }
-    } else if (!status.IsNotSupported()) {
-      ROCKS_LOG_WARN(
-          db_options_.info_log,
-          "Failed to open ingested file %s for random read/write: %s",
-          file_to_ingest->internal_file_path.c_str(),
-          status.ToString().c_str());
-      return status;
+  if (file_to_ingest->original_seqno != seqno) {
+    if (!ingestion_options_.allow_global_seqno) {
+      return Status::InvalidArgument("Global seqno is required, but disabled");
+    }
+    if (file_to_ingest->original_seqno != 0) {
+      return Status::InvalidArgument(
+          "External file global seqno does not match assigned seqno");
     }
   }
 
   file_to_ingest->assigned_seqno = seqno;
   return Status::OK();
-}
-
-IOStatus ExternalSstFileIngestionJob::GenerateChecksumForIngestedFile(
-    IngestedFileInfo* file_to_ingest) {
-  if (db_options_.file_checksum_gen_factory == nullptr ||
-      need_generate_file_checksum_ == false ||
-      ingestion_options_.write_global_seqno == false) {
-    // If file_checksum_gen_factory is not set, we are not able to generate
-    // the checksum. if write_global_seqno is false, it means we will use
-    // file checksum generated during Prepare(). This step will be skipped.
-    return IOStatus::OK();
-  }
-  std::string file_checksum;
-  std::string file_checksum_func_name;
-  std::string requested_checksum_func_name;
-  // TODO: rate limit file reads for checksum calculation during file ingestion.
-  // TODO: plumb Env::IOActivity
-  ReadOptions ro;
-  FileOptions gen_fopts;
-  gen_fopts.file_checksum_func_name = kNoFileChecksumFuncName;
-  IOStatus io_s = GenerateOneFileChecksum(
-      fs_.get(), file_to_ingest->internal_file_path,
-      db_options_.file_checksum_gen_factory.get(), requested_checksum_func_name,
-      &file_checksum, &file_checksum_func_name,
-      ingestion_options_.verify_checksums_readahead_size,
-      db_options_.allow_mmap_reads, io_tracer_, db_options_.rate_limiter.get(),
-      ro, db_options_.stats, db_options_.clock, gen_fopts);
-  if (!io_s.ok()) {
-    ROCKS_LOG_WARN(
-        db_options_.info_log, "Failed to generate checksum for %s: %s",
-        file_to_ingest->internal_file_path.c_str(), io_s.ToString().c_str());
-    return io_s;
-  }
-  file_to_ingest->file_checksum = std::move(file_checksum);
-  file_to_ingest->file_checksum_func_name = std::move(file_checksum_func_name);
-  return IOStatus::OK();
 }
 
 bool ExternalSstFileIngestionJob::IngestedFileFitInLevel(
@@ -1742,16 +2028,6 @@ bool ExternalSstFileIngestionJob::IngestedFileFitInLevel(
 
   // File did not overlap with level files, nor compaction output
   return true;
-}
-
-template <typename TWritableFile>
-Status ExternalSstFileIngestionJob::SyncIngestedFile(TWritableFile* file) {
-  assert(file != nullptr);
-  if (db_options_.use_fsync) {
-    return file->Fsync(IOOptions(), nullptr);
-  } else {
-    return file->Sync(IOOptions(), nullptr);
-  }
 }
 
 Status ExternalSstFileIngestionJob::GetSeqnoBoundaryForFile(

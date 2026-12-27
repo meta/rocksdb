@@ -8,33 +8,51 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 //
 
+#include <algorithm>
+#include <charconv>
 #include <cstdlib>
+#include <initializer_list>
 #include <iomanip>
 #include <ios>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 
 #include "db_stress_tool/db_stress_compression_manager.h"
 #include "db_stress_tool/db_stress_listener.h"
+#include "rocksdb/cleanable.h"
+#include "rocksdb/compression_type.h"
 #include "rocksdb/io_status.h"
 #include "rocksdb/options.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/universal_compaction.h"
+#include "rocksdb/utilities/backup_engine.h"
+#include "rocksdb/write_batch.h"
 #include "util/compression.h"
 #ifdef GFLAGS
+#include "cache/s3fifo_cache.h"
+#include "db/manifest_ops.h"
 #include "db_stress_tool/db_stress_common.h"
 #include "db_stress_tool/db_stress_compaction_filter.h"
 #include "db_stress_tool/db_stress_compaction_service.h"
-#include "db_stress_tool/db_stress_driver.h"
 #include "db_stress_tool/db_stress_filters.h"
+#include "db_stress_tool/db_stress_stat.h"
 #include "db_stress_tool/db_stress_table_properties_collector.h"
 #include "db_stress_tool/db_stress_wide_merge_operator.h"
 #include "file/file_util.h"
+#include "file/filename.h"
 #include "options/options_parser.h"
 #include "port/port.h"
+#include "rocksdb/cache.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/env.h"
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/io_dispatcher.h"
 #include "rocksdb/lazy_wide_columns.h"
@@ -44,10 +62,13 @@
 #include "rocksdb/table_properties.h"
 #include "rocksdb/types.h"
 #include "rocksdb/utilities/object_registry.h"
+#include "rocksdb/utilities/options_util.h"
 #include "rocksdb/utilities/write_batch_with_index.h"
+#include "test_util/simple_external_table_factory.h"
 #include "test_util/testutil.h"
 #include "util/aligned_buffer.h"
 #include "util/cast_util.h"
+#include "util/hash.h"
 #include "util/simple_mixed_compressor.h"
 #include "utilities/backup/backup_engine_impl.h"
 #include "utilities/fault_injection_fs.h"
@@ -55,6 +76,350 @@
 #include "utilities/trie_index/trie_index_factory.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+constexpr int kMaxAbortResumeCompactionsSleepMicros = 3 * 1000 * 1000;
+
+class ScopedThreadOperation {
+ public:
+  enum class FinishAction { kPop, kFinishSingleOp };
+
+  ScopedThreadOperation(ThreadState* thread, StressOperationType type,
+                        FinishAction finish_action = FinishAction::kPop)
+      : thread_(thread),
+        type_(type),
+        finish_action_(finish_action),
+        tracking_(false) {
+    tracking_ = thread_->BeginOperation(type);
+  }
+
+  ~ScopedThreadOperation() {
+    if (tracking_) {
+      thread_->CompletedOpForDiagnostics(type_);
+    }
+    thread_->RecordOperationEnd(type_);
+    switch (finish_action_) {
+      case FinishAction::kPop:
+        break;
+      case FinishAction::kFinishSingleOp:
+        thread_->RecordSingleOpFinished();
+        break;
+    }
+    if (tracking_) {
+      thread_->EndOperation(type_);
+    }
+  }
+
+ private:
+  ThreadState* thread_;
+  StressOperationType type_;
+  FinishAction finish_action_;
+  bool tracking_;
+};
+
+template <typename Integer>
+void AppendOperationContextInteger(Integer value, std::string* output) {
+  char buffer[32];
+  const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
+  assert(result.ec == std::errc());
+  output->append(buffer, result.ptr);
+}
+
+template <typename ColumnFamilies, typename Keys>
+void FormatOperationContext(const ColumnFamilies& column_families,
+                            const Keys& keys, std::string* output) {
+  output->clear();
+  output->append("cfs=[");
+  bool first = true;
+  for (int column_family : column_families) {
+    if (!first) {
+      output->push_back(',');
+    }
+    first = false;
+    AppendOperationContextInteger(column_family, output);
+  }
+  output->append("] keys=[");
+  first = true;
+  for (int64_t key : keys) {
+    if (!first) {
+      output->push_back(',');
+    }
+    first = false;
+    AppendOperationContextInteger(key, output);
+  }
+  output->push_back(']');
+}
+
+template <typename ColumnFamilies, typename Keys>
+void MaybeRecordOperationContextImpl(ThreadState* thread,
+                                     StressOperationType type,
+                                     const ColumnFamilies& column_families,
+                                     const Keys& keys) {
+  if (!thread->OperationBreadcrumbsEnabled()) {
+    return;
+  }
+  std::string* details = thread->PrepareOperationEvent();
+  if (details == nullptr) {
+    return;
+  }
+  FormatOperationContext(column_families, keys, details);
+  thread->CommitOperationEvent(type);
+}
+
+void MaybeRecordOperationContext(ThreadState* thread, StressOperationType type,
+                                 const std::vector<int>& column_families,
+                                 const std::vector<int64_t>& keys) {
+  MaybeRecordOperationContextImpl(thread, type, column_families, keys);
+}
+
+void MaybeRecordOperationContext(ThreadState* thread, StressOperationType type,
+                                 std::initializer_list<int> column_families,
+                                 std::initializer_list<int64_t> keys) {
+  MaybeRecordOperationContextImpl(thread, type, column_families, keys);
+}
+
+}  // namespace
+
+std::string SanitizeDiagnosticValue(const std::string& value) {
+  std::string result;
+  result.reserve(value.size());
+  for (char c : value) {
+    if (c == '\n' || c == '\r' || c == '\t') {
+      result.push_back(' ');
+    } else {
+      result.push_back(c);
+    }
+  }
+  return result;
+}
+
+namespace {
+
+constexpr size_t kMaxScanWitnessEventBytes = 4096;
+
+std::string SanitizeDiagnosticPathComponent(const std::string& value) {
+  std::string result;
+  result.reserve(value.size());
+  for (char c : value) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+      result.push_back(c);
+    } else {
+      result.push_back('_');
+    }
+  }
+  return result;
+}
+
+}  // namespace
+
+std::string FormatDiagnosticSlice(const Slice& value) {
+  constexpr size_t kMaxFullHexBytes = 80;
+  constexpr size_t kPrefixBytes = 64;
+  constexpr size_t kSuffixBytes = 16;
+
+  std::ostringstream oss;
+  oss << "size=" << value.size();
+  if (value.size() <= kMaxFullHexBytes) {
+    oss << " hex=" << value.ToString(/*hex=*/true);
+  } else {
+    oss << " hex_prefix="
+        << Slice(value.data(), kPrefixBytes).ToString(/*hex=*/true)
+        << " hex_suffix="
+        << Slice(value.data() + value.size() - kSuffixBytes, kSuffixBytes)
+               .ToString(/*hex=*/true)
+        << " hash64=" << GetSliceHash64(value);
+  }
+  return oss.str();
+}
+
+namespace {
+
+std::string FormatOptionalDiagnosticSlice(const Slice* value) {
+  if (value == nullptr) {
+    return "nullptr";
+  }
+  return FormatDiagnosticSlice(*value);
+}
+
+}  // namespace
+
+std::string FormatReadOptionsForDiagnostics(const ReadOptions& ro) {
+  std::ostringstream oss;
+  oss << "verify_checksums=" << ro.verify_checksums
+      << " fill_cache=" << ro.fill_cache << " async_io=" << ro.async_io
+      << " total_order_seek=" << ro.total_order_seek
+      << " auto_prefix_mode=" << ro.auto_prefix_mode
+      << " prefix_same_as_start=" << ro.prefix_same_as_start
+      << " iterate_lower_bound={"
+      << FormatOptionalDiagnosticSlice(ro.iterate_lower_bound) << "}"
+      << " iterate_upper_bound={"
+      << FormatOptionalDiagnosticSlice(ro.iterate_upper_bound) << "}"
+      << " allow_unprepared_value=" << ro.allow_unprepared_value
+      << " auto_refresh_iterator_with_snapshot="
+      << ro.auto_refresh_iterator_with_snapshot << " snapshot_seq=";
+  if (ro.snapshot != nullptr) {
+    oss << ro.snapshot->GetSequenceNumber();
+  } else {
+    oss << "none";
+  }
+  oss << " timestamp={" << FormatOptionalDiagnosticSlice(ro.timestamp) << "}"
+      << " iter_start_ts={" << FormatOptionalDiagnosticSlice(ro.iter_start_ts)
+      << "}";
+  return oss.str();
+}
+
+ScanWitnessLog::ScanWitnessLog(ThreadState* thread, const char* scan_type)
+    : thread_(thread), scan_type_(scan_type), next_entry_(0), wrapped_(false) {
+  if (Enabled()) {
+    entries_.resize(
+        static_cast<size_t>(FLAGS_stress_diagnostics_scan_witness_entries));
+  }
+}
+
+bool ScanWitnessLog::Enabled() const {
+  return thread_ != nullptr && FLAGS_stress_diagnostics_scan_witness &&
+         FLAGS_stress_diagnostics_scan_witness_entries > 0 &&
+         !FLAGS_stress_diagnostics_dir.empty() &&
+         !thread_->diagnostic_io_disabled;
+}
+
+void ScanWitnessLog::Add(const std::string& event) {
+  if (entries_.empty()) {
+    return;
+  }
+
+  std::ostringstream line;
+  line << "time_micros=" << thread_->shared->GetEnv()->NowMicros()
+       << " tid=" << thread_->tid
+       << " ordinal=" << thread_->current_operation_ordinal
+       << " scan_type=" << scan_type_ << " ";
+  if (event.size() <= kMaxScanWitnessEventBytes) {
+    line << SanitizeDiagnosticValue(event);
+  } else {
+    line << "truncated_event={" << FormatDiagnosticSlice(Slice(event)) << "}";
+  }
+  entries_[next_entry_] = line.str();
+  next_entry_ = (next_entry_ + 1) % entries_.size();
+  if (next_entry_ == 0) {
+    wrapped_ = true;
+  }
+}
+
+void ScanWitnessLog::AddIteratorState(const char* action, const char* label,
+                                      const Iterator& iter,
+                                      bool include_value) {
+  if (entries_.empty()) {
+    return;
+  }
+
+  std::ostringstream event;
+  event << "action=" << action << " iterator=" << label
+        << " valid=" << iter.Valid()
+        << " status=" << SanitizeDiagnosticValue(iter.status().ToString());
+  if (iter.Valid()) {
+    event << " key={" << FormatDiagnosticSlice(iter.key()) << "}";
+    if (include_value) {
+      const Slice value = iter.value();
+      event << " value_size=" << value.size()
+            << " value_hash64=" << GetSliceHash64(value)
+            << " wide_columns=" << iter.columns().size();
+    } else {
+      event << " value_unprepared=1";
+    }
+  }
+  Add(event.str());
+}
+
+void ScanWitnessLog::AddIteratorState(const char* action, size_t label,
+                                      const Iterator& iter,
+                                      bool include_value) {
+  if (entries_.empty()) {
+    return;
+  }
+  const std::string label_string = std::to_string(label);
+  AddIteratorState(action, label_string.c_str(), iter, include_value);
+}
+
+void ScanWitnessLog::Flush(const char* reason) const {
+  if (entries_.empty() || thread_->diagnostic_io_disabled) {
+    return;
+  }
+
+  Env* const env = Env::Default();
+  Status s = env->CreateDirIfMissing(FLAGS_stress_diagnostics_dir);
+  if (!s.ok()) {
+    fprintf(stderr, "Failed to create stress diagnostics directory %s: %s\n",
+            FLAGS_stress_diagnostics_dir.c_str(), s.ToString().c_str());
+    thread_->diagnostic_io_disabled = true;
+    return;
+  }
+
+  std::string path = FLAGS_stress_diagnostics_dir;
+  if (!path.empty() && path.back() != '/') {
+    path.push_back('/');
+  }
+  const StressTest* const stress_test = thread_->shared->GetStressTest();
+  const std::string db_label =
+      stress_test != nullptr ? stress_test->GetDbLabel() : "unknown_db";
+  path.append(SanitizeDiagnosticPathComponent(db_label));
+  path.append(".pid_");
+  path.append(std::to_string(port::GetProcessID()));
+  path.append(".thread_");
+  path.append(std::to_string(thread_->tid));
+  path.push_back('.');
+  path.append(SanitizeDiagnosticPathComponent(scan_type_));
+  path.append(".witness.txt");
+  const std::string temp_path = path + ".tmp";
+
+  std::unique_ptr<WritableFile> file;
+  s = env->NewWritableFile(temp_path, &file, EnvOptions());
+  if (!s.ok()) {
+    fprintf(stderr, "Failed to create scan witness file %s: %s\n",
+            temp_path.c_str(), s.ToString().c_str());
+    thread_->diagnostic_io_disabled = true;
+    return;
+  }
+
+  std::string output;
+  output.append("# reason=");
+  output.append(reason != nullptr ? reason : "unknown");
+  output.append(" pid=");
+  output.append(std::to_string(port::GetProcessID()));
+  output.append(" tid=");
+  output.append(std::to_string(thread_->tid));
+  output.append(" ordinal=");
+  output.append(std::to_string(thread_->current_operation_ordinal));
+  output.append(" scan_type=");
+  output.append(scan_type_);
+  output.push_back('\n');
+
+  const size_t entry_count = wrapped_ ? entries_.size() : next_entry_;
+  const size_t first_entry = wrapped_ ? next_entry_ : 0;
+  for (size_t i = 0; i < entry_count; ++i) {
+    const size_t index = (first_entry + i) % entries_.size();
+    output.append(entries_[index]);
+    output.push_back('\n');
+  }
+
+  Status write_status = file->Append(Slice(output));
+  Status close_status = file->Close();
+  file.reset();
+  if (!write_status.ok()) {
+    s = write_status;
+  } else if (!close_status.ok()) {
+    s = close_status;
+  } else {
+    s = env->RenameFile(temp_path, path);
+  }
+  if (!s.ok()) {
+    env->DeleteFile(temp_path).PermitUncheckedError();
+    fprintf(stderr, "Failed to write scan witness file %s: %s\n", path.c_str(),
+            s.ToString().c_str());
+    thread_->diagnostic_io_disabled = true;
+  }
+}
 
 namespace {
 
@@ -254,13 +619,64 @@ bool MaybeEnableOpenFaultInjection(
   return true;
 }
 
+// Returns how many faults were injected on this thread since the counts were
+// last reset (MaybeEnableOpenFaultInjection() starts them at zero), and resets
+// them.
+int GetAndResetInjectedOpenFaultCount(
+    const std::shared_ptr<FaultInjectionTestFS>& fault_injection_fs) {
+  assert(fault_injection_fs);
+  int count = 0;
+  for (FaultInjectionIOType io_type :
+       {FaultInjectionIOType::kRead, FaultInjectionIOType::kWrite,
+        FaultInjectionIOType::kMetadataRead,
+        FaultInjectionIOType::kMetadataWrite}) {
+    count +=
+        fault_injection_fs->GetAndResetInjectedThreadLocalErrorCount(io_type);
+  }
+  return count;
+}
+
+// Gets the number and size of the MANIFEST that CURRENT names, which is the
+// live MANIFEST. The DB directory can also hold an older MANIFEST: when
+// DB::Close() rolls the MANIFEST, the old one stays until the next open
+// deletes it.
+Status GetLiveManifestNumberAndSize(const std::string& db_path,
+                                    uint64_t* manifest_number,
+                                    uint64_t* manifest_size) {
+  std::string manifest_path;
+  Status s = GetCurrentManifestPath(
+      db_path, Env::Default()->GetFileSystem().get(), /*is_retry=*/false,
+      &manifest_path, manifest_number);
+  if (s.ok()) {
+    s = Env::Default()->GetFileSize(manifest_path, manifest_size);
+  }
+  return s;
+}
+
 bool NeedsFaultInjection() {
   return FLAGS_open_metadata_read_fault_one_in ||
          FLAGS_open_metadata_write_fault_one_in ||
          FLAGS_open_read_fault_one_in || FLAGS_open_write_fault_one_in ||
          FLAGS_metadata_read_fault_one_in ||
          FLAGS_metadata_write_fault_one_in || FLAGS_read_fault_one_in ||
-         FLAGS_write_fault_one_in || FLAGS_sync_fault_injection;
+         FLAGS_write_fault_one_in || FLAGS_sync_fault_injection ||
+         FLAGS_test_cf_lifecycle || FLAGS_atomic_replace_on_close;
+}
+
+// Resolves --read_index. The auto value (-1) reads through the trie when it is
+// built as the secondary index, which kDefault reads would never use.
+ReadOptions::ReadIndex EffectiveReadIndex() {
+  if (FLAGS_read_index >= 0) {
+    return static_cast<ReadOptions::ReadIndex>(FLAGS_read_index);
+  }
+  const BlockBasedTableOptions::IndexMode index_mode =
+      static_cast<BlockBasedTableOptions::IndexMode>(FLAGS_index_mode);
+  const bool trie_is_secondary =
+      FLAGS_use_trie_index &&
+      (index_mode == BlockBasedTableOptions::IndexMode::kStandardDefault ||
+       index_mode == BlockBasedTableOptions::IndexMode::kStandardRequired);
+  return trie_is_secondary ? ReadOptions::ReadIndex::kPreferCustom
+                           : ReadOptions::ReadIndex::kDefault;
 }
 
 std::string GetFaultInjectionLogBaseDir() {
@@ -374,17 +790,90 @@ void WriteDataCorruption(uint32_t thread_id, int cf, int64_t key,
   }
 }
 
+std::string JoinSorted(std::vector<std::string> names) {
+  std::sort(names.begin(), names.end());
+  std::string out;
+  for (const auto& name : names) {
+    if (!out.empty()) {
+      out += ", ";
+    }
+    out += name;
+  }
+  return out;
+}
+
+Status VerifyColumnFamilyDescriptors(
+    const std::vector<ColumnFamilyDescriptor>& descriptors,
+    const std::vector<std::string>& expected_names, const char* context) {
+  std::vector<std::string> actual_names;
+  actual_names.reserve(descriptors.size());
+  for (const auto& descriptor : descriptors) {
+    actual_names.push_back(descriptor.name);
+  }
+  std::sort(actual_names.begin(), actual_names.end());
+  std::vector<std::string> sorted_expected_names = expected_names;
+  std::sort(sorted_expected_names.begin(), sorted_expected_names.end());
+  if (actual_names == sorted_expected_names) {
+    return Status::OK();
+  }
+  return Status::Corruption(
+      context, "OPTIONS={" + JoinSorted(std::move(actual_names)) +
+                   "}, MANIFEST={" +
+                   JoinSorted(std::move(sorted_expected_names)) + "}");
+}
+
+// Checks that a column-family-subset checkpoint holds exactly the requested
+// families: the excluded ones must have been recorded as dropped in the copied
+// MANIFEST, and the requested ones must have survived that rewrite.
+Status VerifyCheckpointColumnFamilies(
+    const std::string& checkpoint_dir, const DBOptions& db_options,
+    const std::vector<ColumnFamilyDescriptor>& expected_cf_descs) {
+  std::vector<std::string> actual_names;
+  Status s = DB::ListColumnFamilies(db_options, checkpoint_dir, &actual_names);
+  if (!s.ok()) {
+    return s;
+  }
+  std::vector<std::string> expected_names;
+  expected_names.reserve(expected_cf_descs.size());
+  for (const auto& desc : expected_cf_descs) {
+    expected_names.push_back(desc.name);
+  }
+  const std::string actual = JoinSorted(std::move(actual_names));
+  const std::string expected = JoinSorted(std::move(expected_names));
+  if (actual == expected) {
+    return Status::OK();
+  }
+  std::ostringstream oss;
+  oss << "Subset checkpoint " << checkpoint_dir << " has column families {"
+      << actual << "} but {" << expected << "} were requested";
+  return Status::Corruption(oss.str());
+}
+
 }  // namespace
+
+bool StressTest::IsTolerableNonInjectedRemoteIOError(const Status& error_s) {
+  assert(!error_s.ok());
+  return FLAGS_tolerate_non_injected_io_errors_for_remote_dbs &&
+         (!FLAGS_env_uri.empty() || !FLAGS_fs_uri.empty()) &&
+         error_s.IsIOError() &&
+         !status_to_io_status(Status(error_s)).GetDataLoss();
+}
 
 bool StressTest::IsErrorInjectedAndRetryable(const Status& error_s) {
   assert(!error_s.ok());
-  const IOStatus io_s = status_to_io_status(Status(error_s));
-  return !io_s.GetDataLoss() &&
-         ((error_s.getState() &&
-           FaultInjectionTestFS::IsInjectedError(error_s)) ||
-          (FLAGS_tolerate_non_injected_io_errors_for_remote_dbs &&
-           (!FLAGS_env_uri.empty() || !FLAGS_fs_uri.empty()) &&
-           error_s.IsIOError()));
+  const bool injected_and_retryable =
+      error_s.getState() && FaultInjectionTestFS::IsInjectedError(error_s) &&
+      !status_to_io_status(Status(error_s)).GetDataLoss();
+  return injected_and_retryable || IsTolerableNonInjectedRemoteIOError(error_s);
+}
+
+bool StressTest::IsRetryableOperationError(int injected_error_count,
+                                           const Status& error_s) {
+  assert(!error_s.ok());
+  if (IsTolerableNonInjectedRemoteIOError(error_s)) {
+    return true;
+  }
+  return injected_error_count > 0 && IsErrorInjectedAndRetryable(error_s);
 }
 
 bool StressTest::LazyEntityReadEnabled() const {
@@ -510,6 +999,51 @@ void StressTest::MaybeTestGetEntityLazy(
   // eager reference when we have one.
   ResolveLazyEntity(thread, key.ToString(), reference, lazy);
 }
+
+namespace {
+// Chooses a byte range for a lazy column read in db_stress fuzzing. Half the
+// time (or when the size is unknown or zero) reads the whole column; otherwise
+// a random sub-range, occasionally with an offset past the end or a length
+// beyond the remainder to exercise the API's clamp-to-empty /
+// clamp-to-remainder behavior. `known_size` is the column's logical size when
+// known without I/O.
+void PickLazyReadRange(Random* rand, std::optional<uint64_t> known_size,
+                       uint64_t* offset, size_t* length) {
+  if (!known_size.has_value() || *known_size == 0 || rand->OneIn(2)) {
+    *offset = 0;
+    *length = kLazyWholeColumn;
+    return;
+  }
+  // A small over-range so ~1/16 of picks land past the end or beyond the
+  // remainder, exercising the API's clamp-to-empty / clamp-to-remainder
+  // behavior. db_stress column values fit comfortably in int.
+  const int size_plus_some = static_cast<int>(*known_size + (*known_size >> 4));
+  // Offset in [0, size_plus_some); occasionally past the end to exercise
+  // clamping.
+  *offset = rand->Uniform(size_plus_some);
+  // Length: usually a bounded sub-range (which may exceed the remainder),
+  // sometimes to the end of the column.
+  if (rand->OneIn(4)) {
+    *length = kLazyWholeColumn;
+  } else {
+    *length = rand->Uniform(size_plus_some);
+  }
+}
+
+// The sub-range of `value` that a partial read with (offset, length) should
+// return, applying the API's documented clamping: an offset at/past the end
+// yields empty, length is clamped to the remainder, and kLazyWholeColumn reads
+// to the end.
+Slice ExpectedLazySlice(const Slice& value, uint64_t offset, size_t length) {
+  if (offset >= value.size()) {
+    return Slice();
+  }
+  const size_t off = static_cast<size_t>(offset);
+  const size_t avail = value.size() - off;
+  const size_t len = length > avail ? avail : length;
+  return Slice(value.data() + off, len);
+}
+}  // namespace
 
 void StressTest::MaybeTestMultiGetEntityLazy(
     ThreadState* thread, const ReadOptions& read_opts, ColumnFamilyHandle* cfh,
@@ -659,9 +1193,21 @@ void StressTest::MaybeTestMultiGetEntityLazy(
   std::vector<Status> statuses(chosen.size());
   std::vector<LazyColumnReadRequest> reads(chosen.size());
   for (size_t j = 0; j < chosen.size(); ++j) {
-    reads[j].column = &batch[chosen[j].first][chosen[j].second];
-    reads[j].offset = 0;
-    reads[j].length = kLazyWholeColumn;
+    const size_t i = chosen[j].first;
+    const size_t c = chosen[j].second;
+    // Randomly fuzz a partial (byte-range) read vs a whole-column read, sized
+    // against the reference when available, else the known logical size; and
+    // independently fuzz force_verify (which forces a whole, checksum-verified
+    // read even for a sub-range) -- the resolved bytes are unchanged either
+    // way.
+    const WideColumns* reference = entity_ref[i];
+    const std::optional<uint64_t> size_hint =
+        reference ? std::optional<uint64_t>((*reference)[c].value().size())
+                  : batch[i][c].logical_size();
+    reads[j].column = &batch[i][c];
+    PickLazyReadRange(&thread->rand, size_hint, &reads[j].offset,
+                      &reads[j].length);
+    reads[j].force_verify = thread->rand.OneIn(4);
     reads[j].result = &results[j];
     reads[j].status = &statuses[j];
   }
@@ -692,14 +1238,17 @@ void StressTest::MaybeTestMultiGetEntityLazy(
       }
       continue;
     }
-    const Slice& expected = (*reference)[chosen[j].second].value();
+    const Slice expected =
+        ExpectedLazySlice((*reference)[chosen[j].second].value(),
+                          reads[j].offset, reads[j].length);
     if (Slice(results[j]) != expected) {
       shared->SetVerificationFailure();
       fprintf(stderr,
-              "MultiGetEntityLazy value mismatch for key %s column %zu: lazy "
-              "%s, reference %s\n",
+              "MultiGetEntityLazy value mismatch for key %s column %zu "
+              "[offset %" PRIu64 " len %zu]: lazy %s, reference %s\n",
               StringToHex(keys[chosen[j].first].ToString()).c_str(),
-              chosen[j].second, Slice(results[j]).ToString(true).c_str(),
+              chosen[j].second, reads[j].offset, reads[j].length,
+              Slice(results[j]).ToString(true).c_str(),
               expected.ToString(true).c_str());
     }
   }
@@ -774,9 +1323,19 @@ void StressTest::ResolveLazyEntity(ThreadState* thread, const std::string& key,
   std::vector<Status> statuses(chosen.size());
   std::vector<LazyColumnReadRequest> reads(chosen.size());
   for (size_t j = 0; j < chosen.size(); ++j) {
-    reads[j].column = &lazy[chosen[j]];
-    reads[j].offset = 0;
-    reads[j].length = kLazyWholeColumn;
+    const size_t c = chosen[j];
+    // Randomly fuzz a partial (byte-range) read vs a whole-column read, sized
+    // against the reference when available, else the known logical size; and
+    // independently fuzz force_verify (which forces a whole, checksum-verified
+    // read even for a sub-range) -- the resolved bytes are unchanged either
+    // way.
+    const std::optional<uint64_t> size_hint =
+        reference ? std::optional<uint64_t>((*reference)[c].value().size())
+                  : lazy[c].logical_size();
+    reads[j].column = &lazy[c];
+    PickLazyReadRange(&thread->rand, size_hint, &reads[j].offset,
+                      &reads[j].length);
+    reads[j].force_verify = thread->rand.OneIn(4);
     reads[j].result = &results[j];
     reads[j].status = &statuses[j];
   }
@@ -806,14 +1365,16 @@ void StressTest::ResolveLazyEntity(ThreadState* thread, const std::string& key,
       }
       continue;
     }
-    if (Slice(results[j]) != (*reference)[chosen[j]].value()) {
+    const Slice expected = ExpectedLazySlice((*reference)[chosen[j]].value(),
+                                             reads[j].offset, reads[j].length);
+    if (Slice(results[j]) != expected) {
       shared->SetVerificationFailure();
       fprintf(stderr,
-              "GetEntityLazy value mismatch for key %s column %zu: lazy %s, "
-              "reference %s\n",
-              StringToHex(key).c_str(), chosen[j],
-              Slice(results[j]).ToString(true).c_str(),
-              (*reference)[chosen[j]].value().ToString(true).c_str());
+              "GetEntityLazy value mismatch for key %s column %zu "
+              "[offset %" PRIu64 " len %zu]: lazy %s, reference %s\n",
+              StringToHex(key).c_str(), chosen[j], reads[j].offset,
+              reads[j].length, Slice(results[j]).ToString(true).c_str(),
+              expected.ToString(true).c_str());
     }
   }
 }
@@ -868,11 +1429,19 @@ StressTest::StressTest(int db_index, const std::string& db_path,
     // and keep error accounting focused on DB data and metadata.
     db_fault_injection_fs_->SetFileTypesExcludedFromFaultInjection(
         {FileType::kInfoLogFile});
-    // Set it to direct writable here to initially bypass any fault injection
-    // during DB open. This will correspondingly be overwritten in
-    // StressTest::Open() for open fault injection and in RunStressTestImpl()
-    // for proper fault injection setup.
-    db_fault_injection_fs_->SetFilesystemDirectWritable(true);
+    db_fault_injection_fs_->SetInjectFileScopeOnWALWriteError(
+        FLAGS_file_scope_wal_write_faults);
+    db_fault_injection_fs_->SetInjectWriteFaultsOnlyOnWAL(
+        FLAGS_file_scope_wal_write_faults);
+    db_fault_injection_fs_->SetAtomicReplaceOnClose(
+        FLAGS_atomic_replace_on_close);
+    // Normally bypass filesystem fault injection during DB open. Lifecycle
+    // testing keeps the fresh MANIFEST behind the wrapper while injection
+    // remains disabled until the target setup after open. Other modes
+    // overwrite this in StressTest::Open() for open fault injection and in
+    // RunStressTestImpl() for normal fault injection setup.
+    db_fault_injection_fs_->SetFilesystemDirectWritable(
+        !FLAGS_test_cf_lifecycle);
   }
 
   if (FLAGS_destroy_db_initially) {
@@ -911,8 +1480,9 @@ void StressTest::InitializeListenersForOpen(
     SharedState* shared,
     const std::vector<ColumnFamilyDescriptor>& cf_descriptors) {
   options_.listeners.clear();
-  options_.listeners.emplace_back(new DbStressListener(
-      GetDbPath(), options_.db_paths, cf_descriptors, shared));
+  db_stress_listener_ = std::make_shared<DbStressListener>(
+      GetDbPath(), options_.db_paths, cf_descriptors, shared);
+  options_.listeners.emplace_back(db_stress_listener_);
   RegisterAdditionalListeners();
 
   if (!FLAGS_listener_uri.empty()) {
@@ -958,7 +1528,7 @@ std::shared_ptr<Cache> StressTest::NewCache(size_t capacity,
       fprintf(stderr,
               "No secondary cache registered matching string: %s status=%s\n",
               FLAGS_secondary_cache_uri.c_str(), s.ToString().c_str());
-      exit(1);
+      exit(1);  // NOLINT(concurrency-mt-unsafe)
     }
     if (FLAGS_secondary_cache_fault_one_in > 0) {
       secondary_cache = std::make_shared<FaultInjectionSecondaryCache>(
@@ -970,7 +1540,7 @@ std::shared_ptr<Cache> StressTest::NewCache(size_t capacity,
       fprintf(stderr,
               "Cannot specify both compressed_secondary_cache_size and %s\n",
               FLAGS_cache_type.c_str());
-      exit(1);
+      exit(1);  // NOLINT(concurrency-mt-unsafe)
     }
     CompressedSecondaryCacheOptions opts;
     opts.capacity = FLAGS_compressed_secondary_cache_size;
@@ -981,7 +1551,7 @@ std::shared_ptr<Cache> StressTest::NewCache(size_t capacity,
     secondary_cache = NewCompressedSecondaryCache(opts);
     if (secondary_cache == nullptr) {
       fprintf(stderr, "Failed to allocate compressed secondary cache\n");
-      exit(1);
+      exit(1);  // NOLINT(concurrency-mt-unsafe)
     }
     compressed_secondary_cache = secondary_cache;
   }
@@ -998,7 +1568,7 @@ std::shared_ptr<Cache> StressTest::NewCache(size_t capacity,
   }
   if (cache_type == "clock_cache") {
     fprintf(stderr, "Old clock cache implementation has been removed.\n");
-    exit(1);
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
   } else if (EndsWith(cache_type, "hyper_clock_cache")) {
     size_t estimated_entry_charge;
     if (cache_type == "fixed_hyper_clock_cache") {
@@ -1008,7 +1578,7 @@ std::shared_ptr<Cache> StressTest::NewCache(size_t capacity,
       estimated_entry_charge = 0;
     } else {
       fprintf(stderr, "Cache type not supported.");
-      exit(1);
+      exit(1);  // NOLINT(concurrency-mt-unsafe)
     }
     HyperClockCacheOptions opts(cache_size, estimated_entry_charge,
                                 num_shard_bits);
@@ -1062,9 +1632,35 @@ std::shared_ptr<Cache> StressTest::NewCache(size_t capacity,
       opts.secondary_cache = std::move(secondary_cache);
       block_cache = NewLRUCache(opts);
     }
+  } else if (cache_type == "s3fifo_cache" && !tiered) {
+    S3FifoCacheOptions opts;
+    opts.capacity = cache_size;
+    opts.num_shard_bits = num_shard_bits;
+    opts.metadata_charge_policy =
+        static_cast<CacheMetadataChargePolicy>(FLAGS_metadata_charge_policy);
+    opts.hash_seed = BitwiseAnd(FLAGS_seed, INT32_MAX);
+    opts.charge_ghost_metadata = FLAGS_s3fifo_charge_ghost_metadata;
+    opts.secondary_cache = std::move(secondary_cache);
+    // Without these checks the DB would silently get the default block cache.
+    const Status s = ValidateS3FifoCacheOptions(opts);
+    if (!s.ok()) {
+      fprintf(stderr, "S3FifoCache: %s\n", s.ToString().c_str());
+      exit(1);  // NOLINT(concurrency-mt-unsafe)
+    }
+    block_cache = opts.MakeSharedCache();
+    if (block_cache == nullptr) {
+      // The options are valid, so a shard could not reserve address space
+      // for its slot table.
+      fprintf(stderr,
+              "S3FifoCache: could not reserve address space for slot "
+              "tables.\n");
+      exit(1);  // NOLINT(concurrency-mt-unsafe)
+    }
   } else {
+    // Unknown types end here, and so does tiered_s3fifo_cache, on purpose:
+    // TieredCacheOptions cannot have S3FifoCache as its primary.
     fprintf(stderr, "Cache type not supported.");
-    exit(1);
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
   }
   return block_cache;
 }
@@ -1090,7 +1686,10 @@ bool StressTest::BuildOptionsTable() {
     return true;
   }
 
-  bool keepRibbonFilterPolicyOnly = FLAGS_bloom_before_level != INT_MAX;
+  const bool is_block_based_table = options_.table_factory->IsInstanceOf(
+      TableFactory::kBlockBasedTableName());
+  const bool keepRibbonFilterPolicyOnly =
+      is_block_based_table && FLAGS_bloom_before_level != INT_MAX;
 
   std::unordered_map<std::string, std::vector<std::string>> options_tbl = {
       {"write_buffer_size",
@@ -1156,18 +1755,21 @@ bool StressTest::BuildOptionsTable() {
            "1",
            "2",
        }},
-      {"block_based_table_factory",
-       {
-           keepRibbonFilterPolicyOnly ? "{filter_policy=ribbonfilter:2.35}"
-                                      : "{filter_policy=bloomfilter:2.34}",
-           "{filter_policy=ribbonfilter:5.67:-1}",
-           keepRibbonFilterPolicyOnly ? "{filter_policy=ribbonfilter:8.9:3}"
-                                      : "{filter_policy=nullptr}",
-           "{block_size=" + std::to_string(FLAGS_block_size) + "}",
-           "{block_size=" +
-               std::to_string(FLAGS_block_size + (FLAGS_seed & 0xFFFU)) + "}",
-       }},
   };
+  if (is_block_based_table) {
+    options_tbl.emplace(
+        "block_based_table_factory",
+        std::vector<std::string>{
+            keepRibbonFilterPolicyOnly ? "{filter_policy=ribbonfilter:2.35}"
+                                       : "{filter_policy=bloomfilter:2.34}",
+            "{filter_policy=ribbonfilter:5.67:-1}",
+            keepRibbonFilterPolicyOnly ? "{filter_policy=ribbonfilter:8.9:3}"
+                                       : "{filter_policy=nullptr}",
+            "{block_size=" + std::to_string(FLAGS_block_size) + "}",
+            "{block_size=" +
+                std::to_string(FLAGS_block_size + (FLAGS_seed & 0xFFFU)) + "}",
+        });
+  }
   if (FLAGS_use_multiscan == 0) {
     // TODO: this can fail MultiScan when consecutive data blocks share the
     // same user at boundary. MultiScan uses user key to locate the block to
@@ -1198,7 +1800,7 @@ bool StressTest::BuildOptionsTable() {
             std::to_string(options_.level0_file_num_compaction_trigger + 4),
         });
   }
-  if (FLAGS_unordered_write) {
+  if (FLAGS_unordered_write || FLAGS_rep_factory == kSortedHash) {
     options_tbl.emplace("max_successive_merges", std::vector<std::string>{"0"});
   } else {
     options_tbl.emplace("max_successive_merges",
@@ -1300,10 +1902,10 @@ void StressTest::FinishInitDb(SharedState* shared) {
     }
   }
   if (FLAGS_use_txn && !FLAGS_use_optimistic_txn) {
-    // It's OK here without sync because unsynced data cannot be lost at this
-    // point
-    // - even with sync_fault_injection=1 as the
-    // file is still directly writable until after FinishInitDb()
+    // The commits and rollbacks below cannot be lost as unsynced data. Every
+    // write policy creates the recovered transactions with WriteOptions::sync
+    // set, so these writes are synced even when MaybeEnableOpenFaultInjection()
+    // has turned off direct writes to the file system.
     ProcessRecoveredPreparedTxns(shared);
   }
 
@@ -1334,6 +1936,23 @@ void StressTest::TrackExpectedState(SharedState* shared) {
   }
 }
 
+Status StressTest::ScanKeySet(DB* db, const ReadOptions& ropt,
+                              std::vector<bool>* key_set) {
+  // Used by --compare_full_db_state_snapshot. The scan reads the whole default
+  // column family. An injected read or metadata-read error during the scan can
+  // end it early, and then the key set of that snapshot cannot be checked. So
+  // the scan runs with both kinds of error injection off for this thread.
+  ScopedReadErrorInjectionOff no_read_errors(db_fault_injection_fs_.get());
+  std::unique_ptr<Iterator> iterator(db->NewIterator(ropt));
+  for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
+    uint64_t key_val;
+    if (GetIntVal(iterator->key().ToString(), &key_val)) {
+      (*key_set)[key_val] = true;
+    }
+  }
+  return iterator->status();
+}
+
 Status StressTest::AssertSame(DB* db, ColumnFamilyHandle* cf,
                               ThreadState::SnapshotState& snap_state) {
   Status s;
@@ -1347,8 +1966,19 @@ Status StressTest::AssertSame(DB* db, ColumnFamilyHandle* cf,
   ropt.auto_refresh_iterator_with_snapshot =
       FLAGS_auto_refresh_iterator_with_snapshot;
   Slice ts;
+  std::string validation_ts_str;
   if (!snap_state.timestamp.empty()) {
-    ts = snap_state.timestamp;
+    if (!FLAGS_persist_user_defined_timestamps) {
+      // Timestamp-enabled reads require a read timestamp. In memtable-only UDT
+      // mode, the saved timestamp is not part of the long-running snapshot
+      // contract because full_history_ts_low can advance while the snapshot is
+      // held. Use a fresh timestamp to validate the pinned sequence-number
+      // view.
+      validation_ts_str = GetReadTimestamp();
+      ts = validation_ts_str;
+    } else {
+      ts = snap_state.timestamp;
+    }
     ropt.timestamp = &ts;
   }
   PinnableSlice exp_v(&snap_state.value);
@@ -1376,14 +2006,14 @@ Status StressTest::AssertSame(DB* db, ColumnFamilyHandle* cf,
     // When `prefix_extractor` is set, seeking to beginning and scanning
     // across prefixes are only supported with `total_order_seek` set.
     ropt.total_order_seek = true;
-    std::unique_ptr<Iterator> iterator(db->NewIterator(ropt));
     std::unique_ptr<std::vector<bool>> tmp_bitvec(
         new std::vector<bool>(FLAGS_max_key));
-    for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
-      uint64_t key_val;
-      if (GetIntVal(iterator->key().ToString(), &key_val)) {
-        (*tmp_bitvec.get())[key_val] = true;
-      }
+    s = ScanKeySet(db, ropt, tmp_bitvec.get());
+    if (!s.ok()) {
+      // MaybeReleaseSnapshots() returns this status to OperateDb(), which
+      // passes it to ProcessStatus(). As with the point read above, an error
+      // that IsErrorInjectedAndRetryable() accepts is skipped.
+      return s;
     }
     if (!std::equal(snap_state.key_vec->begin(), snap_state.key_vec->end(),
                     tmp_bitvec.get()->begin())) {
@@ -1393,7 +2023,7 @@ Status StressTest::AssertSame(DB* db, ColumnFamilyHandle* cf,
   return Status::OK();
 }
 
-void StressTest::ProcessStatus(SharedState* shared, std::string opname,
+void StressTest::ProcessStatus(SharedState* shared, const std::string& opname,
                                const Status& s,
                                bool ignore_injected_error) const {
   if (s.ok()) {
@@ -1407,13 +2037,14 @@ void StressTest::ProcessStatus(SharedState* shared, std::string opname,
   }
 }
 
-void StressTest::VerificationAbort(SharedState* shared, std::string msg) const {
+void StressTest::VerificationAbort(SharedState* shared,
+                                   const std::string& msg) const {
   fprintf(stderr, "Verification failed: %s\n", msg.c_str());
   shared->SetVerificationFailure();
 }
 
-void StressTest::VerificationAbort(SharedState* shared, std::string msg, int cf,
-                                   int64_t key) const {
+void StressTest::VerificationAbort(SharedState* shared, const std::string& msg,
+                                   int cf, int64_t key) const {
   auto key_str = Key(key);
   Slice key_slice = key_str;
   fprintf(stderr,
@@ -1422,8 +2053,8 @@ void StressTest::VerificationAbort(SharedState* shared, std::string msg, int cf,
   shared->SetVerificationFailure();
 }
 
-void StressTest::VerificationAbort(SharedState* shared, std::string msg, int cf,
-                                   int64_t key, Slice value_from_db,
+void StressTest::VerificationAbort(SharedState* shared, const std::string& msg,
+                                   int cf, int64_t key, Slice value_from_db,
                                    Slice value_from_expected) const {
   auto key_str = Key(key);
   fprintf(stderr,
@@ -1554,6 +2185,9 @@ std::string StressTest::DebugString(const Slice& value,
 }
 
 void StressTest::PrintStatistics() {
+  if (FLAGS_merge_before_compaction_filter) {
+    GetDbStressMergeFilterCounters().Print();
+  }
   // Print statistics from the DB instance instead of global dbstats
   if (db_) {
     auto stats = db_->GetOptions().statistics;
@@ -1870,6 +2504,29 @@ Status StressTest::CommitTxn(Transaction& txn, ThreadState* thread) {
                 txn.GetName().c_str(), s.ToString().c_str(),
                 rollback_s.ToString().c_str(), rollback_recovery_retries,
                 resume_busy_count, last_resume_status.c_str());
+        // The transaction stays prepared in the DB, and the caller resets the
+        // expected values of its keys to their old values. The test cannot
+        // keep those expected values correct:
+        // - When the transaction object is destroyed, its locks are released,
+        //   so other threads can write and commit the same keys.
+        // - When db_stress starts again, ProcessRecoveredPreparedTxns()
+        //   commits or rolls back the recovered transaction at random. A
+        //   commit makes the writes of the failed transaction visible, for
+        //   example a Delete of a key that the expected state marks as a
+        //   pending Put. In WriteCommitted these writes also win over later
+        //   writes to the same key.
+        // - A DB reopen in the same process does not resolve the transaction
+        //   either. It stays prepared until db_stress starts again, and then
+        //   the case above applies.
+        // Stop now, so that this message is the first and only error, instead
+        // of a later verification failure that looks like data loss.
+        if (thread != nullptr) {
+          thread->shared->SafeTerminate();
+        }
+        // Without a thread state (DB preload), no worker thread of this DB has
+        // started yet, so no other thread can print an error for this DB at
+        // the same time.
+        std::terminate();
       }
     }
     if (thread && FLAGS_create_timestamped_snapshot_one_in > 0 &&
@@ -1954,8 +2611,8 @@ void StressTest::OperateDb(ThreadState* thread) {
   read_opts.allow_unprepared_value = FLAGS_allow_unprepared_value;
   read_opts.auto_refresh_iterator_with_snapshot =
       FLAGS_auto_refresh_iterator_with_snapshot;
-  if (FLAGS_use_trie_index && !FLAGS_use_udi_as_primary_index && udi_factory_) {
-    read_opts.table_index_factory = udi_factory_.get();
+  if (udi_factory_) {
+    read_opts.read_index = EffectiveReadIndex();
   }
   std::unique_ptr<StressReadScopedBlockBufferProvider>
       read_scoped_block_buffer_provider;
@@ -1997,7 +2654,9 @@ void StressTest::OperateDb(ThreadState* thread) {
       break;
     }
     if (open_cnt != 0) {
-      thread->stats.FinishedSingleOp();
+      ScopedThreadOperation op(
+          thread, StressOperationType::kReopen,
+          ScopedThreadOperation::FinishAction::kFinishSingleOp);
       MutexLock l(thread->shared->GetMutex());
       while (!thread->snapshot_queue.empty()) {
         db_->ReleaseSnapshot(thread->snapshot_queue.front().second.snapshot);
@@ -2013,9 +2672,6 @@ void StressTest::OperateDb(ThreadState* thread) {
       }
       // Commenting this out as we don't want to reset stats on each open.
       // thread->stats.Start();
-      if (FLAGS_use_trie_index && udi_factory_) {
-        read_opts.table_index_factory = udi_factory_.get();
-      }
     }
 
 #ifndef NDEBUG
@@ -2052,15 +2708,29 @@ void StressTest::OperateDb(ThreadState* thread) {
       db_fault_injection_fs_->EnableThreadLocalErrorInjection(
           FaultInjectionIOType::kMetadataWrite);
     }
+#else
+    // Most fault injection is debug-only. Keep the dedicated file-scoped WAL
+    // recovery mode available in optimized and sanitizer stress binaries so
+    // the recovery state machine gets the same matrix coverage as normal
+    // db_stress operation.
+    if (db_fault_injection_fs_ && FLAGS_file_scope_wal_write_faults) {
+      db_fault_injection_fs_->SetThreadLocalErrorContext(
+          FaultInjectionIOType::kWrite, thread->shared->GetSeed(),
+          FLAGS_write_fault_one_in,
+          FLAGS_inject_error_severity == 1 /* retryable */,
+          FLAGS_inject_error_severity == 2 /* has_data_loss*/);
+      db_fault_injection_fs_->EnableThreadLocalErrorInjection(
+          FaultInjectionIOType::kWrite);
+    }
 #endif  // NDEBUG
 
     for (uint64_t i = 0; i < ops_per_open; i++) {
       if (thread->shared->HasVerificationFailedYet()) {
         break;
       }
-
       // Change Options
       if (thread->rand.OneInOpt(FLAGS_set_options_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kSetOptions);
         Status s = SetOptions(thread);
         ProcessStatus(shared, "SetOptions", s);
       }
@@ -2071,6 +2741,7 @@ void StressTest::OperateDb(ThreadState* thread) {
 
       if (thread->tid == 0 && FLAGS_verify_db_one_in > 0 &&
           thread->rand.OneIn(FLAGS_verify_db_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kVerifyDb);
         //  Temporarily disable error injection for verification
         if (db_fault_injection_fs_) {
           db_fault_injection_fs_->DisableAllThreadLocalErrorInjection();
@@ -2090,6 +2761,7 @@ void StressTest::OperateDb(ThreadState* thread) {
       MaybeClearOneColumnFamily(thread);
 
       if (thread->rand.OneInOpt(FLAGS_manual_wal_flush_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kManualWalFlush);
         bool sync = thread->rand.OneIn(2) ? true : false;
         Status s = db_->FlushWAL(sync);
         if (!s.ok() && !IsErrorInjectedAndRetryable(s) &&
@@ -2100,6 +2772,7 @@ void StressTest::OperateDb(ThreadState* thread) {
       }
 
       if (thread->rand.OneInOpt(FLAGS_lock_wal_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kLockWal);
         Status s = db_->LockWAL();
         if (!s.ok() && !IsErrorInjectedAndRetryable(s)) {
           fprintf(stderr, "LockWAL() failed: %s\n", s.ToString().c_str());
@@ -2167,6 +2840,7 @@ void StressTest::OperateDb(ThreadState* thread) {
       }
 
       if (thread->rand.OneInOpt(FLAGS_sync_wal_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kSyncWal);
         Status s = db_->SyncWAL();
         if (!s.ok() && !s.IsNotSupported() && !IsErrorInjectedAndRetryable(s)) {
           fprintf(stderr, "SyncWAL() failed: %s\n", s.ToString().c_str());
@@ -2177,6 +2851,9 @@ void StressTest::OperateDb(ThreadState* thread) {
       ColumnFamilyHandle* column_family = column_families_[rand_column_family];
 
       if (thread->rand.OneInOpt(FLAGS_compact_files_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kCompactFiles);
+        MaybeRecordOperationContext(thread, StressOperationType::kCompactFiles,
+                                    {rand_column_family}, {});
         TestCompactFiles(thread, column_family);
       }
 
@@ -2185,6 +2862,9 @@ void StressTest::OperateDb(ThreadState* thread) {
       Slice key = keystr;
 
       if (thread->rand.OneInOpt(FLAGS_compact_range_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kCompactRange);
+        MaybeRecordOperationContext(thread, StressOperationType::kCompactRange,
+                                    {rand_column_family}, {rand_key});
         TestCompactRange(thread, rand_key, key, column_family);
         if (thread->shared->HasVerificationFailedYet()) {
           break;
@@ -2199,10 +2879,14 @@ void StressTest::OperateDb(ThreadState* thread) {
           GenerateColumnFamilies(FLAGS_column_families, rand_column_family);
 
       if (thread->rand.OneInOpt(FLAGS_flush_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kFlush);
+        MaybeRecordOperationContext(thread, StressOperationType::kFlush,
+                                    rand_column_families, {});
         TestFlush(thread, rand_column_families);
       }
 
       if (thread->rand.OneInOpt(FLAGS_get_live_files_apis_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kGetLiveFiles);
         Status s_1 = TestGetLiveFiles();
         ProcessStatus(shared, "GetLiveFiles", s_1);
         Status s_2 = TestGetLiveFilesMetaData();
@@ -2216,16 +2900,19 @@ void StressTest::OperateDb(ThreadState* thread) {
       }
 
       if (thread->rand.OneInOpt(FLAGS_get_all_column_family_metadata_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kMetadata);
         Status status = TestGetAllColumnFamilyMetaData();
         ProcessStatus(shared, "GetAllColumnFamilyMetaData", status);
       }
 
       if (thread->rand.OneInOpt(FLAGS_get_sorted_wal_files_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kMetadata);
         Status status = TestGetSortedWalFiles();
         ProcessStatus(shared, "GetSortedWalFiles", status);
       }
 
       if (thread->rand.OneInOpt(FLAGS_get_current_wal_file_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kMetadata);
         Status status = TestGetCurrentWalFile();
         ProcessStatus(shared, "GetCurrentWalFile", status);
       }
@@ -2236,16 +2923,21 @@ void StressTest::OperateDb(ThreadState* thread) {
       }
 
       if (thread->rand.OneInOpt(FLAGS_pause_background_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kPauseBackground);
         Status status = TestPauseBackground(thread);
         ProcessStatus(shared, "Pause/ContinueBackgroundWork", status);
       }
 
       if (thread->rand.OneInOpt(FLAGS_disable_file_deletions_one_in)) {
+        ScopedThreadOperation op(thread,
+                                 StressOperationType::kDisableFileDeletions);
         Status status = TestDisableFileDeletions(thread);
         ProcessStatus(shared, "TestDisableFileDeletions", status);
       }
 
       if (thread->rand.OneInOpt(FLAGS_disable_manual_compaction_one_in)) {
+        ScopedThreadOperation op(thread,
+                                 StressOperationType::kDisableManualCompaction);
         Status status = TestDisableManualCompaction(thread);
         ProcessStatus(shared, "TestDisableManualCompaction", status);
       }
@@ -2261,6 +2953,7 @@ void StressTest::OperateDb(ThreadState* thread) {
       }
 
       if (thread->rand.OneInOpt(FLAGS_verify_checksum_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kVerifyChecksum);
         ThreadStatusUtil::SetEnableTracking(FLAGS_enable_thread_tracking);
         ThreadStatusUtil::SetThreadOperation(
             ThreadStatus::OperationType::OP_VERIFY_DB_CHECKSUM);
@@ -2270,6 +2963,8 @@ void StressTest::OperateDb(ThreadState* thread) {
       }
 
       if (thread->rand.OneInOpt(FLAGS_verify_file_checksums_one_in)) {
+        ScopedThreadOperation op(thread,
+                                 StressOperationType::kVerifyFileChecksums);
         ThreadStatusUtil::SetEnableTracking(FLAGS_enable_thread_tracking);
         ThreadStatusUtil::SetThreadOperation(
             ThreadStatus::OperationType::OP_VERIFY_FILE_CHECKSUMS);
@@ -2279,6 +2974,7 @@ void StressTest::OperateDb(ThreadState* thread) {
       }
 
       if (thread->rand.OneInOpt(FLAGS_get_property_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kGetProperty);
         // TestGetProperty doesn't return status for us to tell whether it has
         // failed due to injected error. So we disable fault injection to avoid
         // false positive
@@ -2294,17 +2990,26 @@ void StressTest::OperateDb(ThreadState* thread) {
       }
 
       if (thread->rand.OneInOpt(FLAGS_get_properties_of_all_tables_one_in)) {
-        Status status = TestGetPropertiesOfAllTables();
+        ScopedThreadOperation op(thread, StressOperationType::kTableProperties);
+        Status status = TestGetPropertiesOfAllTables(thread);
         ProcessStatus(shared, "TestGetPropertiesOfAllTables", status);
       }
 
       std::vector<int64_t> rand_keys = GenerateKeys(rand_key);
 
       if (thread->rand.OneInOpt(FLAGS_ingest_external_file_one_in)) {
+        ScopedThreadOperation op(thread,
+                                 StressOperationType::kIngestExternalFile);
+        MaybeRecordOperationContext(thread,
+                                    StressOperationType::kIngestExternalFile,
+                                    rand_column_families, rand_keys);
         TestIngestExternalFile(thread, rand_column_families, rand_keys);
       }
 
       if (thread->rand.OneInOpt(FLAGS_backup_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kBackup);
+        MaybeRecordOperationContext(thread, StressOperationType::kBackup,
+                                    rand_column_families, rand_keys);
         // Beyond a certain DB size threshold, this test becomes heavier than
         // it's worth.
         uint64_t total_size = 0;
@@ -2331,20 +3036,31 @@ void StressTest::OperateDb(ThreadState* thread) {
       }
 
       if (thread->rand.OneInOpt(FLAGS_checkpoint_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kCheckpoint);
+        MaybeRecordOperationContext(thread, StressOperationType::kCheckpoint,
+                                    rand_column_families, rand_keys);
         Status s = TestCheckpoint(thread, rand_column_families, rand_keys);
         ProcessStatus(shared, "Checkpoint", s);
       }
 
       if (thread->rand.OneInOpt(FLAGS_approximate_size_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kApproximateSize);
+        MaybeRecordOperationContext(thread,
+                                    StressOperationType::kApproximateSize,
+                                    rand_column_families, rand_keys);
         Status s =
             TestApproximateSize(thread, i, rand_column_families, rand_keys);
         ProcessStatus(shared, "ApproximateSize", s);
       }
       if (thread->rand.OneInOpt(FLAGS_acquire_snapshot_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kSnapshot);
+        MaybeRecordOperationContext(thread, StressOperationType::kSnapshot,
+                                    {rand_column_family}, {rand_key});
         TestAcquireSnapshot(thread, rand_column_family, keystr, i);
       }
 
       /*always*/ {
+        ScopedThreadOperation op(thread, StressOperationType::kSnapshot);
         Status s = MaybeReleaseSnapshots(thread, i);
         ProcessStatus(shared, "Snapshot", s);
       }
@@ -2359,6 +3075,9 @@ void StressTest::OperateDb(ThreadState* thread) {
       }
 
       if (thread->rand.OneInOpt(FLAGS_key_may_exist_one_in)) {
+        ScopedThreadOperation op(thread, StressOperationType::kKeyMayExist);
+        MaybeRecordOperationContext(thread, StressOperationType::kKeyMayExist,
+                                    rand_column_families, rand_keys);
         TestKeyMayExist(thread, read_opts, rand_column_families, rand_keys);
       }
       // Historical expected-state restore replays exactly
@@ -2369,12 +3088,12 @@ void StressTest::OperateDb(ThreadState* thread) {
       bool disable_fault_injection_during_user_write =
           db_fault_injection_fs_ && MightHaveUnsyncedDataLoss();
       int prob_op = thread->rand.Uniform(100);
-      // Reset this in case we pick something other than a read op. We don't
-      // want to use a stale value when deciding at the beginning of the loop
-      // whether to vote to reopen
       if (prob_op >= 0 && prob_op < static_cast<int>(FLAGS_readpercent)) {
         assert(0 <= prob_op);
         // OPERATION read
+        ScopedThreadOperation op(
+            thread, StressOperationType::kRead,
+            ScopedThreadOperation::FinishAction::kFinishSingleOp);
         ThreadStatusUtil::SetEnableTracking(FLAGS_enable_thread_tracking);
         if (FLAGS_use_multi_get_entity) {
           constexpr uint64_t max_batch_size = 64;
@@ -2386,12 +3105,16 @@ void StressTest::OperateDb(ThreadState* thread) {
           assert(i + batch_size <= ops_per_open);
 
           rand_keys = GenerateNKeys(thread, static_cast<int>(batch_size), i);
+          MaybeRecordOperationContext(thread, StressOperationType::kRead,
+                                      rand_column_families, rand_keys);
           ThreadStatusUtil::SetThreadOperation(
               ThreadStatus::OperationType::OP_MULTIGETENTITY);
           TestMultiGetEntity(thread, read_opts, rand_column_families,
                              rand_keys);
           i += batch_size - 1;
         } else if (FLAGS_use_get_entity) {
+          MaybeRecordOperationContext(thread, StressOperationType::kRead,
+                                      rand_column_families, rand_keys);
           ThreadStatusUtil::SetThreadOperation(
               ThreadStatus::OperationType::OP_GETENTITY);
           TestGetEntity(thread, read_opts, rand_column_families, rand_keys);
@@ -2405,11 +3128,15 @@ void StressTest::OperateDb(ThreadState* thread) {
           // If its the last iteration, ensure that multiget_batch_size is 1
           multiget_batch_size = std::max(multiget_batch_size, 1);
           rand_keys = GenerateNKeys(thread, multiget_batch_size, i);
+          MaybeRecordOperationContext(thread, StressOperationType::kRead,
+                                      rand_column_families, rand_keys);
           ThreadStatusUtil::SetThreadOperation(
               ThreadStatus::OperationType::OP_MULTIGET);
           TestMultiGet(thread, read_opts, rand_column_families, rand_keys);
           i += multiget_batch_size - 1;
         } else {
+          MaybeRecordOperationContext(thread, StressOperationType::kRead,
+                                      rand_column_families, rand_keys);
           ThreadStatusUtil::SetThreadOperation(
               ThreadStatus::OperationType::OP_GET);
           TestGet(thread, read_opts, rand_column_families, rand_keys);
@@ -2418,6 +3145,11 @@ void StressTest::OperateDb(ThreadState* thread) {
       } else if (prob_op < prefix_bound) {
         assert(static_cast<int>(FLAGS_readpercent) <= prob_op);
         // OPERATION prefix scan
+        ScopedThreadOperation op(
+            thread, StressOperationType::kPrefixScan,
+            ScopedThreadOperation::FinishAction::kFinishSingleOp);
+        MaybeRecordOperationContext(thread, StressOperationType::kPrefixScan,
+                                    rand_column_families, rand_keys);
         // keys are 8 bytes long, prefix size is FLAGS_prefix_size. There are
         // (8 - FLAGS_prefix_size) bytes besides the prefix. So there will
         // be 2 ^ ((8 - FLAGS_prefix_size) * 8) possible keys with the same
@@ -2426,6 +3158,11 @@ void StressTest::OperateDb(ThreadState* thread) {
       } else if (prob_op < write_bound) {
         assert(prefix_bound <= prob_op);
         // OPERATION write
+        ScopedThreadOperation op(
+            thread, StressOperationType::kWrite,
+            ScopedThreadOperation::FinishAction::kFinishSingleOp);
+        MaybeRecordOperationContext(thread, StressOperationType::kWrite,
+                                    rand_column_families, rand_keys);
         if (disable_fault_injection_during_user_write) {
           db_fault_injection_fs_->DisableAllThreadLocalErrorInjection();
         }
@@ -2437,6 +3174,11 @@ void StressTest::OperateDb(ThreadState* thread) {
       } else if (prob_op < del_bound) {
         assert(write_bound <= prob_op);
         // OPERATION delete
+        ScopedThreadOperation op(
+            thread, StressOperationType::kDelete,
+            ScopedThreadOperation::FinishAction::kFinishSingleOp);
+        MaybeRecordOperationContext(thread, StressOperationType::kDelete,
+                                    rand_column_families, rand_keys);
         if (disable_fault_injection_during_user_write) {
           db_fault_injection_fs_->DisableAllThreadLocalErrorInjection();
         }
@@ -2447,6 +3189,11 @@ void StressTest::OperateDb(ThreadState* thread) {
       } else if (prob_op < delrange_bound) {
         assert(del_bound <= prob_op);
         // OPERATION delete range
+        ScopedThreadOperation op(
+            thread, StressOperationType::kDeleteRange,
+            ScopedThreadOperation::FinishAction::kFinishSingleOp);
+        MaybeRecordOperationContext(thread, StressOperationType::kDeleteRange,
+                                    rand_column_families, rand_keys);
         if (disable_fault_injection_during_user_write) {
           db_fault_injection_fs_->DisableAllThreadLocalErrorInjection();
         }
@@ -2457,6 +3204,9 @@ void StressTest::OperateDb(ThreadState* thread) {
       } else if (prob_op < iterate_bound) {
         assert(delrange_bound <= prob_op);
         // OPERATION iterate
+        ScopedThreadOperation op(
+            thread, StressOperationType::kIterate,
+            ScopedThreadOperation::FinishAction::kFinishSingleOp);
         if (FLAGS_use_multiscan) {
           int num_seeks = static_cast<int>(
               std::min(static_cast<uint64_t>(thread->rand.Uniform(64)),
@@ -2465,6 +3215,8 @@ void StressTest::OperateDb(ThreadState* thread) {
           // and an upper bound
           rand_keys = GenerateNKeys(thread, num_seeks * 2, i);
           i += num_seeks - 1;
+          MaybeRecordOperationContext(thread, StressOperationType::kIterate,
+                                      rand_column_families, rand_keys);
           ThreadStatusUtil::SetEnableTracking(FLAGS_enable_thread_tracking);
           ThreadStatusUtil::SetThreadOperation(
               ThreadStatus::OperationType::OP_DBITERATOR);
@@ -2476,6 +3228,8 @@ void StressTest::OperateDb(ThreadState* thread) {
                    thread->rand.OneInOpt(
                        FLAGS_verify_iterator_with_expected_state_one_in)) {
           ThreadStatusUtil::SetEnableTracking(FLAGS_enable_thread_tracking);
+          MaybeRecordOperationContext(thread, StressOperationType::kIterate,
+                                      rand_column_families, rand_keys);
           ThreadStatusUtil::SetThreadOperation(
               ThreadStatus::OperationType::OP_DBITERATOR);
           TestIterateAgainstExpected(thread, read_opts, rand_column_families,
@@ -2489,6 +3243,8 @@ void StressTest::OperateDb(ThreadState* thread) {
                        static_cast<uint64_t>(1))));
           rand_keys = GenerateNKeys(thread, num_seeks, i);
           i += num_seeks - 1;
+          MaybeRecordOperationContext(thread, StressOperationType::kIterate,
+                                      rand_column_families, rand_keys);
           ThreadStatusUtil::SetEnableTracking(FLAGS_enable_thread_tracking);
           ThreadStatusUtil::SetThreadOperation(
               ThreadStatus::OperationType::OP_DBITERATOR);
@@ -2505,9 +3261,13 @@ void StressTest::OperateDb(ThreadState* thread) {
         }
       } else {
         assert(iterate_bound <= prob_op);
+        ScopedThreadOperation op(
+            thread, StressOperationType::kCustom,
+            ScopedThreadOperation::FinishAction::kFinishSingleOp);
+        MaybeRecordOperationContext(thread, StressOperationType::kCustom,
+                                    rand_column_families, rand_keys);
         TestCustomOperations(thread, rand_column_families);
       }
-      thread->stats.FinishedSingleOp();
     }
 
 #ifndef NDEBUG
@@ -2708,15 +3468,49 @@ Status StressTest::TestMultiScan(ThreadState* thread,
     scan_opts.insert(Slice(start_key_strs.back()), Slice(end_key_strs.back()));
   }
 
+  ScanWitnessLog witness(thread, "multi_scan");
+  if (witness.Enabled()) {
+    std::ostringstream start_oss;
+    start_oss << "action=start cf=" << rand_column_families[0]
+              << " range_count=" << num_scans
+              << " reverse=" << reverse_multiscan
+              << " multiscan_async_io=" << scan_opts.use_async_io
+              << " prefetch_memory_limit="
+              << FLAGS_multiscan_max_prefetch_memory_bytes << " read_options={"
+              << FormatReadOptionsForDiagnostics(ro) << "}";
+    witness.Add(start_oss.str());
+    for (size_t scan_idx = 0; scan_idx < scan_opts.GetScanRanges().size();
+         ++scan_idx) {
+      const ScanOptions& scan_opt = scan_opts.GetScanRanges()[scan_idx];
+      std::ostringstream range_oss;
+      range_oss << "action=range_input scan_range_index=" << scan_idx
+                << " lower={"
+                << FormatDiagnosticSlice(scan_opt.range.start.value()) << "}"
+                << " upper={"
+                << FormatDiagnosticSlice(scan_opt.range.limit.value()) << "}";
+      witness.Add(range_oss.str());
+    }
+  }
+
   std::string op_logs;
   ro.pin_data = thread->rand.OneIn(2);
   ro.background_purge_on_iterator_cleanup = thread->rand.OneIn(2);
+  if (witness.Enabled()) {
+    witness.Add("action=read_options_after_randomization read_options={" +
+                FormatReadOptionsForDiagnostics(ro) + "}");
+  }
 
+  if (options_.prefix_extractor.get() != nullptr) {
+    witness.Add("failure=multiscan_with_prefix_extractor");
+    witness.Flush("multiscan_with_prefix_extractor");
+  }
   assert(options_.prefix_extractor.get() == nullptr);
 
   std::unique_ptr<Iterator> iter;
   iter.reset(db_->NewIterator(ro, column_families_[rand_column_families[0]]));
   iter->Prepare(scan_opts);
+  witness.AddIteratorState("Prepare", "multi_scan", *iter,
+                           !ro.allow_unprepared_value);
 
   constexpr size_t kOpLogsLimit = 50000;
 
@@ -2773,6 +3567,21 @@ Status StressTest::TestMultiScan(ThreadState* thread,
     std::unique_ptr<Iterator> cmp_iter(db_->NewIterator(cmp_ro, cmp_cfh));
 
     bool diverged = false;
+    bool divergence_witness_flushed = false;
+    bool iter_value_prepared = !ro.allow_unprepared_value;
+    auto flush_divergence_witness = [&]() {
+      if (divergence_witness_flushed) {
+        return;
+      }
+      witness.Add("failure=multiscan_diverged scan_range_index=" +
+                  std::to_string(scan_idx) + " op_logs={" +
+                  FormatDiagnosticSlice(Slice(op_logs)) + "}");
+      witness.AddIteratorState("Divergence", "multi_scan", *iter,
+                               iter_value_prepared);
+      witness.AddIteratorState("Divergence", "control", *cmp_iter, true);
+      witness.Flush("multiscan_diverged");
+      divergence_witness_flushed = true;
+    };
 
     assert(scan_opt.range.start);
     assert(scan_opt.range.limit);
@@ -2797,13 +3606,31 @@ Status StressTest::TestMultiScan(ThreadState* thread,
       last_op = kLastOpSeek;
       op_logs += "S " + key.ToString(true) + " ";
     }
+    iter_value_prepared = !ro.allow_unprepared_value;
+    if (witness.Enabled()) {
+      witness.Add(
+          "action=range_seek scan_range_index=" + std::to_string(scan_idx) +
+          " lower={" + FormatDiagnosticSlice(lb) + "} upper={" +
+          FormatDiagnosticSlice(ub) + "} seek_key={" +
+          FormatDiagnosticSlice(key) + "}");
+    }
+    witness.AddIteratorState("Seek", "multi_scan", *iter,
+                             !ro.allow_unprepared_value);
+    witness.AddIteratorState("Seek", "control", *cmp_iter, true);
 
     if (iter->Valid() && ro.allow_unprepared_value) {
       op_logs += "*";
+      witness.AddIteratorState("PrepareValueBefore", "multi_scan", *iter,
+                               false);
 
       if (!iter->PrepareValue()) {
         assert(!iter->Valid());
         assert(!iter->status().ok());
+        witness.AddIteratorState("PrepareValueFailed", "multi_scan", *iter,
+                                 false);
+      } else {
+        iter_value_prepared = true;
+        witness.AddIteratorState("PrepareValue", "multi_scan", *iter, true);
       }
     }
 
@@ -2820,6 +3647,9 @@ Status StressTest::TestMultiScan(ThreadState* thread,
       }
 
       if (!iter->status().ok()) {
+        witness.Add("failure=reverse_multiscan_status status=" +
+                    SanitizeDiagnosticValue(iter->status().ToString()));
+        witness.Flush("reverse_multiscan_status");
         fprintf(stderr, "Reverse MultiScan error: %s\n",
                 iter->status().ToString().c_str());
         diverged = true;
@@ -2834,6 +3664,15 @@ Status StressTest::TestMultiScan(ThreadState* thread,
                                    /*b_has_ts=*/false) >= 0;
       if (iter->Valid() != cmp_valid ||
           (iter->Valid() && iter->key() != cmp_iter->key())) {
+        std::ostringstream failure_oss;
+        failure_oss << "failure=reverse_multiscan_divergence scan_range_index="
+                    << scan_idx << " op_logs={"
+                    << FormatDiagnosticSlice(Slice(op_logs)) << "}";
+        witness.Add(failure_oss.str());
+        witness.AddIteratorState("Divergence", "multi_scan", *iter,
+                                 iter_value_prepared);
+        witness.AddIteratorState("Divergence", "control", *cmp_iter, true);
+        witness.Flush("reverse_multiscan_divergence");
         fprintf(stderr,
                 "Reverse MultiScan diverged from control iterator %s under "
                 "range [%s, %s)\n",
@@ -2859,6 +3698,10 @@ Status StressTest::TestMultiScan(ThreadState* thread,
       }
 
       if (iter->Valid() && !verify_func(iter.get())) {
+        witness.Add("failure=reverse_multiscan_value_verification");
+        witness.AddIteratorState("ValueVerification", "multi_scan", *iter,
+                                 iter_value_prepared);
+        witness.Flush("reverse_multiscan_value_verification");
         diverged = true;
         thread->stats.AddErrors(1);
         thread->shared->SetVerificationFailure();
@@ -2868,9 +3711,11 @@ Status StressTest::TestMultiScan(ThreadState* thread,
     if (reverse_multiscan) {
       verify_reverse_multiscan();
     } else {
-      VerifyIterator(thread, cmp_cfh, ro, iter.get(), cmp_iter.get(), last_op,
-                     key, rand_column_families, op_logs, verify_func,
-                     &diverged);
+      if (VerifyIterator(thread, cmp_cfh, ro, iter.get(), cmp_iter.get(),
+                         last_op, key, rand_column_families, op_logs,
+                         verify_func, &diverged)) {
+        flush_divergence_witness();
+      }
     }
 
     uint64_t range_iterations = 0;
@@ -2902,13 +3747,25 @@ Status StressTest::TestMultiScan(ThreadState* thread,
       }
       ++range_iterations;
       last_op = kLastOpNextOrPrev;
+      iter_value_prepared = !ro.allow_unprepared_value;
+      witness.AddIteratorState(reverse_multiscan ? "Prev" : "Next",
+                               "multi_scan", *iter, !ro.allow_unprepared_value);
+      witness.AddIteratorState(reverse_multiscan ? "Prev" : "Next", "control",
+                               *cmp_iter, true);
 
       if (iter->Valid() && ro.allow_unprepared_value) {
         op_logs += "*";
+        witness.AddIteratorState("PrepareValueBefore", "multi_scan", *iter,
+                                 false);
 
         if (!iter->PrepareValue()) {
           assert(!iter->Valid());
           assert(!iter->status().ok());
+          witness.AddIteratorState("PrepareValueFailed", "multi_scan", *iter,
+                                   false);
+        } else {
+          iter_value_prepared = true;
+          witness.AddIteratorState("PrepareValue", "multi_scan", *iter, true);
         }
       }
 
@@ -2922,9 +3779,11 @@ Status StressTest::TestMultiScan(ThreadState* thread,
       if (reverse_multiscan) {
         verify_reverse_multiscan();
       } else {
-        VerifyIterator(thread, cmp_cfh, ro, iter.get(), cmp_iter.get(), last_op,
-                       key, rand_column_families, op_logs, verify_func,
-                       &diverged);
+        if (VerifyIterator(thread, cmp_cfh, ro, iter.get(), cmp_iter.get(),
+                           last_op, key, rand_column_families, op_logs,
+                           verify_func, &diverged)) {
+          flush_divergence_witness();
+        }
       }
 
       if (diverged) {
@@ -2986,7 +3845,19 @@ Status StressTest::TestIterateImpl(ThreadState* thread,
     expect_total_order = true;
   } else if (options_.prefix_extractor.get() == nullptr) {
     expect_total_order = true;
+  } else if (thread->rand.OneIn(2)) {
+    ro.prefix_same_as_start = true;
+    // prefix_same_as_start takes precedence over total_order_seek, which is
+    // also how every iterator looks under prefix_seek_opt_in_only.
+    ro.total_order_seek = thread->rand.OneIn(2);
   }
+  // Under prefix_same_as_start, SeekToFirst() and SeekToLast() return
+  // NotSupported with prefix_seek_opt_in_only. Without it they are not well
+  // supported (they can skip live keys when range tombstones cross prefix
+  // boundaries), so they are not verified.
+  const bool expect_seek_to_first_last_not_supported =
+      ro.prefix_same_as_start && FLAGS_prefix_seek_opt_in_only;
+
   std::string upper_bound_str;
   Slice upper_bound;
   // Prefer no bound with no range query filtering; prefer bound with it
@@ -3105,6 +3976,24 @@ Status StressTest::TestIterateImpl(ThreadState* thread,
       }
       DB_STRESS_ASSERT_OK(s);
       op_logs += "Refresh ";
+    }
+
+    if (expect_seek_to_first_last_not_supported && thread->rand.OneIn(100)) {
+      const bool to_first = thread->rand.OneIn(2);
+      if (to_first) {
+        iter->SeekToFirst();
+      } else {
+        iter->SeekToLast();
+      }
+      if (iter->Valid() || !iter->status().IsNotSupported()) {
+        thread->shared->SetVerificationFailure();
+        fprintf(stderr,
+                "%s under prefix_same_as_start and prefix_seek_opt_in_only "
+                "returned %s, expected NotSupported\n",
+                to_first ? "SeekToFirst()" : "SeekToLast()",
+                iter->Valid() ? "a key" : iter->status().ToString().c_str());
+        return Status::OK();
+      }
     }
 
     LastIterateOp last_op;
@@ -3236,15 +4125,16 @@ Status StressTest::TestGetCurrentWalFile() const {
 }
 
 void StressTest::DumpIteratorDivergenceDiagnostics(
-    ColumnFamilyHandle* cmp_cfh, const ReadOptions& ro, const Slice& seek_key,
+    ColumnFamilyHandle* cmp_cfh, const ReadOptions& ro, const Slice& verify_key,
     const std::vector<int>& rand_column_families) const {
   fprintf(stderr,
-          "Iterator divergence diagnostics: seek_key=%s, cmp_cf=%s, "
-          "prefix_extractor=%d, using_udi=%d, use_multi_cf_iterator=%d, "
-          "selected_cf_count=%zu\n",
-          seek_key.ToString(/*hex=*/true).c_str(), cmp_cfh->GetName().c_str(),
+          "Iterator divergence diagnostics: verify_key=%s, cmp_cf=%s, "
+          "prefix_extractor=%d, use_trie_index=%d, index_mode=%d, "
+          "read_index=%d, use_multi_cf_iterator=%d, selected_cf_count=%zu\n",
+          verify_key.ToString(/*hex=*/true).c_str(), cmp_cfh->GetName().c_str(),
           static_cast<int>(options_.prefix_extractor != nullptr),
-          static_cast<int>(ro.table_index_factory != nullptr),
+          static_cast<int>(FLAGS_use_trie_index), FLAGS_index_mode,
+          static_cast<int>(ro.read_index),
           static_cast<int>(FLAGS_use_multi_cf_iterator),
           rand_column_families.size());
 
@@ -3265,7 +4155,7 @@ void StressTest::DumpIteratorDivergenceDiagnostics(
   auto dump_debug_iter = [&](const char* label, const ReadOptions& debug_ro,
                              bool use_multi_cf_iter) {
     auto debug_iter = make_debug_iter(debug_ro, use_multi_cf_iter);
-    debug_iter->Seek(seek_key);
+    debug_iter->Seek(verify_key);
 
     std::string sv_number;
     const Status prop_s = debug_iter->GetProperty(
@@ -3305,13 +4195,13 @@ void StressTest::DumpIteratorDivergenceDiagnostics(
   };
 
   ReadOptions standard_ro = ro;
-  standard_ro.table_index_factory = nullptr;
+  standard_ro.read_index = ReadOptions::ReadIndex::kBuiltin;
   dump_debug_iter("Debug standard direct", standard_ro,
                   /*use_multi_cf_iter=*/false);
 
   if (udi_factory_) {
     ReadOptions trie_ro = ro;
-    trie_ro.table_index_factory = udi_factory_.get();
+    trie_ro.read_index = ReadOptions::ReadIndex::kPreferCustom;
     dump_debug_iter("Debug trie direct", trie_ro,
                     /*use_multi_cf_iter=*/false);
   }
@@ -3321,7 +4211,7 @@ void StressTest::DumpIteratorDivergenceDiagnostics(
                     /*use_multi_cf_iter=*/true);
     if (udi_factory_) {
       ReadOptions trie_ro = ro;
-      trie_ro.table_index_factory = udi_factory_.get();
+      trie_ro.read_index = ReadOptions::ReadIndex::kPreferCustom;
       dump_debug_iter("Debug trie coalescing", trie_ro,
                       /*use_multi_cf_iter=*/true);
     }
@@ -3333,17 +4223,18 @@ void StressTest::DumpIteratorDivergenceDiagnostics(
 // upper or lower bounds, or prefix extractor.
 // Will flag failure if the verification fails.
 // diverged = true if the two iterator is already diverged.
-// True if verification passed, false if not.
+// Returns true only when this call reports a verification failure. A false
+// return with diverged = true means verification was intentionally skipped.
 template <typename IterType, typename VerifyFuncType>
-void StressTest::VerifyIterator(
+bool StressTest::VerifyIterator(
     ThreadState* thread, ColumnFamilyHandle* cmp_cfh, const ReadOptions& ro,
-    IterType* iter, Iterator* cmp_iter, LastIterateOp op, const Slice& seek_key,
-    const std::vector<int>& rand_column_families, const std::string& op_logs,
-    VerifyFuncType verify_func, bool* diverged) {
+    IterType* iter, Iterator* cmp_iter, LastIterateOp op,
+    const Slice& verify_key, const std::vector<int>& rand_column_families,
+    const std::string& op_logs, VerifyFuncType verify_func, bool* diverged) {
   assert(diverged);
 
   if (*diverged) {
-    return;
+    return false;
   }
 
   if (ro.iter_start_ts != nullptr) {
@@ -3351,20 +4242,20 @@ void StressTest::VerifyIterator(
     // We currently do not verify iterator when dumping history of internal
     // keys.
     *diverged = true;
-    return;
+    return false;
   }
 
   if (op == kLastOpSeekToFirst && ro.iterate_lower_bound != nullptr) {
     // SeekToFirst() with lower bound is not well-defined.
     *diverged = true;
-    return;
+    return false;
   } else if (op == kLastOpSeekToLast && ro.iterate_upper_bound != nullptr) {
     // SeekToLast() with higher bound is not well-defined.
     *diverged = true;
-    return;
+    return false;
   } else if (op == kLastOpSeek && ro.iterate_lower_bound != nullptr &&
              (options_.comparator->CompareWithoutTimestamp(
-                  *ro.iterate_lower_bound, /*a_has_ts=*/false, seek_key,
+                  *ro.iterate_lower_bound, /*a_has_ts=*/false, verify_key,
                   /*b_has_ts=*/false) >= 0 ||
               (ro.iterate_upper_bound != nullptr &&
                options_.comparator->CompareWithoutTimestamp(
@@ -3373,10 +4264,10 @@ void StressTest::VerifyIterator(
     // Lower bound behavior is not well-defined if it is larger than
     // seek key or upper bound. Disable the check for now.
     *diverged = true;
-    return;
+    return false;
   } else if (op == kLastOpSeekForPrev && ro.iterate_upper_bound != nullptr &&
              (options_.comparator->CompareWithoutTimestamp(
-                  *ro.iterate_upper_bound, /*a_has_ts=*/false, seek_key,
+                  *ro.iterate_upper_bound, /*a_has_ts=*/false, verify_key,
                   /*b_has_ts=*/false) <= 0 ||
               (ro.iterate_lower_bound != nullptr &&
                options_.comparator->CompareWithoutTimestamp(
@@ -3385,27 +4276,29 @@ void StressTest::VerifyIterator(
     // Upper bound behavior is not well-defined if it is smaller than
     // seek key or lower bound. Disable the check for now.
     *diverged = true;
-    return;
+    return false;
   }
 
-  if (!ro.total_order_seek && options_.prefix_extractor != nullptr &&
-      ro.iterate_lower_bound != nullptr) {
+  // prefix_same_as_start takes precedence over total_order_seek.
+  const bool prefix_iteration =
+      GetIteratorPrefixMode(ro, options_.prefix_extractor != nullptr) ==
+      IteratorPrefixMode::kPrefix;
+  if (prefix_iteration && ro.iterate_lower_bound != nullptr) {
     const SliceTransform* prefix_extractor = options_.prefix_extractor.get();
-    if (!prefix_extractor->InDomain(seek_key) ||
+    if (!prefix_extractor->InDomain(verify_key) ||
         !prefix_extractor->InDomain(*ro.iterate_lower_bound) ||
-        prefix_extractor->Transform(seek_key) !=
+        prefix_extractor->Transform(verify_key) !=
             prefix_extractor->Transform(*ro.iterate_lower_bound)) {
       // ReadOptions requires the seek target and iterate_lower_bound to share
       // a prefix when prefix iteration is enabled. Skip verification for this
       // undefined configuration.
       *diverged = true;
-      return;
+      return false;
     }
   }
 
-  const SliceTransform* pe = (ro.total_order_seek || ro.auto_prefix_mode)
-                                 ? nullptr
-                                 : options_.prefix_extractor.get();
+  const SliceTransform* pe =
+      prefix_iteration ? options_.prefix_extractor.get() : nullptr;
   const Comparator* cmp = options_.comparator;
   std::ostringstream read_opt_oss;
   read_opt_oss << "pin_data: " << ro.pin_data
@@ -3413,6 +4306,7 @@ void StressTest::VerifyIterator(
                << ro.background_purge_on_iterator_cleanup
                << ", total_order_seek: " << ro.total_order_seek
                << ", auto_prefix_mode: " << ro.auto_prefix_mode
+               << ", prefix_same_as_start: " << ro.prefix_same_as_start
                << ", iterate_upper_bound: "
                << (ro.iterate_upper_bound
                        ? ro.iterate_upper_bound->ToString(true).c_str()
@@ -3433,18 +4327,18 @@ void StressTest::VerifyIterator(
 
   if (iter->Valid() && !cmp_iter->Valid()) {
     if (pe != nullptr) {
-      if (!pe->InDomain(seek_key)) {
+      if (!pe->InDomain(verify_key)) {
         // Prefix seek a non-in-domain key is undefined. Skip checking for
         // this scenario.
         *diverged = true;
-        return;
+        return false;
       } else if (!pe->InDomain(iter->key())) {
         // out of range is iterator key is not in domain anymore.
         *diverged = true;
-        return;
-      } else if (pe->Transform(iter->key()) != pe->Transform(seek_key)) {
+        return false;
+      } else if (pe->Transform(iter->key()) != pe->Transform(verify_key)) {
         *diverged = true;
-        return;
+        return false;
       }
     }
     fprintf(stderr,
@@ -3461,22 +4355,22 @@ void StressTest::VerifyIterator(
     const Slice& total_order_key = cmp_iter->key();
 
     if (pe != nullptr) {
-      if (!pe->InDomain(seek_key)) {
+      if (!pe->InDomain(verify_key)) {
         // Prefix seek a non-in-domain key is undefined. Skip checking for
         // this scenario.
         *diverged = true;
-        return;
+        return false;
       }
 
       if (!pe->InDomain(total_order_key) ||
-          pe->Transform(total_order_key) != pe->Transform(seek_key)) {
+          pe->Transform(total_order_key) != pe->Transform(verify_key)) {
         // If the prefix is exhausted, the only thing needs to check
         // is the iterator isn't return a position in prefix.
         // Either way, checking can stop from here.
         *diverged = true;
         if (!iter->Valid() || !pe->InDomain(iter->key()) ||
-            pe->Transform(iter->key()) != pe->Transform(seek_key)) {
-          return;
+            pe->Transform(iter->key()) != pe->Transform(verify_key)) {
+          return false;
         }
         fprintf(stderr,
                 "Iterator stays in prefix but control doesn't"
@@ -3526,14 +4420,16 @@ void StressTest::VerifyIterator(
   }
 
   if (*diverged) {
-    DumpIteratorDivergenceDiagnostics(cmp_cfh, ro, seek_key,
+    DumpIteratorDivergenceDiagnostics(cmp_cfh, ro, verify_key,
                                       rand_column_families);
     fprintf(stderr, "VerifyIterator failed. Control CF %s\n",
             cmp_cfh->GetName().c_str());
     thread->stats.AddErrors(1);
     // Fail fast to preserve the DB state.
     thread->shared->SetVerificationFailure();
+    return true;
   }
+  return false;
 }
 
 Status StressTest::TestBackupRestore(
@@ -3760,6 +4656,7 @@ Status StressTest::TestBackupRestore(
     // `ListColumnFamilies` to get names because it won't necessarily give
     // the same order as `column_family_names_`.
     assert(FLAGS_clear_column_family_one_in == 0);
+    cf_descriptors.reserve(column_family_names_.size());
     for (const auto& name : column_family_names_) {
       cf_descriptors.emplace_back(name, ColumnFamilyOptions(db_opt));
     }
@@ -3976,7 +4873,8 @@ Status StressTest::TestApproximateSize(
   Range range{Slice(key1_str), Slice(key2_str)};
   if (thread->rand.OneIn(3)) {
     // Call GetApproximateMemTableStats instead
-    uint64_t count, size;
+    uint64_t count;
+    uint64_t size;
     db_->GetApproximateMemTableStats(column_families_[rand_column_families[0]],
                                      range, &count, &size);
     return Status::OK();
@@ -3985,6 +4883,10 @@ Status StressTest::TestApproximateSize(
     SizeApproximationOptions sao;
     sao.include_memtables = thread->rand.OneIn(2);
     sao.include_blob_files = thread->rand.OneIn(2);
+    sao.allow_expensive_query = thread->rand.OneIn(2);
+    sao.sub_block_estimation_mode =
+        static_cast<SizeApproximationOptions::SubBlockEstimationMode>(
+            thread->rand.Uniform(3));
     if (sao.include_memtables || sao.include_blob_files) {
       sao.include_files = thread->rand.OneIn(2);
     }
@@ -4030,18 +4932,66 @@ Status StressTest::TestCheckpoint(ThreadState* thread,
   if (db_fault_injection_fs_) {
     db_fault_injection_fs_->EnableAllThreadLocalErrorInjection();
   }
+  const size_t num_cfs = column_families_.size();
+  const bool use_cf_subset =
+      num_cfs > 1 && thread->rand.OneInOpt(FLAGS_subset_cf_checkpoint_one_in);
   const bool use_parallel_engine =
       thread->rand.OneInOpt(FLAGS_parallel_checkpoint_one_in);
+
+  // `in_checkpoint[i]` is whether column family `i` is expected to exist in the
+  // checkpoint; all of them unless subset mode picked otherwise.
+  std::vector<bool> in_checkpoint(num_cfs, true);
+
+  // Picks a random non-empty proper subset of the column families, marking the
+  // excluded ones in `in_checkpoint` and returning the handles to pass to the
+  // Checkpoint API.
+  auto pick_cf_subset = [&]() {
+    // Index 0 is the default column family, which is in every checkpoint
+    // whether or not it is requested (it cannot be dropped), so only the
+    // non-default families at indices [1, num_cfs) can be excluded.
+    for (size_t i = 1; i < num_cfs; ++i) {
+      in_checkpoint[i] = thread->rand.OneIn(2);
+    }
+    // Force one exclusion so every subset checkpoint exercises the MANIFEST
+    // column-family-drop rewrite instead of degenerating into a whole-DB
+    // checkpoint.
+    in_checkpoint[1 + thread->rand.Uniform(static_cast<int>(num_cfs) - 1)] =
+        false;
+
+    std::vector<ColumnFamilyHandle*> cfhs;
+    cfhs.reserve(num_cfs);
+    for (size_t i = 1; i < num_cfs; ++i) {
+      if (in_checkpoint[i]) {
+        cfhs.push_back(column_families_[i]);
+      }
+    }
+    // Pass the default column family only half the time, to cover both sides
+    // of the "included whether or not you pass it" contract. An empty vector
+    // means "all column families" to the API, so it has to go in when nothing
+    // else did.
+    if (cfhs.empty() || thread->rand.OneIn(2)) {
+      cfhs.push_back(column_families_[0]);
+    }
+    return cfhs;
+  };
+
+  std::vector<ColumnFamilyHandle*> subset_cfhs;
+  if (use_cf_subset) {
+    subset_cfhs = pick_cf_subset();
+  }
+
   Checkpoint* checkpoint = nullptr;
   Status s;
   if (use_parallel_engine) {
-    const IOStatus io_s =
-        checkpoint_engine_->CreateCheckpoint(db_, checkpoint_dir);
+    CreateCheckpointOptions create_options;
+    create_options.column_families = subset_cfhs;
+    const IOStatus io_s = checkpoint_engine_->CreateCheckpoint(
+        db_, checkpoint_dir, /*sequence_number_ptr=*/nullptr, create_options);
     s = io_s;
   } else {
     s = Checkpoint::Create(db_, &checkpoint);
     if (s.ok()) {
-      s = checkpoint->CreateCheckpoint(checkpoint_dir);
+      s = checkpoint->CreateCheckpoint(checkpoint_dir, subset_cfhs);
     }
   }
   if (!s.ok() && !IsErrorInjectedAndRetryable(s)) {
@@ -4076,6 +5026,9 @@ Status StressTest::TestCheckpoint(ThreadState* thread,
   checkpoint = nullptr;
   std::vector<ColumnFamilyHandle*> cf_handles;
   std::unique_ptr<DB> checkpoint_db;
+  // Maps a column family index in `column_families_` to its index in
+  // `cf_handles`, or -1 when it was left out of a subset checkpoint.
+  std::vector<int> cf_handle_index(num_cfs, -1);
   if (s.ok()) {
     Options options(options_);
     options.best_efforts_recovery = false;
@@ -4089,11 +5042,22 @@ Status StressTest::TestCheckpoint(ThreadState* thread,
     // the same order as `column_family_names_`.
     assert(FLAGS_clear_column_family_one_in == 0);
     if (FLAGS_clear_column_family_one_in == 0) {
-      for (const auto& name : column_family_names_) {
-        cf_descs.emplace_back(name, ColumnFamilyOptions(options));
+      for (size_t i = 0; i < num_cfs; ++i) {
+        if (!in_checkpoint[i]) {
+          continue;
+        }
+        cf_handle_index[i] = static_cast<int>(cf_descs.size());
+        cf_descs.emplace_back(column_family_names_[i],
+                              ColumnFamilyOptions(options));
       }
-      s = DB::OpenForReadOnly(DBOptions(options), checkpoint_dir, cf_descs,
-                              &cf_handles, &checkpoint_db);
+      if (use_cf_subset) {
+        s = VerifyCheckpointColumnFamilies(checkpoint_dir, DBOptions(options),
+                                           cf_descs);
+      }
+      if (s.ok()) {
+        s = DB::OpenForReadOnly(DBOptions(options), checkpoint_dir, cf_descs,
+                                &cf_handles, &checkpoint_db);
+      }
     }
   }
   if (checkpoint_db != nullptr) {
@@ -4101,6 +5065,11 @@ Status StressTest::TestCheckpoint(ThreadState* thread,
     // dropped while the locks for `rand_keys` are held. So we should not have
     // to worry about accessing those column families throughout this function.
     for (size_t i = 0; s.ok() && i < rand_column_families.size(); ++i) {
+      const int handle_index = cf_handle_index[rand_column_families[i]];
+      if (handle_index < 0) {
+        // Left out of this subset checkpoint, so there is nothing to compare.
+        continue;
+      }
       std::string key_str = Key(rand_keys[0]);
       Slice key = key_str;
       std::string ts_str;
@@ -4112,9 +5081,8 @@ Status StressTest::TestCheckpoint(ThreadState* thread,
         read_opts.timestamp = &ts;
       }
       std::string value;
-      Status get_status =
-          DbStressGet(checkpoint_db.get(), read_opts,
-                      cf_handles[rand_column_families[i]], key, &value);
+      Status get_status = DbStressGet(checkpoint_db.get(), read_opts,
+                                      cf_handles[handle_index], key, &value);
       bool exists =
           thread->shared->Exists(rand_column_families[i], rand_keys[0]);
       if (get_status.ok()) {
@@ -4178,12 +5146,26 @@ void StressTest::TestGetProperty(ThreadState* thread) const {
   unknownPropertyNames.insert(levelPropertyNames.begin(),
                               levelPropertyNames.end());
 
+  std::unordered_set<std::string> blockCachePropertyNames = {
+      DB::Properties::kBlockCacheCapacity,
+      DB::Properties::kBlockCacheEntryStats,
+      DB::Properties::kFastBlockCacheEntryStats,
+      DB::Properties::kBlockCacheUsage,
+      DB::Properties::kBlockCachePinnedUsage,
+  };
+  const Options options = db_->GetOptions();
+  if (options.table_factory->GetOptions<Cache>(
+          TableFactory::kBlockCacheOpts()) == nullptr) {
+    unknownPropertyNames.insert(blockCachePropertyNames.begin(),
+                                blockCachePropertyNames.end());
+  }
+
   std::unordered_set<std::string> blobCachePropertyNames = {
       DB::Properties::kBlobCacheCapacity,
       DB::Properties::kBlobCacheUsage,
       DB::Properties::kBlobCachePinnedUsage,
   };
-  if (db_->GetOptions().blob_cache == nullptr) {
+  if (options.blob_cache == nullptr) {
     unknownPropertyNames.insert(blobCachePropertyNames.begin(),
                                 blobCachePropertyNames.end());
   }
@@ -4240,9 +5222,37 @@ void StressTest::TestGetProperty(ThreadState* thread) const {
   }
 }
 
-Status StressTest::TestGetPropertiesOfAllTables() const {
+Status StressTest::TestGetPropertiesOfAllTables(ThreadState* thread) const {
   TablePropertiesCollection props;
-  return db_->GetPropertiesOfAllTables(&props);
+  Status s = db_->GetPropertiesOfAllTables(&props);
+  if (!s.ok()) {
+    return s;
+  }
+  // GetPropertiesOfTables() must agree on a random subset of the files. It
+  // gives nullptr for a file that a compaction removed in between.
+  std::vector<uint64_t> file_numbers;
+  std::vector<const TableProperties*> expected;
+  for (const auto& [path, tp] : props) {
+    if (thread->rand.OneIn(2)) {
+      file_numbers.push_back(TableFileNameToNumber(path));
+      expected.push_back(tp.get());
+    }
+  }
+  std::vector<std::shared_ptr<const TableProperties>> subset;
+  s = db_->GetPropertiesOfTables(ReadOptions(), file_numbers, &subset);
+  if (!s.ok()) {
+    return s;
+  }
+  for (size_t i = 0; i < file_numbers.size(); ++i) {
+    if (subset[i] != nullptr &&
+        subset[i]->ToString() != expected[i]->ToString()) {
+      VerificationAbort(thread->shared,
+                        "GetPropertiesOfTables() and "
+                        "GetPropertiesOfAllTables() disagree on file " +
+                            std::to_string(file_numbers[i]));
+    }
+  }
+  return s;
 }
 
 void StressTest::TestCompactFiles(ThreadState* thread,
@@ -4402,17 +5412,79 @@ Status StressTest::TestDisableManualCompaction(ThreadState* thread) {
   return Status::OK();
 }
 
+bool StressTest::ShouldAbortAndResumeCompactions() const {
+  uint64_t is_write_stopped = 0;
+  if (db_->GetIntProperty(DB::Properties::kIsWriteStopped, &is_write_stopped) &&
+      is_write_stopped != 0) {
+    return false;
+  }
+
+  uint64_t delayed_write_rate = 0;
+  if (db_->GetIntProperty(DB::Properties::kActualDelayedWriteRate,
+                          &delayed_write_rate) &&
+      delayed_write_rate != 0) {
+    return false;
+  }
+
+  uint64_t running_compactions = 0;
+  const bool has_running_compactions =
+      db_->GetIntProperty(DB::Properties::kNumRunningCompactions,
+                          &running_compactions) &&
+      running_compactions != 0;
+
+  uint64_t pending_compactions = 0;
+  uint64_t pending_compaction_bytes = 0;
+  for (auto* column_family : column_families_) {
+    uint64_t cf_pending_compactions = 0;
+    if (db_->GetIntProperty(column_family, DB::Properties::kCompactionPending,
+                            &cf_pending_compactions)) {
+      pending_compactions += cf_pending_compactions;
+    }
+
+    uint64_t cf_pending_compaction_bytes = 0;
+    if (db_->GetIntProperty(column_family,
+                            DB::Properties::kEstimatePendingCompactionBytes,
+                            &cf_pending_compaction_bytes)) {
+      pending_compaction_bytes += cf_pending_compaction_bytes;
+    }
+  }
+
+  return has_running_compactions || pending_compactions != 0 ||
+         pending_compaction_bytes != 0;
+}
+
 Status StressTest::TestAbortAndResumeCompactions(ThreadState* thread) {
+  uint64_t successful_compactions = 0;
+  if (!thread->shared->TryBeginAbortAndResumeCompactions(
+          &successful_compactions)) {
+    return Status::OK();
+  }
+
+  if (!ShouldAbortAndResumeCompactions()) {
+    thread->shared->EndAbortAndResumeCompactions();
+    return Status::OK();
+  }
+
+  // Each abort must be paid for by at least one completed non-aborted
+  // compaction, and concurrent abort/resume sections are serialized. This keeps
+  // aggressive random sampling from starving compactions and causing unrelated
+  // write stalls.
+  thread->shared->MarkAbortAndResumeCompactions(successful_compactions);
+  ScopedThreadOperation op(thread,
+                           StressOperationType::kAbortResumeCompactions);
+
   // Abort all running compactions and prevent new ones from starting
   db_->AbortAllCompactions();
   // Sleep to allow other threads to attempt operations while aborted
-  // Uses same sleep pattern as TestPauseBackground and
-  // TestDisableManualCompaction
+  // Uses the same short-skewed pattern as TestPauseBackground, capped to avoid
+  // creating long compaction starvation windows.
   int pwr2_micros =
       std::min(thread->rand.Uniform(25), thread->rand.Uniform(25));
-  clock_->SleepForMicroseconds(1 << pwr2_micros);
+  clock_->SleepForMicroseconds(
+      std::min(1 << pwr2_micros, kMaxAbortResumeCompactionsSleepMicros));
   // Resume compactions
   db_->ResumeAllCompactions();
+  thread->shared->EndAbortAndResumeCompactions();
   return Status::OK();
 }
 
@@ -4471,12 +5543,24 @@ void StressTest::TestAcquireSnapshot(ThreadState* thread,
     // When `prefix_extractor` is set, seeking to beginning and scanning
     // across prefixes are only supported with `total_order_seek` set.
     ropt.total_order_seek = true;
-    std::unique_ptr<Iterator> iterator(db_->NewIterator(ropt));
-    for (iterator->SeekToFirst(); iterator->Valid(); iterator->Next()) {
-      uint64_t key_val;
-      if (GetIntVal(iterator->key().ToString(), &key_val)) {
-        (*key_vec)[key_val] = true;
+    Status scan_s = ScanKeySet(db_, ropt, key_vec);
+    if (!scan_s.ok()) {
+      delete key_vec;
+      db_->ReleaseSnapshot(snapshot);
+      // A queued snapshot keeps the status of the point read above, and
+      // AssertSame() can check it later. This snapshot is not queued, so report
+      // a real error of that read here.
+      if (!status_at.IsNotFound()) {
+        ProcessStatus(thread->shared, "Snapshot point read", status_at);
       }
+      // The snapshot is released. This ProcessStatus() call fails the check
+      // unless IsErrorInjectedAndRetryable() accepts the scan error.
+      // ScanKeySet() turns off this thread's read and metadata-read error
+      // injection, so only a tolerated remote IO error is expected to be
+      // accepted here.
+      ProcessStatus(thread->shared, "Snapshot key set scan", scan_s,
+                    /*ignore_injected_error=*/true);
+      return;
     }
   }
 
@@ -4539,6 +5623,7 @@ void StressTest::TestCompactRange(ThreadState* thread, int64_t rand_key,
 
   CompactRangeOptions cro;
   cro.exclusive_manual_compaction = static_cast<bool>(thread->rand.Next() % 2);
+  cro.skip_missing_blob_files = FLAGS_compact_range_skip_missing_blob_files;
   if (static_cast<ROCKSDB_NAMESPACE::CompactionStyle>(FLAGS_compaction_style) !=
       ROCKSDB_NAMESPACE::CompactionStyle::kCompactionStyleFIFO) {
     cro.change_level = static_cast<bool>(thread->rand.Next() % 2);
@@ -4568,7 +5653,17 @@ void StressTest::TestCompactRange(ThreadState* thread, int64_t rand_key,
 
   const Snapshot* pre_snapshot = nullptr;
   uint32_t pre_hash = 0;
-  if (thread->rand.OneIn(2)) {
+  // With ingest_external_file_atomic_replace_one_in, a concurrent atomic range
+  // replacement ingestion runs with snapshot_consistency=false. Like
+  // DeleteFilesInRange, it can drop files that an existing snapshot still
+  // reads. So the data that pre_snapshot sees in this key range can change
+  // while CompactRange runs, and the hash check would fail even when
+  // CompactRange is correct. Skip the check in this mode, for the same reason
+  // that db_stress rejects acquire_snapshot_one_in with it. The random number
+  // is drawn in both modes, so the random sequence of the test does not change.
+  const bool check_hash = thread->rand.OneIn(2) &&
+                          FLAGS_ingest_external_file_atomic_replace_one_in == 0;
+  if (check_hash) {
     // Temporarily disable error injection to for validation
     if (db_fault_injection_fs_) {
       db_fault_injection_fs_->DisableAllThreadLocalErrorInjection();
@@ -4587,6 +5682,8 @@ void StressTest::TestCompactRange(ThreadState* thread, int64_t rand_key,
   std::ostringstream compact_range_opt_oss;
   compact_range_opt_oss << "exclusive_manual_compaction: "
                         << cro.exclusive_manual_compaction
+                        << ", skip_missing_blob_files: "
+                        << cro.skip_missing_blob_files
                         << ", change_level: " << cro.change_level
                         << ", target_level: " << cro.target_level
                         << ", bottommost_level_compaction: "
@@ -4727,6 +5824,13 @@ void StressTest::PrintEnv() const {
         fprintf(stdout, "Commit cache bits         : %d\n",
                 static_cast<int>(FLAGS_wp_commit_cache_bits));
       }
+      if (static_cast<uint64_t>(TxnDBWritePolicy::WRITE_UNPREPARED) ==
+          FLAGS_txn_write_policy) {
+        fprintf(stdout, "Write batch flush thresh. : %" PRId64 "\n",
+                FLAGS_txn_write_batch_flush_threshold);
+      }
+      fprintf(stdout, "Rollback merge operands   : %s\n",
+              FLAGS_txn_rollback_merge_operands ? "true" : "false");
       fprintf(stdout, "last cwb for recovery    : %s\n",
               FLAGS_use_only_the_last_commit_time_batch_for_recovery ? "true"
                                                                      : "false");
@@ -4795,6 +5899,12 @@ void StressTest::PrintEnv() const {
           FLAGS_subcompactions);
   fprintf(stdout, "Use MultiGet              : %s\n",
           FLAGS_use_multiget ? "true" : "false");
+  fprintf(stdout, "Use full external table   : %s\n",
+          FLAGS_use_full_external_table ? "true" : "false");
+  fprintf(stdout, "Table factory URI         : %s\n",
+          FLAGS_table_factory_uri.c_str());
+  fprintf(stdout, "Structured key-value      : %s\n",
+          FLAGS_structured_key_value ? "true" : "false");
   fprintf(stdout, "Use async DB API          : %s\n",
           FLAGS_use_async_db_api ? "true" : "false");
   fprintf(stdout, "Use GetEntity             : %s\n",
@@ -4815,6 +5925,9 @@ void StressTest::PrintEnv() const {
       break;
     case kVectorRep:
       memtablerep = "vector";
+      break;
+    case kSortedHash:
+      memtablerep = "sorted_hash";
       break;
   }
 
@@ -4859,6 +5972,8 @@ void StressTest::PrintEnv() const {
           static_cast<int>(FLAGS_avoid_unnecessary_blocking_io));
   fprintf(stdout, "Write DB ID to manifest   : %d\n",
           static_cast<int>(FLAGS_write_dbid_to_manifest));
+  fprintf(stdout, "Track OPTIONS in manifest : %d\n",
+          static_cast<int>(FLAGS_track_options_file_number_in_manifest));
   fprintf(stdout, "Optimize manifest recovery: %d\n",
           static_cast<int>(FLAGS_optimize_manifest_for_recovery));
   fprintf(stdout, "Reuse manifest on open    : %d\n",
@@ -4873,6 +5988,8 @@ void StressTest::PrintEnv() const {
           FLAGS_metadata_write_fault_one_in);
   fprintf(stdout, "Read fault one in         : %d\n", FLAGS_read_fault_one_in);
   fprintf(stdout, "Write fault one in        : %d\n", FLAGS_write_fault_one_in);
+  fprintf(stdout, "File-scoped WAL write faults: %d\n",
+          static_cast<int>(FLAGS_file_scope_wal_write_faults));
   fprintf(stdout, "Open metadata read fault one in:\n");
   fprintf(stdout, "                            %d\n",
           FLAGS_open_metadata_read_fault_one_in);
@@ -4903,19 +6020,78 @@ void StressTest::PrintEnv() const {
   fprintf(stdout, "------------------------------------------------\n");
 }
 
+Status StressTest::OpenTransactionDB(
+    SharedState* shared,
+    const std::vector<ColumnFamilyDescriptor>& cf_descriptors) {
+  TransactionDBOptions txn_db_options;
+  // Match the 10-minute lock_timeout used for explicit transactions
+  // in NewTxn(), rather than the 1-second default which is too short
+  // for stress tests under heavy contention (see T228932399).
+  txn_db_options.default_lock_timeout = 600000;
+  assert(FLAGS_txn_write_policy <= TxnDBWritePolicy::WRITE_UNPREPARED);
+  txn_db_options.write_policy =
+      static_cast<TxnDBWritePolicy>(FLAGS_txn_write_policy);
+  if (FLAGS_unordered_write) {
+    assert(txn_db_options.write_policy == TxnDBWritePolicy::WRITE_PREPARED);
+    options_.unordered_write = true;
+    options_.two_write_queues = true;
+    txn_db_options.skip_concurrency_control = true;
+  } else {
+    options_.two_write_queues = FLAGS_two_write_queues;
+  }
+  txn_db_options.wp_snapshot_cache_bits =
+      static_cast<size_t>(FLAGS_wp_snapshot_cache_bits);
+  txn_db_options.wp_commit_cache_bits =
+      static_cast<size_t>(FLAGS_wp_commit_cache_bits);
+  txn_db_options.use_per_key_point_lock_mgr = FLAGS_use_per_key_point_lock_mgr;
+  txn_db_options.default_write_batch_flush_threshold =
+      FLAGS_txn_write_batch_flush_threshold;
+  txn_db_options.rollback_merge_operands = FLAGS_txn_rollback_merge_operands;
+  PrepareTxnDbOptions(shared, txn_db_options);
+  Status s = TransactionDB::Open(options_, txn_db_options, GetDbPath(),
+                                 cf_descriptors, &column_families_, &txn_db_);
+  if (!s.ok()) {
+    // TransactionDB::Open() deletes the column family handles on failure.
+    // When the failure comes after DBImpl::Open(), it leaves the deleted
+    // handles in column_families_, so clear them here without deleting.
+    column_families_.clear();
+    txn_db_ = nullptr;
+    return s;
+  }
+  // Do not swap the order of the following.
+  db_owner_.reset(txn_db_);
+  db_ = txn_db_;
+  db_aptr_.store(txn_db_, std::memory_order_release);
+  return s;
+}
+
 void StressTest::Open(SharedState* shared, bool reopen) {
   assert(db_ == nullptr);
   assert(txn_db_ == nullptr);
   assert(optimistic_txn_db_ == nullptr);
+  num_open_faults_injected_ = 0;
   if (FLAGS_use_trie_index) {
     udi_factory_ = std::make_shared<trie_index::TrieIndexFactory>();
   }
-  if (!InitializeOptionsFromFile(options_)) {
+  if (InitializeOptionsFromFile(options_)) {
+    configured_disable_auto_compactions_ = options_.disable_auto_compactions;
+  } else {
+    // InitializeOptionsFromFlags() can turn auto compactions off for the
+    // compaction filter, so take the configured value from the flag.
     InitializeOptionsFromFlags(block_cache, filter_policy_, udi_factory_,
                                options_);
+    configured_disable_auto_compactions_ = FLAGS_disable_auto_compactions;
   }
   InitializeOptionsGeneral(block_cache, filter_policy_, sqfc_factory_,
                            options_);
+  // Auto compactions scheduled at the end of DB::Open() can append to the
+  // MANIFEST before VerifyManifestNotRewritten() runs, so keep them off until
+  // Reopen() has verified the MANIFEST.
+  if (reopen && manifest_verify_mode_ != MANIFEST_VERIFY_NONE &&
+      !options_.disable_auto_compactions) {
+    options_.disable_auto_compactions = true;
+    auto_compactions_paused_for_manifest_verify_ = true;
+  }
   // InitializeOptions* helpers set options_.env = raw_env (no fault injection).
   // Override with per-StressTest env that includes FaultInjectionTestFS +
   // DbStressFSWrapper for all DB I/O.
@@ -4944,20 +6120,36 @@ void StressTest::Open(SharedState* shared, bool reopen) {
     options_.compression_manager =
         std::make_shared<RandomMixedCompressionManager>(
             GetBuiltinV2CompressionManager());
-  } else if (!strcasecmp(FLAGS_compression_manager.c_str(), "autoskip")) {
-    options_.compression_manager =
-        CreateAutoSkipCompressionManager(GetBuiltinV2CompressionManager());
   } else if (!strcasecmp(FLAGS_compression_manager.c_str(), "none")) {
     // Nothing to do using default compression manager
   } else {
     fprintf(stderr, "Unknown compression manager: %s\n",
             FLAGS_compression_manager.c_str());
-    exit(1);
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
+  }
+  if (FLAGS_use_full_external_table) {
+    options_.table_factory = NewExternalTableFactory(
+        std::make_shared<SimpleFullExternalTableFactory>());
+  }
+  if (!FLAGS_table_factory_uri.empty()) {
+    ConfigOptions config_options;
+    config_options.ignore_unknown_options = false;
+    config_options.ignore_unsupported_options = false;
+    Status s = TableFactory::CreateFromString(
+        config_options, FLAGS_table_factory_uri, &options_.table_factory);
+    if (!s.ok()) {
+      fprintf(stderr, "Failed to create table factory from URI '%s': %s\n",
+              FLAGS_table_factory_uri.c_str(), s.ToString().c_str());
+      // Open() runs during single-threaded startup, before worker threads.
+      // NOLINTNEXTLINE(concurrency-mt-unsafe)
+      exit(1);
+    }
+    assert(options_.table_factory != nullptr);
   }
   if (FLAGS_prefix_size == 0 && FLAGS_rep_factory == kHashSkipList) {
     fprintf(stderr,
             "prefeix_size cannot be zero if memtablerep == prefix_hash\n");
-    exit(1);
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
   }
   if (FLAGS_prefix_size != 0 && FLAGS_rep_factory != kHashSkipList) {
     fprintf(stdout,
@@ -4967,20 +6159,14 @@ void StressTest::Open(SharedState* shared, bool reopen) {
 
   // Remote Compaction
   if (FLAGS_remote_compaction_worker_threads > 0) {
-    if ((options_.enable_blob_files ||
-         options_.enable_blob_garbage_collection ||
-         FLAGS_allow_setting_blob_options_dynamically)) {
-      fprintf(stderr,
-              "Integrated BlobDB is currently incompatible with Remote "
-              "Compaction\n");
-      exit(1);
-    }
     // Each DB open/reopen gets a fresh compaction service instance with a clean
     // aborted_ state
     auto compaction_service = std::make_shared<DbStressCompactionService>(
         shared, FLAGS_remote_compaction_failure_fall_back_to_local);
 
     options_.compaction_service = compaction_service;
+    options_.use_separate_remote_compaction_pool =
+        FLAGS_use_separate_remote_compaction_pool;
   }
 
   if (FLAGS_allow_resumption_one_in > 0) {
@@ -4988,7 +6174,7 @@ void StressTest::Open(SharedState* shared, bool reopen) {
       fprintf(stderr,
               "allow_resumption or randomize_allow_resumption requires "
               "remote_compaction_worker_threads > 0\n");
-      exit(1);
+      exit(1);  // NOLINT(concurrency-mt-unsafe)
     }
   }
 
@@ -4998,19 +6184,21 @@ void StressTest::Open(SharedState* shared, bool reopen) {
     fprintf(stderr,
             "Integrated BlobDB is currently incompatible with best-effort "
             "recovery\n");
-    exit(1);
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
   }
 
   fprintf(stdout,
           "Integrated BlobDB: blob files enabled %d, min blob size %" PRIu64
           ", direct write enabled %d, direct write partitions %" PRIu32
           ", blob file size %" PRIu64
+          ", blob file writable file max buffer size %" PRIu64
           ", blob compression type %s, blob GC enabled %d, cutoff %f, force "
           "threshold %f, blob compaction readahead size %" PRIu64
           ", blob file starting level %d\n",
           options_.enable_blob_files, options_.min_blob_size,
           options_.enable_blob_direct_write,
           options_.blob_direct_write_partitions, options_.blob_file_size,
+          options_.blob_file_writable_file_max_buffer_size,
           CompressionTypeToString(options_.blob_compression_type).c_str(),
           options_.enable_blob_garbage_collection,
           options_.blob_garbage_collection_age_cutoff,
@@ -5042,6 +6230,7 @@ void StressTest::Open(SharedState* shared, bool reopen) {
     std::vector<std::string> existing_column_families;
     s = DB::ListColumnFamilies(DBOptions(options_), GetDbPath(),
                                &existing_column_families);  // ignore errors
+    const bool db_exists = s.ok();
     if (!s.ok()) {
       // DB doesn't exist
       assert(existing_column_families.empty());
@@ -5080,20 +6269,28 @@ void StressTest::Open(SharedState* shared, bool reopen) {
       }
       cf_descriptors.emplace_back(name, ColumnFamilyOptions(options_));
     }
-    while (cf_descriptors.size() < (size_t)FLAGS_column_families) {
-      std::string name = std::to_string(new_column_family_name_.load());
-      new_column_family_name_++;
-      cf_descriptors.emplace_back(name, ColumnFamilyOptions(options_));
-      column_family_names_.push_back(name);
-    }
 
     // If this is for DB reopen,  error injection may have been enabled.
     // Disable it here in case there is no open fault injection.
     if (db_fault_injection_fs_) {
       db_fault_injection_fs_->DisableAllThreadLocalErrorInjection();
     }
-    // TODO; test transaction DB Open with fault injection
-    if (!FLAGS_use_txn) {
+    // Verify before appending missing CFs because read-only open cannot create
+    // them.
+    DB_STRESS_ASSERT_OK_MSG(
+        VerifyOptionsFileStateBeforeOpen(cf_descriptors, db_exists),
+        "Persisted OPTIONS verification before open failed");
+    while (cf_descriptors.size() < (size_t)FLAGS_column_families) {
+      std::string name = std::to_string(new_column_family_name_.load());
+      new_column_family_name_++;
+      cf_descriptors.emplace_back(name, ColumnFamilyOptions(options_));
+      column_family_names_.push_back(name);
+    }
+    // The OptimisticTransactionDB stays out of the open fault loop below.
+    // OptimisticTransactionDB::Open() adds no recovery work on top of
+    // DB::Open(), so open fault injection would test the same code as for a
+    // plain DB.
+    if (!FLAGS_use_txn || !FLAGS_use_optimistic_txn) {
       OpenFaultInjectionConfig open_fault_injection;
       open_fault_injection.sync_fault = FLAGS_sync_fault_injection;
       open_fault_injection.metadata_read_one_in =
@@ -5107,8 +6304,10 @@ void StressTest::Open(SharedState* shared, bool reopen) {
 
         const bool open_fault_injection_enabled = MaybeEnableOpenFaultInjection(
             db_fault_injection_fs_, GetDbPath(), open_fault_injection);
-        // StackableDB-based BlobDB
-        if (FLAGS_use_blob_db) {
+        if (FLAGS_use_txn) {
+          s = OpenTransactionDB(shared, cf_descriptors);
+        } else if (FLAGS_use_blob_db) {
+          // StackableDB-based BlobDB
           blob_db::BlobDBOptions blob_db_options;
           blob_db_options.blob_file_size = FLAGS_blob_db_file_size;
           blob_db_options.enable_garbage_collection = FLAGS_blob_db_enable_gc;
@@ -5137,6 +6336,8 @@ void StressTest::Open(SharedState* shared, bool reopen) {
 
         if (open_fault_injection_enabled) {
           db_fault_injection_fs_->DisableAllThreadLocalErrorInjection();
+          num_open_faults_injected_ +=
+              GetAndResetInjectedOpenFaultCount(db_fault_injection_fs_);
 
           if (s.ok()) {
             // Injected errors might happen in background compactions. We
@@ -5145,8 +6346,10 @@ void StressTest::Open(SharedState* shared, bool reopen) {
             s = db_->GetRootDB()->WaitForCompact(WaitForCompactOptions());
             if (!s.ok()) {
               CleanUpColumnFamilies();
+              db_aptr_.store(nullptr, std::memory_order_release);
               db_owner_.reset();
               db_ = nullptr;
+              txn_db_ = nullptr;
               secondary_db_.reset();
             }
           }
@@ -5179,64 +6382,27 @@ void StressTest::Open(SharedState* shared, bool reopen) {
     } else {
       InitializeListenersForOpen(shared, cf_descriptors);
 
-      if (FLAGS_use_optimistic_txn) {
-        OptimisticTransactionDBOptions optimistic_txn_db_options;
-        optimistic_txn_db_options.validate_policy =
-            static_cast<OccValidationPolicy>(FLAGS_occ_validation_policy);
+      OptimisticTransactionDBOptions optimistic_txn_db_options;
+      optimistic_txn_db_options.validate_policy =
+          static_cast<OccValidationPolicy>(FLAGS_occ_validation_policy);
 
-        if (FLAGS_share_occ_lock_buckets) {
-          optimistic_txn_db_options.shared_lock_buckets =
-              MakeSharedOccLockBuckets(FLAGS_occ_lock_bucket_count);
-        } else {
-          optimistic_txn_db_options.occ_lock_buckets =
-              FLAGS_occ_lock_bucket_count;
-          optimistic_txn_db_options.shared_lock_buckets = nullptr;
-        }
-        s = OptimisticTransactionDB::Open(
-            options_, optimistic_txn_db_options, GetDbPath(), cf_descriptors,
-            &column_families_, &optimistic_txn_db_);
-        DB_STRESS_ASSERT_OK_MSG(s,
-                                "Error in opening the OptimisticTransactionDB");
-        {
-          db_owner_.reset(optimistic_txn_db_);
-          db_ = optimistic_txn_db_;
-          db_aptr_.store(optimistic_txn_db_, std::memory_order_release);
-        }
+      if (FLAGS_share_occ_lock_buckets) {
+        optimistic_txn_db_options.shared_lock_buckets =
+            MakeSharedOccLockBuckets(FLAGS_occ_lock_bucket_count);
       } else {
-        TransactionDBOptions txn_db_options;
-        // Match the 10-minute lock_timeout used for explicit transactions
-        // in NewTxn(), rather than the 1-second default which is too short
-        // for stress tests under heavy contention (see T228932399).
-        txn_db_options.default_lock_timeout = 600000;
-        assert(FLAGS_txn_write_policy <= TxnDBWritePolicy::WRITE_UNPREPARED);
-        txn_db_options.write_policy =
-            static_cast<TxnDBWritePolicy>(FLAGS_txn_write_policy);
-        if (FLAGS_unordered_write) {
-          assert(txn_db_options.write_policy ==
-                 TxnDBWritePolicy::WRITE_PREPARED);
-          options_.unordered_write = true;
-          options_.two_write_queues = true;
-          txn_db_options.skip_concurrency_control = true;
-        } else {
-          options_.two_write_queues = FLAGS_two_write_queues;
-        }
-        txn_db_options.wp_snapshot_cache_bits =
-            static_cast<size_t>(FLAGS_wp_snapshot_cache_bits);
-        txn_db_options.wp_commit_cache_bits =
-            static_cast<size_t>(FLAGS_wp_commit_cache_bits);
-        txn_db_options.use_per_key_point_lock_mgr =
-            FLAGS_use_per_key_point_lock_mgr;
-        PrepareTxnDbOptions(shared, txn_db_options);
-        s = TransactionDB::Open(options_, txn_db_options, GetDbPath(),
-                                cf_descriptors, &column_families_, &txn_db_);
-        DB_STRESS_ASSERT_OK_MSG(s, "Error in opening the TransactionDB");
-
-        // Do not swap the order of the following.
-        {
-          db_owner_.reset(txn_db_);
-          db_ = txn_db_;
-          db_aptr_.store(txn_db_, std::memory_order_release);
-        }
+        optimistic_txn_db_options.occ_lock_buckets =
+            FLAGS_occ_lock_bucket_count;
+        optimistic_txn_db_options.shared_lock_buckets = nullptr;
+      }
+      s = OptimisticTransactionDB::Open(options_, optimistic_txn_db_options,
+                                        GetDbPath(), cf_descriptors,
+                                        &column_families_, &optimistic_txn_db_);
+      DB_STRESS_ASSERT_OK_MSG(s,
+                              "Error in opening the OptimisticTransactionDB");
+      {
+        db_owner_.reset(optimistic_txn_db_);
+        db_ = optimistic_txn_db_;
+        db_aptr_.store(optimistic_txn_db_, std::memory_order_release);
       }
     }
     DB_STRESS_ASSERT_OK_MSG(s, "Error in opening the DB");
@@ -5291,6 +6457,10 @@ void StressTest::Open(SharedState* shared, bool reopen) {
     port::ImmediateExit(1);
   }
 
+  if (db_stress_listener_) {
+    db_stress_listener_->SetPrimaryDb(db_->GetRootDB());
+  }
+
   if (db_->GetLatestSequenceNumber() < shared->GetPersistedSeqno()) {
     fprintf(stderr,
             "DB of latest sequence number %" PRIu64
@@ -5299,6 +6469,134 @@ void StressTest::Open(SharedState* shared, bool reopen) {
             db_->GetLatestSequenceNumber(), shared->GetPersistedSeqno());
     port::ImmediateExit(1);
   }
+  DB_STRESS_ASSERT_OK_MSG(VerifyPersistedOptionsAfterOpen(),
+                          "Persisted OPTIONS verification after open failed");
+}
+
+Status StressTest::VerifyOptionsFileStateBeforeOpen(
+    const std::vector<ColumnFamilyDescriptor>& cf_descriptors, bool db_exists) {
+  verify_options_manifest_tracking_ =
+      options_.track_options_file_number_in_manifest;
+  if (!db_exists || FLAGS_best_efforts_recovery || FLAGS_use_blob_db) {
+    return Status::OK();
+  }
+
+  OptionsFileManifestState manifest_state;
+  Status s = VersionSet::GetOptionsFileManifestState(
+      GetDbPath(), GetDbEnv()->GetFileSystem().get(), &manifest_state);
+  if (!s.ok()) {
+    return s;
+  }
+  verify_options_manifest_tracking_ |=
+      manifest_state.has_committed_options_file_number;
+  if (!verify_options_manifest_tracking_ || FLAGS_use_txn) {
+    return Status::OK();
+  }
+
+  std::string selected_options_file;
+  s = GetLatestOptionsFileName(GetDbPath(), GetDbEnv(), &selected_options_file);
+  uint64_t expected_options_file_number = 0;
+  if (s.IsNotFound() && !manifest_state.has_committed_options_file_number) {
+    // OPTIONS files are optional. A crash can leave a recoverable DB before
+    // its first snapshot is finalized, in which case recovery selects zero.
+  } else if (!s.ok()) {
+    return s;
+  } else {
+    FileType type;
+    if (!ParseFileName(selected_options_file, &expected_options_file_number,
+                       &type) ||
+        type != kOptionsFile) {
+      return Status::Corruption("Invalid selected OPTIONS file",
+                                selected_options_file);
+    }
+  }
+
+  if (FLAGS_test_cf_lifecycle && expected_options_file_number != 0) {
+    ConfigOptions config_options;
+    config_options.env = GetDbEnv();
+    config_options.ignore_unknown_options = true;
+    DBOptions loaded_db_options;
+    std::vector<ColumnFamilyDescriptor> loaded_cf_descriptors;
+    s = LoadOptionsFromFile(config_options,
+                            GetDbPath() + "/" + selected_options_file,
+                            &loaded_db_options, &loaded_cf_descriptors);
+    if (!s.ok()) {
+      return s;
+    }
+    s = VerifyColumnFamilyDescriptors(
+        loaded_cf_descriptors, column_family_names_,
+        "Persisted OPTIONS do not match live MANIFEST column families");
+    if (!s.ok()) {
+      return s;
+    }
+  }
+
+  DBOptions read_only_options(options_);
+  read_only_options.create_if_missing = false;
+  read_only_options.create_missing_column_families = false;
+  read_only_options.compaction_service = nullptr;
+  read_only_options.listeners.clear();
+  std::vector<ColumnFamilyHandle*> handles;
+  std::unique_ptr<DB> read_only_db;
+  s = DB::OpenForReadOnly(read_only_options, GetDbPath(), cf_descriptors,
+                          &handles, &read_only_db);
+  if (!s.ok()) {
+    return s;
+  }
+  auto* db_impl = static_cast_with_check<DBImpl>(read_only_db->GetRootDB());
+  const uint64_t recovered_options_file_number =
+      db_impl->GetVersionSet()->options_file_number();
+  for (auto* handle : handles) {
+    delete handle;
+  }
+  read_only_db.reset();
+  if (recovered_options_file_number != expected_options_file_number) {
+    return Status::Corruption(
+        "Read-only recovery selected a different OPTIONS file",
+        "utility=" + std::to_string(expected_options_file_number) +
+            ", recovery=" + std::to_string(recovered_options_file_number));
+  }
+  return Status::OK();
+}
+
+Status StressTest::VerifyPersistedOptionsAfterOpen() {
+  if (!verify_options_manifest_tracking_ || FLAGS_best_efforts_recovery ||
+      FLAGS_ttl != -1 || FLAGS_use_blob_db) {
+    return Status::OK();
+  }
+
+  ConfigOptions config_options;
+  config_options.env = GetDbEnv();
+  config_options.ignore_unknown_options = true;
+  DBOptions loaded_db_options;
+  std::vector<ColumnFamilyDescriptor> loaded_cf_descriptors;
+  Status s;
+  if (FLAGS_test_cf_lifecycle) {
+    std::string selected_options_file;
+    s = GetLatestOptionsFileName(GetDbPath(), GetDbEnv(),
+                                 &selected_options_file);
+    if (s.ok()) {
+      s = LoadOptionsFromFile(config_options,
+                              GetDbPath() + "/" + selected_options_file,
+                              &loaded_db_options, &loaded_cf_descriptors);
+    }
+  } else {
+    s = LoadLatestOptions(config_options, GetDbPath(), &loaded_db_options,
+                          &loaded_cf_descriptors);
+  }
+  if (!s.ok()) {
+    return s;
+  }
+  if (!FLAGS_read_only &&
+      loaded_db_options.track_options_file_number_in_manifest !=
+          options_.track_options_file_number_in_manifest) {
+    return Status::Corruption(
+        "Latest OPTIONS file has an unexpected tracking marker");
+  }
+
+  return VerifyColumnFamilyDescriptors(
+      loaded_cf_descriptors, column_family_names_,
+      "Latest OPTIONS file does not match live column families");
 }
 
 void StressTest::MaybeOpenReadOnlyOnPrimary(ThreadState* thread) {
@@ -5326,7 +6624,7 @@ void StressTest::MaybeOpenReadOnlyOnPrimary(ThreadState* thread) {
 
   // A read-only instance opened concurrently with the primary can trip over
   // injected faults or files the primary mutates underneath it, so disable
-  // error injection while we open, read, and close the reader. The primary's
+  // error injection while we open and close the reader. The primary's
   // own subsequent operations run with injection re-enabled, so a genuinely
   // deleted live file still surfaces on the normal verification path.
   if (db_fault_injection_fs_) {
@@ -5348,16 +6646,6 @@ void StressTest::MaybeOpenReadOnlyOnPrimary(ThreadState* thread) {
   // Opening read-only while the primary mutates the same directory is
   // best-effort; a transient failure here is expected and not a bug.
   if (s.ok()) {
-    // Exercise the lazy wide-column read path on the read-only instance: the
-    // differential self-checks lazy vs eager on this same reader. No-op unless
-    // the lazy API is enabled (open_files == -1, no UDT/txn) and sampled.
-    {
-      const size_t cf = thread->rand.Next() % ro_cfhs.size();
-      const std::string key_str = Key(thread->rand.Next() % FLAGS_max_key);
-      MaybeTestGetEntityLazy(thread, ReadOptions(), ro_cfhs[cf], key_str,
-                             /*eager_reference=*/nullptr, ro_db.get());
-    }
-
     // Create new SST files in the primary that are absent from the reader's
     // frozen live-file snapshot, so that a read-only close wrongly running
     // obsolete-file cleanup would delete these live files. Flush all column
@@ -5397,23 +6685,38 @@ void StressTest::RecordManifestStateBeforeReopen() {
     return;
   }
 
+  if (FLAGS_metadata_write_fault_one_in != 0 ||
+      FLAGS_open_metadata_write_fault_one_in != 0) {
+    manifest_verify_mode_ = MANIFEST_VERIFY_NONE;
+    return;
+  }
+
   if (reuse_manifest && optimize_manifest) {
+    const bool options_manifest_tracking_active =
+        options_.track_options_file_number_in_manifest;
     // Check if ALL conditions for complete avoidance are met.
     // If so, use STRICT mode where failures are fatal.
-    const bool no_fault_injection = FLAGS_metadata_write_fault_one_in == 0 &&
-                                    FLAGS_open_metadata_write_fault_one_in == 0;
+    // A WriteBufferManager limit enforced during recovery can force a flush
+    // even with avoid_flush_during_recovery.
+    const bool wbm_flush_possible_during_recovery =
+        options_.enforce_write_buffer_manager_during_recovery &&
+        (options_.db_write_buffer_size > 0 ||
+         options_.write_buffer_manager != nullptr);
     const bool no_manifest_writes_expected =
-        FLAGS_avoid_flush_during_recovery &&  // No flush during recovery
-        !FLAGS_write_dbid_to_manifest &&      // No DB_ID write on open
-        no_fault_injection;
+        FLAGS_avoid_flush_during_recovery &&  // Recovery avoids flushes
+        !wbm_flush_possible_during_recovery &&
+        !FLAGS_write_dbid_to_manifest &&    // No DB_ID write on open
+        !options_manifest_tracking_active;  // No OPTIONS MANIFEST commit
     // Note: avoid_flush_during_shutdown is NOT required for STRICT mode.
-    // If avoid_flush_during_shutdown=true leaves data in WAL, but
-    // avoid_flush_during_recovery=true prevents flushing it, so MANIFEST
-    // still won't be written. Complete avoidance is still achieved.
+    // If avoid_flush_during_shutdown=true leaves data in the WAL,
+    // avoid_flush_during_recovery=true keeps recovery from flushing it unless
+    // a memtable fills up during WAL replay, which VerifyManifestNotRewritten()
+    // checks per reopen.
 
     if (no_manifest_writes_expected) {
-      // All conditions met for complete MANIFEST write avoidance.
-      // Any MANIFEST write is a bug - make it fatal.
+      // The flags allow STRICT mode. A MANIFEST write is a bug unless
+      // VerifyManifestNotRewritten() finds a valid reason for it in this
+      // reopen.
       manifest_verify_mode_ = MANIFEST_VERIFY_STRICT;
     } else {
       // Both options enabled but some conditions prevent complete avoidance.
@@ -5437,42 +6740,18 @@ void StressTest::RecordManifestStateBeforeReopen() {
     return;
   }
 
-  // Record MANIFEST file info
-  std::vector<std::string> files;
+  // Record the live MANIFEST
   const std::string& db_path = GetDbPath();
-  Status s = Env::Default()->GetChildren(db_path, &files);
+  Status s = GetLiveManifestNumberAndSize(db_path,
+                                          &manifest_file_number_before_reopen_,
+                                          &manifest_file_size_before_reopen_);
   if (!s.ok()) {
-    fprintf(
-        stderr,
-        "Warning: Failed to list DB directory for MANIFEST verification: %s\n",
-        s.ToString().c_str());
+    fprintf(stderr,
+            "Warning: Failed to get the live MANIFEST for MANIFEST "
+            "verification: %s\n",
+            s.ToString().c_str());
     manifest_verify_mode_ = MANIFEST_VERIFY_NONE;
     return;
-  }
-
-  manifest_file_number_before_reopen_ = 0;
-  manifest_file_size_before_reopen_ = 0;
-
-  for (const auto& f : files) {
-    if (f.find("MANIFEST-") == 0) {
-      // Extract file number from MANIFEST-xxxxxx
-      uint64_t number;
-      FileType type;
-      if (ParseFileName(f, &number, &type) && type == kDescriptorFile) {
-        manifest_file_number_before_reopen_ = number;
-        std::string manifest_path = db_path;
-        manifest_path.append("/").append(f);
-        Status file_s = Env::Default()->GetFileSize(
-            manifest_path, &manifest_file_size_before_reopen_);
-        if (!file_s.ok()) {
-          fprintf(stderr, "Warning: Failed to get MANIFEST file size: %s\n",
-                  file_s.ToString().c_str());
-          manifest_verify_mode_ = MANIFEST_VERIFY_NONE;
-          return;
-        }
-        break;
-      }
-    }
   }
 
   // Record CURRENT file content for both REUSE_ONLY and REUSE_AND_CURRENT
@@ -5495,49 +6774,127 @@ void StressTest::VerifyManifestNotRewritten() {
     return;
   }
 
-  const bool strict_mode = (manifest_verify_mode_ == MANIFEST_VERIFY_STRICT);
-
-  // Get current MANIFEST file info
-  const std::string& db_path = GetDbPath();
-  std::vector<std::string> files;
-  Status s = Env::Default()->GetChildren(db_path, &files);
-  if (!s.ok()) {
-    fprintf(
-        stderr,
-        "Warning: Failed to list DB directory for MANIFEST verification: %s\n",
-        s.ToString().c_str());
-    manifest_verify_mode_ = MANIFEST_VERIFY_NONE;
-    return;
-  }
-
-  uint64_t current_manifest_number = 0;
-  uint64_t current_manifest_size = 0;
-
-  for (const auto& f : files) {
-    if (f.find("MANIFEST-") == 0) {
-      uint64_t number;
-      FileType type;
-      if (ParseFileName(f, &number, &type) && type == kDescriptorFile) {
-        current_manifest_number = number;
-        std::string manifest_path = db_path;
-        manifest_path.append("/").append(f);
-        Env::Default()->GetFileSize(manifest_path, &current_manifest_size);
-        break;
+  // STRICT mode is chosen from the flags before the reopen. The first row that
+  // applies to the reopen decides how its MANIFEST writes are reported:
+  //
+  //   What happened in the reopen                 Growth   New MANIFEST or
+  //                                                        changed CURRENT
+  //   ------------------------------------------  -------  ---------------
+  //   A fault was injected while opening the DB   warning  warning
+  //   avoid_flush_during_recovery off in the DB   warning  warning
+  //   No DbStressListener (DBWithTTL open)        warning  warning
+  //   Recovery flushed, MANIFEST below the limit  allowed  fatal
+  //   Recovery flushed, MANIFEST at the limit     warning  warning
+  //   None of these                               fatal    fatal
+  //
+  // The limit is max_manifest_file_size, compared with the MANIFEST size
+  // before the reopen; "at the limit" includes above it.
+  // - Fault: VersionSet::ReopenManifestForAppend() falls back to a new
+  //   MANIFEST when it cannot reopen the current one for append, for example
+  //   when ReopenWritableFile() or GetFileSize() fails.
+  // - avoid_flush_during_recovery off: DB::Open() turns it off when allow_2pc
+  //   is set, as TransactionDB::Open() does, and recovery then flushes the
+  //   data in the WAL.
+  // - No DbStressListener: nothing counts the table files that recovery
+  //   creates, so a recovery flush cannot be ruled out.
+  // - Recovery flushed: avoid_flush_during_recovery does not stop recovery
+  //   from flushing a memtable that fills up during WAL replay
+  //   (DBImpl::MaybeWriteLevel0TableForRecovery()), for example when the WAL
+  //   holds a sealed memtable that min_write_buffer_number_to_merge=2 kept
+  //   unflushed and the data of the next memtable. Recovery then flushes the
+  //   other memtables too and appends the flush edits to the reused MANIFEST.
+  //   The DbStressListener of the open counts the table file creations that
+  //   recovery reports.
+  // - Limit: the open writes all of its recovery edits in one MANIFEST write
+  //   (DBImpl::LogAndApplyForRecovery()), and
+  //   VersionSet::ProcessManifestWrites() starts a new MANIFEST for a write
+  //   only when the MANIFEST size before the write is at least the rotation
+  //   limit, which is never below max_manifest_file_size.
+  const DBOptions db_options = db_->GetDBOptions();
+  bool recovery_flush_growth_expected = false;
+  if (manifest_verify_mode_ == MANIFEST_VERIFY_STRICT) {
+    if (num_open_faults_injected_ > 0) {
+      fprintf(stdout,
+              "MANIFEST verification is not strict for this reopen: %d "
+              "fault(s) were injected while opening the DB\n",
+              num_open_faults_injected_);
+      manifest_verify_mode_ = MANIFEST_VERIFY_NO_WRITE;
+    } else if (!db_options.avoid_flush_during_recovery) {
+      fprintf(stdout,
+              "MANIFEST verification is not strict for this reopen: the DB "
+              "was opened with avoid_flush_during_recovery=false\n");
+      manifest_verify_mode_ = MANIFEST_VERIFY_NO_WRITE;
+    } else if (db_stress_listener_ == nullptr) {
+      fprintf(stdout,
+              "MANIFEST verification is not strict for this reopen: no "
+              "listener counted the table files that recovery created\n");
+      manifest_verify_mode_ = MANIFEST_VERIFY_NO_WRITE;
+    } else if (db_stress_listener_->GetNumRecoveryTableFileCreations() > 0) {
+      const uint64_t num_creations =
+          db_stress_listener_->GetNumRecoveryTableFileCreations();
+      if (manifest_file_size_before_reopen_ <
+          db_options.max_manifest_file_size) {
+        fprintf(stdout,
+                "MANIFEST growth is not verified for this reopen: recovery "
+                "reported %" PRIu64 " table file creation(s)\n",
+                num_creations);
+        recovery_flush_growth_expected = true;
+      } else {
+        fprintf(stdout,
+                "MANIFEST verification is not strict for this reopen: recovery "
+                "reported %" PRIu64
+                " table file creation(s), and the MANIFEST had %" PRIu64
+                " bytes before the reopen, at least max_manifest_file_size "
+                "(%" PRIu64 ")\n",
+                num_creations, manifest_file_size_before_reopen_,
+                db_options.max_manifest_file_size);
+        manifest_verify_mode_ = MANIFEST_VERIFY_NO_WRITE;
       }
     }
+  }
+
+  const bool strict_mode = (manifest_verify_mode_ == MANIFEST_VERIFY_STRICT);
+
+  // Get the live MANIFEST after the reopen
+  const std::string& db_path = GetDbPath();
+  uint64_t current_manifest_number = 0;
+  uint64_t current_manifest_size = 0;
+  Status s = GetLiveManifestNumberAndSize(db_path, &current_manifest_number,
+                                          &current_manifest_size);
+  if (!s.ok()) {
+    fprintf(stderr,
+            "Warning: Failed to get the live MANIFEST for MANIFEST "
+            "verification: %s\n",
+            s.ToString().c_str());
+    manifest_verify_mode_ = MANIFEST_VERIFY_NONE;
+    return;
   }
 
   // Check MANIFEST reuse
   if (current_manifest_number != manifest_file_number_before_reopen_) {
     if (strict_mode) {
-      fprintf(stderr,
-              "FATAL: MANIFEST file was recreated despite "
-              "reuse_manifest_on_open=1 and all conditions for complete "
-              "avoidance being met. "
-              "Before: MANIFEST-%06" PRIu64 ", After: MANIFEST-%06" PRIu64 "\n",
-              manifest_file_number_before_reopen_, current_manifest_number);
+      if (recovery_flush_growth_expected) {
+        fprintf(stderr,
+                "FATAL: MANIFEST file was recreated after a recovery flush, "
+                "although the MANIFEST had %" PRIu64
+                " bytes before the reopen, less than max_manifest_file_size "
+                "(%" PRIu64
+                "), and reuse_manifest_on_open=1. Before: "
+                "MANIFEST-%06" PRIu64 ", After: MANIFEST-%06" PRIu64 "\n",
+                manifest_file_size_before_reopen_,
+                db_options.max_manifest_file_size,
+                manifest_file_number_before_reopen_, current_manifest_number);
+      } else {
+        fprintf(stderr,
+                "FATAL: MANIFEST file was recreated despite "
+                "reuse_manifest_on_open=1 and all conditions for complete "
+                "avoidance being met. "
+                "Before: MANIFEST-%06" PRIu64 ", After: MANIFEST-%06" PRIu64
+                "\n",
+                manifest_file_number_before_reopen_, current_manifest_number);
+      }
       fprintf(stderr, "This indicates a bug in the MANIFEST optimization.\n");
-      exit(1);
+      port::ImmediateExit(1);
     } else {
       fprintf(stdout,
               "WARNING: MANIFEST file was recreated despite "
@@ -5556,7 +6913,8 @@ void StressTest::VerifyManifestNotRewritten() {
       // In NO_WRITE/STRICT mode, we expect complete avoidance - zero growth.
       // This is the D103568447 guarantee: when both options are enabled
       // and no recovery is needed, MANIFEST should not be written at all.
-      if (size_growth > 0) {
+      // A recovery flush appends its edits (see above).
+      if (size_growth > 0 && !recovery_flush_growth_expected) {
         if (strict_mode) {
           fprintf(stderr,
                   "FATAL: MANIFEST file grew by %" PRIu64
@@ -5564,14 +6922,16 @@ void StressTest::VerifyManifestNotRewritten() {
                   "avoidance being met:\n"
                   "  - optimize_manifest_for_recovery=1\n"
                   "  - reuse_manifest_on_open=1\n"
-                  "  - avoid_flush_during_recovery=true\n"
+                  "  - avoid_flush_during_recovery=true, and recovery flushed "
+                  "no memtable\n"
                   "  - write_dbid_to_manifest=0\n"
-                  "  - No fault injection\n"
+                  "  - No metadata write fault injection, and no fault "
+                  "injected while reopening the DB\n"
                   "  - Not in BER mode\n"
                   "Expected complete avoidance (0 bytes growth). "
                   "This indicates a bug in the MANIFEST optimization.\n",
                   size_growth);
-          exit(1);
+          port::ImmediateExit(1);
         } else {
           fprintf(stdout,
                   "WARNING: MANIFEST file grew by %" PRIu64
@@ -5605,12 +6965,18 @@ void StressTest::VerifyManifestNotRewritten() {
     if (s.ok()) {
       if (current_content != current_file_content_before_reopen_) {
         if (strict_mode) {
-          fprintf(
-              stderr,
-              "FATAL: CURRENT file was updated despite ALL conditions for "
-              "complete avoidance being met. MANIFEST was reused but CURRENT "
-              "was modified. This indicates a bug.\n");
-          exit(1);
+          if (recovery_flush_growth_expected) {
+            fprintf(stderr,
+                    "FATAL: CURRENT file was updated after a recovery flush, "
+                    "although the MANIFEST was reused. This indicates a "
+                    "bug.\n");
+          } else {
+            fprintf(stderr,
+                    "FATAL: CURRENT file was updated despite ALL conditions "
+                    "for complete avoidance being met. MANIFEST was reused but "
+                    "CURRENT was modified. This indicates a bug.\n");
+          }
+          port::ImmediateExit(1);
         } else if (manifest_verify_mode_ == MANIFEST_VERIFY_NO_WRITE) {
           fprintf(stdout,
                   "WARNING: CURRENT file was updated despite both "
@@ -5686,6 +7052,64 @@ void StressTest::Reopen(ThreadState* thread) {
 
   // Verify MANIFEST was not unnecessarily rewritten
   VerifyManifestNotRewritten();
+
+  if (auto_compactions_paused_for_manifest_verify_) {
+    auto_compactions_paused_for_manifest_verify_ = false;
+    options_.disable_auto_compactions = false;
+    Status s = db_->EnableAutoCompaction(column_families_);
+    DB_STRESS_ASSERT_OK_MSG(
+        s, "Error re-enabling auto compactions after MANIFEST verification");
+  }
+
+  // With --enable_compaction_filter=1 and --disable_auto_compactions=0, Open()
+  // opens the DB with auto compactions off (see
+  // ShouldDisableAutoCompactionsBeforeVerifyDb()), so that the compaction
+  // filter does not run before the first VerifyDb(). RunStressTestImpl() turns
+  // them on before the operations start. A reopen runs no VerifyDb(), so turn
+  // them on here; otherwise they stay off for the rest of the run. Turn them on
+  // only when db_stress turned them off itself, so a configured off stays off.
+  // Keep this block after VerifyManifestNotRewritten(): with the compaction
+  // filter, Open() does not take the MANIFEST-verification pause because the
+  // options already say off, so this block is what lets compactions start
+  // after the MANIFEST check.
+  if (options_.disable_auto_compactions &&
+      !configured_disable_auto_compactions_) {
+    Status s = EnableAutoCompaction();
+    if (!s.ok()) {
+      // EnableAutoCompaction() calls SetOptions(), which can fail after it has
+      // changed the live options, for example when writing the OPTIONS file
+      // fails. The DB is open with live background threads, so exit with
+      // port::ImmediateExit() and not exit(), which would run the static
+      // teardown while those threads still run (see port::ImmediateExit).
+      fprintf(stderr, "Error re-enabling auto compactions after reopen: %s\n",
+              s.ToString().c_str());
+      port::ImmediateExit(1);
+    }
+  }
+  // Every column family that Open() returned must now use the configured auto
+  // compaction setting. The check compares with
+  // configured_disable_auto_compactions_ and not with
+  // options_.disable_auto_compactions, because the call above leaves that
+  // field set to true, so it cannot show a missing restore. When the call
+  // above ran, a column family that --clear_column_family_one_in creates after
+  // this point from ColumnFamilyOptions(options_) also has auto compactions
+  // off, until the next reopen turns them on. RunStressTestImpl() leaves
+  // options_ the same way after the start.
+  const char* configured_source = FLAGS_options_file.empty()
+                                      ? "--disable_auto_compactions"
+                                      : "--options_file";
+  for (ColumnFamilyHandle* cfh : column_families_) {
+    if (db_->GetOptions(cfh).disable_auto_compactions !=
+        configured_disable_auto_compactions_) {
+      fprintf(stderr,
+              "Auto compactions of column family %s are %s after reopen, but "
+              "%s sets disable_auto_compactions=%d\n",
+              cfh->GetName().c_str(),
+              configured_disable_auto_compactions_ ? "on" : "off",
+              configured_source, configured_disable_auto_compactions_ ? 1 : 0);
+      std::abort();
+    }
+  }
 
   if (thread->shared->GetStressTest()->MightHaveUnsyncedDataLoss() &&
       IsStateTracked()) {
@@ -5783,21 +7207,21 @@ void CheckAndSetOptionsForUserTimestamp(Options& options) {
     fprintf(stderr,
             "Only -user_timestamp_size=%d is supported in stress test.\n",
             static_cast<int>(cmp->timestamp_size()));
-    exit(1);
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
   }
   if (FLAGS_use_txn) {
     fprintf(stderr, "TransactionDB does not support timestamp yet.\n");
-    exit(1);
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
   }
   if (FLAGS_test_cf_consistency || FLAGS_test_batches_snapshots) {
     fprintf(stderr,
             "Due to per-key ts-seq ordering constraint, only the (default) "
             "non-batched test is supported with timestamp.\n");
-    exit(1);
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
   }
   if (FLAGS_ingest_external_file_one_in > 0) {
     fprintf(stderr, "Bulk loading may not support timestamp yet.\n");
-    exit(1);
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
   }
   options.comparator = cmp;
   options.persist_user_defined_timestamps =
@@ -5830,8 +7254,7 @@ bool InitializeOptionsFromFile(Options& options) {
 void InitializeOptionsFromFlags(
     const std::shared_ptr<Cache>& cache,
     const std::shared_ptr<const FilterPolicy>& filter_policy,
-    const std::shared_ptr<UserDefinedIndexFactory>& udi_factory,
-    Options& options) {
+    const std::shared_ptr<IndexFactory>& udi_factory, Options& options) {
   BlockBasedTableOptions block_based_options;
   block_based_options.decouple_partitioned_filters =
       FLAGS_decouple_partitioned_filters;
@@ -5846,6 +7269,7 @@ void InitializeOptionsFromFlags(
       static_cast<PinningTier>(FLAGS_unpartitioned_pinning);
   block_based_options.checksum = checksum_type_e;
   block_based_options.block_size = FLAGS_block_size;
+  block_based_options.metadata_block_size = FLAGS_metadata_block_size;
   block_based_options.cache_usage_options.options_overrides.insert(
       {CacheEntryRole::kCompressionDictionaryBuildingBuffer,
        {/*.charged = */ FLAGS_charge_compression_dictionary_building_buffer
@@ -5871,6 +7295,11 @@ void InitializeOptionsFromFlags(
        {/*.charged = */ FLAGS_charge_blob_cache
             ? CacheEntryRoleOptions::Decision::kEnabled
             : CacheEntryRoleOptions::Decision::kDisabled}});
+  block_based_options.cache_usage_options.options_overrides.insert(
+      {CacheEntryRole::kReadaheadBuffer,
+       {/*.charged = */ FLAGS_charge_readahead_buffer
+            ? CacheEntryRoleOptions::Decision::kEnabled
+            : CacheEntryRoleOptions::Decision::kDisabled}});
   block_based_options.format_version =
       static_cast<uint32_t>(FLAGS_format_version);
   block_based_options.separate_key_value_in_data_block =
@@ -5888,6 +7317,9 @@ void InitializeOptionsFromFlags(
   block_based_options.data_block_index_type =
       static_cast<BlockBasedTableOptions::DataBlockIndexType>(
           FLAGS_data_block_index_type);
+  block_based_options.optimize_key_common_prefix =
+      static_cast<BlockBasedTableOptions::OptimizeKeyCommonPrefix>(
+          FLAGS_optimize_key_common_prefix);
   block_based_options.index_block_search_type =
       static_cast<BlockBasedTableOptions::BlockSearchType>(
           FLAGS_index_block_search_type);
@@ -5914,18 +7346,56 @@ void InitializeOptionsFromFlags(
       fLU64::FLAGS_super_block_alignment_size;
   block_based_options.super_block_alignment_space_overhead_ratio =
       fLU64::FLAGS_super_block_alignment_space_overhead_ratio;
+  if (FLAGS_index_mode < 0 || FLAGS_index_mode > 4) {
+    fprintf(stderr, "Invalid --index_mode=%d (must be 0..4)\n",
+            FLAGS_index_mode);
+    exit(1);
+  }
+  const BlockBasedTableOptions::IndexMode index_mode =
+      static_cast<BlockBasedTableOptions::IndexMode>(FLAGS_index_mode);
+  if (!udi_factory &&
+      index_mode != BlockBasedTableOptions::IndexMode::kStandardOnly &&
+      index_mode != BlockBasedTableOptions::IndexMode::kStandardDefault) {
+    fprintf(stderr,
+            "--index_mode=%d requires --use_trie_index=1; only "
+            "kStandardOnly/kStandardDefault are valid without a UDI factory\n",
+            FLAGS_index_mode);
+    exit(1);
+  }
+  if (FLAGS_read_index < -1 || FLAGS_read_index > 2) {
+    fprintf(stderr, "Invalid --read_index=%d (must be -1..2)\n",
+            FLAGS_read_index);
+    exit(1);
+  }
+  if (!udi_factory && FLAGS_read_index > 0) {
+    // No custom index reader is ever installed without a factory, so a
+    // non-default read_index would silently do nothing.
+    fprintf(stderr,
+            "--read_index=%d requires --use_trie_index=1; without a UDI "
+            "factory only auto (-1) or kDefault (0) has any effect\n",
+            FLAGS_read_index);
+    exit(1);
+  }
+  if (FLAGS_read_index == static_cast<int>(ReadOptions::ReadIndex::kBuiltin) &&
+      index_mode == BlockBasedTableOptions::IndexMode::kCustomOnly) {
+    // kCustomOnly SSTs carry only a standard-index stub, so kBuiltin reads
+    // fail loudly by design rather than returning an empty result.
+    fprintf(stderr,
+            "--read_index=1 (kBuiltin) is incompatible with --index_mode=3 "
+            "(kCustomOnly); those SSTs have only a standard-index stub\n");
+    exit(1);
+  }
+  block_based_options.index_mode = index_mode;
   if (udi_factory) {
     block_based_options.user_defined_index_factory = udi_factory;
-    if (FLAGS_use_udi_as_primary_index) {
-      block_based_options.use_udi_as_primary_index = true;
-    }
     // Write fault injection can corrupt the UDI meta block during SST
-    // creation. In primary mode all reads route through the UDI, so a
-    // corrupted UDI block causes the reader to fail, making compaction
-    // read zero keys from the affected SST and triggering a false
-    // positive in record count verification. In secondary mode this is
-    // not an issue because reads fall back to the standard index.
-    if (FLAGS_use_udi_as_primary_index &&
+    // creation. When reads default to the UDI (kCustomDefault, kCustomOnly), a
+    // corrupted UDI block causes the reader to fail, making compaction read
+    // zero keys from the affected SST and triggering a false positive in
+    // record count verification. Modes that read through the standard index
+    // by default are not affected.
+    if ((index_mode == BlockBasedTableOptions::IndexMode::kCustomDefault ||
+         index_mode == BlockBasedTableOptions::IndexMode::kCustomOnly) &&
         (FLAGS_write_fault_one_in > 0 ||
          FLAGS_metadata_write_fault_one_in > 0)) {
       options.compaction_verify_record_count = false;
@@ -6020,6 +7490,9 @@ void InitializeOptionsFromFlags(
       FLAGS_compression_parallel_threads;
   options.compression_opts.max_dict_buffer_bytes =
       FLAGS_compression_max_dict_buffer_bytes;
+  options.compression_opts.auto_skip = FLAGS_compression_auto_skip;
+  options.compression_opts.auto_skip_min_sample_every =
+      FLAGS_compression_auto_skip_min_sample_every;
   if (ZSTD_FinalizeDictionarySupported()) {
     options.compression_opts.use_zstd_dict_trainer =
         FLAGS_compression_use_zstd_dict_trainer;
@@ -6046,8 +7519,11 @@ void InitializeOptionsFromFlags(
   options.daily_offpeak_time_utc = FLAGS_daily_offpeak_time_utc;
   options.stats_dump_period_sec =
       static_cast<unsigned int>(FLAGS_stats_dump_period_sec);
+  options.mutex_hold_log_threshold_us = FLAGS_mutex_hold_log_threshold_us;
   options.max_compaction_trigger_wakeup_seconds =
       FLAGS_max_compaction_trigger_wakeup_seconds;
+  options.periodic_compaction_phase_recovery_percent =
+      FLAGS_periodic_compaction_phase_recovery_percent;
   options.ttl = FLAGS_compaction_ttl;
   options.enable_pipelined_write = FLAGS_enable_pipelined_write;
   options.enable_write_thread_adaptive_yield =
@@ -6065,8 +7541,11 @@ void InitializeOptionsFromFlags(
   options.manual_wal_flush = FLAGS_manual_wal_flush_one_in > 0 ? true : false;
   options.avoid_unnecessary_blocking_io = FLAGS_avoid_unnecessary_blocking_io;
   options.write_dbid_to_manifest = FLAGS_write_dbid_to_manifest;
+  options.track_options_file_number_in_manifest =
+      FLAGS_track_options_file_number_in_manifest;
   options.optimize_manifest_for_recovery = FLAGS_optimize_manifest_for_recovery;
   options.write_identity_file = FLAGS_write_identity_file;
+  options.prefix_seek_opt_in_only = FLAGS_prefix_seek_opt_in_only;
   options.reuse_manifest_on_open = FLAGS_reuse_manifest_on_open;
   options.avoid_flush_during_recovery = FLAGS_avoid_flush_during_recovery;
   options.enforce_write_buffer_manager_during_recovery =
@@ -6075,7 +7554,10 @@ void InitializeOptionsFromFlags(
       FLAGS_max_write_batch_group_size_bytes;
   options.level_compaction_dynamic_level_bytes =
       FLAGS_level_compaction_dynamic_level_bytes;
-  options.track_and_verify_wals_in_manifest = true;
+  // File-scoped WAL recovery deliberately rejects either WAL-tracking mode.
+  // Disable the normally-on stress setting only for its dedicated fault mode.
+  options.track_and_verify_wals_in_manifest =
+      !FLAGS_file_scope_wal_write_faults;
   options.track_and_verify_wals = FLAGS_track_and_verify_wals;
   options.verify_sst_unique_id_in_manifest =
       FLAGS_verify_sst_unique_id_in_manifest;
@@ -6098,6 +7580,8 @@ void InitializeOptionsFromFlags(
       static_cast<uint32_t>(FLAGS_blob_direct_write_partitions);
   options.min_blob_size = FLAGS_min_blob_size;
   options.blob_file_size = FLAGS_blob_file_size;
+  options.blob_file_writable_file_max_buffer_size =
+      FLAGS_blob_file_writable_file_max_buffer_size;
   options.blob_compression_type =
       StringToCompressionType(FLAGS_blob_compression_type.c_str());
   options.enable_blob_garbage_collection = FLAGS_enable_blob_garbage_collection;
@@ -6123,7 +7607,7 @@ void InitializeOptionsFromFlags(
         fprintf(stderr,
                 "Unable to create a standalone blob cache if blob_cache_size "
                 "<= 0.\n");
-        exit(1);
+        exit(1);  // NOLINT(concurrency-mt-unsafe)
       }
     }
     switch (FLAGS_prepopulate_blob_cache) {
@@ -6135,7 +7619,7 @@ void InitializeOptionsFromFlags(
         break;
       default:
         fprintf(stderr, "Unknown prepopulate blob cache mode\n");
-        exit(1);
+        exit(1);  // NOLINT(concurrency-mt-unsafe)
     }
   }
 
@@ -6174,7 +7658,12 @@ void InitializeOptionsFromFlags(
       options.memtable_factory.reset(NewHashSkipListRepFactory(10000));
       break;
     case kVectorRep:
-      options.memtable_factory.reset(new VectorRepFactory());
+      options.memtable_factory = std::make_shared<VectorRepFactory>();
+      break;
+    case kSortedHash:
+      // About one bucket per KiB of write buffer.
+      options.memtable_factory.reset(NewSortedHashRepFactory(
+          std::max<size_t>(1, FLAGS_write_buffer_size / 1024)));
       break;
   }
 
@@ -6249,6 +7738,8 @@ void InitializeOptionsFromFlags(
   options.memtable_op_scan_flush_trigger = FLAGS_memtable_op_scan_flush_trigger;
   options.min_tombstones_for_range_conversion =
       FLAGS_min_tombstones_for_range_conversion;
+  options.range_tombstone_conversion_cache_invalidation_threshold =
+      FLAGS_range_tombstone_conversion_cache_invalidation_threshold;
   options.compaction_options_universal.reduce_file_locking =
       FLAGS_universal_reduce_file_locking;
 }

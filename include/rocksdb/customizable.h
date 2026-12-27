@@ -8,7 +8,11 @@
 
 #pragma once
 
+#include <string>
+#include <unordered_map>
+
 #include "rocksdb/configurable.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -55,8 +59,6 @@ namespace ROCKSDB_NAMESPACE {
  */
 class Customizable : public Configurable {
  public:
-  ~Customizable() override {}
-
   // Returns the name of this class of Customizable
   virtual const char* Name() const = 0;
 

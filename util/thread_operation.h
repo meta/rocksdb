@@ -15,6 +15,7 @@
 
 #include <string>
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/thread_status.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -49,6 +50,7 @@ static OperationInfo global_operation_table[] = {
     {ThreadStatus::OP_MULTIGETENTITY, "MultiGetEntity"},
     {ThreadStatus::OP_GET_FILE_CHECKSUMS_FROM_CURRENT_MANIFEST,
      "GetFileChecksumsFromCurrentManifest"},
+    {ThreadStatus::OP_LAZY_RESOLVE, "LazyResolve"},
 
 };
 

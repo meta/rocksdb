@@ -5,13 +5,20 @@
 
 #pragma once
 
+#include <cstdint>
+#include <list>
+#include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "db/compaction/compaction.h"
 #include "file/delete_scheduler.h"
 #include "port/port.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/sst_file_manager.h"
+#include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
 class ErrorHandler;
@@ -33,8 +40,10 @@ class SstFileManagerImpl : public SstFileManager {
   // No copy
   SstFileManagerImpl(const SstFileManagerImpl& sfm) = delete;
   SstFileManagerImpl& operator=(const SstFileManagerImpl& sfm) = delete;
+  SstFileManagerImpl(SstFileManagerImpl&&) = delete;
+  SstFileManagerImpl& operator=(SstFileManagerImpl&&) = delete;
 
-  ~SstFileManagerImpl();
+  ~SstFileManagerImpl() override;
 
   // DB will call OnAddFile whenever a new sst/blob file is added.
   Status OnAddFile(const std::string& file_path);
@@ -115,7 +124,7 @@ class SstFileManagerImpl : public SstFileManager {
 
   // Set a flag upon encountering disk full. May enqueue the ErrorHandler
   // instance for background polling and recovery
-  void StartErrorRecovery(ErrorHandler* db, Status bg_error);
+  void StartErrorRecovery(ErrorHandler* db, const Status& bg_error);
 
   // Remove the given Errorhandler instance from the recovery queue. Its
   // not guaranteed
@@ -140,9 +149,20 @@ class SstFileManagerImpl : public SstFileManager {
       const bool force_bg = false,
       std::optional<int32_t> bucket = std::nullopt);
 
+  // Delete a file that is already marked as trash. If an earlier accounted
+  // deletion failed, preserve that accounting through the retry.
+  Status ScheduleExistingTrashFileDeletion(
+      const std::string& file_path, const std::string& dir_to_sync,
+      const bool force_bg = false,
+      std::optional<int32_t> bucket = std::nullopt);
+
   // Wait for all files being deleted in the background to finish or for
   // destructor to be called.
   virtual void WaitForEmptyTrash();
+
+  // Wait for background deletions registered with this normalized
+  // dir_to_sync to finish or for the destructor to be called.
+  void WaitForEmptyTrashInDirectory(const std::string& dir_to_sync);
 
   // Creates a new trash bucket. A legitimate bucket is only created and
   // returned when slow deletion is enabled.

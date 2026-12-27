@@ -6,7 +6,12 @@
 
 #include "db/manifest_ops.h"
 
+#include <cassert>
+
 #include "file/filename.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -18,6 +23,7 @@ Status GetCurrentManifestPath(const std::string& dbname, FileSystem* fs,
   assert(manifest_file_number != nullptr);
 
   IOOptions opts;
+  opts.type = IOType::kMetadata;
   std::string fname;
   if (is_retry) {
     opts.verify_and_reconstruct_read = true;

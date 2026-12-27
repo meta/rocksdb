@@ -13,16 +13,20 @@
 
 #pragma once
 
-#include <stddef.h>
-#include <stdint.h>
-
+#include <climits>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "file/file_prefetch_buffer.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/slice_transform.h"
+#include "rocksdb/status.h"
 #include "rocksdb/table.h"
 #include "table/format.h"
 #include "table/multiget_context.h"
@@ -49,6 +53,8 @@ class FilterBlockBuilder {
   // No copying allowed
   FilterBlockBuilder(const FilterBlockBuilder&) = delete;
   void operator=(const FilterBlockBuilder&) = delete;
+  FilterBlockBuilder(FilterBlockBuilder&&) = delete;
+  void operator=(FilterBlockBuilder&&) = delete;
 
   virtual ~FilterBlockBuilder() {}
 
@@ -140,6 +146,8 @@ class FilterBlockReader {
 
   FilterBlockReader(const FilterBlockReader&) = delete;
   FilterBlockReader& operator=(const FilterBlockReader&) = delete;
+  FilterBlockReader(FilterBlockReader&&) = delete;
+  FilterBlockReader& operator=(FilterBlockReader&&) = delete;
 
   /**
    * Normally filters are built on only the user keys and the InternalKey is not

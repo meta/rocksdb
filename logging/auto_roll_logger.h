@@ -7,13 +7,22 @@
 // where enough posix functionality is available.
 
 #pragma once
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
 #include <list>
+#include <memory>
 #include <queue>
 #include <string>
 
 #include "file/filename.h"
 #include "port/port.h"
 #include "port/util_logger.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
 #include "test_util/sync_point.h"
 #include "util/mutexlock.h"
 
@@ -30,6 +39,11 @@ class AutoRollLogger : public Logger {
                  size_t log_max_size, size_t log_file_time_to_roll,
                  size_t keep_log_file_num,
                  const InfoLogLevel log_level = InfoLogLevel::INFO_LEVEL);
+  // No copying allowed
+  AutoRollLogger(const AutoRollLogger&) = delete;
+  AutoRollLogger& operator=(const AutoRollLogger&) = delete;
+  AutoRollLogger(AutoRollLogger&&) = delete;
+  AutoRollLogger& operator=(AutoRollLogger&&) = delete;
 
   using Logger::Logv;
   void Logv(const char* format, va_list ap) override;
@@ -67,7 +81,7 @@ class AutoRollLogger : public Logger {
     }
   }
 
-  virtual ~AutoRollLogger() {
+  ~AutoRollLogger() override {
     if (logger_ && !closed_) {
       logger_->Close().PermitUncheckedError();
     }

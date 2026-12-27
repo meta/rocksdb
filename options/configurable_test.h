@@ -9,11 +9,14 @@
 
 #pragma once
 #include <algorithm>
+#include <cstddef>
 #include <memory>
+#include <string>
 #include <unordered_map>
 
 #include "options/configurable_helper.h"
 #include "rocksdb/configurable.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/utilities/options_type.h"
 
 namespace ROCKSDB_NAMESPACE {

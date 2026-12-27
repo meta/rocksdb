@@ -4,9 +4,11 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #pragma once
+#include <cstdint>
 #include <string>
 
 #include "rocksdb/compaction_filter.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "utilities/cassandra/cassandra_options.h"
 
@@ -43,7 +45,7 @@ class CassandraCompactionFilterFactory : public CompactionFilterFactory {
  public:
   explicit CassandraCompactionFilterFactory(bool purge_ttl_on_expiration,
                                             int32_t gc_grace_period_in_seconds);
-  ~CassandraCompactionFilterFactory() override {}
+  ~CassandraCompactionFilterFactory() override = default;
 
   std::unique_ptr<CompactionFilter> CreateCompactionFilter(
       const CompactionFilter::Context& context) override;

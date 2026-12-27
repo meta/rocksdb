@@ -5,7 +5,11 @@
 
 #include "cache/charged_cache.h"
 
+#include <cassert>
+
 #include "cache/cache_reservation_manager.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
 

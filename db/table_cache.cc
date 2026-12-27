@@ -9,6 +9,10 @@
 
 #include "db/table_cache.h"
 
+#include <algorithm>
+#include <optional>
+#include <utility>
+
 #include "db/dbformat.h"
 #include "db/range_tombstone_fragmenter.h"
 #include "db/snapshot_impl.h"
@@ -70,7 +74,8 @@ TableCache::TableCache(const ImmutableOptions& ioptions,
                        const FileOptions* file_options, Cache* const cache,
                        BlockCacheTracer* const block_cache_tracer,
                        const std::shared_ptr<IOTracer>& io_tracer,
-                       const std::string& db_session_id, bool fast_sst_open)
+                       const std::string& db_session_id, bool fast_sst_open,
+                       std::string column_family_name)
     : ioptions_(ioptions),
       file_options_(*file_options),
       cache_(cache),
@@ -81,7 +86,8 @@ TableCache::TableCache(const ImmutableOptions& ioptions,
       block_cache_tracer_(block_cache_tracer),
       loader_mutex_(kLoadConcurency),
       io_tracer_(io_tracer),
-      db_session_id_(db_session_id) {
+      db_session_id_(db_session_id),
+      column_family_name_(std::move(column_family_name)) {
   if (ioptions_.row_cache) {
     // If the same cache is shared by multiple instances, we need to
     // disambiguate its entries.
@@ -169,11 +175,11 @@ Status TableCache::GetTableReader(
     }
     StopWatch sw(ioptions_.clock, ioptions_.stats, TABLE_OPEN_IO_MICROS);
     std::unique_ptr<RandomAccessFileReader> file_reader(
-        new RandomAccessFileReader(std::move(file), fname, ioptions_.clock,
-                                   io_tracer_, ioptions_.stats, SST_READ_MICROS,
-                                   file_read_hist, ioptions_.rate_limiter.get(),
-                                   ioptions_.listeners, file_temperature,
-                                   level == ioptions_.num_levels - 1));
+        new RandomAccessFileReader(
+            std::move(file), fname, ioptions_.clock, io_tracer_,
+            ioptions_.stats, SST_READ_MICROS, file_read_hist,
+            ioptions_.rate_limiter.get(), ioptions_.listeners, file_temperature,
+            level == ioptions_.num_levels - 1, ioptions_.fs.get()));
     UniqueId64x2 expected_unique_id;
     if (ioptions_.verify_sst_unique_id_in_manifest) {
       expected_unique_id = file_meta.unique_id;
@@ -189,13 +195,20 @@ Status TableCache::GetTableReader(
         db_session_id_, file_meta.fd.GetNumber(), expected_unique_id,
         file_meta.fd.largest_seqno, file_meta.tail_size,
         file_meta.user_defined_timestamps_persisted,
-        avoid_shared_metadata_cache);
+        avoid_shared_metadata_cache, column_family_name_);
     // Route same-file ("embedded") blob reads through the CFD's BlobSource for
     // caching + stats. nullptr in non-DB contexts (e.g. repair).
     table_reader_options.blob_source = blob_source_;
+    // Attribution deliberately excludes file initialization and open-time
+    // preload; it does not account for every I/O needed by a cold request.
+    std::optional<ReadOptions> table_open_options;
+    if (ro.io_debug_context) {
+      table_open_options = ro;
+      table_open_options->io_debug_context = nullptr;
+    }
     s = mutable_cf_options.table_factory->NewTableReader(
-        ro, table_reader_options, std::move(file_reader),
-        file_meta.fd.GetFileSize(), table_reader,
+        table_open_options ? *table_open_options : ro, table_reader_options,
+        std::move(file_reader), file_meta.fd.GetFileSize(), table_reader,
         prefetch_index_and_filter_in_cache);
     TEST_SYNC_POINT("TableCache::GetTableReader:0");
   }
@@ -316,7 +329,8 @@ Status TableCache::FindTable(
         s = cache_.Insert(key, table_reader.get(), 1, handle);
         if (s.ok()) {
           // Release ownership of table reader.
-          (void)table_reader.release();
+          [[maybe_unused]] TableReader* released_reader =
+              table_reader.release();
         }
       }
     }
@@ -357,6 +371,7 @@ InternalIterator* TableCache::NewIterator(
     bool skip_filters, int level, size_t max_file_size_for_l0_meta_pin,
     const InternalKey* smallest_compaction_key,
     const InternalKey* largest_compaction_key, bool allow_unprepared_value,
+    const Slice* seek_target, TableReader** prefix_filtered_table,
     const SequenceNumber* read_seqno,
     std::unique_ptr<TruncatedRangeDelIterator>* range_del_iter,
     bool maybe_pin_table_handle, std::string* file_open_metadata,
@@ -368,6 +383,7 @@ InternalIterator* TableCache::NewIterator(
   TypedHandle* handle = nullptr;
   assert(!open_options.open_ephemeral_table_reader ||
          table_reader_ptr == nullptr);
+  assert(seek_target == nullptr || prefix_filtered_table != nullptr);
   // Holds ownership of a freshly-opened TableReader when the caller asked us
   // to bypass the shared cache. When non-empty, the iterator we hand back must
   // arrange to free it on destruction.
@@ -395,6 +411,16 @@ InternalIterator* TableCache::NewIterator(
     if (HasTableFilter(options) &&
         !(*options.table_filter)(*table_reader->GetTableProperties())) {
       result = NewEmptyInternalIterator<Slice>(arena);
+    } else if (seek_target != nullptr) {
+      result = table_reader->NewIteratorForSeek(
+          options, mutable_cf_options.prefix_extractor.get(), arena,
+          effective_skip_filters, caller,
+          file_options.compaction_readahead_size, allow_unprepared_value,
+          *seek_target);
+      if (result == nullptr) {
+        result = NewEmptyInternalIterator<Slice>(arena);
+        *prefix_filtered_table = table_reader;
+      }
     } else {
       result = table_reader->NewIterator(
           options, mutable_cf_options.prefix_extractor.get(), arena,
@@ -548,7 +574,11 @@ uint64_t TableCache::CreateRowCacheKeyPrefix(const ReadOptions& options,
     // We should consider to use options.snapshot->GetSequenceNumber()
     // instead of GetInternalKeySeqno(k), which will make the code
     // easier to understand.
-    cache_entry_seq_no = 1 + GetInternalKeySeqno(internal_key);
+    const MetadataReadBounds* metadata_read_bounds =
+        get_context->metadata_read_bounds();
+    cache_entry_seq_no = 1 + (metadata_read_bounds != nullptr
+                                  ? metadata_read_bounds->read_snapshot_seq
+                                  : GetInternalKeySeqno(internal_key));
   }
 
   // Compute row cache key.
@@ -597,10 +627,52 @@ bool TableCache::GetFromRowCache(const Slice& user_key, IterKey& row_cache_key,
 void TableCache::UpdateRangeTombstoneSeqnums(
     const ReadOptions& options, TableReader* t,
     MultiGetContext::Range& table_range) {
-  std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
-      t->NewRangeTombstoneIterator(options));
-  if (range_del_iter != nullptr) {
+  std::unique_ptr<FragmentedRangeTombstoneIterator> latest_range_del_iter;
+  bool track_newer_versions = false;
+  if (!table_range.empty()) {
+    ReadCallback* callback = table_range.begin()->get_context->read_callback();
+    if (callback != nullptr && callback->GetMetadataReadBounds() != nullptr) {
+      for (auto iter = table_range.begin(); iter != table_range.end(); ++iter) {
+        if (iter->get_context->NeedToTrackNewerVersions()) {
+          track_newer_versions = true;
+          break;
+        }
+      }
+    }
+  }
+  if (track_newer_versions) {
+    SequenceNumber latest_range_del_read_seq = 0;
     for (auto iter = table_range.begin(); iter != table_range.end(); ++iter) {
+      if (iter->get_context->NeedToTrackNewerVersions()) {
+        latest_range_del_read_seq = std::max(latest_range_del_read_seq,
+                                             GetInternalKeySeqno(iter->ikey));
+      }
+    }
+    if (latest_range_del_read_seq > 0) {
+      latest_range_del_iter.reset(t->NewRangeTombstoneIterator(
+          latest_range_del_read_seq, options.timestamp));
+    }
+  }
+
+  std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter;
+  if (!options.ignore_range_deletions) {
+    range_del_iter.reset(t->NewRangeTombstoneIterator(options));
+  }
+  if (range_del_iter != nullptr || latest_range_del_iter != nullptr) {
+    for (auto iter = table_range.begin(); iter != table_range.end(); ++iter) {
+      if (latest_range_del_iter != nullptr &&
+          iter->get_context->NeedToTrackNewerVersions()) {
+        const SequenceNumber covering_seq =
+            latest_range_del_iter->MaxCoveringTombstoneSeqnum(
+                iter->ukey_with_ts, iter->get_context->read_callback());
+        if (covering_seq != 0) {
+          iter->get_context->RecordNewerVersionIfNeeded(covering_seq,
+                                                        kTypeRangeDeletion);
+        }
+      }
+      if (range_del_iter == nullptr) {
+        continue;
+      }
       SequenceNumber* max_covering_tombstone_seq =
           iter->get_context->max_covering_tombstone_seq();
       SequenceNumber seq =
@@ -630,7 +702,18 @@ Status TableCache::MultiGetFilter(
   // filtering here, since the filtering needs to happen after the row cache
   // lookup.
   KeyContext& first_key = *mget_range->begin();
-  if (ioptions_.row_cache && !first_key.get_context->NeedToReadSequence()) {
+  bool track_newer_versions = false;
+  ReadCallback* callback = first_key.get_context->read_callback();
+  if (callback != nullptr && callback->GetMetadataReadBounds() != nullptr) {
+    for (auto iter = mget_range->begin(); iter != mget_range->end(); ++iter) {
+      if (iter->get_context->NeedToTrackNewerVersions()) {
+        track_newer_versions = true;
+        break;
+      }
+    }
+  }
+  if (ioptions_.row_cache && !first_key.get_context->NeedToReadSequence() &&
+      !track_newer_versions) {
     return Status::NotSupported();
   }
   Status s;
@@ -649,7 +732,7 @@ Status TableCache::MultiGetFilter(
     s = t->MultiGetFilter(options, mutable_cf_options.prefix_extractor.get(),
                           mget_range);
   }
-  if (s.ok() && !options.ignore_range_deletions) {
+  if (s.ok() && (!options.ignore_range_deletions || track_newer_versions)) {
     // Update the range tombstone sequence numbers for the keys here
     // as TableCache::MultiGet may or may not be called, and even if it
     // is, it may be called with fewer keys in the rangedue to filtering.
@@ -668,12 +751,15 @@ Status TableCache::GetTableProperties(
     const InternalKeyComparator& internal_comparator,
     const FileMetaData& file_meta,
     std::shared_ptr<const TableProperties>* properties,
-    const MutableCFOptions& mutable_cf_options, bool no_io) {
+    const MutableCFOptions& mutable_cf_options, bool no_io, int level,
+    HistogramImpl* file_read_hist, bool prefetch_index_and_filter_in_cache) {
   TypedHandle* table_handle = nullptr;
   TableReader* table = nullptr;
-  Status s =
-      FindTable(read_options, file_options, internal_comparator, file_meta,
-                &table_handle, mutable_cf_options, &table, no_io);
+  Status s = FindTable(
+      read_options, file_options, internal_comparator, file_meta, &table_handle,
+      mutable_cf_options, &table, no_io, file_read_hist, /*skip_filters=*/false,
+      level, prefetch_index_and_filter_in_cache,
+      MaxFileSizeForL0MetaPin(mutable_cf_options), file_meta.temperature);
   if (!s.ok()) {
     return s;
   }
@@ -768,6 +854,33 @@ uint64_t TableCache::ApproximateSize(
   }
 
   return result;
+}
+
+bool TableCache::ApproximateSizeSubBlock(
+    const ReadOptions& read_options, const Slice& start, const Slice& end,
+    const FileMetaData& file_meta, TableReaderCaller caller,
+    const InternalKeyComparator& internal_comparator,
+    const MutableCFOptions& mutable_cf_options, bool block_cache_only,
+    bool end_past_file, uint64_t* out_size, Status* out_status) {
+  assert(out_size != nullptr);
+  *out_size = 0;
+  bool handled = false;
+  TableReader* table_reader = nullptr;
+  TypedHandle* table_handle = nullptr;
+  Status s =
+      FindTable(read_options, file_options_, internal_comparator, file_meta,
+                &table_handle, mutable_cf_options, &table_reader);
+
+  if (s.ok() && table_reader != nullptr) {
+    handled = table_reader->ApproximateSizeSubBlock(
+        read_options, start, end, caller, block_cache_only, end_past_file,
+        out_size, out_status);
+  }
+  if (table_handle != nullptr) {
+    cache_.Release(table_handle);
+  }
+
+  return handled;
 }
 
 void TableCache::ReleaseObsolete(Cache* cache, uint64_t file_number,

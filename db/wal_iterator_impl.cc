@@ -10,15 +10,52 @@
 #include "db/write_batch_internal.h"
 #include "file/sequence_file_reader.h"
 #include "util/defer.h"
+#include "util/mutexlock.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+void WalRecoverySequenceTracker::Record(uint64_t wal_number,
+                                        SequenceNumber start_sequence,
+                                        SequenceNumber end_sequence) {
+  assert(wal_number != 0);
+  assert(start_sequence <= end_sequence);
+  MutexLock lock(&mutex_);
+  auto [it, inserted] = gaps_by_end_sequence_.emplace(
+      end_sequence, WalRecoverySequenceGap{wal_number, start_sequence,
+                                           end_sequence, generation_ + 1});
+  if (inserted) {
+    ++generation_;
+  } else {
+    assert(it->second.wal_number == wal_number);
+    assert(it->second.start_sequence == start_sequence);
+  }
+}
+
+bool WalRecoverySequenceTracker::FirstAtOrAfter(
+    SequenceNumber sequence, WalRecoverySequenceGap* recovery_gap) const {
+  assert(recovery_gap != nullptr);
+  MutexLock lock(&mutex_);
+  auto it = gaps_by_end_sequence_.lower_bound(sequence);
+  if (it == gaps_by_end_sequence_.end()) {
+    return false;
+  }
+  *recovery_gap = it->second;
+  return true;
+}
+
+uint64_t WalRecoverySequenceTracker::CurrentGeneration() const {
+  MutexLock lock(&mutex_);
+  return generation_;
+}
 
 WalIteratorImpl::WalIteratorImpl(
     const std::string& dir, const ImmutableDBOptions* options,
     const WalIterator::ReadOptions& read_options, const EnvOptions& soptions,
     const SequenceNumber seq, std::unique_ptr<VectorWalPtr> files,
     VersionSet const* const versions, [[maybe_unused]] const bool seq_per_batch,
-    const std::shared_ptr<IOTracer>& io_tracer)
+    const std::shared_ptr<IOTracer>& io_tracer,
+    std::shared_ptr<WalRecoverySequenceTracker> recovery_sequence_tracker,
+    uint64_t recovery_sequence_generation)
     : dir_(dir),
       options_(options),
       read_options_(read_options),
@@ -27,6 +64,8 @@ WalIteratorImpl::WalIteratorImpl(
       files_(std::move(files)),
       versions_(versions),
       io_tracer_(io_tracer),
+      recovery_sequence_tracker_(std::move(recovery_sequence_tracker)),
+      recovery_sequence_generation_(recovery_sequence_generation),
       started_(false),
       is_valid_(false),
       current_file_index_(0),
@@ -34,13 +73,15 @@ WalIteratorImpl::WalIteratorImpl(
       current_last_seq_(0) {
   assert(files_ != nullptr);
   assert(versions_ != nullptr);
+  assert(recovery_sequence_tracker_ != nullptr);
   // WalManager::GetUpdatesSince() rejects seq_per_batch before we get here, so
   // one update always consumes exactly one sequence number below.
   assert(!seq_per_batch);
   current_status_.PermitUncheckedError();  // Clear on start
   reporter_.env = options_->env;
   reporter_.info_log = options_->info_log.get();
-  SeekToStartSequence();  // Seek till starting sequence
+  SeekToStartSequence(/*start_file_index=*/0, /*strict=*/false,
+                      /*reseek_in_next=*/false);
 }
 
 Status WalIteratorImpl::OpenLogFile(
@@ -93,7 +134,7 @@ bool WalIteratorImpl::RestrictedRead(Slice* record) {
 }
 
 void WalIteratorImpl::SeekToStartSequence(uint64_t start_file_index,
-                                          bool strict) {
+                                          bool strict, bool reseek_in_next) {
   Slice record;
   started_ = false;
   is_valid_ = false;
@@ -108,25 +149,30 @@ void WalIteratorImpl::SeekToStartSequence(uint64_t start_file_index,
     }
   });
   if (files_->size() <= start_file_index) {
+    StopBeforeRecoveryGap(/*wal_number=*/0, kMaxSequenceNumber);
     return;
   } else if (!current_status_.ok()) {
     // Already spent; see the comment on current_status_.
     return;
   }
-  Status s =
-      OpenLogReader(files_->at(static_cast<size_t>(start_file_index)).get());
-  if (!s.ok()) {
+  current_file_index_ = static_cast<size_t>(start_file_index);
+  Status s = OpenLogReader(files_->at(current_file_index_).get());
+  if (!s.ok() && !SkipMissingArchivedWal(files_->at(current_file_index_).get(),
+                                         s, reseek_in_next)) {
     current_status_ = s;
     reporter_.Info(current_status_.ToString().c_str());
     return;
   }
-  while (RestrictedRead(&record)) {
+  while (current_log_reader_ && RestrictedRead(&record)) {
     if (record.size() < WriteBatchInternal::kHeader) {
       reporter_.Corruption(record.size(),
                            Status::Corruption("very small log record"));
       continue;
     }
     UpdateCurrentWriteBatch(record);
+    if (!current_status_.ok()) {
+      return;
+    }
     if (current_last_seq_ >= starting_sequence_number_) {
       if (strict && current_batch_seq_ != starting_sequence_number_) {
         current_status_ = Status::Corruption(
@@ -147,23 +193,27 @@ void WalIteratorImpl::SeekToStartSequence(uint64_t start_file_index,
     }
   }
 
-  // Could not find start sequence in first file. Normally this must be the
-  // only file. Otherwise log the error and let the iterator return next entry
-  // If strict is set, we want to seek exactly till the start sequence and it
-  // should have been present in the file we scanned above
+  // Could not find start sequence in first file. If strict is set, we want to
+  // seek exactly till the start sequence and it should have been present in
+  // the file we scanned above. Otherwise, if there are more files, let
+  // NextImpl() return the first batch from the next files that ends at or
+  // above the start sequence. This is expected: the start sequence can be
+  // missing from every WAL, for example when it was written without the WAL,
+  // and the next files can be WALs with no writes.
   if (strict) {
     current_status_ = Status::Corruption(
         "Gap in sequence number. Could not "
         "seek to required sequence number");
     reporter_.Info(current_status_.ToString().c_str());
   } else if (files_->size() != 1) {
-    current_status_ = Status::Corruption(
-        "Start sequence was not found, "
-        "skipping to the next available");
-    reporter_.Info(current_status_.ToString().c_str());
+    reporter_.Info(
+        "Start sequence was not found in the first WAL file, reading the next "
+        "files");
     // Let NextImpl find the next available entry. started_ remains false
     // because we don't want to check for gaps while moving to start sequence
-    NextImpl(true);
+    NextImpl(/*internal=*/true, reseek_in_next);
+  } else {
+    StopBeforeRecoveryGap(files_->back()->LogNumber(), kMaxSequenceNumber);
   }
 }
 
@@ -172,22 +222,45 @@ void WalIteratorImpl::Next() {
     // Spent; the run ended and cannot be resumed. See WalIterator docs.
     return;
   }
-  return NextImpl(false);
+  return NextImpl(/*internal=*/false, /*reseek_in_next=*/false);
 }
 
-void WalIteratorImpl::NextImpl(bool internal) {
+void WalIteratorImpl::NextImpl(bool internal, bool reseek_in_next) {
   Slice record;
   is_valid_ = false;
   if (!internal && !started_) {
     // Runs every time until we can seek to the start sequence
-    SeekToStartSequence();
+    SeekToStartSequence(/*start_file_index=*/0, /*strict=*/false,
+                        /*reseek_in_next=*/true);
+    if (started_ || !current_status_.ok()) {
+      // The seek stopped at the first batch at or after the start sequence,
+      // so return that batch and do not read past it. Or the seek failed, so
+      // keep its status.
+      return;
+    }
+    // The seek read all listed files and found no batch at or after the start
+    // sequence. It may also have opened no file, for example when no WAL is
+    // listed, or when it read every listed file as a missing archived WAL. So
+    // do not read on here. GetUpdatesSince() accepts only a start sequence at
+    // or below the DB's last sequence, so the DB has written past the
+    // iterator's files. End the run with TryAgain, so that the caller builds a
+    // new iterator. The only exception is start sequence 0 in a DB whose last
+    // sequence is 0: the iterator then stays OK.
+    is_valid_ = false;
+    if (current_last_seq_ != versions_->LastSequence()) {
+      current_status_ =
+          Status::TryAgain("Create a new iterator to fetch the new tail.");
+    }
+    return;
   }
   while (true) {
-    assert(current_log_reader_);
-    if (current_log_reader_->IsEOF()) {
+    // The reader is null only after a re-seek read a missing archived WAL as
+    // empty (see SkipMissingArchivedWal()).
+    assert(current_log_reader_ || (internal && reseek_in_next));
+    if (current_log_reader_ && current_log_reader_->IsEOF()) {
       current_log_reader_->UnmarkEOF();
     }
-    while (RestrictedRead(&record)) {
+    while (current_log_reader_ && RestrictedRead(&record)) {
       if (record.size() < WriteBatchInternal::kHeader) {
         reporter_.Corruption(record.size(),
                              Status::Corruption("very small log record"));
@@ -199,6 +272,18 @@ void WalIteratorImpl::NextImpl(bool internal) {
         assert(!internal || !started_);
         UpdateCurrentWriteBatch(record);
         if (internal && !started_) {
+          // The iterator is still looking for the target sequence. Drop the
+          // batches that end below the target here too, as
+          // SeekToStartSequence() does in the first file. A file after the
+          // first can hold such batches: with manual_wal_flush, a WAL that
+          // the listing gave as having no writes can get buffered writes
+          // after GetUpdatesSince(), also writes below the target (see
+          // WalManager::RetainProbableWalFiles()).
+          if (is_valid_ && current_last_seq_ < starting_sequence_number_) {
+            is_valid_ = false;
+            current_batch_.reset();
+            continue;
+          }
           started_ = true;
         }
         return;
@@ -209,14 +294,27 @@ void WalIteratorImpl::NextImpl(bool internal) {
     if (current_file_index_ < files_->size() - 1) {
       ++current_file_index_;
       Status s = OpenLogReader(files_->at(current_file_index_).get());
-      if (!s.ok()) {
+      if (!s.ok() &&
+          !SkipMissingArchivedWal(files_->at(current_file_index_).get(), s,
+                                  reseek_in_next)) {
         is_valid_ = false;
         current_status_ = s;
         return;
       }
     } else {
       is_valid_ = false;
-      if (current_last_seq_ == versions_->LastSequence()) {
+      if (StopBeforeRecoveryGap(files_->back()->LogNumber(),
+                                kMaxSequenceNumber)) {
+        return;
+      } else if (internal && !started_) {
+        // SeekToStartSequence() read all listed files and none holds a batch
+        // at or after the start sequence, for example because it was written
+        // without the WAL. As when the list has one file, this is not an
+        // error. When the seek runs inside Next(), the outer NextImpl() call
+        // returns right after the seek, and ends the run with TryAgain if the
+        // DB has written past the iterator's files.
+        current_status_ = Status::OK();
+      } else if (current_last_seq_ == versions_->LastSequence()) {
         // Caught up. Not an error: the caller may call Next() again later to
         // pick up writes that have not happened yet.
         current_status_ = Status::OK();
@@ -253,6 +351,10 @@ void WalIteratorImpl::UpdateCurrentWriteBatch(const Slice& record) {
   Status s = WriteBatchInternal::SetContents(batch.get(), record);
   s.PermitUncheckedError();  // TODO: What should we do with this error?
 
+  const SequenceNumber batch_sequence =
+      WriteBatchInternal::Sequence(batch.get());
+  const SequenceNumber batch_last_sequence =
+      batch_sequence + WriteBatchInternal::Count(batch.get()) - 1;
   SequenceNumber expected_seq = current_last_seq_ + 1;
   // If the iterator has started, then confirm that we get continuous batches
   if (started_ && !IsBatchExpected(batch.get(), expected_seq)) {
@@ -263,16 +365,85 @@ void WalIteratorImpl::UpdateCurrentWriteBatch(const Slice& record) {
     current_status_ = Status::NotFound("Gap in sequence numbers");
     return;
   }
+  if (StopBeforeRecoveryGap(files_->at(current_file_index_)->LogNumber(),
+                            batch_last_sequence)) {
+    return;
+  }
 
-  current_batch_seq_ = WriteBatchInternal::Sequence(batch.get());
-  current_last_seq_ =
-      current_batch_seq_ + WriteBatchInternal::Count(batch.get()) - 1;
+  current_batch_seq_ = batch_sequence;
+  current_last_seq_ = batch_last_sequence;
   // currentBatchSeq_ can only change here
   assert(current_last_seq_ <= versions_->LastSequence());
 
   current_batch_ = std::move(batch);
   is_valid_ = true;
   current_status_ = Status::OK();
+}
+
+bool WalIteratorImpl::StopBeforeRecoveryGap(
+    uint64_t wal_number, SequenceNumber batch_last_sequence) {
+  WalRecoverySequenceGap recovery_gap{};
+  if (!recovery_sequence_tracker_->FirstAtOrAfter(starting_sequence_number_,
+                                                  &recovery_gap)) {
+    return false;
+  }
+
+  const bool gap_known_when_iterator_created =
+      recovery_gap.generation <= recovery_sequence_generation_;
+  const bool reached_gap = batch_last_sequence >= recovery_gap.start_sequence &&
+                           (gap_known_when_iterator_created ||
+                            wal_number >= recovery_gap.wal_number);
+  if (!reached_gap) {
+    return false;
+  }
+
+  is_valid_ = false;
+  current_status_ = Status::NotFound(
+      "Gap in sequence numbers after indeterminate WAL write through "
+      "sequence " +
+      std::to_string(recovery_gap.end_sequence));
+  reporter_.Info(current_status_.ToString().c_str());
+  return true;
+}
+
+bool WalIteratorImpl::SkipMissingArchivedWal(const WalFile* log_file,
+                                             const Status& s,
+                                             bool reseek_in_next) {
+  // Background: an iterator that has not found its start sequence seeks to it
+  // again on every Next(), and reopens the listed WAL files. Between two
+  // calls, the archive purge can delete a listed archived WAL.
+  //
+  // In that re-seek only, a WAL file that the listing gave as archived and that
+  // does not exist anymore is read as empty, and the walk goes on to the next
+  // listed file. This cannot skip a file that holds the target, unless the
+  // first seek hit a read error. The first seek (in GetUpdatesSince()) read
+  // every listed file to its end and found no batch at or after the start
+  // sequence, and an archived WAL never changes. So the missing file held no
+  // batch that the iterator still needs.
+  //
+  // The read error exception: log::Reader treats a read error as the end of
+  // the file, and this iterator does not check for read errors. So if the
+  // first seek hit a read error in a file, that file may still hold the
+  // target. If the purge then deletes the file, the re-seek reads it as empty,
+  // and the run ends as if no file held the target (TryAgain), not with an
+  // error.
+  //
+  // Every other failure keeps its error: a real I/O error, a missing file in
+  // the first seek, and a missing file that the listing gave as live. A live
+  // WAL may have received the target batch after the first seek, for example
+  // with manual_wal_flush, where the target is still in the WAL buffer at the
+  // first seek. If that WAL is later archived and purged, the error stays,
+  // because the file was listed as live. A live WAL that was only moved to the
+  // archive is still found there (see OpenLogFile()).
+  if (!reseek_in_next || log_file->Type() != kArchivedLogFile ||
+      !(s.IsNotFound() || s.IsPathNotFound())) {
+    return false;
+  }
+  reporter_.Info(
+      "An archived WAL file was deleted, reading it as empty while seeking to "
+      "the start sequence again");
+  current_log_reader_.reset();
+  return true;
 }
 
 Status WalIteratorImpl::OpenLogReader(const WalFile* log_file) {

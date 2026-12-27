@@ -96,12 +96,11 @@ public class IngestExternalFileOptionsTest {
   }
 
   @Test
-  public void writeGlobalSeqno() {
-    try (final IngestExternalFileOptions options =
-             new IngestExternalFileOptions()) {
-      assertThat(options.writeGlobalSeqno()).isFalse();
-      options.setWriteGlobalSeqno(true);
-      assertThat(options.writeGlobalSeqno()).isTrue();
+  public void rejectTooOldFile() {
+    try (final IngestExternalFileOptions options = new IngestExternalFileOptions()) {
+      assertThat(options.rejectTooOldFile()).isFalse();
+      options.setRejectTooOldFile(true);
+      assertThat(options.rejectTooOldFile()).isTrue();
     }
   }
 }

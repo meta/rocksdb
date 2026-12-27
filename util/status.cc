@@ -9,20 +9,18 @@
 
 #include "rocksdb/status.h"
 
+#include <cstdint>
 #include <cstdio>
 #ifdef OS_WIN
-#include <string.h>
 #endif
 #include <cstring>
-
-#include "port/port.h"
 
 namespace ROCKSDB_NAMESPACE {
 
 std::unique_ptr<const char[]> Status::CopyState(const char* s) {
   const size_t cch = std::strlen(s) + 1;  // +1 for the null terminator
-  char* rv = new char[cch];
-  std::strncpy(rv, s, cch);
+  char* rv = new char[cch];               // does no zero-init;
+  std::memcpy(rv, s, cch);
   return std::unique_ptr<const char[]>(rv);
 }
 
@@ -74,11 +72,55 @@ Status::Status(Code _code, SubCode _subcode, const Slice& msg,
   state_.reset(result);
 }
 
+namespace {
+
+std::unique_ptr<const char[]> BuildState(const Slice& first, const Slice& delim,
+                                         const Slice& second) {
+  const bool has_first = !first.empty();
+  const bool has_second = !second.empty();
+  if (!has_first && !has_second) {
+    return nullptr;
+  }
+  const size_t delim_size = (has_first && has_second) ? delim.size() : 0;
+  const size_t size = first.size() + delim_size + second.size();
+  char* const result = new char[size + 1];  // +1 for null terminator
+  size_t offset = 0;
+  if (has_first) {
+    std::memcpy(result + offset, first.data(), first.size());
+    offset += first.size();
+  }
+  if (delim_size > 0) {
+    std::memcpy(result + offset, delim.data(), delim_size);
+    offset += delim_size;
+  }
+  if (has_second) {
+    std::memcpy(result + offset, second.data(), second.size());
+    offset += second.size();
+  }
+  result[offset] = '\0';
+  return std::unique_ptr<const char[]>(result);
+}
+
+}  // namespace
+
 Status Status::CopyAppendMessage(const Status& s, const Slice& delim,
                                  const Slice& msg) {
-  // (No attempt at efficiency)
-  return Status(s.code(), s.subcode(), s.severity(),
-                std::string(s.getState()) + delim.ToString() + msg.ToString());
+  if (s.ok()) {
+    return s;
+  }
+  const Slice existing =
+      (s.state_ != nullptr) ? Slice(s.state_.get()) : Slice();
+  return Status(s, BuildState(existing, delim, msg));
+}
+
+Status Status::CopyPrependMessage(const Status& s, const Slice& delim,
+                                  const Slice& msg) {
+  if (s.ok()) {
+    return s;
+  }
+  const Slice existing =
+      (s.state_ != nullptr) ? Slice(s.state_.get()) : Slice();
+  return Status(s, BuildState(msg, delim, existing));
 }
 
 std::string Status::ToString() const {

@@ -9,11 +9,14 @@
 
 #include "util/hash.h"
 
+#include <cassert>
 #include <string>
 
 #include "port/lang.h"
 #include "util/coding.h"
+#include "util/coding_lean.h"
 #include "util/hash128.h"
+#include "util/math.h"
 #include "util/math128.h"
 #include "util/xxhash.h"
 #include "util/xxph3.h"

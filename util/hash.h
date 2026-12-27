@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "util/fastrange.h"
 

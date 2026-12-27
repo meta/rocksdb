@@ -5,16 +5,62 @@
 //
 // Testing various compression features
 
-#include <cstdlib>
-#include <memory>
+#include "util/compression.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <initializer_list>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "db/compaction/compaction.h"
+#include "db/db_impl/db_impl.h"
 #include "db/db_test_util.h"
+#include "gtest/gtest.h"
+#include "options/options_helper.h"
 #include "port/stack_trace.h"
+#include "rocksdb/advanced_compression.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/convenience.h"
+#include "rocksdb/db.h"
+#include "rocksdb/filter_policy.h"
 #include "rocksdb/flush_block_policy.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/memtablerep.h"
+#include "rocksdb/metadata.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table.h"
+#include "rocksdb/table_properties.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "table/block_based/block_builder.h"
 #include "table/block_based/data_block_footer.h"
+#include "table/format.h"
+#include "table/mock_table.h"
+#include "test_util/sync_point.h"
+#include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/aligned_buffer.h"
+#include "util/atomic.h"
 #include "util/auto_tune_compressor.h"
 #include "util/coding.h"
 #include "util/random.h"
@@ -927,6 +973,74 @@ TEST_P(CompressionFailuresTest, CompressionFailures) {
     ASSERT_EQ(s.code(), Status::kCorruption);
     ASSERT_NE(st, nullptr);
     ASSERT_EQ(std::string(st), "Seeded failure");
+  }
+}
+
+TEST_F(DBCompressionTest, VerifyCompressionChecksFinalCompressedBlockContents) {
+  CompressionType compression_type = kNoCompression;
+  for (CompressionType supported : GetSupportedCompressions()) {
+    if (supported != kNoCompression) {
+      compression_type = supported;
+      break;
+    }
+  }
+  if (compression_type == kNoCompression) {
+    return;
+  }
+
+  struct SyncPointCleanup {
+    ~SyncPointCleanup() {
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+    }
+  } sync_point_cleanup;
+
+  for (uint32_t parallel_threads : {1, 4}) {
+    SCOPED_TRACE("parallel_threads=" + std::to_string(parallel_threads));
+
+    Options options = CurrentOptions();
+    options.compression = compression_type;
+    options.compression_opts.max_compressed_bytes_per_kb = 1024;
+    options.compression_opts.parallel_threads = parallel_threads;
+
+    BlockBasedTableOptions table_options;
+    table_options.block_size = 512;
+    table_options.verify_compression = true;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+
+    DestroyAndReopen(options);
+
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    std::atomic<int> tamper_count{0};
+    SyncPoint::GetInstance()->SetCallBack(
+        "BlockBasedTableBuilder::CompressAndVerifyBlock:"
+        "TamperWithCompressedDataBeforeVerify",
+        [&](void* arg) {
+          auto* output = static_cast<GrowableBuffer*>(arg);
+          ASSERT_FALSE(output->empty());
+          output->data()[output->size() - 1]++;
+          tamper_count++;
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    Random rnd(405);
+    constexpr int kValUnitSize = 16;
+    constexpr int kValSize = 256;
+    for (int i = 0; i < 5; i++) {
+      std::string value_unit = rnd.RandomString(kValUnitSize);
+      std::string value;
+      for (int j = 0; j < kValSize; j += kValUnitSize) {
+        value += value_unit;
+      }
+      ASSERT_OK(Put(Key(i), value));
+    }
+
+    Status s = Flush();
+
+    ASSERT_GT(tamper_count.load(), 0);
+    ASSERT_TRUE(s.IsCorruption()) << s.ToString();
   }
 }
 
@@ -1937,207 +2051,247 @@ TEST_F(DBCompressionTest, FailWhenCompressionNotSupportedTest) {
   }
 }
 
-class AutoSkipTestFlushBlockPolicy : public FlushBlockPolicy {
+// ===================== AutoSkip compression tests =====================
+// AutoSkip is a first-class CompressionOptions feature (see
+// CompressionOptions::auto_skip). These end-to-end tests drive it through the
+// block-based table builder. Large values plus a small target block size make
+// each Put land in roughly its own data block, so per-block AutoSkip decisions
+// map to individual Puts.
+class DBAutoSkipTest : public DBTestBase {
  public:
-  explicit AutoSkipTestFlushBlockPolicy(const int window,
-                                        const BlockBuilder& data_block_builder,
-                                        std::shared_ptr<Statistics> statistics)
-      : window_(window),
-        num_keys_(0),
-        data_block_builder_(data_block_builder),
-        statistics_(statistics) {}
+  DBAutoSkipTest() : DBTestBase("db_auto_skip_test", /*env_do_fsync=*/false) {}
 
-  bool Update(const Slice& /*key*/, const Slice& /*value*/) override {
-    auto nth_window = num_keys_ / window_;
-    if (data_block_builder_.empty()) {
-      // First key in this block
-      return false;
-    }
-    // Check every window
-    if (num_keys_ % window_ == 0) {
-      auto set_exploration = [&](void* arg) {
-        bool* exploration = static_cast<bool*>(arg);
-        *exploration = true;
-      };
-      auto unset_exploration = [&](void* arg) {
-        bool* exploration = static_cast<bool*>(arg);
-        *exploration = false;
-      };
-      SyncPoint::GetInstance()->DisableProcessing();
-      SyncPoint::GetInstance()->ClearAllCallBacks();
-      // We force exploration to set the predicted rejection ratio for odd
-      // window and then test that the prediction is exploited in the even
-      // window
-      if (nth_window % 2 == 0) {
-        SyncPoint::GetInstance()->SetCallBack(
-            "AutoSkipCompressorWrapper::CompressBlock::exploitOrExplore",
-            set_exploration);
-      } else {
-        SyncPoint::GetInstance()->SetCallBack(
-            "AutoSkipCompressorWrapper::CompressBlock::exploitOrExplore",
-            unset_exploration);
-      }
-      SyncPoint::GetInstance()->EnableProcessing();
-
-      auto compressed_count = PopStat(NUMBER_BLOCK_COMPRESSED);
-      auto bypassed_count = PopStat(NUMBER_BLOCK_COMPRESSION_BYPASSED);
-      auto rejected_count = PopStat(NUMBER_BLOCK_COMPRESSION_REJECTED);
-      auto total = compressed_count + rejected_count + bypassed_count;
-      int rejection_percentage, bypassed_percentage, compressed_percentage;
-      if (total != 0) {
-        rejection_percentage = static_cast<int>(rejected_count * 100 / total);
-        bypassed_percentage = static_cast<int>(bypassed_count * 100 / total);
-        compressed_percentage =
-            static_cast<int>(compressed_count * 100 / total);
-        // use nth window to detect test cases and set the expected
-        switch (nth_window) {
-          case 1:
-            // In first window we only explore and thus here we verify that the
-            // correct prediction has been made by the end of the window
-            // Since 6 of 10 blocks are compression unfriendly, the predicted
-            // rejection ratio should be 60%
-            EXPECT_EQ(rejection_percentage, 60);
-            EXPECT_EQ(bypassed_percentage, 0);
-            EXPECT_EQ(compressed_percentage, 40);
-            break;
-          case 2:
-            // With the rejection ratio set to 0.6 all the blocks should be
-            // bypassed in next window
-            EXPECT_EQ(rejection_percentage, 0);
-            EXPECT_EQ(bypassed_percentage, 100);
-            EXPECT_EQ(compressed_percentage, 0);
-            break;
-          case 3:
-            // In third window we only explore and verify that the correct
-            // prediction has been made by the end of the window
-            // since 4 of 10 blocks are compression ufriendly, the predicted
-            // rejection ratio should be 40%
-            EXPECT_EQ(rejection_percentage, 40);
-            EXPECT_EQ(bypassed_percentage, 0);
-            EXPECT_EQ(compressed_percentage, 60);
-            break;
-          case 4:
-            // With the rejection ratio set to 0.4 all the blocks should be
-            // attempted to be compressed
-            // 6 of 10 blocks are compression unfriendly and thus should be
-            // rejected 4 of 10 blocks are compression friendly and thus should
-            // be compressed
-            EXPECT_EQ(rejection_percentage, 60);
-            EXPECT_EQ(bypassed_percentage, 0);
-            EXPECT_EQ(compressed_percentage, 40);
-        }
-      }
-    }
-    num_keys_++;
-    return true;
-  }
-  uint64_t PopStat(Tickers t) { return statistics_->getAndResetTickerCount(t); }
-
- private:
-  int window_;
-  int num_keys_;
-  const BlockBuilder& data_block_builder_;
-  std::shared_ptr<Statistics> statistics_;
-};
-
-class AutoSkipTestFlushBlockPolicyFactory : public FlushBlockPolicyFactory {
- public:
-  explicit AutoSkipTestFlushBlockPolicyFactory(
-      const int window, std::shared_ptr<Statistics> statistics)
-      : window_(window), statistics_(statistics) {}
-
-  virtual const char* Name() const override {
-    return "AutoSkipTestFlushBlockPolicyFactory";
-  }
-
-  virtual FlushBlockPolicy* NewFlushBlockPolicy(
-      const BlockBasedTableOptions& /*table_options*/,
-      const BlockBuilder& data_block_builder) const override {
-    (void)data_block_builder;
-    return new AutoSkipTestFlushBlockPolicy(window_, data_block_builder,
-                                            statistics_);
-  }
-
- private:
-  int window_;
-  std::shared_ptr<Statistics> statistics_;
-};
-
-class DBAutoSkip : public DBTestBase {
- public:
-  Options options;
-  Random rnd_;
-  int key_index_;
-  DBAutoSkip()
-      : DBTestBase("db_auto_skip", /*env_do_fsync=*/true),
-        options(CurrentOptions()),
-        rnd_(231),
-        key_index_(0) {
-    options.compression_manager = CreateAutoSkipCompressionManager();
-    auto statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
-    options.statistics = statistics;
+  Options MakeOptions(bool auto_skip, int sample_every,
+                      uint32_t parallel_threads, CompressionType type) {
+    Options options = CurrentOptions();
+    options.compression = type;
+    options.bottommost_compression = type;
+    options.compression_opts.auto_skip = auto_skip;
+    options.compression_opts.auto_skip_min_sample_every = sample_every;
+    options.compression_opts.parallel_threads = parallel_threads;
+    options.statistics = CreateDBStatistics();
     options.statistics->set_stats_level(StatsLevel::kExceptTimeForMutex);
     BlockBasedTableOptions bbto;
     bbto.enable_index_compression = false;
-    bbto.flush_block_policy_factory.reset(
-        new AutoSkipTestFlushBlockPolicyFactory(10, statistics));
+    bbto.block_size = 4096;
     options.table_factory.reset(NewBlockBasedTableFactory(bbto));
+    return options;
   }
 
-  bool CompressionFriendlyPut(const int no_of_kvs, const int size_of_value) {
-    auto value = std::string(size_of_value, 'A');
-    for (int i = 0; i < no_of_kvs; ++i) {
-      auto status = Put(Key(key_index_), value);
-      EXPECT_EQ(status.ok(), true);
-      key_index_++;
-    }
-    return true;
+  // Returns the value written, so callers can verify read-back.
+  std::string PutOne(Random* rnd, int value_size, bool compressible) {
+    std::string value = compressible ? std::string(value_size, 'A')
+                                     : rnd->RandomBinaryString(value_size);
+    EXPECT_OK(Put(Key(key_index_++), value));
+    return value;
   }
-  bool CompressionUnfriendlyPut(const int no_of_kvs, const int size_of_value) {
-    auto value = rnd_.RandomBinaryString(size_of_value);
-    for (int i = 0; i < no_of_kvs; ++i) {
-      auto status = Put(Key(key_index_), value);
-      EXPECT_EQ(status.ok(), true);
-      key_index_++;
+
+  // First supported real (non-kNoCompression) codec, or kNoCompression if none.
+  static CompressionType FirstSupportedCompression() {
+    for (auto t : GetSupportedCompressions()) {
+      if (t != kNoCompression) {
+        return t;
+      }
     }
-    return true;
+    return kNoCompression;
   }
+
+  // First supported codec that actually keeps parallel compression enabled.
+  // Snappy (and the fast/accelerated levels of other codecs) recommend
+  // parallel_threads=1, which forces the serial path; any other codec with a
+  // non-fast level (>=1) keeps the requested parallelism.
+  static CompressionType FirstParallelCapableCompression() {
+    for (auto t : GetSupportedCompressions()) {
+      if (t != kNoCompression && t != kSnappyCompression) {
+        return t;
+      }
+    }
+    return kNoCompression;
+  }
+
+  int key_index_ = 0;
 };
 
-TEST_F(DBAutoSkip, AutoSkipCompressionManager) {
-  for (uint32_t max_dict_bytes : {0, 10000}) {
-    for (auto type : GetSupportedCompressions()) {
-      if (type == kNoCompression) {
-        continue;
-      }
-      options.compression = type;
-      options.bottommost_compression = type;
-      options.compression_opts.max_dict_bytes = max_dict_bytes;
-      DestroyAndReopen(options);
-      const int kValueSize = 20000;
-      // This will set the rejection ratio to 60%
-      CompressionUnfriendlyPut(6, kValueSize);
-      CompressionFriendlyPut(4, kValueSize);
-      // This will verify all the data block compressions are bypassed based on
-      // previous prediction
-      CompressionUnfriendlyPut(6, kValueSize);
-      CompressionFriendlyPut(4, kValueSize);
-      // This will set the rejection ratio to 40%
-      CompressionUnfriendlyPut(4, kValueSize);
-      CompressionFriendlyPut(6, kValueSize);
-      // This will verify all the data block compression are attempted based on
-      // previous prediction
-      // Compression will be rejected for 6 compression unfriendly blocks
-      // Compression will be accepted for 4 compression friendly blocks
-      CompressionUnfriendlyPut(6, kValueSize);
-      CompressionFriendlyPut(4, kValueSize);
-      // Extra block write to ensure that the all above cases are checked
-      CompressionFriendlyPut(6, kValueSize);
-      CompressionFriendlyPut(4, kValueSize);
-      ASSERT_OK(Flush());
+TEST_F(DBAutoSkipTest, SkipsSustainedIncompressibleData) {
+  const int kValueSize = 20000;
+  const int kNum = 600;
+  for (auto type : GetSupportedCompressions()) {
+    if (type == kNoCompression) {
+      continue;
     }
+    SCOPED_TRACE("compression=" + std::to_string(static_cast<int>(type)));
+    Options options = MakeOptions(/*auto_skip=*/true, /*sample_every=*/64,
+                                  /*parallel_threads=*/1, type);
+    DestroyAndReopen(options);
+    Random rnd(301);
+    for (int i = 0; i < kNum; ++i) {
+      PutOne(&rnd, kValueSize, /*compressible=*/false);
+    }
+    ASSERT_OK(Flush());
+    auto* stats = options.statistics.get();
+    uint64_t bypassed =
+        stats->getTickerCount(NUMBER_BLOCK_COMPRESSION_BYPASSED);
+    uint64_t attempted =
+        stats->getTickerCount(NUMBER_BLOCK_COMPRESSED) +
+        stats->getTickerCount(NUMBER_BLOCK_COMPRESSION_REJECTED);
+    // After the initial ramp-down and aside from occasional sampling, most
+    // incompressible data blocks are bypassed rather than pointlessly
+    // attempted.
+    EXPECT_GT(bypassed, attempted);
   }
 }
+
+TEST_F(DBAutoSkipTest, DoesNotSkipCompressibleData) {
+  const int kValueSize = 20000;
+  const int kNum = 300;
+  for (auto type : GetSupportedCompressions()) {
+    if (type == kNoCompression) {
+      continue;
+    }
+    SCOPED_TRACE("compression=" + std::to_string(static_cast<int>(type)));
+    Options options = MakeOptions(/*auto_skip=*/true, /*sample_every=*/64,
+                                  /*parallel_threads=*/1, type);
+    DestroyAndReopen(options);
+    Random rnd(302);
+    for (int i = 0; i < kNum; ++i) {
+      PutOne(&rnd, kValueSize, /*compressible=*/true);
+    }
+    ASSERT_OK(Flush());
+    // Highly compressible data keeps the estimate below the threshold, so we
+    // never enter the skip regime and never bypass a block.
+    EXPECT_EQ(0, options.statistics->getTickerCount(
+                     NUMBER_BLOCK_COMPRESSION_BYPASSED));
+  }
+}
+
+TEST_F(DBAutoSkipTest, DisabledByDefaultMatchesNoBypass) {
+  const int kValueSize = 20000;
+  const int kNum = 200;
+  CompressionType type = kNoCompression;
+  for (auto t : GetSupportedCompressions()) {
+    if (t != kNoCompression) {
+      type = t;
+      break;
+    }
+  }
+  if (type == kNoCompression) {
+    ROCKSDB_GTEST_SKIP("No compression library supported");
+    return;
+  }
+  // auto_skip=false disables AutoSkip: incompressible data is
+  // attempted-and-rejected (the pre-existing behavior), never
+  // AutoSkip-"bypassed".
+  Options options = MakeOptions(/*auto_skip=*/false, /*sample_every=*/0,
+                                /*parallel_threads=*/1, type);
+  DestroyAndReopen(options);
+  Random rnd(303);
+  for (int i = 0; i < kNum; ++i) {
+    PutOne(&rnd, kValueSize, /*compressible=*/false);
+  }
+  ASSERT_OK(Flush());
+  EXPECT_EQ(
+      0, options.statistics->getTickerCount(NUMBER_BLOCK_COMPRESSION_BYPASSED));
+}
+
+TEST_F(DBAutoSkipTest, ParallelCompressionIntegrity) {
+  CompressionType type = FirstParallelCapableCompression();
+  if (type == kNoCompression) {
+    ROCKSDB_GTEST_SKIP("No parallel-capable compression library supported");
+    return;
+  }
+  const int kValueSize = 20000;
+  const int kNum = 500;
+  Options options = MakeOptions(/*auto_skip=*/true, /*sample_every=*/32,
+                                /*parallel_threads=*/4, type);
+  // A non-fast level keeps parallel compression enabled for every codec chosen
+  // above (accelerated/fast variants would recommend parallel_threads=1).
+  options.compression_opts.level = 3;
+  DestroyAndReopen(options);
+
+  // Prove we actually entered the parallel compression path rather than
+  // silently falling back to serial (which would make this a weak test).
+  std::atomic<int> parallel_started{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTableBuilder::MaybeStartParallelCompression:Started",
+      [&](void* /*arg*/) { parallel_started.fetch_add(1); });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  Random rnd(304);
+  std::vector<std::string> values;
+  values.reserve(kNum);
+  // Alternate regimes so the estimate crosses the threshold both ways while
+  // parallel workers share it.
+  for (int i = 0; i < kNum; ++i) {
+    bool compressible = (i / 50) % 2 == 0;
+    values.push_back(PutOne(&rnd, kValueSize, compressible));
+  }
+  ASSERT_OK(Flush());
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  EXPECT_GT(parallel_started.load(), 0);
+
+  // All data must round-trip regardless of which blocks were skipped, and which
+  // thread compressed/skipped them.
+  for (int i = 0; i < kNum; ++i) {
+    std::string got;
+    ASSERT_OK(db_->Get(ReadOptions(), Key(i), &got));
+    ASSERT_EQ(values[i], got);
+  }
+}
+
+TEST_F(DBAutoSkipTest, CarriesEstimateAcrossFiles) {
+  CompressionType type = FirstSupportedCompression();
+  if (type == kNoCompression) {
+    ROCKSDB_GTEST_SKIP("No compression library supported");
+    return;
+  }
+  const int kValueSize = 20000;
+  const int kNum = 400;
+  // Large sampling interval so periodic samples don't muddy the per-file
+  // attempt counts compared below.
+  Options options = MakeOptions(/*auto_skip=*/true, /*sample_every=*/1024,
+                                /*parallel_threads=*/1, type);
+  // A single flush thread guarantees consecutive flushes reuse the same thread,
+  // whose thread-local carryover is exactly what this test exercises.
+  options.max_background_jobs = 1;
+  DestroyAndReopen(options);
+  auto* stats = options.statistics.get();
+  Random rnd(305);
+
+  auto flush_and_count_attempts = [&](bool compressible) -> uint64_t {
+    for (int i = 0; i < kNum; ++i) {
+      PutOne(&rnd, kValueSize, compressible);
+    }
+    EXPECT_OK(Flush());
+    uint64_t attempted =
+        stats->getAndResetTickerCount(NUMBER_BLOCK_COMPRESSED) +
+        stats->getAndResetTickerCount(NUMBER_BLOCK_COMPRESSION_REJECTED);
+    stats->getAndResetTickerCount(NUMBER_BLOCK_COMPRESSION_BYPASSED);
+    return attempted;
+  };
+
+  // Warm the flush thread's carryover down to a low (compressible) estimate so
+  // this test is independent of whatever estimate earlier tests may have left
+  // on the pooled flush thread.
+  flush_and_count_attempts(/*compressible=*/true);
+
+  // The first incompressible file must ramp its estimate up from that low
+  // carried value, attempting many blocks before it is confident enough to
+  // skip.
+  uint64_t first_incompressible_attempts =
+      flush_and_count_attempts(/*compressible=*/false);
+
+  // The second incompressible file inherits the now-high estimate via the
+  // thread's carryover, so it skips from the start and attempts only the forced
+  // first block plus rare samples -- far fewer than the first file's ramp. If
+  // carryover were broken, this file would re-ramp and attempt about as many.
+  uint64_t second_incompressible_attempts =
+      flush_and_count_attempts(/*compressible=*/false);
+
+  EXPECT_GT(first_incompressible_attempts, second_incompressible_attempts + 8);
+}
+
 class CostAwareTestFlushBlockPolicy : public FlushBlockPolicy {
  public:
   explicit CostAwareTestFlushBlockPolicy(const int window,
@@ -2190,18 +2344,18 @@ class CostAwareTestFlushBlockPolicy : public FlushBlockPolicy {
   int window_;
   int num_keys_;
   const BlockBuilder& data_block_builder_;
-  IOCPUCostPredictor* predictor_;
+  IOCPUCostPredictor* predictor_ = nullptr;
 };
 class CostAwareTestFlushBlockPolicyFactory : public FlushBlockPolicyFactory {
  public:
   explicit CostAwareTestFlushBlockPolicyFactory(const int window)
       : window_(window) {}
 
-  virtual const char* Name() const override {
+  const char* Name() const override {
     return "CostAwareTestFlushBlockPolicyFactory";
   }
 
-  virtual FlushBlockPolicy* NewFlushBlockPolicy(
+  FlushBlockPolicy* NewFlushBlockPolicy(
       const BlockBasedTableOptions& /*table_options*/,
       const BlockBuilder& data_block_builder) const override {
     (void)data_block_builder;
@@ -2223,8 +2377,8 @@ class DBCompressionCostPredictor : public DBTestBase {
     options.statistics->set_stats_level(StatsLevel::kExceptTimeForMutex);
     BlockBasedTableOptions bbto;
     bbto.enable_index_compression = false;
-    bbto.flush_block_policy_factory.reset(
-        new CostAwareTestFlushBlockPolicyFactory(10));
+    bbto.flush_block_policy_factory =
+        std::make_shared<CostAwareTestFlushBlockPolicyFactory>(10);
     options.table_factory.reset(NewBlockBasedTableFactory(bbto));
     DestroyAndReopen(options);
   }
@@ -2615,6 +2769,104 @@ TEST_F(DBCompressionTest, CompressionManagerOverridesParallelThreads) {
   ASSERT_EQ(observed_threads, 4U);
 
   // Verify data is readable (parallel compression produced correct output)
+  for (int i = 0; i < 100; i++) {
+    std::string value;
+    ASSERT_OK(db_->Get(ReadOptions(), Key(i), &value));
+    ASSERT_EQ(value.size(), 100);
+  }
+}
+
+TEST_F(DBCompressionTest, CompressorOverridesCompressionOptions) {
+  // A Compressor can steer the subset of CompressionOptions that the builder
+  // (rather than the Compressor) is responsible for applying by overriding
+  // MaybeOverrideCompressionOptions(). Here it forces parallel_threads and we
+  // verify parallel compression activates with that thread count via the
+  // builder's sync point. This exercises the new hook directly, not the
+  // deprecated GetRecommendedParallelThreads() bridge.
+  if (!ZSTD_Supported()) {
+    ROCKSDB_GTEST_SKIP("ZSTD not supported");
+    return;
+  }
+
+  // Wraps a compressor and forces parallel_threads via the new hook.
+  class ForceParallelCompressor : public CompressorWrapper {
+   public:
+    ForceParallelCompressor(std::unique_ptr<Compressor> wrapped,
+                            uint32_t forced_threads)
+        : CompressorWrapper(std::move(wrapped)),
+          forced_threads_(forced_threads) {}
+
+    const char* Name() const override { return "ForceParallelCompressor"; }
+
+    void MaybeOverrideCompressionOptions(
+        CompressionOptions* to_modify) const override {
+      to_modify->parallel_threads = forced_threads_;
+    }
+
+    std::unique_ptr<Compressor> Clone() const override {
+      return std::make_unique<ForceParallelCompressor>(wrapped_->Clone(),
+                                                       forced_threads_);
+    }
+
+   private:
+    uint32_t forced_threads_;
+  };
+
+  // Returns the wrapping compressor for SSTs.
+  class ForceParallelManager : public CompressionManagerWrapper {
+   public:
+    ForceParallelManager(std::shared_ptr<CompressionManager> wrapped,
+                         uint32_t forced_threads)
+        : CompressionManagerWrapper(std::move(wrapped)),
+          forced_threads_(forced_threads) {}
+
+    const char* Name() const override { return "ForceParallelManager"; }
+
+    std::unique_ptr<Compressor> GetCompressorForSST(
+        const FilterBuildingContext& context, const CompressionOptions& opts,
+        CompressionType preferred) override {
+      auto inner = wrapped_->GetCompressorForSST(context, opts, preferred);
+      if (inner == nullptr) {
+        return nullptr;
+      }
+      return std::make_unique<ForceParallelCompressor>(std::move(inner),
+                                                       forced_threads_);
+    }
+
+   private:
+    uint32_t forced_threads_;
+  };
+
+  Options options = CurrentOptions();
+  options.compression = kZSTD;
+  // Configure single-threaded; the compressor's override raises it to 4.
+  options.compression_opts.parallel_threads = 1;
+
+  auto mgr = std::make_shared<ForceParallelManager>(
+      GetBuiltinV2CompressionManager(), 4);
+  options.compression_manager = mgr;
+
+  uint32_t observed_threads = 0;
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTableBuilder::MaybeStartParallelCompression:Started",
+      [&](void* arg) { observed_threads = *static_cast<uint32_t*>(arg); });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  DestroyAndReopen(options);
+
+  Random rnd(301);
+  for (int i = 0; i < 100; i++) {
+    ASSERT_OK(Put(Key(i), rnd.RandomString(100)));
+  }
+  ASSERT_OK(Flush());
+
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  // Parallel compression activated with the compressor-overridden thread count.
+  ASSERT_EQ(observed_threads, 4U);
+
+  // Data is readable (parallel compression produced correct output).
   for (int i = 0; i < 100; i++) {
     std::string value;
     ASSERT_OK(db_->Get(ReadOptions(), Key(i), &value));

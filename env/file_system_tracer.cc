@@ -5,9 +5,13 @@
 
 #include "env/file_system_tracer.h"
 
+#include <cassert>
+
 #include "rocksdb/file_system.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/system_clock.h"
 #include "rocksdb/trace_record.h"
+#include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {
 

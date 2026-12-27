@@ -5,7 +5,12 @@
 //
 #include "rocksdb/ldb_tool.h"
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "rocksdb/utilities/ldb_cmd.h"
+#include "rocksdb/utilities/ldb_cmd_execute_result.h"
+#include "rocksdb/version.h"
 #include "tools/ldb_cmd_impl.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -194,9 +199,10 @@ int LDBCommandRunner::RunCommand(
   return ret.IsFailed() ? 1 : 0;
 }
 
-void LDBTool::Run(int argc, char** argv, Options options,
+void LDBTool::Run(int argc, char** argv, const Options& options,
                   const LDBOptions& ldb_options,
                   const std::vector<ColumnFamilyDescriptor>* column_families) {
+  // NOLINTNEXTLINE(concurrency-mt-unsafe)
   exit(RunAndReturn(argc, argv, options, ldb_options, column_families));
 }
 

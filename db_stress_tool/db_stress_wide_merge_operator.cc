@@ -7,7 +7,11 @@
 
 #include "db_stress_tool/db_stress_wide_merge_operator.h"
 
+#include <string>
+#include <vector>
+
 #include "db_stress_tool/db_stress_common.h"
+#include "rocksdb/wide_columns.h"
 
 namespace ROCKSDB_NAMESPACE {
 

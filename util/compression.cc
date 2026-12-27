@@ -9,7 +9,14 @@
 #include <bzlib.h>
 #endif  // BZIP2
 
+#include <algorithm>
+#include <initializer_list>
 #include <limits>
+#include <mutex>
+#include <type_traits>
+#include <unordered_map>
+#include <variant>
+#include <vector>
 
 #ifdef LZ4
 #include <lz4.h>
@@ -31,6 +38,9 @@
 #include "options/options_helper.h"
 #include "port/likely.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/customizable.h"
+#include "rocksdb/memory_allocator.h"
+#include "rocksdb/options.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "test_util/sync_point.h"
 #include "util/cast_util.h"
@@ -149,6 +159,22 @@ std::string CompressionOptionsToString(
   result.append("max_compressed_bytes_per_kb=")
       .append(std::to_string(compression_options.max_compressed_bytes_per_kb))
       .append("; ");
+  // Only emitted when enabled: auto_skip is experimental and default-off, so
+  // keeping it out of the common case avoids enlarging every SST's persisted
+  // compression_options property. Emitting it unconditionally grows every SST
+  // by ~40 bytes, which overflows the tight size tolerance in
+  // BlockBasedTableTest.CompressionRatioThreshold (table/table_test.cc). (The
+  // canonical options serialization always includes it; this is a curated
+  // summary.) auto_skip_min_sample_every is only meaningful when auto_skip is
+  // on, so it is gated the same way.
+  if (compression_options.auto_skip) {
+    result.append("auto_skip=")
+        .append(std::to_string(compression_options.auto_skip))
+        .append("; ");
+    result.append("auto_skip_min_sample_every=")
+        .append(std::to_string(compression_options.auto_skip_min_sample_every))
+        .append("; ");
+  }
   result.append("checksum=")
       .append(std::to_string(compression_options.checksum))
       .append("; ");
@@ -272,7 +298,7 @@ void DecompressorDict::Populate(Decompressor& from_decompressor, Slice dict) {
     dict_allocation_ = {};
     // Appropriately reject bad files with empty dictionary block.
     // It is longstanding not to write an empty dictionary block:
-    // https://github.com/facebook/rocksdb/blame/10.2.fb/table/block_based/block_based_table_builder.cc#L1841
+    // https://github.com/meta/rocksdb/blame/10.2.fb/table/block_based/block_based_table_builder.cc#L1841
     decompressor_ = std::make_unique<FailureDecompressor>(
         Status::Corruption("Decompression dictionary is empty"));
   } else {
@@ -444,8 +470,7 @@ class CompressorWithSimpleDictBase : public CompressorBase {
   }
 
   std::unique_ptr<Compressor> MaybeCloneSpecialized(
-      CacheEntryRole /*block_type*/,
-      DictConfigArgs&& dict_config) const final override {
+      CacheEntryRole /*block_type*/, DictConfigArgs&& dict_config) const final {
     if (auto* samples = std::get_if<DictSamples>(&dict_config)) {
       assert(samples->Verify());
       if (samples->empty()) {
@@ -864,7 +889,7 @@ class BuiltinLZ4CompressorV2WithDict : public CompressorWithSimpleDictBase {
 class BuiltinLZ4CompressorV2NoDict final
     : public BuiltinLZ4CompressorV2WithDict {
  public:
-  BuiltinLZ4CompressorV2NoDict(const CompressionOptions& opts)
+  explicit BuiltinLZ4CompressorV2NoDict(const CompressionOptions& opts)
       : BuiltinLZ4CompressorV2WithDict(opts, /*dict_data=*/{}) {}
 
   std::unique_ptr<Compressor> Clone() const override {
@@ -1690,6 +1715,16 @@ class BuiltinDecompressorV2OptimizeZstdWithDict final
         dict_(dict) {
   }
 #endif  // ROCKSDB_ZSTD_DDICT
+
+  // No copying allowed
+  BuiltinDecompressorV2OptimizeZstdWithDict(
+      const BuiltinDecompressorV2OptimizeZstdWithDict&) = delete;
+  BuiltinDecompressorV2OptimizeZstdWithDict& operator=(
+      const BuiltinDecompressorV2OptimizeZstdWithDict&) = delete;
+  BuiltinDecompressorV2OptimizeZstdWithDict(
+      BuiltinDecompressorV2OptimizeZstdWithDict&&) = delete;
+  BuiltinDecompressorV2OptimizeZstdWithDict& operator=(
+      BuiltinDecompressorV2OptimizeZstdWithDict&&) = delete;
 
   const char* Name() const override {
     return "BuiltinDecompressorV2OptimizeZstdWithDict";

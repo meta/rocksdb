@@ -4,11 +4,23 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
+#include "rocksdb/attribute_groups.h"
 #include "rocksdb/db.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
+#include "rocksdb/types.h"
+#include "rocksdb/wal_iterator.h"
+#include "rocksdb/wide_columns.h"
 
 #ifdef _WIN32
 // Windows API macro interference
@@ -31,6 +43,12 @@ class StackableDB : public DB {
   explicit StackableDB(std::unique_ptr<DB>&& db)
       : db_(db.get()), shared_db_ptr_(std::move(db)) {}
 
+  // No copying allowed
+  StackableDB(const StackableDB&) = delete;
+  StackableDB& operator=(const StackableDB&) = delete;
+  StackableDB(StackableDB&&) = delete;
+  StackableDB& operator=(StackableDB&&) = delete;
+
   ~StackableDB() override {
     if (shared_db_ptr_ == nullptr) {
       delete db_;
@@ -45,6 +63,10 @@ class StackableDB : public DB {
   virtual DB* GetBaseDB() { return db_; }
 
   DB* GetRootDB() override { return db_->GetRootDB(); }
+
+  // Wrappers must explicitly opt in so coroutine reads do not bypass their
+  // synchronous Get() and MultiGet() overrides.
+  CoroDB* GetCoroDB() override { return nullptr; }
 
   Status CreateColumnFamily(const ColumnFamilyOptions& options,
                             const std::string& column_family_name,
@@ -107,6 +129,14 @@ class StackableDB : public DB {
   }
 
   using DB::GetAsync;
+  using DB::GetWithMetadata;
+  Status GetWithMetadata(const ReadOptions& options,
+                         ColumnFamilyHandle* column_family, const Slice& key,
+                         PinnableSlice* value,
+                         OutputMetadata* output_metadata) override {
+    return db_->GetWithMetadata(options, column_family, key, value,
+                                output_metadata);
+  }
 
   using DB::GetEntity;
 
@@ -119,6 +149,15 @@ class StackableDB : public DB {
   Status GetEntity(const ReadOptions& options, const Slice& key,
                    PinnableAttributeGroups* result) override {
     return db_->GetEntity(options, key, result);
+  }
+
+  using DB::GetEntityWithMetadata;
+  Status GetEntityWithMetadata(const ReadOptions& options,
+                               ColumnFamilyHandle* column_family,
+                               const Slice& key, PinnableWideColumns* columns,
+                               OutputMetadata* output_metadata) override {
+    return db_->GetEntityWithMetadata(options, column_family, key, columns,
+                                      output_metadata);
   }
 
   using DB::GetEntityLazy;
@@ -149,6 +188,16 @@ class StackableDB : public DB {
   }
 
   using DB::MultiGetAsync;
+  using DB::MultiGetWithMetadata;
+  void MultiGetWithMetadata(const ReadOptions& options, const size_t num_keys,
+                            ColumnFamilyHandle* const* column_families,
+                            const Slice* keys, PinnableSlice* values,
+                            Status* statuses,
+                            MultiGetOutputMetadata* output_metadata,
+                            const bool sorted_input = false) override {
+    db_->MultiGetWithMetadata(options, num_keys, column_families, keys, values,
+                              statuses, output_metadata, sorted_input);
+  }
 
   using DB::MultiGetEntity;
 
@@ -172,6 +221,26 @@ class StackableDB : public DB {
                       const Slice* keys,
                       PinnableAttributeGroups* results) override {
     db_->MultiGetEntity(options, num_keys, keys, results);
+  }
+
+  using DB::MultiGetEntityWithMetadata;
+  void MultiGetEntityWithMetadata(const ReadOptions& options, size_t num_keys,
+                                  ColumnFamilyHandle* const* column_families,
+                                  const Slice* keys,
+                                  PinnableWideColumns* results,
+                                  Status* statuses,
+                                  MultiGetOutputMetadata* output_metadata,
+                                  bool sorted_input = false) override {
+    db_->MultiGetEntityWithMetadata(options, num_keys, column_families, keys,
+                                    results, statuses, output_metadata,
+                                    sorted_input);
+  }
+  void MultiGetEntityWithMetadata(
+      const ReadOptions& options, size_t num_keys, const Slice* keys,
+      PinnableAttributeGroups* results,
+      MultiGetOutputMetadata* output_metadata) override {
+    db_->MultiGetEntityWithMetadata(options, num_keys, keys, results,
+                                    output_metadata);
   }
 
   using DB::MultiGetEntityLazy;
@@ -306,6 +375,12 @@ class StackableDB : public DB {
                       const std::vector<ColumnFamilyHandle*>& column_families,
                       std::vector<Iterator*>* iterators) override {
     return db_->NewIterators(options, column_families, iterators);
+  }
+
+  Status NewIterators(const std::vector<ReadOptions>& read_options,
+                      const std::vector<ColumnFamilyHandle*>& column_families,
+                      std::vector<Iterator*>* iterators) override {
+    return db_->NewIterators(read_options, column_families, iterators);
   }
 
   using DB::NewCoalescingIterator;
@@ -626,6 +701,13 @@ class StackableDB : public DB {
       std::vector<std::unique_ptr<TablePropertiesCollection>>* props_by_level)
       override {
     return db_->GetPropertiesOfTablesByLevel(column_family, props_by_level);
+  }
+
+  Status GetPropertiesOfTables(
+      const ReadOptions& read_options,
+      const std::vector<uint64_t>& file_numbers,
+      std::vector<std::shared_ptr<const TableProperties>>* props) override {
+    return db_->GetPropertiesOfTables(read_options, file_numbers, props);
   }
 
   Status GetUpdatesSince(

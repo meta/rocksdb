@@ -8,17 +8,22 @@
 
 #pragma once
 
-#include <stddef.h>
-#include <stdint.h>
-
+#include <atomic>
+#include <chrono>
+#include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "rocksdb/advanced_options.h"
+#include "rocksdb/cache.h"
 #include "rocksdb/comparator.h"
 #include "rocksdb/compression_type.h"
 #include "rocksdb/customizable.h"
@@ -26,7 +31,11 @@
 #include "rocksdb/env.h"
 #include "rocksdb/file_checksum.h"
 #include "rocksdb/listener.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
 #include "rocksdb/sst_partitioner.h"
+#include "rocksdb/status.h"
+#include "rocksdb/table_properties.h"
 #include "rocksdb/types.h"
 #include "rocksdb/universal_compaction.h"
 #include "rocksdb/version.h"
@@ -38,7 +47,6 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-class Cache;
 class CompactionFilter;
 class CompactionFilterFactory;
 class Comparator;
@@ -53,16 +61,17 @@ class Snapshot;
 class MemTableRepFactory;
 class RateLimiter;
 class ReadScopedBlockBufferProvider;
-class Slice;
 class Statistics;
 class InternalKeyComparator;
 class WalFilter;
 class FileSystem;
-class UserDefinedIndexFactory;
+class IndexFactory;
+using UserDefinedIndexFactory = IndexFactory;
 class IODispatcher;
 
 struct Options;
 struct DbPath;
+struct IODebugContext;
 
 using FileTypeSet = SmallEnumSet<FileType, FileType::kBlobFile>;
 using CompactionStyleSet =
@@ -99,7 +108,7 @@ struct ColumnFamilyOptions : public AdvancedColumnFamilyOptions {
   // Universal style compaction is focused on reducing Write Amplification
   // Factor for big data sets, but increases Space Amplification. You can learn
   // more about the different styles here:
-  // https://github.com/facebook/rocksdb/wiki/Rocksdb-Architecture-Guide
+  // https://github.com/meta/rocksdb/wiki/Rocksdb-Architecture-Guide
   // Make sure to also call IncreaseParallelism(), which will provide the
   // biggest performance gains.
   // Note: we might use more memory than memtable_memory_budget during high
@@ -455,7 +464,7 @@ struct DbPath {
   DbPath(const std::string& p, uint64_t t) : path(p), target_size(t) {}
 };
 
-extern const char* kHostnameForDbHostId;
+extern const char* const kHostnameForDbHostId;
 
 enum class CompactionServiceJobStatus : char {
   kSuccess,
@@ -470,28 +479,37 @@ struct CompactionServiceJobInfo {
   std::string db_session_id;
 
   // the id of the column family where the compaction happened.
-  uint32_t cf_id;
+  uint32_t cf_id = 0;
   // the name of the column family where the compaction happened.
   std::string cf_name;
 
-  uint64_t job_id;  // job_id is only unique within the current DB and session,
-                    // restart DB will reset the job_id. `db_id` and
-                    // `db_session_id` could help you build unique id across
-                    // different DBs and sessions.
+  uint64_t job_id = 0;  // job_id is only unique within the current DB and
+                        // session, restart DB will reset the job_id. `db_id`
+                        // and `db_session_id` could help you build unique id
+                        // across different DBs and sessions.
 
-  Env::Priority priority;
+  Env::Priority priority = Env::LOW;
 
   // Additional Compaction Details that can be useful in the CompactionService
-  CompactionReason compaction_reason;
-  bool is_full_compaction;
-  bool is_manual_compaction;
-  bool bottommost_level;
+  CompactionReason compaction_reason = CompactionReason::kUnknown;
+  bool is_full_compaction = false;
+  bool is_manual_compaction = false;
+  bool bottommost_level = false;
 
   // the smallest input level of the compaction.
   // (same as Compaction::start_level and CompactionJobInfo::base_input_level)
-  int base_input_level;
+  int base_input_level = 0;
   // the output level of the compaction.
-  int output_level;
+  int output_level = 0;
+
+  // The execution pool selected for this job, independent of later DB option
+  // updates.
+  bool separate_remote_compaction_pool_selected = false;
+
+  // True if the compaction filter uses
+  // CompactionFilter::MergeOrder::kMergeBeforeFilter, so the worker must
+  // support that order.
+  bool merge_before_filter = false;
 
   CompactionServiceJobInfo() {}
   CompactionServiceJobInfo(std::string db_name_, std::string db_id_,
@@ -523,7 +541,7 @@ struct CompactionServiceScheduleResponse {
   CompactionServiceJobStatus status;
   CompactionServiceScheduleResponse(std::string scheduled_job_id_,
                                     CompactionServiceJobStatus status_)
-      : scheduled_job_id(scheduled_job_id_), status(status_) {}
+      : scheduled_job_id(std::move(scheduled_job_id_)), status(status_) {}
   explicit CompactionServiceScheduleResponse(CompactionServiceJobStatus status_)
       : status(status_) {}
 };
@@ -538,6 +556,15 @@ class CompactionService : public Customizable {
   // Returns the name of this compaction service.
   const char* Name() const override = 0;
 
+  // Returns true if RocksDB may send compactions whose filter uses
+  // CompactionFilter::MergeOrder::kMergeBeforeFilter to this service. A
+  // worker that cannot honor the order (for example, an older RocksDB
+  // version) causes a local fallback after the remote attempt, before any
+  // output is imported. With the default (false), such compactions run
+  // locally. Called without the DB mutex; must be cheap, must not block, and
+  // must not call into the DB.
+  virtual bool SupportsMergeBeforeFilter() const { return false; }
+
   // Schedule compaction to be processed remotely.
   virtual CompactionServiceScheduleResponse Schedule(
       const CompactionServiceJobInfo& /*info*/,
@@ -547,7 +574,18 @@ class CompactionService : public Customizable {
     return response;
   }
 
-  // Wait for the scheduled compaction to finish from the remote worker
+  // Wait for the scheduled compaction to finish from the remote worker and
+  // return its status; `result` is the serialized CompactionServiceResult from
+  // the worker's DB::OpenAndCompact.
+  //
+  // DB::OpenAndCompact may return Status::Incomplete to *decline* a scheduled
+  // job rather than fail it -- for example, when the MANIFEST floor check finds
+  // a stale worker view, the reserved BlobDB file-number range is exhausted, or
+  // the worker's BlobDB capability/options do not match the primary's. Whether
+  // to map that to kUseLocal (fall back to a local compaction) or kFailure
+  // (surface it) is up to the integrator; both are valid. (Cancellation also
+  // surfaces as Status::Incomplete, distinguishable by SubCode
+  // kManualCompactionPaused.)
   virtual CompactionServiceJobStatus Wait(
       const std::string& /*scheduled_job_id*/, std::string* /*result*/) {
     return CompactionServiceJobStatus::kUseLocal;
@@ -560,8 +598,25 @@ class CompactionService : public Customizable {
   virtual void OnInstallation(const std::string& /*scheduled_job_id*/,
                               CompactionServiceJobStatus /*status*/) {}
 
+  // Like OnInstallation(), plus the installation's status: the error that
+  // failed it (kFailure), why the remote result was declined (kUseLocal), or
+  // OK (kSuccess). For kUseLocal, rely on the status message, not its code.
+  // kSuccess means the result was imported; the compaction can still fail
+  // after that, for example when its output files are verified. RocksDB calls
+  // only this one; the default forwards to OnInstallation(), so services that
+  // override only OnInstallation() keep working.
+  virtual void OnInstallationWithStatus(const std::string& scheduled_job_id,
+                                        CompactionServiceJobStatus status,
+                                        const Status& /*install_status*/) {
+    OnInstallation(scheduled_job_id, status);
+  }
+
   ~CompactionService() override = default;
 };
+
+// Canonical name for the DB session temporary directory, which can be used as
+// the remote compaction output root when enabled.
+inline constexpr char kSessionTmpDirName[] = "session_tmp";
 
 struct DBOptions {
   // The function recovers options to the option as in version 4.6.
@@ -780,26 +835,42 @@ struct DBOptions {
   // Default: 16
   int max_file_opening_threads = 16;
 
-  // Requested maximum number of threads in the shared read I/O executor. A DB
-  // open can increase the executor to this size but cannot reduce it. Used
-  // exclusively for asynchronous read requests (e.g. GetAsync, MultiGetAsync).
-  int read_io_executor_threads = 1;
+  // Requested maximum number of threads in the shared read I/O executor, used
+  // only by asynchronous reads (e.g. GetAsync, MultiGetAsync, CoroDB::CoGet,
+  // CoroDB::CoMultiGet). Opening a DB or SstFileReader with a positive value
+  // creates the executor or grows it to this size, but never shrinks it. 0
+  // leaves the executor unchanged: until a DB or SstFileReader in the process
+  // opens with a positive value, the default FileSystem has no executor,
+  // starts no read threads or event loops, and the asynchronous read APIs fall
+  // back to synchronous reads. Negative values are rejected. Not written to
+  // the OPTIONS file; loading an OPTIONS file sets it only when the file
+  // carries it, as files written by older releases do.
+  //
+  // Default: 0
+  int read_io_executor_threads = 0;
 
   // If true, SST files are opened and validated asynchronously in the
-  // background after DB::Open returns. This reduces DB open time for
-  // databases with many SST files and high latency file systems. Mostly useful
-  // when max_open_files = -1, as max_open_files != -1 usually has fast open
-  // times. See also `max_file_opening_threads` and
+  // background after DB::Open or DB::OpenAsSecondary returns. This reduces DB
+  // open time for databases with many SST files and high latency file systems.
+  // Mostly useful when max_open_files = -1, as max_open_files != -1 usually has
+  // fast open times. See also `max_file_opening_threads` and
   // `skip_stats_update_on_db_open` to improve file open latency.
+  //
+  // A secondary with this option can no longer rely on max_open_files = -1 to
+  // pin every current SST before OpenAsSecondary returns. If the primary
+  // deletes a file before the background job opens it, the background job or
+  // later reads can return an I/O error. TryCatchUpWithPrimary() does not clear
+  // a latched asynchronous-open background error; fix the underlying problem
+  // and reopen the secondary instead.
   //
   // Note: This option is currently not compatible with FIFO compaction and
   // requires skip_stats_update_on_db_open=true.
   //
-  // Errors will no longer show up in DB::Open, but instead can show up as
-  // either background errors and/or operations that access the file (e.g.
+  // Errors will no longer show up in the DB open call, but instead can show up
+  // as either background errors and/or operations that access the file (e.g.
   // reads, compactions).
   //
-  // When false (default), SST files are opened and validated during DB::Open.
+  // When false (default), SST files are opened and validated during DB open.
   //
   // Default: false
   bool open_files_async = false;
@@ -817,7 +888,7 @@ struct DBOptions {
   //
   // The RocksDB wiki has some discussion about how the WAL interacts
   // with memtables and flushing of column families.
-  // https://github.com/facebook/rocksdb/wiki/Column-Families
+  // https://github.com/meta/rocksdb/wiki/Column-Families
   //
   // This option takes effect only when there are more than one column
   // family as otherwise the wal size is dictated by the write_buffer_size.
@@ -872,7 +943,7 @@ struct DBOptions {
   // and the db data dir's absolute path will be used as the log file
   // name's prefix.
   // NOTE: not for WALs
-  std::string db_log_dir = "";
+  std::string db_log_dir;
 
   // This specifies the absolute dir path for write-ahead logs (WAL).
   // If it is empty, the log files will be in the same dir as data,
@@ -880,7 +951,7 @@ struct DBOptions {
   // If it is non empty, the log files will be in kept the specified dir.
   // When destroying the db,
   //   all log files in wal_dir and the dir itself is deleted
-  std::string wal_dir = "";
+  std::string wal_dir;
 
   // The periodicity when obsolete files get deleted. The default
   // value is 6 hours. The files that get out of scope by compaction
@@ -974,6 +1045,9 @@ struct DBOptions {
   // use.  This is more efficient because the blocks are already
   // allocated and fdatasync does not need to update the inode after
   // each write.
+  // With a WritePrepared or WriteUnprepared TransactionDB, writes with
+  // WriteOptions::disableWAL return Status::InvalidArgument when this is
+  // non-zero.
   // Default: 0
   size_t recycle_log_file_num = 0;
 
@@ -1215,6 +1289,15 @@ struct DBOptions {
   //
   // Dynamically changeable through SetDBOptions() API.
   unsigned int stats_dump_period_sec = 600;
+
+  // Minimum completed DB-wide mutex hold duration for sampled INFO logging,
+  // in microseconds. Requires Statistics::kAll and an info logger. Zero
+  // disables these hold probes without disabling existing statistics timers.
+  // Updates apply when a tracked ownership interval ends; previously untracked
+  // intervals cannot be reconstructed. Default: 0 (disabled). Set to 100000
+  // for a 100 ms investigation threshold.
+  // Dynamically changeable through SetDBOptions().
+  uint64_t mutex_hold_log_threshold_us = 0;
 
   // if not zero, dump rocksdb.stats to RocksDB every stats_persist_period_sec
   // Default: 600
@@ -1612,6 +1695,30 @@ struct DBOptions {
   // are phased out.
   bool write_dbid_to_manifest = true;
 
+  // EXPERIMENTAL: If true, each durable OPTIONS file is followed by a MANIFEST
+  // record committing its file number. For a column-family create or drop, the
+  // commit and membership edit are the same MANIFEST record.
+  //
+  // This value is persisted in OPTIONS files so readers can distinguish a
+  // tracked file that was durably renamed but not committed from a file written
+  // by a legacy or disabled writer. A higher file with this value false
+  // supersedes an older MANIFEST commit. A higher file with this value true is
+  // ignored until its number is committed.
+  //
+  // Older binaries safely ignore the MANIFEST field and retain their legacy
+  // highest-numbered-OPTIONS behavior. Rollback binaries must know this option
+  // before the feature is enabled so they can parse newly written OPTIONS
+  // files.
+  //
+  // The multi-column-family create/drop APIs preserve their existing partial
+  // success behavior while writing one complete OPTIONS snapshot per batch.
+  // A partial batch can leave the committed snapshot with extra column
+  // families; LoadLatestOptions and CheckOptionsCompatibility filter those
+  // entries against the live MANIFEST membership.
+  //
+  // Default: false
+  bool track_options_file_number_in_manifest = false;
+
   // It is expected that the Identity file will be obsoleted by recording
   // DB ID in the manifest (see write_dbid_to_manifest). Setting this to true
   // maintains the historical behavior of writing an Identity file, while
@@ -1628,6 +1735,12 @@ struct DBOptions {
   // When set to true, it is as if every iterator is created with
   // total_order_seek=true and only auto_prefix_mode=true and
   // prefix_same_as_start=true can take advantage of prefix seek optimizations.
+  // A prefix_same_as_start iterator still uses prefix seek, although
+  // total_order_seek is set (see ReadOptions::total_order_seek).
+  // Also, a prefix_same_as_start iterator returns Status::NotSupported from
+  // SeekToFirst() and SeekToLast(), and Status::InvalidArgument from Seek()
+  // and SeekForPrev() with a target outside the prefix extractor's domain
+  // (see ReadOptions::prefix_same_as_start).
   bool prefix_seek_opt_in_only = false;
 
   // The number of bytes to prefetch when reading the DB manifest and WAL files
@@ -1696,12 +1809,82 @@ struct DBOptions {
   // Default: false
   bool best_efforts_recovery = false;
 
+  // Best-efforts BlobDB repair is a recovery mode only for DBs that use
+  // integrated BlobDB (see ColumnFamilyOptions::enable_blob_files). It opens a
+  // DB whose SST files reference blob files that are missing or cannot be
+  // opened.
+  //
+  // Like best_efforts_recovery, opening a DB with this option can lose data.
+  // Unlike best_efforts_recovery, there is no guarantee that the DB recovers to
+  // a consistent point in time. The repair is purely best effort: it keeps
+  // whatever data the files present at open time still hold.
+  //
+  // Opening a DB with this option:
+  // 1. Replays the MANIFEST and handles missing SST files exactly like
+  //    best_efforts_recovery: it falls back to an older point in time, or
+  //    leaves out a missing suffix of L0 SST files. A missing SST file loses
+  //    keys and deletions, so keeping newer state could bring back older
+  //    values. A missing blob file never causes a fallback, because the keys
+  //    and sequence numbers that reference it are still in the SST files.
+  // 2. At the recovered point in time, leaves missing blob files out of each
+  //    column family, along with the blob files that only left-out L0 SST
+  //    files are linked to, as best_efforts_recovery does. It records the
+  //    ones that kept SST files might still reference as dropped blob files.
+  //    If both SST files and blob files are missing, step 1 picks the point in
+  //    time and this step drops the blob files missing at that point.
+  // 3. Like best_efforts_recovery, does not replay WAL files. It then writes
+  //    the dropped blob files to a new MANIFEST and opens the DB.
+  //
+  // Afterwards:
+  // * Every compaction, automatic or manual, that reads a value stored in a
+  //   dropped blob file discards it the same way as
+  //   CompactRangeOptions::skip_missing_blob_files: a lost value becomes a
+  //   deletion at its sequence number, so older versions of the key stay
+  //   hidden, and a wide-column entity keeps its surviving columns. Such
+  //   compactions run locally, bypassing DBOptions::compaction_service.
+  // * Reads return the same results before such a compaction runs: a value
+  //   stored in a dropped blob file reads as deleted (point lookups return
+  //   NotFound, iterators skip the key, and a merge on top of it merges with
+  //   no base value), and a wide-column entity reads as its surviving
+  //   columns. The BLOB_DB_DROPPED_BLOB_READ_COUNT ticker counts these reads.
+  // * Compactions do not fail for lack of garbage accounting in dropped blob
+  //   files.
+  // * A deletion written in place of a lost value can later meet a
+  //   SingleDelete of the same key in a compaction. With
+  //   enforce_single_del_contracts (the default), that compaction fails with
+  //   Corruption, so DBs that use SingleDelete should turn the check off.
+  // Recorded dropped blob files stay in effect after the DB is reopened
+  // without this option, as long as an SST file might reference them: until
+  // every SST file's oldest referenced blob file is newer. Blob garbage
+  // collection that relocates the older blobs ends this sooner. RocksDB
+  // versions without this option ignore the records and drop them when they
+  // write a new MANIFEST. A blob file that is missing but not recorded causes
+  // Corruption; only this option records dropped blob files.
+  //
+  // Requires enable_blob_files on at least one column family passed to
+  // DB::Open. A read-only DB applies the same recovery in memory but cannot
+  // record dropped blob files in the MANIFEST. Secondary and follower instances
+  // ignore this option. Legacy (stacked) BlobDB is not supported. Setting
+  // best_efforts_recovery as well has no additional effect.
+  //
+  // Unlike other DB options, this one is not saved in the OPTIONS file, so it
+  // applies only to the DB::Open it is passed to: options loaded with
+  // LoadLatestOptions() have it unset. Every open with it set skips WAL replay
+  // and records any blob file missing at that time as dropped, so set it only
+  // for an open that needs the repair.
+  //
+  // Default: false
+  bool best_efforts_blob_db_repair = false;
+
   // It defines how many times DB::Resume() is called by a separate thread when
   // background retryable IO Error happens. When background retryable IO
   // Error happens, SetBGError is called to deal with the error. If the error
   // can be auto-recovered (e.g., retryable IO Error during Flush or WAL write),
   // then db resume is called in background to recover from the error. If this
-  // value is 0 or negative, DB::Resume() will not be called automatically.
+  // value is 0 or negative, DB::Resume() will not be called automatically, and
+  // any background retryable IO error (including one during compaction, which
+  // would otherwise be retried by rescheduling the compaction) stops writes
+  // until the user calls DB::Resume().
   //
   // Default: INT_MAX
   int max_bgerror_resume_count = INT_MAX;
@@ -1754,6 +1937,62 @@ struct DBOptions {
   // under development.
   std::shared_ptr<CompactionService> compaction_service = nullptr;
 
+  // When true and compaction_service is configured, remote jobs and
+  // subcompactions use one process-wide pool that grows on demand.
+  // Remote waits do not consume LOW/BOTTOM workers or the local compaction
+  // budget. Background local choices and fallbacks use those pools and count
+  // each subcompaction against the DB's background compaction limit.
+  // CompactFiles keeps synchronous local execution on the caller thread.
+  // On first use, the pool starts with at least one worker and otherwise the
+  // largest LOW + BOTTOM worker count among participating DBs. It grows for
+  // outstanding remote tasks across all DBs and
+  // returns to that baseline after at least 30 seconds of inactivity.
+  // When false, coordinators use LOW/BOTTOM and the existing background
+  // compaction budget; local subcompactions use the existing execution path.
+  // Dynamically changeable through SetDBOptions(). Each coordinator keeps the
+  // setting chosen when it was scheduled, including its local subcompactions.
+  // Disabling does not cancel jobs. After the inactivity period, workers
+  // return to the baseline of participating enabled DBs, or zero if none
+  // remain.
+  // Default: false. Not persisted in OPTIONS files. Set explicitly when opening
+  // the DB or through SetDBOptions().
+  bool use_separate_remote_compaction_pool = false;
+
+  // Hardening for remote compaction (CompactionService / DB::OpenAndCompact).
+  // When true (default), the primary includes in each remote compaction request
+  // the MANIFEST position (file number and size) it scheduled the compaction
+  // from. The remote worker refuses to reconstruct the compaction against an
+  // older MANIFEST view than that -- e.g. an eventually-consistent filesystem
+  // returning a stale CURRENT, or a truncated MANIFEST -- and falls back to a
+  // local compaction rather than risk an incorrect result computed against the
+  // wrong (older) LSM shape.
+  //
+  // The presence of this position on the request also enables the worker's
+  // "trust the MANIFEST" recovery, which avoids failing a job over a
+  // transiently-unavailable file that is not one of the compaction's inputs.
+  //
+  // Setting this to false is a kill switch for disabling both behaviors (for
+  // subsequently scheduled compactions). Dynamically changeable through
+  // SetDBOptions() API. DEPRECATED because this kill switch should not be
+  // needed long term.
+  //
+  // Only affects a primary that schedules remote compactions; it has no effect
+  // when compaction_service is not configured.
+  bool remote_compaction_manifest_floor = true;
+
+  // When true, remote compaction uses the DB session temporary directory.
+  // An `output_directory` argument of `job_1` to `DB::OpenAndCompact()` is
+  // resolved to `<dbname>/session_tmp/job_1`. DB::Open() creates the directory
+  // and deletes contents left by the previous DB session before scheduling new
+  // compactions. Cleanup is best effort and never fails open.
+  //
+  // When false, output is written directly to `<dbname>/<output_directory>`
+  // and DB::Open() performs no remote compaction output cleanup, preserving
+  // the legacy behavior.
+  //
+  // Default: false
+  bool use_session_tmp_dir_for_remote_compaction = false;
+
   // It indicates, which lowest cache tier we want to
   // use for a certain DB. Currently we support volatile_tier and
   // non_volatile_tier. They are layered. By setting it to kVolatileTier, only
@@ -1775,7 +2014,7 @@ struct DBOptions {
   // will be removed in a future release.
   // Warning: do not set to false unless you are trying to migrate existing
   // data in which the contract of single delete
-  // (https://github.com/facebook/rocksdb/wiki/Single-Delete) is not enforced,
+  // (https://github.com/meta/rocksdb/wiki/Single-Delete) is not enforced,
   // thus has Delete mixed with SingleDelete for the same user key. Violation
   // of the contract leads to undefined behaviors with high possibility of data
   // inconsistency, e.g. deleted old data become visible again, etc.
@@ -1796,7 +2035,7 @@ struct DBOptions {
   // spans to the next day (e.g., 23:30-04:00). To make an entire day off-peak,
   // use "0:00-23:59". To make an entire day have no offpeak period, leave
   // this field blank. Default: Empty string (no offpeak).
-  std::string daily_offpeak_time_utc = "";
+  std::string daily_offpeak_time_utc;
 
   // Maximum interval in seconds between periodic compaction trigger checks.
   // The periodic trigger re-evaluates compaction scores for all column
@@ -1819,6 +2058,70 @@ struct DBOptions {
   //
   // Dynamically changeable through SetDBOptions() API.
   uint64_t max_compaction_trigger_wakeup_seconds = 43200;
+
+  // EXPERIMENTAL
+  // Enables and tunes preferred-phase scheduling of periodic (time-based)
+  // compaction, which de-herds periodic_compaction_seconds compactions across a
+  // fleet of similarly-configured DBs (a recurring "thundering herd" is
+  // especially costly with remote compaction). Each (DB, column family) is
+  // given a stable-but-well-spread preferred phase within
+  // periodic_compaction_seconds and compactions are steered toward it. The
+  // phase is derived from the DB ID -- stable across re-open and physical
+  // cloning/migration (at least when write_dbid_to_manifest=true), but distinct
+  // across DBs -- and each column family is spread quasi-uniformly around the
+  // DB's base phase by a golden-ratio recurrence, so different CFs of one DB
+  // get well-separated phases. No user tuning of the phase itself is needed.
+  //
+  // This value is the percent (0-100) of the gap between a file's unphased
+  // trigger time and its preferred-phase time that is closed on each
+  // periodic-compaction trigger, always by triggering *earlier* -- never later
+  // than periodic_compaction_seconds, which remains a soft upper bound on data
+  // age. Because each compaction re-stamps the file, the phase error then
+  // decays geometrically toward the preferred phase over successive cycles.
+  //
+  // "Never later" holds in steady state. It can be exceeded only for files
+  // already past due when phasing (re)anchors -- which it does on DB open, on
+  // enabling phasing, and on any change to periodic_compaction_seconds. The
+  // cases that matter are reopening a DB whose files aged out while it was
+  // down (e.g. DC power-outage recovery) and turning the interval *down*
+  // (which retroactively makes older files past due). Rather than compact that
+  // whole cohort at once (a herd), phasing spreads it over the first quarter
+  // of the interval after the anchor, on a stable per-(DB, CF) grid --
+  // expedited but herd-avoiding -- so such a file may be rewritten up to a
+  // quarter-interval past its (revised) deadline. To enforce the age limit
+  // immediately at such a transition, trigger a manual compaction.
+  //
+  // Files not yet past due at a (re)anchor are steered toward their phase more
+  // gently for up to about two intervals afterward, so that many DBs
+  // anchoring at once (e.g. enabling phasing across a fleet) do not
+  // concentrate periodic compactions shortly after the change. Because DB open
+  // is also a (re)anchor, a DB reopened much more often than once per interval
+  // converges toward its phase more slowly; such re-anchoring is appropriate to
+  // reduce load spikes after some period with the DB closed, without
+  // compromising the periodic_compaction_seconds contract.
+  //
+  // 0 disables phasing entirely (exact legacy behavior; this is the kill
+  // switch). 100 snaps to the preferred phase in a single cycle, which can
+  // recompact some files well before their normal interval and is generally not
+  // recommended. Values are clamped to [0, 100].
+  //
+  // Lower values converge more slowly but incur less extra compaction work,
+  // especially under write-driven or bursty workloads that keep re-randomizing
+  // a file's phase (where a high recovery rate wastefully "chases" the moving
+  // phase). ~33 is a good balance of spreading speed vs. extra work: almost
+  // always widely spread after a few periods while almost always below 5%
+  // extra compaction work overall, trending toward 0% in the long term for
+  // most workloads.
+  //
+  // This feature might become obsolete if a future feature is able to have
+  // compaction pressure, whether local or remote, feed back into compaction
+  // scheduling.
+  //
+  // Recommended setting: 33
+  // Default: feature disabled
+  //
+  // Dynamically changeable through SetDBOptions() API.
+  int periodic_compaction_phase_recovery_percent = 0;
 
   // EXPERIMENTAL
 
@@ -1999,14 +2302,22 @@ class MultiScanArgs {
     original_ranges_ = other.original_ranges_;
     io_coalesce_threshold = other.io_coalesce_threshold;
     max_prefetch_size = other.max_prefetch_size;
+    rolling_prefetch = other.rolling_prefetch;
+    rolling_prefetch_window_size = other.rolling_prefetch_window_size;
     use_async_io = other.use_async_io;
+    use_parallel_async_io_block_decompression =
+        other.use_parallel_async_io_block_decompression;
     reverse = other.reverse;
     io_dispatcher = other.io_dispatcher;
   }
   MultiScanArgs(MultiScanArgs&& other) noexcept
       : io_coalesce_threshold(other.io_coalesce_threshold),
         max_prefetch_size(other.max_prefetch_size),
+        rolling_prefetch(other.rolling_prefetch),
+        rolling_prefetch_window_size(other.rolling_prefetch_window_size),
         use_async_io(other.use_async_io),
+        use_parallel_async_io_block_decompression(
+            other.use_parallel_async_io_block_decompression),
         reverse(other.reverse),
         io_dispatcher(std::move(other.io_dispatcher)),
         comp_(other.comp_),
@@ -2017,7 +2328,11 @@ class MultiScanArgs {
     original_ranges_ = other.original_ranges_;
     io_coalesce_threshold = other.io_coalesce_threshold;
     max_prefetch_size = other.max_prefetch_size;
+    rolling_prefetch = other.rolling_prefetch;
+    rolling_prefetch_window_size = other.rolling_prefetch_window_size;
     use_async_io = other.use_async_io;
+    use_parallel_async_io_block_decompression =
+        other.use_parallel_async_io_block_decompression;
     reverse = other.reverse;
     io_dispatcher = other.io_dispatcher;
     return *this;
@@ -2029,7 +2344,11 @@ class MultiScanArgs {
       original_ranges_ = std::move(other.original_ranges_);
       io_coalesce_threshold = other.io_coalesce_threshold;
       max_prefetch_size = other.max_prefetch_size;
+      rolling_prefetch = other.rolling_prefetch;
+      rolling_prefetch_window_size = other.rolling_prefetch_window_size;
       use_async_io = other.use_async_io;
+      use_parallel_async_io_block_decompression =
+          other.use_parallel_async_io_block_decompression;
       reverse = other.reverse;
       io_dispatcher = std::move(other.io_dispatcher);
     }
@@ -2076,8 +2395,10 @@ class MultiScanArgs {
 
   void reserve(size_t size) { original_ranges_.reserve(size); }
 
+  // NOLINTNEXTLINE(google-explicit-constructor)
   operator std::vector<ScanOptions>*() { return &original_ranges_; }
 
+  // NOLINTNEXTLINE(google-explicit-constructor)
   operator const std::vector<ScanOptions>*() const { return &original_ranges_; }
 
   ~MultiScanArgs() {}
@@ -2093,7 +2414,11 @@ class MultiScanArgs {
   void CopyConfigFrom(const MultiScanArgs& other) {
     io_coalesce_threshold = other.io_coalesce_threshold;
     max_prefetch_size = other.max_prefetch_size;
+    rolling_prefetch = other.rolling_prefetch;
+    rolling_prefetch_window_size = other.rolling_prefetch_window_size;
     use_async_io = other.use_async_io;
+    use_parallel_async_io_block_decompression =
+        other.use_parallel_async_io_block_decompression;
     reverse = other.reverse;
     io_dispatcher = other.io_dispatcher;
   }
@@ -2112,10 +2437,31 @@ class MultiScanArgs {
   // Note that this limit is per file and applies to compressed block size.
   uint64_t max_prefetch_size = 0;
 
+  // Use max_prefetch_size as the maximum adaptive rolling batch size. The
+  // first batch is submitted by Prepare(), and touching a block in that batch
+  // submits the next batch. Iteration waits for submitted I/O at its boundary
+  // rather than falling back to an individual block read. Applied only to
+  // forward scans with use_async_io and a nonzero rolling window. Otherwise it
+  // is ignored, leaving max_prefetch_size with its ordinary one-shot semantics.
+  bool rolling_prefetch = false;
+
+  // Maximum requested physical span of one rolling prefetch window and the
+  // initial rolling batch budget. Must be nonzero. When max_prefetch_size is
+  // nonzero, the effective window is the smaller of the two and a foreground
+  // wait may grow the batch up to max_prefetch_size. Otherwise the batch stays
+  // fixed at this size.
+  uint64_t rolling_prefetch_window_size = 0;
+
   // Enable async I/O for multi-scan operations
   // When true, BlockBasedTableIterator will use ReadAsync() for reading blocks
   // When false, it will use synchronous MultiRead().
   bool use_async_io = false;
+
+  // EXPERIMENTAL: Materialize asynchronously read blocks in parallel using
+  // the Env::Priority::READ thread pool. If that pool has no workers,
+  // materialization remains inline. PerfContext counters for blocks
+  // materialized on pool threads are not attributed to the calling thread.
+  bool use_parallel_async_io_block_decompression = false;
 
   // Scan ranges in reverse order. Ranges are still specified in comparator
   // order as [start, limit), and reverse scans require bounded ranges.
@@ -2138,10 +2484,10 @@ struct ReadOptions {
   // NOTE: for all pointer members of ReadOptions (e.g. snapshot, timestamp,
   // iterate_lower_bound, iterate_upper_bound, table_filter, ...), when the
   // pointer is non-nullptr the caller retains ownership of the pointed-to
-  // object and is responsible for keeping it alive and unchanged for as long as
-  // the read operation using these options is in progress (which, for an
-  // iterator, is the lifetime of the iterator). This keeps ReadOptions cheap to
-  // copy (internal to RocksDB).
+  // object and, unless documented otherwise, is responsible for keeping it
+  // alive and unchanged for as long as the read operation using these options
+  // is in progress (which, for an iterator, is the lifetime of the iterator).
+  // This keeps ReadOptions cheap to copy (internal to RocksDB).
 
   // *** BEGIN options relevant to point lookups as well as scans ***
 
@@ -2250,6 +2596,16 @@ struct ReadOptions {
   // comes at the expense of slightly higher CPU overhead.
   bool optimize_multiget_for_io = true;
 
+  // EXPERIMENTAL
+  //
+  // An opaque, non-owning context passed to all table implementations for this
+  // read. RocksDB does not interpret, manage, or synchronize access to this
+  // context. It is intended to let external table implementations consume
+  // application-defined read options. The caller is responsible for keeping the
+  // context alive for the duration of the read operation (or iterator lifetime)
+  // and for any required synchronization.
+  void* custom_context = nullptr;
+
   // *** END options relevant to point lookups (as well as scans) ***
   // *** BEGIN options only relevant to iterators or scans ***
 
@@ -2275,7 +2631,9 @@ struct ReadOptions {
   //
   // If prefix_extractor is not null, the Seek target and `iterate_lower_bound`
   // need to have the same prefix. This is because ordering is not guaranteed
-  // outside of prefix domain.
+  // outside of prefix domain. With prefix_same_as_start, `iterate_lower_bound`
+  // may have another prefix: the iterator stops at whichever of the bound and
+  // the start of the seek prefix it reaches first.
   //
   // In case of user_defined timestamp, if enabled, iterate_lower_bound should
   // point to key without timestamp part.
@@ -2307,9 +2665,16 @@ struct ReadOptions {
   // that were inserted into the database after the creation of the iterator.
   bool tailing = false;
 
-  // Enable a total order seek regardless of index format (e.g. hash index)
-  // used in the table. Some table format (e.g. plain table) may not support
-  // this option.
+  // For iterators: turns off the implicit prefix seek that iterators with
+  // default ReadOptions use when a prefix_extractor is set, so they return
+  // keys in total order. prefix_same_as_start and auto_prefix_mode are
+  // explicit requests and take precedence: with prefix_same_as_start (even
+  // with total_order_seek=true) the iterator uses prefix seek and returns only
+  // keys with the seek key's prefix, when the seek key is in the prefix
+  // extractor's domain; with auto_prefix_mode, results are as in total
+  // order. DBOptions::prefix_seek_opt_in_only forces this option on.
+  // Also forces a total order index seek regardless of index format (e.g.
+  // hash index). Some table formats (e.g. plain table) may not support this.
   // If true when calling Get(), we also skip prefix bloom when reading from
   // block based table, which only affects Get() performance.
   bool total_order_seek = false;
@@ -2317,6 +2682,7 @@ struct ReadOptions {
   // When true, by default use total_order_seek = true, and RocksDB can
   // selectively enable prefix seek mode if won't generate a different result
   // from total_order_seek, based on seek key, and iterator upper bound.
+  // prefix_same_as_start takes precedence over auto_prefix_mode.
   // BUG: Using Comparator::IsSameLengthImmediateSuccessor and
   // SliceTransform::FullLengthEnabled to enable prefix mode in cases where
   // prefix of upper bound differs from prefix of seek key has a flaw.
@@ -2335,13 +2701,24 @@ struct ReadOptions {
   // prefix_extractor, which is mutable. When SST files have been built with
   // the same prefix extractor, prefix filtering optimizations will be used
   // for both Seek and SeekForPrev.
+  //
+  // SeekToFirst() and SeekToLast() have no seek key to take the prefix from
+  // (with a bound, the prefix comes from the bound), and neither does a Seek()
+  // or SeekForPrev() target outside the prefix extractor's domain. Such scans
+  // are not well supported with prefix seek: they can skip keys, for example
+  // when range tombstones cross prefix boundaries. Use total order iteration
+  // or auto_prefix_mode, instead of prefix_same_as_start, for such scans. With
+  // DBOptions::prefix_seek_opt_in_only, SeekToFirst() and SeekToLast() leave
+  // the iterator !Valid() with status NotSupported, and Seek() and
+  // SeekForPrev() with an out-of-domain target leave it !Valid() with status
+  // InvalidArgument.
   bool prefix_same_as_start = false;
 
-  // Keep the blocks loaded by the iterator pinned in memory as long as the
-  // iterator is not deleted, If used when reading from tables created with
-  // BlockBasedTableOptions::use_delta_encoding = false,
-  // Iterator's property "rocksdb.iterator.is-key-pinned" is guaranteed to
-  // return 1.
+  // Keep the blocks loaded by the iterator pinned in memory until the iterator
+  // is deleted or refreshed (see Iterator::Refresh()). If used when reading
+  // from tables created with BlockBasedTableOptions::use_delta_encoding =
+  // false, Iterator's property "rocksdb.iterator.is-key-pinned" is guaranteed
+  // to return 1.
   bool pin_data = false;
 
   // For iterators, RocksDB does auto-readahead on noticing more than two
@@ -2436,34 +2813,76 @@ struct ReadOptions {
   // NOTE 1: Does not have effect on TransactionDB with WRITE_PREPARED or
   //         WRITE_UNPREPARED policies (currently incompatible).
   //
-  // NOTE 2: True is not recommended if using user-defined timestamp with
-  //         persist_user_defined_timestamps=false and non-nullptr
-  //         ReadOptions::timestamp or ReadOptions::iter_start_ts, because
-  //         auto-refreshing iterator will not prevent user timestamp
-  //         information from being dropped during iteration. Auto-refresh might
-  //         be disabled for this combination in the future.
+  // NOTE 2: With user-defined timestamps and non-nullptr
+  //         ReadOptions::timestamp, an automatic refresh fails under the same
+  //         condition as DB::NewIterator(): the read timestamp is below
+  //         full_history_ts_low as of the column family's latest memtable
+  //         switch or change to its files or options. A raise by
+  //         IncreaseFullHistoryTsLow() takes effect at the next such switch
+  //         or change.
+  //         The iterator then keeps reading its old DB state, which is still
+  //         correct, and stops refreshing automatically, so it keeps holding
+  //         its old resources. With persist_user_defined_timestamps=false, a
+  //         flush raises full_history_ts_low above the timestamps it flushed,
+  //         so this usually happens at the first flush of a memtable with a
+  //         write newer than the read timestamp, without any action from the
+  //         application. The refresh does not check ReadOptions::iter_start_ts.
+  //         With persist_user_defined_timestamps=false and non-nullptr
+  //         ReadOptions::iter_start_ts, true is not recommended,
+  //         because auto refresh will not prevent user timestamp information
+  //         from being dropped during iteration.
+  //
+  // NOTE 3: An automatic refresh, which Seek(), SeekForPrev(), Next() and
+  //         Prev() can do, releases the keys and values that the iterator
+  //         reported as pinned (see pin_data and Iterator::Refresh()). Copy
+  //         any that are needed longer.
   //
   // Default: false
   bool auto_refresh_iterator_with_snapshot = false;
 
   // EXPERIMENTAL
   //
-  // Specify an alternate index to use in the SST files instead of the native
-  // block based table index. The table_factory used for the column family
-  // must support building/reading this index.
+  // Per-read index selection. Overrides the default read routing determined
+  // by BlockBasedTableOptions::index_mode.
   //
-  // The UDI framework supports all iterator operations: forward scans
-  // (SeekToFirst, Seek, Next), reverse scans (SeekToLast, SeekForPrev, Prev),
-  // and point lookups (Get). Concrete UDI implementations may impose their
-  // own restrictions -- check the specific implementation's documentation.
+  //   kDefault: use whatever index_mode says.
+  //     kStandardOnly/kStandardDefault/kStandardRequired -> standard index.
+  //     kCustomDefault/kCustomOnly                       -> custom
+  //                                                        IndexFactory index.
   //
-  // When BlockBasedTableOptions::use_udi_as_primary_index is true, this field
-  // does not need to be set -- all reads automatically use the UDI. If set
-  // while use_udi_as_primary_index is true, the UDI from
-  // BlockBasedTableOptions takes precedence. This field is only needed when
-  // the UDI is a secondary index and you want to explicitly select it for
-  // reads.
-  const UserDefinedIndexFactory* table_index_factory = nullptr;
+  //   kBuiltin: force the standard index for this read.
+  //     Useful for debugging, comparing results between indexes, or
+  //     temporary fallback. In kCustomOnly mode, the standard index
+  //     is a minimal stub -- reads fail loudly instead of returning an
+  //     OK empty result.
+  //
+  //   kPreferCustom: select the custom IndexFactory index when the SST has
+  //     one; fall back to the standard index for SSTs that don't (e.g.,
+  //     pre-UDI files still on disk during migration). Once the custom
+  //     reader is loaded for an SST the per-read selection is strict --
+  //     iterator-creation failures surface as Status::Corruption rather
+  //     than silently falling back.
+  //
+  // ReadIndex is a two-way selector because BlockBasedTable supports
+  // exactly two index read targets per SST: the standard index (selected
+  // by BlockBasedTableOptions::index_type) and at most one custom index
+  // from user_defined_index_factory.
+  enum class ReadIndex : uint8_t {
+    kDefault = 0,
+    kBuiltin = 1,
+    kPreferCustom = 2,
+  };
+  ReadIndex read_index = ReadIndex::kDefault;
+
+  // EXPERIMENTAL
+  //
+  // Legacy selector for a secondary custom index. With read_index=kDefault,
+  // the table's custom index takes precedence when it is primary or the only
+  // usable index.
+  // Otherwise, except with kBuiltin, this factory's Name() must match the SST's
+  // custom index name; a mismatch fails reads with InvalidArgument. New code
+  // can leave this null and use read_index directly.
+  const IndexFactory* table_index_factory = nullptr;
 
   // EXPERIMENTAL: Optional non-owning provider for data-block storage pinned by
   // scans using this ReadOptions. Applications that set it are attempting
@@ -2508,6 +2927,14 @@ struct ReadOptions {
   // request_id may not be unique to each RocksDB api call - it could refer to
   // an application level request that results in multiple RocksDB api calls
   const std::string* request_id = nullptr;
+
+  // Optional. Collect ReadSource information for this read (see
+  // rocksdb/read_source.h). RocksDB uses only this context's read_source_state;
+  // other fields are neither read nor filled in. The caller owns the context:
+  // keep it alive and do not change read_source_state until the read call
+  // returns or the iterator is destroyed, including IO cleanup. Copying
+  // ReadOptions copies only the pointer.
+  IODebugContext* io_debug_context = nullptr;
 
   // *** END per-request settings for internal team use only ***
 
@@ -2699,7 +3126,8 @@ struct CompactionOptions {
 
   // Create output compaction file using this file temperature. If unset, will
   // default to "last_level_temperature" if output level is last level otherwise
-  // "default_write_temperature"
+  // "default_write_temperature". CompactFiles() returns InvalidArgument for a
+  // value that is not one of the Temperature enumerators kUnknown through kIce.
   Temperature output_temperature_override = Temperature::kUnknown;
 
   // Option to optimize the manual compaction by enabling trivial move for non
@@ -2751,6 +3179,30 @@ struct CompactRangeOptions {
   //
   // Default: false
   bool exclusive_manual_compaction = false;
+
+  // If true, discard values referencing integrated external blob files absent
+  // from each compaction's input Version. A lost scalar value becomes a
+  // deletion at its original sequence number and timestamp. Wide entities
+  // retain available columns and become deletions only when no columns remain.
+  // If the default column is lost but other columns survive, Get() returns OK
+  // with an empty value; GetEntity() returns the surviving columns.
+  //
+  // This option deliberately discards unavailable data. It is intended for
+  // offline repair after best-efforts recovery. Legacy BlobDB is unsupported.
+  // The check uses blob indices and Version metadata, so it does not detect
+  // files missing on disk whose metadata is still present. Filters, merges,
+  // and blob garbage collection can still require blob payload reads and
+  // propagate their errors.
+  //
+  // Applies only to this CompactRange call. Selected SST files are rewritten,
+  // including bottommost files even when bottommost_level_compaction is kSkip.
+  // The bottommost pass skips files already rewritten by this call when
+  // selecting inputs.
+  // Repair runs locally and bypasses DBOptions::compaction_service, which does
+  // not currently support this repair policy. FIFO compaction returns
+  // NotSupported.
+  // Default: false
+  bool skip_missing_blob_files = false;
 
   // If true, compacted files will be moved to the minimum level capable
   // of holding the data or given level (specified non-negative target_level).
@@ -2887,14 +3339,6 @@ struct IngestExternalFileOptions {
   // with cf_allow_ingest_behind=true since CF creation (or before any write).
   // All files will be ingested at the bottommost level with seqno=0.
   bool ingest_behind = false;
-  // DEPRECATED - Set to true if you would like to write global_seqno to
-  // the external SST file on ingestion for backward compatibility before
-  // RocksDB 5.16.0. Such old versions of RocksDB expect any global_seqno to
-  // be written to the SST file rather than recorded in the DB manifest.
-  // This functionality was deprecated because (a) random writes might be
-  // costly or unsupported on some FileSystems, and (b) the file checksum
-  // changes with such a write.
-  bool write_global_seqno = false;
   // Set to true if you would like to verify the checksums of each block of the
   // external SST file before ingestion.
   // Warning: setting this to true causes slowdown in file ingestion because
@@ -2982,8 +3426,6 @@ struct IngestExternalFileOptions {
   //   with each other, you can set `fail_if_not_bottommost_level` to true.
   //   If ingested files overlap with each other, some file will be placed
   //   above Lmax, failing the ingestion if the option is set.
-  // - `write_global_seqno` must be false (sequence numbers cannot be
-  //    reassigned).
   bool allow_db_generated_files = false;
 
   // Controls whether data and metadata blocks (e.g. index, filter) read during
@@ -3006,6 +3448,28 @@ struct IngestExternalFileOptions {
   // multiple files at once.
   int file_opening_threads = 1;
 
+  // If true, ingestion fails with Status::InvalidArgument (and no files are
+  // ingested) if any file is already too old for the column family to keep
+  // without recompaction or deletion. This avoids publishing data that, for
+  // example, should already have been processed by a compaction filter. A
+  // file is too old if
+  // * for leveled or universal compaction, the age of its contents, from the
+  //   creation time recorded in the file (see `periodic_compaction_seconds` on
+  //   how ingested files are aged), exceeds the effective
+  //   `periodic_compaction_seconds` (including any RocksDB-picked default and,
+  //   for universal compaction, the effect of `ttl`), or
+  // * for FIFO compaction, the age of its newest data, as estimated by FIFO
+  //   TTL compaction (from the newest key time recorded in the file, or else
+  //   its oldest ancestor time, or else its creation time), exceeds `ttl`, so
+  //   that FIFO compaction would already treat the file as expired.
+  // Nothing is rejected if the applicable `periodic_compaction_seconds` or
+  // `ttl` is 0 (disabled), and a file without the recorded time (e.g. from an
+  // older SstFileWriter) is not rejected. Leveled `ttl` is not considered
+  // because it does not limit how long data can be kept: it only moves data
+  // out of the levels above the last level, where an ingested file is then
+  // compacted down soon after ingestion.
+  bool reject_too_old_file = false;
+
   bool operator==(const IngestExternalFileOptions& rhs) const = default;
 };
 
@@ -3014,7 +3478,8 @@ struct IngestExternalFileOptions {
 // prepare ingestion without re-opening and scanning the SST to recompute file
 // metadata. It is produced by SstFileWriter::Finish() for writer-created files
 // or by DB::GetPreparedFileInfoForExternalSstIngestion() for live DB-generated
-// files.
+// files. SerializePreparedFileInfo() and DeserializePreparedFileInfo() in
+// rocksdb/db.h can be used to persist it without exposing its contents.
 struct PreparedFileInfo;
 
 // It is valid that files_checksums and files_checksum_func_names are both
@@ -3041,25 +3506,25 @@ struct IngestExternalFileArg {
   // * Checks for memtable overlap and possible blocking flush will apply
   //   to this range (not just the file ranges).
   // * Not compatible with ingest_behind=true.
+  // * Not supported with FIFO compaction.
   // * When options.snapshot_consistency = false, the range is cleared
-  // similarly to DeleteFilesInRange, but fails if any files overlap the range
-  // only partially.
-  //   * It is recommended to use fail_if_not_bottommost_level=true to ensure
-  //     data in the key range is ingested to a single compacted level (the
-  //     last level). (fail_if_not_bottommost_level=false allows overlap between
-  //     the ingested files.)
+  // similarly to DeleteFilesInRange. With universal compaction and a table
+  // factory that supports range deletion, a partial overlap is handled by
+  // retaining the overlapping file and adding a range tombstone below the
+  // ingested data. This requires allow_global_seqno=true,
+  // allow_db_generated_files=false, and no user-defined timestamps. Other
+  // configurations fail on partial overlap.
+  //   * fail_if_not_bottommost_level=true rejects partial overlap because the
+  //     retained file requires the tombstone and replacement files to be
+  //     placed on higher levels.
   // * options.snapshot_consistency = true is not yet supported.
-  // BUG: the upper bound of the range may be interpreted as inclusive or
-  // exclusive, so it is best not to depend on one or the other until it is
-  // sorted out.
+  // * The range is half-open: start is inclusive and limit is exclusive.
   std::optional<RangeOpt> atomic_replace_range;
 
   // Optimizes for prepare performance, see `PreparedFileInfo` for details.
   // The owning handle must stay alive until ingestion completes.
-  // Not compatible with options.write_global_seqno (the file is not opened, so
-  // a global seqno cannot be written back into it). Because the file is not
-  // opened, ingestion does not read its storage temperature and trusts the
-  // caller-supplied `file_temperature` hint as-is.
+  // Because the file is not opened, ingestion does not read its storage
+  // temperature and trusts the caller-supplied `file_temperature` hint as-is.
   std::vector<const PreparedFileInfo*> file_infos;
 };
 
@@ -3095,16 +3560,98 @@ struct TraceOptions {
   // Default: false. This means write records in the trace may be in an order
   // different from the WAL's order.
   bool preserve_write_order = false;
+  // When true, each query record also holds the options of its call, and
+  // replay uses them instead of default options:
+  // - writes: WriteOptions::sync, disableWAL, no_slowdown and
+  //   rate_limiter_priority;
+  // - Get, MultiGet and iterator seeks: ReadOptions::verify_checksums,
+  //   fill_cache, ignore_range_deletions, async_io, optimize_multiget_for_io,
+  //   tailing, total_order_seek, auto_prefix_mode, prefix_same_as_start,
+  //   pin_data, adaptive_readahead, background_purge_on_iterator_cleanup,
+  //   auto_readahead_size, allow_unprepared_value, read_tier,
+  //   rate_limiter_priority, readahead_size, max_skippable_internal_keys and
+  //   value_size_soft_limit.
+  // Other fields (snapshots, timestamps, deadlines, callbacks and other
+  // pointers) are not recorded. See WriteQueryTraceRecord::GetWriteOptions()
+  // and GetQueryTraceRecord::GetReadOptions().
+  //
+  // Off by default because older RocksDB versions do not know these record
+  // fields: their release builds ignore them, their debug builds assert.
+  bool include_read_write_options = false;
 };
 
 // ImportColumnFamilyOptions is used by ImportColumnFamily()
 struct ImportColumnFamilyOptions {
   // Can be set to true to move the files instead of copying them.
   bool move_files = false;
+  // Like IngestExternalFileOptions::reject_too_old_file, using the
+  // `file_creation_time` from the import metadata, or from the file itself if
+  // the metadata does not have one. If any file is rejected, the import fails
+  // with Status::InvalidArgument.
+  bool reject_too_old_file = false;
 };
 
 // Options used with DB::GetApproximateSizes()
 struct SizeApproximationOptions {
+  // Controls sub-block size estimation for small ranges in block-based SST
+  // files. By default (kNone), SST size estimation uses only index-block
+  // boundaries, so a range contained within a single data block reports 0
+  // bytes and a range straddling one data-block boundary can report a full
+  // data block. Non-block-based SST formats fall back to the kNone estimate.
+  // Range-tombstone-only SSTs (`data_size == 0`) intentionally differ from
+  // kNone: non-empty overlapping ranges return the full file size (avoiding
+  // kNone's non-monotonic half-file drop at file boundaries), and empty ranges
+  // (`start == end`) return 0.
+  //
+  // When enabled, each overlapping block-based SST file independently refines
+  // its estimate when `start` and `end` map (by index separators) to the same
+  // data block, the last data block with `end` past the file or last index key,
+  // or two adjacent data blocks (Cases 1-3 in
+  // BlockBasedTable::ApproximateSizeSubBlock()). Files where one or more full
+  // data blocks lie between the start and end blocks (or starting at or before
+  // the second-to-last block with `end` past the file) keep the index-block
+  // estimate without reading data blocks (Case 4). Because the index-block
+  // estimate omits the partial head of the end block, moving `start` earlier
+  // across the 2-to-3-block boundary within one file can decrease that file's
+  // estimate by up to one end data block (e.g. when compression makes the
+  // newly entered start block smaller on disk than the omitted head of the end
+  // block).
+  //
+  // Cost bound: each SST reads at most two boundary data blocks. Every
+  // overlapping L0 file can need this; in each non-empty lower level only the
+  // first and last overlapping files can, because intermediate files lie fully
+  // inside the range. One range therefore performs at most
+  // `2 * (overlapping L0 files + 2 * non-empty lower levels)` data-block
+  // lookups. An SST where one or more full data blocks lie between the bounds
+  // reads none.
+  //
+  // Both non-kNone modes consult the block cache (recording normal block-cache
+  // hit/miss statistics) and set `fill_cache = false` for data-block reads so
+  // estimation does not insert the data blocks it reads into the block cache
+  // (a temporary placeholder entry may still be charged while a block is
+  // inspected). A single non-cache-miss data-block read or corruption error
+  // (in either kBlockCacheOnly or kReadDataBlocks) fails the entire
+  // GetApproximateSizes() call and leaves `sizes` unspecified. If
+  // `files_size_error_margin > 0` and its shortcut condition holds, the error-
+  // margin shortcut takes precedence over `sub_block_estimation_mode`.
+  enum class SubBlockEstimationMode : uint8_t {
+    // Use index-block boundaries only (no data-block access).
+    kNone = 0,
+    // Refine eligible per-SST ranges by seeking within boundary data blocks
+    // already in the block cache. Never performs storage I/O for data blocks
+    // (index-block reads or table opens may still do I/O, as with kNone);
+    // falls back to the index-block estimate on a data-block cache miss.
+    // Non-cache-miss data-block errors (e.g. a corrupted cached block) fail
+    // the call and leave `sizes` unspecified.
+    kBlockCacheOnly = 1,
+    // Like kBlockCacheOnly, but may read and decompress boundary data blocks
+    // from storage on a block-cache miss (with fill_cache = false, so repeated
+    // calls on cold ranges re-read those blocks). A single non-OK data-block
+    // read or corruption error fails the entire GetApproximateSizes() call, and
+    // `sizes` is unspecified on error.
+    kReadDataBlocks = 2,
+  };
+
   // Defines whether the returned size should include the recently written
   // data in the memtables. If set to false, at least one of include_files or
   // include_blob_files must be true.
@@ -3113,18 +3660,12 @@ struct SizeApproximationOptions {
   // If set to false, at least one of include_memtables or include_blob_files
   // must be true.
   bool include_files = true;
-  // Defines whether the returned size should include an approximation of
-  // blob file data in the key range. When enabled, the total blob file size
-  // is prorated by the ratio of SST data in the range to the total SST data:
-  //
-  //   blob_size_in_range ~= total_blob_size * (sst_in_range / total_sst)
-  //
-  // Limitations of this approximation:
-  // - Assumes blob data is distributed proportionally to SST data, which
-  //   may not hold if blob value sizes vary significantly across keys.
-  // - If there are no SST files (all data in memtables), the blob size
-  //   contribution will be 0 even if blob files exist on disk.
-  // Default: false (for backward compatibility).
+  // Include an approximation of separate blob-file bytes attributable to the
+  // key range. By default, the total physical blob-file size is prorated by
+  // the range's share of SST bytes. This assumes that blob bytes are
+  // distributed in proportion to SST bytes, which can be inaccurate when
+  // blob value sizes vary across key ranges. Set allow_expensive_query for
+  // per-file attribution. Default: false.
   bool include_blob_files = false;
   // When approximating the files total size that is used to store a keys range
   // using DB::GetApproximateSizes, allow approximation with an error margin of
@@ -3136,6 +3677,27 @@ struct SizeApproximationOptions {
   // If the value is non-positive - a more precise yet more CPU intensive
   // estimation is performed.
   double files_size_error_margin = -1.0;
+  // Allow estimation methods that can be much more expensive in exchange for
+  // accuracy: work, and possibly synchronous I/O, proportional to the number
+  // of SSTs in the column family, regardless of the requested ranges' sizes.
+  // Currently this only affects include_blob_files: every SST is visited,
+  // and table properties may be read for SSTs whose blob reference counts
+  // are not already in memory. Blob bytes are attributed using these counts
+  // and the estimated fraction of each SST in the range. SSTs that do not
+  // record blob reference counts (written by older versions, or by table
+  // formats other than block-based), or whose properties cannot be read,
+  // share the remaining live blob bytes in proportion to their SST bytes.
+  // Bytes left unreferenced after SST removal are distributed over ranges
+  // that still reference blobs. The estimate includes garbage and file
+  // overhead, so partitioning the key space approximately accounts for all
+  // live blob files. Garbage is not charged to the range that created it.
+  // Within each SST the distribution remains approximate, and superseded
+  // key versions can be counted more than once. Blob references still in
+  // memtables and blobs embedded in SSTs are excluded. Default: false.
+  bool allow_expensive_query = false;
+  // Sub-block size estimation mode for small SST ranges.
+  SubBlockEstimationMode sub_block_estimation_mode =
+      SubBlockEstimationMode::kNone;
 };
 
 struct CompactionServiceOptionsOverride {
@@ -3146,7 +3708,30 @@ struct CompactionServiceOptionsOverride {
   std::shared_ptr<MergeOperator> merge_operator = nullptr;
   const CompactionFilter* compaction_filter = nullptr;
   std::shared_ptr<CompactionFilterFactory> compaction_filter_factory = nullptr;
+  // If not set, the worker uses the prefix extractor from the primary's OPTIONS
+  // file (or from `options_map`), so that output files get the same prefix
+  // filters as files compacted on the primary. That holds only if the worker
+  // can create that extractor: one that is not registered with the worker's
+  // object registry, such as a custom SliceTransform, loads as null, and
+  // OpenAndCompact() logs a warning and writes the output files without a
+  // prefix filter. Set "prefix_extractor" to "nullptr" in `options_map` to
+  // compact without a prefix extractor.
   std::shared_ptr<const SliceTransform> prefix_extractor = nullptr;
+  // If null, the column family uses the table factory loaded from the OPTIONS
+  // file the primary referenced when it scheduled the compaction. That file is
+  // only guaranteed to see the result of DB::SetOptions() calls that have
+  // returned. In fact, a compaction that SetOptions() itself triggers can
+  // reference the previous OPTIONS file.
+  // As with other options in that file, table options the worker's RocksDB
+  // does not know are ignored only if a newer RocksDB wrote the file.
+  // OpenAndCompact() returns NotSupported if it cannot create the table factory
+  // or a component of it, such as a filter_policy, because it is not
+  // registered with the worker's object registry. Built-in components are
+  // always registered. A component the table factory replaces with its default
+  // instead, such as a BlockBasedTable flush_block_policy_factory, is not
+  // detected. OpenAndCompact() returns these errors without writing a result,
+  // so the primary sees a failed remote compaction rather than a fallback to
+  // local compaction. With paranoid_checks, that is a fatal background error.
   std::shared_ptr<TableFactory> table_factory;
   std::shared_ptr<SstPartitionerFactory> sst_partitioner_factory = nullptr;
 
@@ -3178,6 +3763,13 @@ struct CompactionServiceOptionsOverride {
 struct OpenAndCompactOptions {
   // Allows cancellation of an in-progress compaction.
   std::atomic<bool>* canceled = nullptr;
+
+  // Maximum number of times to retry opening the source DB as a secondary
+  // after the initial attempt fails because CURRENT or MANIFEST was replaced
+  // concurrently. A value of zero disables retries.
+  //
+  // Default: 2
+  uint32_t max_secondary_open_retries = 2;
 
   // EXPERIMENTAL
   //

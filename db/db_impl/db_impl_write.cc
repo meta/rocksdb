@@ -29,6 +29,16 @@ namespace ROCKSDB_NAMESPACE {
 
 namespace {
 
+// The write options a grouped writer was made with, for the query trace.
+TracedWriteOptions TracedOptionsOf(const WriteThread::Writer& writer) {
+  TracedWriteOptions options;
+  options.sync = writer.sync;
+  options.disable_wal = writer.disable_wal;
+  options.no_slowdown = writer.no_slowdown;
+  options.rate_limiter_priority = writer.rate_limiter_priority;
+  return options;
+}
+
 class BlobWriteRollbackGuard {
  public:
   explicit BlobWriteRollbackGuard(
@@ -86,7 +96,7 @@ class PutEntityFastPathWriteCallback final : public WriteCallback {
 // Convenience methods
 Status DBImpl::Put(const WriteOptions& o, ColumnFamilyHandle* column_family,
                    const Slice& key, const Slice& val) {
-  const Status s = FailIfCfHasTs(column_family);
+  Status s = FailIfCfHasTs(column_family);
   if (!s.ok()) {
     return s;
   }
@@ -95,7 +105,7 @@ Status DBImpl::Put(const WriteOptions& o, ColumnFamilyHandle* column_family,
 
 Status DBImpl::Put(const WriteOptions& o, ColumnFamilyHandle* column_family,
                    const Slice& key, const Slice& ts, const Slice& val) {
-  const Status s = FailIfTsMismatchCf(column_family, ts);
+  Status s = FailIfTsMismatchCf(column_family, ts);
   if (!s.ok()) {
     return s;
   }
@@ -105,7 +115,7 @@ Status DBImpl::Put(const WriteOptions& o, ColumnFamilyHandle* column_family,
 Status DBImpl::PutEntity(const WriteOptions& options,
                          ColumnFamilyHandle* column_family, const Slice& key,
                          const WideColumns& columns) {
-  const Status s = FailIfCfHasTs(column_family);
+  Status s = FailIfCfHasTs(column_family);
   if (!s.ok()) {
     return s;
   }
@@ -121,7 +131,7 @@ Status DBImpl::PutEntity(const WriteOptions& options, const Slice& key,
   }
 
   for (const AttributeGroup& ag : attribute_groups) {
-    const Status s = FailIfCfHasTs(ag.column_family());
+    Status s = FailIfCfHasTs(ag.column_family());
     if (!s.ok()) {
       return s;
     }
@@ -131,7 +141,7 @@ Status DBImpl::PutEntity(const WriteOptions& options, const Slice& key,
 
 Status DBImpl::Merge(const WriteOptions& o, ColumnFamilyHandle* column_family,
                      const Slice& key, const Slice& val) {
-  const Status s = FailIfCfHasTs(column_family);
+  Status s = FailIfCfHasTs(column_family);
   if (!s.ok()) {
     return s;
   }
@@ -145,7 +155,7 @@ Status DBImpl::Merge(const WriteOptions& o, ColumnFamilyHandle* column_family,
 
 Status DBImpl::Merge(const WriteOptions& o, ColumnFamilyHandle* column_family,
                      const Slice& key, const Slice& ts, const Slice& val) {
-  const Status s = FailIfTsMismatchCf(column_family, ts);
+  Status s = FailIfTsMismatchCf(column_family, ts);
   if (!s.ok()) {
     return s;
   }
@@ -154,7 +164,7 @@ Status DBImpl::Merge(const WriteOptions& o, ColumnFamilyHandle* column_family,
 
 Status DBImpl::Delete(const WriteOptions& write_options,
                       ColumnFamilyHandle* column_family, const Slice& key) {
-  const Status s = FailIfCfHasTs(column_family);
+  Status s = FailIfCfHasTs(column_family);
   if (!s.ok()) {
     return s;
   }
@@ -164,7 +174,7 @@ Status DBImpl::Delete(const WriteOptions& write_options,
 Status DBImpl::Delete(const WriteOptions& write_options,
                       ColumnFamilyHandle* column_family, const Slice& key,
                       const Slice& ts) {
-  const Status s = FailIfTsMismatchCf(column_family, ts);
+  Status s = FailIfTsMismatchCf(column_family, ts);
   if (!s.ok()) {
     return s;
   }
@@ -174,7 +184,7 @@ Status DBImpl::Delete(const WriteOptions& write_options,
 Status DBImpl::SingleDelete(const WriteOptions& write_options,
                             ColumnFamilyHandle* column_family,
                             const Slice& key) {
-  const Status s = FailIfCfHasTs(column_family);
+  Status s = FailIfCfHasTs(column_family);
   if (!s.ok()) {
     return s;
   }
@@ -184,7 +194,7 @@ Status DBImpl::SingleDelete(const WriteOptions& write_options,
 Status DBImpl::SingleDelete(const WriteOptions& write_options,
                             ColumnFamilyHandle* column_family, const Slice& key,
                             const Slice& ts) {
-  const Status s = FailIfTsMismatchCf(column_family, ts);
+  Status s = FailIfTsMismatchCf(column_family, ts);
   if (!s.ok()) {
     return s;
   }
@@ -194,7 +204,7 @@ Status DBImpl::SingleDelete(const WriteOptions& write_options,
 Status DBImpl::DeleteRange(const WriteOptions& write_options,
                            ColumnFamilyHandle* column_family,
                            const Slice& begin_key, const Slice& end_key) {
-  const Status s = FailIfCfHasTs(column_family);
+  Status s = FailIfCfHasTs(column_family);
   if (!s.ok()) {
     return s;
   }
@@ -205,7 +215,7 @@ Status DBImpl::DeleteRange(const WriteOptions& write_options,
                            ColumnFamilyHandle* column_family,
                            const Slice& begin_key, const Slice& end_key,
                            const Slice& ts) {
-  const Status s = FailIfTsMismatchCf(column_family, ts);
+  Status s = FailIfTsMismatchCf(column_family, ts);
   if (!s.ok()) {
     return s;
   }
@@ -380,15 +390,26 @@ Status DBImpl::IngestWBWIAsMemtable(
 
   // Switch memtable and add WBWIMemTables
   Status s;
+  const bool defer_wbm_accounting_refresh =
+      immutable_db_options_.atomic_flush && cfds.size() > 1;
+  bool switch_attempted = false;
   for (size_t i = 0; i < cfds.size(); ++i) {
     WriteContext write_context;
+    switch_attempted = true;
     // TODO: not switch on empty memtable, may need to update metadata
     //   like NextLogNumber(), earliest_seqno and memtable id.
     if (i < memtables.size()) {
-      s = SwitchMemtable(cfds[i], &write_context, memtables[i],
-                         last_seqno_after_ingest);
+      s = defer_wbm_accounting_refresh
+              ? SwitchMemtableImpl(cfds[i], &write_context, memtables[i],
+                                   last_seqno_after_ingest,
+                                   false /* refresh_wbm_accounting */)
+              : SwitchMemtable(cfds[i], &write_context, memtables[i],
+                               last_seqno_after_ingest);
     } else {
-      s = SwitchMemtable(cfds[i], &write_context);
+      s = defer_wbm_accounting_refresh
+              ? SwitchMemtableImpl(cfds[i], &write_context, nullptr, 0,
+                                   false /* refresh_wbm_accounting */)
+              : SwitchMemtable(cfds[i], &write_context);
     }
     if (!s.ok()) {
       // SwitchMemtable() can only fail if a new WAL is to be created, this
@@ -419,6 +440,9 @@ Status DBImpl::IngestWBWIAsMemtable(
       }
       break;
     }
+  }
+  if (defer_wbm_accounting_refresh && switch_attempted) {
+    UpdateWBMAccountingAfterMemtableSwitch(true /* refresh_now */);
   }
   for (size_t i = 0; i < cfds.size(); ++i) {
     if (cfds[i]->UnrefAndTryDelete()) {
@@ -615,6 +639,9 @@ Status DBImpl::MaybeTransformBatchForBlobDirectWrite(
   Status s = BlobWriteBatchTransformer::TransformBatch(
       write_options, *batch, transformed_storage, partition_mgr_provider,
       settings_provider, &transformed, &batch_managers, &batch_rollbacks);
+  blob_direct_write_ctx->rollback_infos.insert(
+      blob_direct_write_ctx->rollback_infos.end(), batch_rollbacks.begin(),
+      batch_rollbacks.end());
   if (!s.ok()) {
     return s;
   }
@@ -622,9 +649,6 @@ Status DBImpl::MaybeTransformBatchForBlobDirectWrite(
     *batch = transformed_storage;
     blob_direct_write_ctx->touched_managers.insert(batch_managers.begin(),
                                                    batch_managers.end());
-    blob_direct_write_ctx->rollback_infos.insert(
-        blob_direct_write_ctx->rollback_infos.end(), batch_rollbacks.begin(),
-        batch_rollbacks.end());
   }
   return Status::OK();
 }
@@ -911,13 +935,15 @@ Status DBImpl::WriteImpl(
     return Status::InvalidArgument(
         "`WriteOptions::protection_bytes_per_key` must be zero or eight");
   } else if (write_options.disableWAL &&
-             immutable_db_options_.recycle_log_file_num > 0 &&
+             immutable_db_options_.recycle_log_file_num > 0 && seq_per_batch_ &&
              !(two_write_queues_ && disable_memtable)) {
     // Corruption detection in recycled WALs relies on sequential sequence
-    // numbers, but WritePreparedTxnDB uses disableWAL internally for split
-    // writes
+    // numbers. MaybeAddWalSeqnoGapFiller() bridges gaps left by disableWAL
+    // writes, except with seq_per_batch_ (WritePrepared and WriteUnprepared).
+    // WritePreparedTxnDB still uses disableWAL internally for split writes.
     return Status::InvalidArgument(
-        "WriteOptions::disableWAL option is not supported if "
+        "WriteOptions::disableWAL option is not supported with WritePrepared "
+        "or WriteUnprepared transactions if "
         "DBOptions::recycle_log_file_num > 0");
   }
   WriteBatch* trace_batch =
@@ -935,7 +961,8 @@ Status DBImpl::WriteImpl(
       // efficient to trace here than to add latency to a phase of the log/apply
       // pipeline.
       // TODO: maybe handle the tracing status?
-      tracer_->Write(trace_batch).PermitUncheckedError();
+      tracer_->Write(trace_batch, TracedWriteOptions(write_options))
+          .PermitUncheckedError();
     }
   }
   if (write_options.sync && write_options.disableWAL) {
@@ -1201,6 +1228,11 @@ Status DBImpl::WriteImpl(
   IOStatus io_s;
   Status pre_release_cb_status;
   size_t seq_inc = 0;
+  uint64_t wal_write_number = 0;
+  CurrentWALState current_wal_state = CurrentWALState::kMayHaveLostRecords;
+  // Set when the group's WAL record was written, but a later step failed
+  // before the memtable insert. See the use below.
+  bool wal_written_without_memtable_insert = false;
   if (status.ok()) {
     if (deferred_put_entities != nullptr) {
       my_batch->Clear();
@@ -1300,9 +1332,11 @@ Status DBImpl::WriteImpl(
           if (wbwi && !ingest_wbwi_for_commit) {
             // for transaction write, tracer only needs the commit marker which
             // is in writer->batch
-            tracer_->Write(wbwi->GetWriteBatch()).PermitUncheckedError();
+            tracer_->Write(wbwi->GetWriteBatch(), TracedOptionsOf(*writer))
+                .PermitUncheckedError();
           } else {
-            tracer_->Write(writer->trace_batch).PermitUncheckedError();
+            tracer_->Write(writer->trace_batch, TracedOptionsOf(*writer))
+                .PermitUncheckedError();
           }
         }
       }
@@ -1362,15 +1396,21 @@ Status DBImpl::WriteImpl(
     if (!two_write_queues_) {
       if (status.ok() && !write_options.disableWAL) {
         assert(wal_context.wal_file_number_size);
+        wal_write_number = wal_context.wal_file_number_size->number;
         wal_context.prev_size = wal_context.writer->file()->GetFileSize();
         PERF_TIMER_GUARD(write_wal_time);
         io_s = WriteGroupToWAL(write_group, wal_context.writer, wal_used,
                                wal_context.need_wal_sync,
                                wal_context.need_wal_dir_sync, last_sequence + 1,
-                               *wal_context.wal_file_number_size);
+                               seq_inc, *wal_context.wal_file_number_size,
+                               &current_wal_state);
       }
     } else {
       if (status.ok() && !write_options.disableWAL) {
+        // cur_wal_number_ changes only in write_thread_, and this thread is
+        // the leader of write_thread_. So the group's record goes to the WAL
+        // cur_wal_number_.
+        wal_write_number = cur_wal_number_;
         PERF_TIMER_GUARD(write_wal_time);
         // LastAllocatedSequence is increased inside WriteToWAL under
         // wal_write_mutex_ to ensure ordered events in WAL
@@ -1401,17 +1441,23 @@ Status DBImpl::WriteImpl(
         InstrumentedMutexLock l(&mutex_);
         // TODO: plumb Env::IOActivity, Env::IOPriority
         const ReadOptions read_options;
-        status = ApplyWALToManifest(read_options, write_options, &synced_wals);
+        status = ApplyWALToManifestAfterWALWrite(
+            read_options, write_options, &synced_wals, wal_write_number,
+            current_sequence, last_sequence);
       }
 
       // Requesting sync with two_write_queues_ is expected to be very rare. We
       // hence provide a simple implementation that is not necessarily
-      // efficient.
+      // efficient. It does what FlushWAL(true) or SyncWAL() does, but a failed
+      // MANIFEST commit of the synced WAL sizes is handled like the commit
+      // above.
       if (status.ok() && two_write_queues_) {
         if (manual_wal_flush_) {
-          status = FlushWAL(true);
-        } else {
-          status = SyncWAL();
+          status = FlushWAL(WriteOptions(), /*sync=*/false);
+        }
+        if (status.ok()) {
+          status = SyncWALAndApplyToManifest(wal_write_number, current_sequence,
+                                             last_sequence);
         }
       }
     }
@@ -1445,6 +1491,15 @@ Status DBImpl::WriteImpl(
           next_sequence += WriteBatchInternal::Count(writer->batch);
         }
       }
+    }
+
+    if (!two_write_queues_ && !write_options.disableWAL && io_s.ok() &&
+        !status.ok()) {
+      // The WAL write succeeded, but a later step failed, for example the
+      // MANIFEST commit of the synced WAL sizes in
+      // ApplyWALToManifestAfterWALWrite(). The group skips the memtable
+      // insert, but its record stays in the WAL.
+      wal_written_without_memtable_insert = true;
     }
 
     if (status.ok()) {
@@ -1486,7 +1541,9 @@ Status DBImpl::WriteImpl(
 
   if (!io_s.ok()) {
     // Check WriteToWAL status
-    WALIOStatusCheck(io_s);
+    TEST_SYNC_POINT_CALLBACK("DBImpl::WriteImpl:BeforeWALIOStatusCheck", &io_s);
+    WALIOStatusCheck(io_s, current_wal_state, wal_write_number, last_sequence,
+                     last_sequence + 1 - seq_inc);
   }
   if (!w.CallbackFailed()) {
     if (!io_s.ok()) {
@@ -1553,6 +1610,18 @@ Status DBImpl::WriteImpl(
             "DBImpl::WriteImpl:AfterWBWIIngestBeforeSetLastSequence:resume");
         versions_->SetLastSequence(last_sequence);
       }
+    } else if (wal_written_without_memtable_insert) {
+      // The failed group's record is in the WAL with the sequence numbers up
+      // to last_sequence. Publish them anyway, so that, while the DB stays
+      // open, a later group does not write the same sequence numbers to a WAL.
+      // If two WAL records share sequence numbers, WAL replay either fails
+      // ("Sequence number is being set backwards") or gives two entries the
+      // same sequence number. No memtable holds these sequence numbers, so they
+      // become a gap. A reopen that replays this WAL before recovery retires it
+      // can still recover the failed group. Only the single write queue needs
+      // this: the pipelined write path and two_write_queues take the sequence
+      // numbers before the WAL write.
+      versions_->SetLastSequence(last_sequence);
     }
     if (!w.status.ok()) {
       if (wal_context.prev_size < SIZE_MAX) {
@@ -1636,7 +1705,8 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
               continue;
             }
             // TODO: maybe handle the tracing status?
-            tracer_->Write(writer->trace_batch).PermitUncheckedError();
+            tracer_->Write(writer->trace_batch, TracedOptionsOf(*writer))
+                .PermitUncheckedError();
           }
         }
       }
@@ -1657,6 +1727,7 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
 
     IOStatus io_s;
     io_s.PermitUncheckedError();  // Allow io_s to be uninitialized
+    CurrentWALState current_wal_state = CurrentWALState::kMayHaveLostRecords;
 
     if (w.status.ok() && !write_options.disableWAL) {
       PERF_TIMER_GUARD(write_wal_time);
@@ -1673,13 +1744,14 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
       io_s = WriteGroupToWAL(wal_write_group, wal_context.writer, wal_used,
                              wal_context.need_wal_sync,
                              wal_context.need_wal_dir_sync, current_sequence,
-                             wal_file_number_size);
+                             total_count, wal_file_number_size,
+                             &current_wal_state);
       w.status = io_s;
     }
 
     if (!io_s.ok()) {
       // Check WriteToWAL status
-      WALIOStatusCheck(io_s);
+      WALIOStatusCheck(io_s, current_wal_state);
     } else if (!w.CallbackFailed()) {
       WriteStatusCheck(w.status);
     }
@@ -1698,7 +1770,10 @@ Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
       InstrumentedMutexLock l(&mutex_);
       // TODO: plumb Env::IOActivity, Env::IOPriority
       const ReadOptions read_options;
-      w.status = ApplyWALToManifest(read_options, write_options, &synced_wals);
+      w.status = ApplyWALToManifestAfterWALWrite(
+          read_options, write_options, &synced_wals,
+          wal_context.wal_file_number_size->number, current_sequence,
+          current_sequence + total_count - 1);
     }
     write_thread_.ExitAsBatchGroupLeader(wal_write_group, w.status);
   }
@@ -1921,7 +1996,8 @@ Status DBImpl::WriteImplWALOnly(
           continue;
         }
         // TODO: maybe handle the tracing status?
-        tracer_->Write(writer->trace_batch).PermitUncheckedError();
+        tracer_->Write(writer->trace_batch, TracedOptionsOf(*writer))
+            .PermitUncheckedError();
       }
     }
   }
@@ -1971,7 +2047,7 @@ Status DBImpl::WriteImplWALOnly(
     // This error checking and return is moved up to avoid using uninitialized
     // last_sequence.
     if (!io_s.ok()) {
-      WALIOStatusCheck(io_s);
+      WALIOStatusCheck(io_s, CurrentWALState::kMayHaveLostRecords);
       write_thread->ExitAsBatchGroupLeader(write_group, status);
       return status;
     }
@@ -2027,9 +2103,17 @@ Status DBImpl::WriteImplWALOnly(
     }
   }
   if (publish_last_seq == kDoPublishLastSeq) {
-    versions_->SetLastSequence(last_sequence + seq_inc);
     // Currently we only use kDoPublishLastSeq in unordered_write
     assert(immutable_db_options_.unordered_write);
+    // With a separately published sequence (WritePrepared), a failed write
+    // must not advance LastSequence(): its pre-release callbacks did not run,
+    // so its sequence numbers are neither prepared nor published. The next
+    // DB::Resume(), file ingestion or import advances both over them (see
+    // VersionSet::SyncLastAndPublishedSequenceWithAllocated()); before that, a
+    // later write group can move LastSequence() past them.
+    if (status.ok() || last_seq_same_as_publish_seq_) {
+      versions_->SetLastSequence(last_sequence + seq_inc);
+    }
   }
   if (immutable_db_options_.unordered_write && status.ok()) {
     pending_memtable_writes_ += memtable_write_cnt;
@@ -2069,20 +2153,74 @@ void DBImpl::WriteStatusCheck(const Status& status) {
   }
 }
 
-void DBImpl::WALIOStatusCheck(const IOStatus& io_status) {
+void DBImpl::WALIOStatusCheck(const IOStatus& io_status,
+                              CurrentWALState current_wal_state,
+                              uint64_t failed_wal_number,
+                              SequenceNumber failed_wal_sequence,
+                              SequenceNumber failed_wal_sequence_start) {
   // Is setting bg_error_ enough here?  This will at least stop
   // compaction and fail any further writes.
-  if ((immutable_db_options_.paranoid_checks && !io_status.ok() &&
-       !io_status.IsBusy() && !io_status.IsIncomplete()) ||
-      io_status.IsIOFenced()) {
+  if (WALErrorBecomesBGError(io_status)) {
     mutex_.Lock();
+    // Mark only a failure that may have lost records of the current WAL.
+    // FlushWAL() writes only the current WAL. A closed WAL had its buffer
+    // written at the memtable switch that closed it, so a failed sync or
+    // close of a closed WAL drops no buffered records and must not block
+    // FlushWAL() on the healthy current WAL. SyncWAL(), the flush that syncs
+    // closed WALs, and a write with sync=true can fail on a closed WAL. A
+    // write with sync=true can also fail at the WAL directory fsync, after its
+    // WAL files were written and synced. The caller reports such failures as
+    // CurrentWALState::kHealthy. A WAL that was current when the caller
+    // started can be closed by now, so also compare failed_wal_number (0
+    // means the current WAL). The DB mutex is held, so cur_wal_number_ can be
+    // read here.
+    if (immutable_db_options_.manual_wal_flush &&
+        current_wal_state != CurrentWALState::kHealthy &&
+        (failed_wal_number == 0 || failed_wal_number >= cur_wal_number_)) {
+      error_handler_.MarkManualWALWriteFailed();
+    }
     // Maybe change the return status to void?
-    error_handler_.SetBGError(io_status, BackgroundErrorReason::kWriteCallback,
-                              /*wal_related=*/true);
+    if (io_status.IsIOError() && !io_status.IsIOFenced()) {
+      DBRecoverContext context;
+      context.failed_wal_sequence = failed_wal_sequence;
+      context.failed_wal_sequence_start = failed_wal_sequence_start;
+      const uint64_t resolved_failed_wal_number =
+          failed_wal_number != 0 ? failed_wal_number : cur_wal_number_;
+      if (io_status.GetScope() == IOStatus::IOErrorScope::kIOErrorScopeFile) {
+        context.failed_wal_number = resolved_failed_wal_number;
+        if (failed_wal_sequence_start != 0 &&
+            failed_wal_sequence_start <= failed_wal_sequence) {
+          // Successful live resumption deliberately omits this write from the
+          // database even if the physical WAL record is complete. Keep a
+          // DB-lifetime fence so TransactionLogIterator does not expose it.
+          wal_manager_.RecordIndeterminateWriteSequence(
+              resolved_failed_wal_number, failed_wal_sequence_start,
+              failed_wal_sequence);
+        }
+        ExtendWALRecoveryCutoff(context.failed_wal_number);
+      }
+      error_handler_.SetBGError(io_status,
+                                BackgroundErrorReason::kWriteCallback,
+                                /*wal_related=*/true, context);
+    } else {
+      error_handler_.SetBGError(io_status,
+                                BackgroundErrorReason::kWriteCallback,
+                                /*wal_related=*/true);
+    }
     mutex_.Unlock();
   } else {
     // Force writable file to be continue writable.
     logs_.back().writer->file()->reset_seen_error();
+  }
+}
+
+void DBImpl::ExtendWALRecoveryCutoff(uint64_t failed_wal_number) {
+  assert(failed_wal_number != 0);
+  uint64_t current = wal_recovery_cutoff_.load(std::memory_order_relaxed);
+  while (current < failed_wal_number &&
+         !wal_recovery_cutoff_.compare_exchange_weak(
+             current, failed_wal_number, std::memory_order_release,
+             std::memory_order_relaxed)) {
   }
 }
 
@@ -2096,6 +2234,53 @@ void DBImpl::HandleMemTableInsertFailure(const Status& status) {
   assert(!error_handler_.IsBGWorkStopped());
   error_handler_.SetBGError(status, BackgroundErrorReason::kMemTable);
   mutex_.Unlock();
+}
+
+Status DBImpl::ApplyWALToManifestAfterWALWrite(
+    const ReadOptions& read_options, const WriteOptions& write_options,
+    VersionEdit* synced_wals, uint64_t wal_number,
+    SequenceNumber first_sequence, SequenceNumber last_sequence) {
+  mutex_.AssertHeld();
+  Status status = versions_->LogAndApplyToDefaultColumnFamily(
+      read_options, write_options, synced_wals, &mutex_,
+      directories_.GetDbDir());
+  TEST_SYNC_POINT_CALLBACK(
+      "DBImpl::ApplyWALToManifestAfterWALWrite:AfterLogAndApply", &status);
+  if (status.ok()) {
+    return status;
+  }
+  // Without a background error, writes would continue in the WAL that holds
+  // the failed record. Get() would not return the failed write, but a reopen
+  // would replay it. For a batch that spans column families, a flush of only
+  // some of them would make the reopen bring back only part of the batch.
+  // With the error, writes stop. Its severity comes from the existing rules
+  // for BackgroundErrorReason::kManifestWrite in ErrorHandler. If the severity
+  // allows recovery (automatic, or by DB::Resume()), the recovery flushes
+  // every column family and switches to a new WAL, so the failed write never
+  // comes back. Otherwise the DB stays stopped until it is reopened, and the
+  // reopen replays the whole failed write.
+  //
+  // Report the MANIFEST IO error when there is one, as ApplyWALToManifest()
+  // does. Otherwise report the commit status, for example when another edit
+  // in the same MANIFEST group commit failed before the MANIFEST write and
+  // io_status() stayed OK. This function does not call ApplyWALToManifest(),
+  // so that one failure sets the background error only once.
+  const IOStatus manifest_io_status = versions_->io_status();
+  if (manifest_io_status.IsIOError()) {
+    error_handler_.SetBGError(manifest_io_status,
+                              BackgroundErrorReason::kManifestWrite);
+  } else {
+    error_handler_.SetBGError(status, BackgroundErrorReason::kManifestWrite);
+  }
+  // A WAL iterator from GetUpdatesSince() stops before the failed record, as
+  // after a file-scoped WAL write error. This fence lasts while the DB is open.
+  // Every caller passes the number of the WAL that the group wrote to.
+  assert(wal_number != 0);
+  if (wal_number != 0 && first_sequence <= last_sequence) {
+    wal_manager_.RecordIndeterminateWriteSequence(wal_number, first_sequence,
+                                                  last_sequence);
+  }
+  return status;
 }
 
 Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
@@ -2127,14 +2312,11 @@ Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
   }
 
   if (UNLIKELY(status.ok() && write_buffer_manager_->ShouldFlush())) {
-    // Before a new memtable is added in SwitchMemtable(),
-    // write_buffer_manager_->ShouldFlush() will keep returning true. If another
-    // thread is writing to another DB with the same write buffer, they may also
-    // be flushed. We may end up with flushing much more DBs than needed. It's
-    // suboptimal but still correct.
-    InstrumentedMutexLock l(&mutex_);
-    WaitForPendingWrites();
-    status = HandleWriteBufferManagerFlush(write_context);
+    if (write_buffer_manager_->TryAcquireLocalFlush()) {
+      InstrumentedMutexLock l(&mutex_);
+      WaitForPendingWrites();
+      status = HandleWriteBufferManagerFlush(write_context);
+    }
   }
 
   if (UNLIKELY(status.ok() && !trim_history_scheduler_.Empty())) {
@@ -2178,7 +2360,7 @@ Status DBImpl::PreprocessWrite(const WriteOptions& write_options,
       status = Status::Incomplete("Write stall");
     } else {
       InstrumentedMutexLock l(&mutex_);
-      WriteBufferManagerStallWrites();
+      status = WriteBufferManagerStallWrites(write_context);
     }
   }
   InstrumentedMutexLock l(&wal_write_mutex_);
@@ -2264,7 +2446,7 @@ IOStatus DBImpl::WriteToWAL(const WriteBatch& merged_batch,
                             log::Writer* log_writer, uint64_t* wal_used,
                             uint64_t* log_size,
                             WalFileNumberSize& wal_file_number_size,
-                            SequenceNumber sequence) {
+                            SequenceNumber sequence, size_t seq_inc) {
   assert(log_size != nullptr);
 
   Slice log_entry = WriteBatchInternal::Contents(&merged_batch);
@@ -2287,10 +2469,21 @@ IOStatus DBImpl::WriteToWAL(const WriteBatch& merged_batch,
   }
   IOStatus io_s = log_writer->MaybeAddUserDefinedTimestampSizeRecord(
       write_options, versions_->GetColumnFamiliesTimestampSizeForRecord());
+  TEST_SYNC_POINT_CALLBACK(
+      "DBImpl::WriteToWAL:AfterMaybeAddUserDefinedTimestampSizeRecord", &io_s);
   if (!io_s.ok()) {
     return io_s;
   }
-  io_s = log_writer->AddRecord(write_options, log_entry, sequence);
+  if (UNLIKELY(log_writer->GetLastSeqnoRecorded() == 0)) {
+    // First WriteBatch in this WAL
+    io_s = MaybeAddWalSeqnoGapFiller(write_options, log_writer, sequence);
+  }
+  if (io_s.ok()) {
+    io_s = log_writer->AddRecord(write_options, log_entry, sequence);
+  }
+  TEST_SYNC_POINT_CALLBACK("DBImpl::WriteToWAL:AfterAddRecord", &io_s);
+  // After a failed write, what recovery will read back is unknown
+  next_seq_after_last_wal_record_ = io_s.ok() ? sequence + seq_inc : 0;
 
   if (UNLIKELY(needs_locking)) {
     wal_write_mutex_.Unlock();
@@ -2306,11 +2499,29 @@ IOStatus DBImpl::WriteToWAL(const WriteBatch& merged_batch,
   return io_s;
 }
 
+IOStatus DBImpl::MaybeAddWalSeqnoGapFiller(const WriteOptions& write_options,
+                                           log::Writer* log_writer,
+                                           SequenceNumber sequence) {
+  const SequenceNumber expected_seq = next_seq_after_last_wal_record_;
+  if (immutable_db_options_.recycle_log_file_num == 0 || seq_per_batch_ ||
+      expected_seq == 0 || expected_seq >= sequence) {
+    return IOStatus::OK();
+  }
+  WriteBatch filler;
+  WriteBatchInternal::SetSequence(&filler, expected_seq);
+  TEST_SYNC_POINT("DBImpl::MaybeAddWalSeqnoGapFiller:Add");
+  return log_writer->AddRecord(
+      write_options, WriteBatchInternal::Contents(&filler), expected_seq);
+}
+
 IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
                                  log::Writer* log_writer, uint64_t* wal_used,
                                  bool need_wal_sync, bool need_wal_dir_sync,
-                                 SequenceNumber sequence,
-                                 WalFileNumberSize& wal_file_number_size) {
+                                 SequenceNumber sequence, size_t seq_inc,
+                                 WalFileNumberSize& wal_file_number_size,
+                                 CurrentWALState* current_wal_state) {
+  assert(current_wal_state != nullptr);
+  *current_wal_state = CurrentWALState::kMayHaveLostRecords;
   IOStatus io_s;
   assert(!two_write_queues_);
   assert(!write_group.leader->disable_wal);
@@ -2341,7 +2552,7 @@ IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
   write_options.rate_limiter_priority =
       write_group.leader->rate_limiter_priority;
   io_s = WriteToWAL(*merged_batch, write_options, log_writer, wal_used,
-                    &log_size, wal_file_number_size, sequence);
+                    &log_size, wal_file_number_size, sequence, seq_inc);
   if (to_be_cached_state) {
     cached_recoverable_state_ = *to_be_cached_state;
     cached_recoverable_state_empty_ = false;
@@ -2379,8 +2590,14 @@ IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
         // and closed WAL that just needs to be recorded as synced in the
         // manifest.
         if (auto* f = log.writer->file()) {
-          io_s = f->Sync(opts, immutable_db_options_.use_fsync);
+          io_s =
+              immutable_db_options_.use_fsync ? f->Fsync(opts) : f->Sync(opts);
           if (!io_s.ok()) {
+            if (log.writer != log_writer) {
+              // A closed WAL failed. Its buffer was written when it was
+              // closed.
+              *current_wal_state = CurrentWALState::kHealthy;
+            }
             break;
           }
         }
@@ -2398,6 +2615,12 @@ IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
       io_s = directories_.GetWalDir()->FsyncWithDirOptions(
           IOOptions(), nullptr,
           DirFsyncOptions(DirFsyncOptions::FsyncReason::kNewFileSynced));
+      if (!io_s.ok()) {
+        // The WAL files were written and synced above, so the current WAL
+        // lost no records. The WAL directory stays marked as not synced, so
+        // the next WAL sync tries the directory fsync again.
+        *current_wal_state = CurrentWALState::kHealthy;
+      }
     }
   }
 
@@ -2467,7 +2690,7 @@ IOStatus DBImpl::ConcurrentWriteGroupToWAL(
   write_options.rate_limiter_priority =
       write_group.leader->rate_limiter_priority;
   io_s = WriteToWAL(*merged_batch, write_options, log_writer, wal_used,
-                    &log_size, wal_file_number_size, sequence);
+                    &log_size, wal_file_number_size, sequence, seq_inc);
   if (to_be_cached_state) {
     cached_recoverable_state_ = *to_be_cached_state;
     cached_recoverable_state_empty_ = false;
@@ -2671,13 +2894,23 @@ Status DBImpl::SwitchWAL(WriteContext* write_context) {
     nonmem_write_thread_.EnterUnbatched(&nonmem_w, &mutex_);
   }
 
+  const bool defer_wbm_accounting_refresh =
+      immutable_db_options_.atomic_flush && cfds.size() > 1;
+  bool switch_attempted = false;
   for (const auto cfd : cfds) {
     cfd->Ref();
-    status = SwitchMemtable(cfd, write_context);
+    switch_attempted = true;
+    status = defer_wbm_accounting_refresh
+                 ? SwitchMemtableImpl(cfd, write_context, nullptr, 0,
+                                      false /* refresh_wbm_accounting */)
+                 : SwitchMemtable(cfd, write_context);
     cfd->UnrefAndTryDelete();
     if (!status.ok()) {
       break;
     }
+  }
+  if (defer_wbm_accounting_refresh && switch_attempted) {
+    UpdateWBMAccountingAfterMemtableSwitch(true /* refresh_now */);
   }
   if (two_write_queues_) {
     nonmem_write_thread_.ExitUnbatched(&nonmem_w);
@@ -2722,25 +2955,17 @@ Status DBImpl::HandleWriteBufferManagerFlush(WriteContext* write_context) {
   if (immutable_db_options_.atomic_flush) {
     SelectColumnFamiliesForAtomicFlush(&cfds);
   } else {
-    ColumnFamilyData* cfd_picked = nullptr;
-    SequenceNumber seq_num_for_cf_picked = kMaxSequenceNumber;
-
-    for (auto cfd : *versions_->GetColumnFamilySet()) {
-      if (cfd->IsDropped()) {
-        continue;
-      }
-      if (!cfd->mem()->IsEmpty() && !cfd->imm()->IsFlushPendingOrRunning()) {
-        // We only consider flush on CFs with bytes in the mutable memtable,
-        // and no immutable memtables for which flush has yet to finish. If
-        // we triggered flush on CFs already trying to flush, we would risk
-        // creating too many immutable memtables leading to write stalls.
-        uint64_t seq = cfd->mem()->GetCreationSeq();
-        if (cfd_picked == nullptr || seq < seq_num_for_cf_picked) {
-          cfd_picked = cfd;
-          seq_num_for_cf_picked = seq;
-        }
-      }
-    }
+    const WriteBufferFlushPolicy policy = write_buffer_manager_->flush_policy();
+    // Cross-DB selection still flushes the largest CF within the chosen DB.
+    const bool flush_largest =
+        policy == WriteBufferFlushPolicy::kFlushLargest ||
+        policy == WriteBufferFlushPolicy::kFlushLargestAcrossDBs;
+    const bool include_waiting_immutable =
+        policy == WriteBufferFlushPolicy::kFlushLargestAcrossDBs;
+    const FlushableCFs flushable =
+        CollectFlushableCFs(include_waiting_immutable);
+    ColumnFamilyData* cfd_picked =
+        flush_largest ? flushable.largest : flushable.oldest;
     if (cfd_picked != nullptr) {
       cfds.push_back(cfd_picked);
     }
@@ -2760,12 +2985,17 @@ Status DBImpl::HandleWriteBufferManagerFlush(WriteContext* write_context) {
   if (two_write_queues_) {
     nonmem_write_thread_.EnterUnbatched(&nonmem_w, &mutex_);
   }
+  const bool defer_wbm_accounting_refresh =
+      immutable_db_options_.atomic_flush && cfds.size() > 1;
   for (const auto cfd : cfds) {
     if (cfd->mem()->IsEmpty()) {
       continue;
     }
     cfd->Ref();
-    status = SwitchMemtable(cfd, write_context);
+    status = defer_wbm_accounting_refresh
+                 ? SwitchMemtableImpl(cfd, write_context, nullptr, 0,
+                                      false /* refresh_wbm_accounting */)
+                 : SwitchMemtable(cfd, write_context);
     cfd->UnrefAndTryDelete();
     if (!status.ok()) {
       break;
@@ -2794,6 +3024,11 @@ Status DBImpl::HandleWriteBufferManagerFlush(WriteContext* write_context) {
       GenerateFlushRequest(cfds, FlushReason::kWriteBufferManager, &flush_req);
       EnqueuePendingFlush(flush_req);
     }
+  }
+  if (write_buffer_manager_->ShouldTrackFlushInitiator()) {
+    RefreshFlushableMemAccounting();
+  }
+  if (status.ok()) {
     MaybeScheduleFlushOrCompaction();
   }
   return status;
@@ -2861,9 +3096,12 @@ Status DBImpl::DelayWrite(uint64_t num_bytes, WriteThread& write_thread,
     }
 
     // Don't wait if there's a background error that is not pending recovery
-    // since recovery might never be attempted.
+    // since recovery might never be attempted. Don't wait once the DB is
+    // stopped either: its recovery flush needs the write queue this writer
+    // holds.
     while ((error_handler_.GetBGError().ok() ||
-            error_handler_.IsRecoveryInProgress()) &&
+            (error_handler_.IsRecoveryInProgress() &&
+             !error_handler_.IsDBStopped())) &&
            write_controller_.IsStopped() &&
            !shutting_down_.load(std::memory_order_relaxed)) {
       if (write_options.no_slowdown) {
@@ -2914,25 +3152,63 @@ Status DBImpl::DelayWrite(uint64_t num_bytes, WriteThread& write_thread,
 
 // REQUIRES: mutex_ is held
 // REQUIRES: this thread is currently at the front of the writer queue
-void DBImpl::WriteBufferManagerStallWrites() {
+Status DBImpl::WriteBufferManagerStallWrites(WriteContext* write_context) {
   mutex_.AssertHeld();
-  // First block future writer threads who want to add themselves to the queue
-  // of WriteThread.
-  write_thread_.BeginWriteStall();
-  mutex_.Unlock();
+  for (;;) {
+    // First block future writer threads who want to add themselves to the
+    // queue of WriteThread.
+    write_thread_.BeginWriteStall();
+    const bool hid_flush_initiator =
+        wbm_flush_initiator_ != nullptr &&
+        write_buffer_manager_->ShouldTrackFlushInitiator();
+    if (hid_flush_initiator) {
+      wbm_flush_initiator_->SetFlushable(false);
+    }
+    mutex_.Unlock();
 
-  // Change the state to State::Blocked.
-  static_cast<WBMStallInterface*>(wbm_stall_.get())
-      ->SetState(WBMStallInterface::State::BLOCKED);
-  // Then WriteBufferManager will add DB instance to its queue
-  // and block this thread by calling WBMStallInterface::Block().
-  write_buffer_manager_->BeginWriteStall(wbm_stall_.get());
-  wbm_stall_->Block();
+    WBMStallInterface* const stall =
+        static_cast<WBMStallInterface*>(wbm_stall_.get());
+    stall->SetState(WBMStallInterface::State::BLOCKED);
+    write_buffer_manager_->BeginWriteStall(wbm_stall_.get());
+    bool retry_local_flush = false;
+    if (write_buffer_manager_->ShouldTrackFlushInitiator()) {
+      for (;;) {
+        if (stall->BlockFor(
+                write_buffer_manager_->GetLocalFlushRetryMicros())) {
+          break;
+        }
+        if (write_buffer_manager_->TryAcquireLocalFlush(wbm_stall_.get())) {
+          write_buffer_manager_->RemoveDBFromQueue(wbm_stall_.get());
+          retry_local_flush = true;
+          break;
+        }
+      }
+    } else {
+      stall->Block();
+    }
 
-  mutex_.Lock();
-  // Stall has ended. Signal writer threads so that they can add
-  // themselves to the WriteThread queue for writes.
-  write_thread_.EndWriteStall();
+    mutex_.Lock();
+    // Allow this front writer to retry the manager-wide emergency lease. It
+    // must not let its write through while the hard limit is still exceeded.
+    write_thread_.EndWriteStall();
+    // Restore the state hidden by this stall even if the runtime policy
+    // changed while the writer was blocked. Otherwise switching back to the
+    // across-DB policy can leave this DB permanently ineligible.
+    if (hid_flush_initiator) {
+      wbm_flush_initiator_->SetFlushable(true);
+      if (write_buffer_manager_->ShouldTrackFlushInitiator()) {
+        write_buffer_manager_->NotifyFlushInitiatorChanged();
+      }
+    }
+    if (!retry_local_flush || !write_buffer_manager_->ShouldStall()) {
+      return Status::OK();
+    }
+    WaitForPendingWrites();
+    Status status = HandleWriteBufferManagerFlush(write_context);
+    if (!status.ok()) {
+      return status;
+    }
+  }
 }
 
 Status DBImpl::ThrottleLowPriWritesIfNeeded(const WriteOptions& write_options,
@@ -3063,16 +3339,26 @@ Status DBImpl::ScheduleFlushes(WriteContext* context) {
                            nullptr);
   autovector<FlushReason> flush_reasons;
   flush_reasons.reserve(cfds.size());
+  const bool defer_wbm_accounting_refresh =
+      immutable_db_options_.atomic_flush && cfds.size() > 1;
+  bool switch_attempted = false;
   for (auto& cfd : cfds) {
     FlushReason flush_reason = FlushReason::kWriteBufferFull;
     if (status.ok() && !cfd->mem()->IsEmpty()) {
       flush_reason = cfd->mem()->GetFlushReason();
-      status = SwitchMemtable(cfd, context);
+      switch_attempted = true;
+      status = defer_wbm_accounting_refresh
+                   ? SwitchMemtableImpl(cfd, context, nullptr, 0,
+                                        false /* refresh_wbm_accounting */)
+                   : SwitchMemtable(cfd, context);
     }
     flush_reasons.push_back(flush_reason);
     if (cfd->UnrefAndTryDelete()) {
       cfd = nullptr;
     }
+  }
+  if (defer_wbm_accounting_refresh && switch_attempted) {
+    UpdateWBMAccountingAfterMemtableSwitch(true /* refresh_now */);
   }
 
   if (two_write_queues_) {
@@ -3118,6 +3404,31 @@ void DBImpl::NotifyOnMemTableSealed(ColumnFamilyData* /*cfd*/,
 Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context,
                               ReadOnlyMemTable* new_imm,
                               SequenceNumber last_seqno) {
+  return SwitchMemtableImpl(cfd, context, new_imm, last_seqno,
+                            true /* refresh_wbm_accounting */);
+}
+
+void DBImpl::UpdateWBMAccountingAfterMemtableSwitch(bool refresh_now) {
+  mutex_.AssertHeld();
+  if (wbm_flush_initiator_ == nullptr ||
+      !write_buffer_manager_->ShouldTrackFlushInitiator()) {
+    return;
+  }
+  if (refresh_now) {
+    TEST_SYNC_POINT("DBImpl::UpdateWBMAccountingAfterMemtableSwitch:Refresh");
+    RefreshFlushableMemAccounting();
+  } else {
+    // Do not let the sorter consume an intermediate snapshot while a caller is
+    // switching a batch of memtables. The caller refreshes once after the
+    // complete batch, including a partial-error exit.
+    wbm_flush_initiator_->InvalidateLargestFlushableCFMem();
+  }
+}
+
+Status DBImpl::SwitchMemtableImpl(ColumnFamilyData* cfd, WriteContext* context,
+                                  ReadOnlyMemTable* new_imm,
+                                  SequenceNumber last_seqno,
+                                  bool refresh_wbm_accounting) {
   mutex_.AssertHeld();
   assert(lock_wal_owner_thread_id_counts_.empty());
 
@@ -3128,6 +3439,7 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context,
   UnpublishedWAL prepared_wal;
   MemTable* new_mem = nullptr;
   IOStatus io_s;
+  bool current_wal_write_buffer_failed = false;
 
   // Recoverable state is persisted in WAL. After memtable switch, WAL might
   // be deleted, so we write the state to memtable to be persisted as well.
@@ -3142,7 +3454,9 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context,
   if (two_write_queues_) {
     wal_write_mutex_.Lock();
   }
-  bool creating_new_log = !wal_empty_;
+  bool creating_new_log =
+      !wal_empty_ || (recovering_from_wal_write_error_ &&
+                      cur_wal_number_ <= recover_wal_through_number_);
   if (two_write_queues_) {
     wal_write_mutex_.Unlock();
   }
@@ -3150,7 +3464,8 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context,
   // If file deletion is disabled, don't recycle logs since it'll result in
   // the file getting renamed
   if (creating_new_log && immutable_db_options_.recycle_log_file_num &&
-      !wal_recycle_files_.empty() && IsFileDeletionsEnabled()) {
+      !wal_recycle_files_.empty() && IsFileDeletionsEnabled() &&
+      !IsWalInLogs(wal_recycle_files_.front())) {
     recycle_log_number = wal_recycle_files_.front();
   }
   uint64_t new_log_number = cur_wal_number_;
@@ -3217,17 +3532,8 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context,
   }
   if (!s.ok() && prepared_wal.writer) {
     const uint64_t prepared_wal_number = prepared_wal.log_number;
-    const std::string prepared_wal_fname =
-        LogFileName(immutable_db_options_.GetWalDir(), prepared_wal_number);
     prepared_wal.Reset();
-    Status delete_s = env_->DeleteFile(prepared_wal_fname);
-    if (!delete_s.ok() && !delete_s.IsNotFound()) {
-      ROCKS_LOG_WARN(immutable_db_options_.info_log,
-                     "Failed to delete unstarted async precreated WAL #%" PRIu64
-                     ": %s",
-                     prepared_wal_number, delete_s.ToString().c_str());
-    }
-    delete_s.PermitUncheckedError();
+    DeleteOrKeepUnstartedWAL(prepared_wal_number);
   }
   if (s.ok()) {
     // FIXME: from the comment for GetEarliestSequenceNumber(), any key with
@@ -3273,13 +3579,56 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context,
     InstrumentedMutexLock l(&wal_write_mutex_);
     assert(new_log != nullptr);
     if (!logs_.empty()) {
-      // Alway flush the buffer of the last log before switching to a new one
+      // Always flush the buffer of the last log before switching to a new one,
+      // except when recovery is replacing a file-scoped failed WAL. Its
+      // accepted contents are persisted by the atomic recovery flush.
       log::Writer* cur_log_writer = logs_.back().writer;
-      if (error_handler_.IsRecoveryInProgress()) {
-        // In recovery path, we force another try of writing WAL buffer.
+      const bool abandon_current_wal =
+          recovering_from_wal_write_error_ &&
+          cur_log_writer->get_log_number() <= recover_wal_through_number_;
+      if (abandon_current_wal) {
+        TEST_SYNC_POINT("DBImpl::SwitchMemtable:AbandonWAL");
+        ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                       "[WAL recovery] [%s] Replacing failed WAL #%" PRIu64
+                       " with WAL #%" PRIu64,
+                       cfd->GetName().c_str(), cur_log_writer->get_log_number(),
+                       new_log_number);
+      } else if (error_handler_.CanRetryFailedWALWrites()) {
+        // During a recovery that can still succeed, try the WAL buffer write
+        // again. With manual_wal_flush, a failed buffer write dropped the
+        // buffer, so this writes an empty buffer. The dropped records are
+        // still in the memtables, and the atomic recovery flush keeps them.
+        // A failed write that becomes a background error sets
+        // ErrorHandler::ManualWALWriteFailed(), so until the recovery clears
+        // the error, FlushWAL() returns it instead of reporting success on the
+        // new WAL.
+        // Known gap: FlushWAL() refuses to write the buffer because of that
+        // mark only while the DB is stopped. During a soft-error recovery,
+        // which does not stop the DB, a FlushWAL() call can fail its buffer
+        // write and set the mark, and this switch can run before that call
+        // records its error. The reset then lets a later FlushWAL() write and
+        // sync the new WAL and return OK, although the dropped records are in
+        // no WAL file. If the error of the failed call is fatal, the recovery
+        // cannot keep them. The writer is reset anyway. Without the reset, this
+        // switch would fail on the writer with "Seen error", an IOError, which
+        // is a fatal error with manual_wal_flush. The switch must record that
+        // error, because MarkImmutable() above has already marked the active
+        // memtable immutable, and only a stopped DB keeps writes out of it. So
+        // the recovery would lose the dropped records also when the error of
+        // the failed call is only a hard error, which a recovery can clear. See
+        // the TODO in ErrorHandler::SetBGErrorImpl().
         cur_log_writer->file()->reset_seen_error();
       }
-      io_s = cur_log_writer->WriteBuffer(write_options);
+      if (!abandon_current_wal) {
+        io_s = cur_log_writer->WriteBuffer(write_options);
+        current_wal_write_buffer_failed = !io_s.ok();
+        if (current_wal_write_buffer_failed &&
+            immutable_db_options_.manual_wal_flush) {
+          // The failure is always recorded as a background error below, so
+          // mark it for any status.
+          error_handler_.MarkManualWALWriteFailed();
+        }
+      }
       if (s.ok()) {
         s = io_s;
       }
@@ -3293,6 +3642,7 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context,
     }
     if (s.ok()) {
       cur_wal_number_ = new_log_number;
+      versions_->SetCurrentWalNumber(cur_wal_number_);
       wal_empty_ = true;
       wal_dir_synced_ = false;
       logs_.emplace_back(cur_wal_number_, new_log);
@@ -3306,16 +3656,35 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context,
     delete new_mem;
     delete new_log;
     context->superversion_context.new_superversion.reset();
-    // We may have lost data from the WritableFileBuffer in-memory buffer for
-    // the current log, so treat it as a fatal error and set bg_error
+    // Only a WriteBuffer() failure belongs to the current WAL. CreateWAL() and
+    // StartWALFile() operate on an unpublished replacement, so a failure there
+    // must not quarantine an otherwise healthy current WAL.
     if (!io_s.ok()) {
-      error_handler_.SetBGError(io_s, BackgroundErrorReason::kMemTable,
-                                /*wal_related=*/true);
+      if (!current_wal_write_buffer_failed) {
+        ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                       "Failed to create or start replacement WAL #%" PRIu64
+                       "; current WAL #%" PRIu64 " remains active: %s",
+                       new_log_number, cur_wal_number_,
+                       io_s.ToString().c_str());
+      }
+      if (current_wal_write_buffer_failed && io_s.IsIOError() &&
+          !io_s.IsIOFenced() &&
+          io_s.GetScope() == IOStatus::IOErrorScope::kIOErrorScopeFile) {
+        DBRecoverContext recovery_context;
+        recovery_context.failed_wal_number = cur_wal_number_;
+        ExtendWALRecoveryCutoff(recovery_context.failed_wal_number);
+        error_handler_.SetBGError(io_s, BackgroundErrorReason::kMemTable,
+                                  /*wal_related=*/true, recovery_context);
+      } else {
+        error_handler_.SetBGError(io_s, BackgroundErrorReason::kMemTable,
+                                  /*wal_related=*/true);
+      }
     } else {
       error_handler_.SetBGError(s, BackgroundErrorReason::kMemTable);
     }
     // Read back bg_error in order to get the right severity
     s = error_handler_.GetBGError();
+    UpdateWBMAccountingAfterMemtableSwitch(refresh_wbm_accounting);
     return s;
   }
 
@@ -3357,6 +3726,7 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context,
                                   BackgroundErrorReason::kManifestWrite);
       }
       if (!s.ok()) {
+        UpdateWBMAccountingAfterMemtableSwitch(refresh_wbm_accounting);
         return s;
       }
 
@@ -3387,7 +3757,8 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context,
   }
 
   if (cfd->blob_partition_manager() != nullptr) {
-    cfd->blob_partition_manager()->RotateCurrentGeneration();
+    TEST_SYNC_POINT("DBImpl::SwitchMemtable:BeforeRotateBlobGeneration");
+    cfd->blob_partition_manager()->RotateCurrentGeneration(cfd->mem()->GetID());
   }
 
   cfd->mem()->SetNextLogNumber(cur_wal_number_);
@@ -3409,7 +3780,9 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context,
   }
   new_mem->Ref();
   cfd->SetMemtable(new_mem);
-  InstallSuperVersionAndScheduleWork(cfd, &context->superversion_context);
+  UpdateWBMAccountingAfterMemtableSwitch(refresh_wbm_accounting);
+  InstallSuperVersionAndScheduleWork(cfd, &context->superversion_context,
+                                     /*defer_snapshot_refresh=*/false);
   MaybeScheduleAsyncWALPrecreate(preallocate_block_size);
 
   // Notify client that memtable is sealed, now that we have successfully
@@ -3492,7 +3865,7 @@ Status DB::PutEntity(const WriteOptions& options,
                    options.protection_bytes_per_key,
                    default_cf_ucmp->timestamp_size());
 
-  const Status s = batch.PutEntity(column_family, key, columns);
+  Status s = batch.PutEntity(column_family, key, columns);
   if (!s.ok()) {
     return s;
   }
@@ -3509,7 +3882,7 @@ Status DB::PutEntity(const WriteOptions& options, const Slice& key,
   WriteBatch batch(0 /* reserved_bytes */, 0 /* max_bytes */,
                    options.protection_bytes_per_key,
                    default_cf_ucmp->timestamp_size());
-  const Status s = batch.PutEntity(key, attribute_groups);
+  Status s = batch.PutEntity(key, attribute_groups);
   if (!s.ok()) {
     return s;
   }

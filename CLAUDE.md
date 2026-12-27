@@ -8,17 +8,24 @@ This document provides guidance for generating and reviewing code in the RocksDB
 
 ### Code Quality and Maintainability
 
-**Clarity and Readability:** Write clear, self-documenting code. Use meaningful variable names, add comments for complex logic, and structure code to minimize cognitive load. Avoid clever tricks that sacrifice readability for marginal performance gains unless absolutely necessary. Avoid static_cast, reinterpret_cast, and C-style casts; static_cast_with_check, up_cast, and lossless_cast from cast_util.h are preferred.
+**Clarity and Readability:** Write clear, self-documenting code. Use meaningful variable names, add comments for complex logic, and structure code to minimize cognitive load. Avoid clever tricks that sacrifice readability for marginal performance gains unless absolutely necessary.
 
 **Consistent Style:** Follow existing code style conventions. RocksDB uses `.clang-format` for formatting, specific naming conventions, and structural patterns. Deviations from these patterns are frequently flagged in reviews.
 
 **Error Handling:** Ensure robust error handling throughout the codebase. Use RocksDB's `Status` type consistently, propagate errors appropriately, and avoid silently ignoring failures. Reviewers pay close attention to edge cases and failure modes.
 
+**Refactoring traps:** At least in production code, avoid constructs that could allow existing code to unexpectedly, quietly change meaning.
+Specifically:
+* Avoid new defaulted parameters. This is the #1 trap on refactoring! (Permitted exception: optional outputs that are generally safe to ignore.)
+* Avoid static_cast, reinterpret_cast, and C-style casts; static_cast_with_check, up_cast, and lossless_cast from cast_util.h are preferred.
+* Avoid declared type `auto` (`auto&`, `auto*` OK).
+
 ### Testing Philosophy
 
 **Comprehensive Coverage:** Every change should include appropriate test coverage. This includes unit tests for isolated functionality, integration tests for component interactions, and stress tests for concurrency and performance validation. Reviewers will ask for additional tests if coverage is insufficient.
 
-**Edge Cases and Failure Modes:** Tests should explicitly cover edge cases, boundary conditions, and potential failure scenarios. This is especially important for changes affecting core database operations, compaction, or recovery logic.
+**Edge Cases and Failure Modes:** Tests should explicitly cover edge cases, boundary conditions, and potential failure scenarios. This is especially important for changes affecting core database operations, compaction, or recovery logic. For non-OK Statuses, prefer comparing code() rather than using ASSERT_TRUE
+which is bad for debugging.
 
 **Platform-Specific Testing:** RocksDB supports multiple platforms (Linux, Windows, macOS) and compilers (GCC, Clang, MSVC). Changes should be tested across relevant platforms, particularly when touching platform-specific code or using compiler-specific features.
 
@@ -32,7 +39,7 @@ This document provides guidance for generating and reviewing code in the RocksDB
 
 **Memory Copy:** Avoid unnecessary memory copies. Use move semantics, `std::string_view`, `Slice`, and pass-by-reference where appropriate. Be aware of implicit copies in STL containers and function returns. Prefer in-place operations over copy-and-modify patterns.
 
-**CPU Cache Efficiency:** Design data structures and access patterns to be cache-friendly. Keep frequently accessed data together (data locality). Prefer sequential memory access over random access. Be mindful of cache line sizes (typically 64 bytes) and avoid false sharing in concurrent code. Consider struct packing and field ordering to improve cache utilization.
+**CPU Cache Efficiency:** Design data structures and access patterns to be cache-friendly. Keep frequently accessed data together (data locality). Prefer sequential memory access over random access. Be mindful of cache line sizes (CACHE_LINE_SIZE, typically 64 bytes) and avoid false sharing in concurrent code (see CacheAlignedWrapper). Especially when adding new data members, be mindful of ordering within structs and classes to reduce unnecessary padding (special care with bool members) and avoid larger-than-necessary types (e.g. prefer OptSlice to std::optional<Slice>).
 
 **Loop Optimization:** Look for opportunities to collapse nested loops, reduce loop overhead, and minimize branch mispredictions. Hoist invariant computations out of loops. Consider loop unrolling for tight inner loops. Batch operations when possible to amortize per-operation overhead.
 
@@ -47,11 +54,104 @@ This document provides guidance for generating and reviewing code in the RocksDB
 - **Cold path** (executed rarely, e.g., DB open, configuration parsing, error handling): Maintainability and clarity are more important. Prefer readable code over micro-optimizations. Complex optimizations here add maintenance burden with negligible performance benefit.
 - **Warm path** (moderate frequency): Balance both concerns. Use profiling data to guide optimization decisions.
 
-**Avoid Premature Optimization:** While performance is critical, focus on correctness first, then optimize based on profiling data. However, be performance-aware from the start—choosing the right algorithm and data structure upfront is not premature optimization. Use the hot path analysis above to decide how much optimization effort is warranted.
+**Avoid Premature Optimization:** Performance is known critical in places like inner loops of compaction, read path and write path (the data path in "Design Priorities" below). Elsewhere (control path), try to find a "holy trinity" solution of *correct, simple, and reasonably efficient*. In every case, more complex solutions are only appropriate when profiling/benchmarking data shows a measurable payoff.
+
+### Design Priorities
+
+**Priority order:** Data integrity first. Then efficiency (memory, CPU, I/O).
+Then code simplicity. RocksDB is a storage engine: after integrity, efficiency
+matters as much as correctness. Judge every data structure and algorithm by
+this order.
+
+**Classify the path before choosing a design:**
+- **Data path** (per key, per block or per file: reads, writes, flush,
+  compaction input/output): ask whether the design is the most efficient one
+  possible (fewest bytes per entry, fewest allocations, fewest I/Os, least
+  work under locks). Efficiency beats simplicity here.
+- **Control path** (DB open, option changes, MANIFEST bookkeeping, repair
+  tools; runs rarely): simplicity may win over efficiency, as long as the cost
+  stays bounded at scale (for example 100K SST files, many column families).
+- **Background work** (garbage collection, cleanup, census or statistics
+  rebuilds): latency does not matter (it may start later or run slower), but
+  CPU, memory, I/O and write amplification must stay as low as possible.
+  Prefer slower-but-cheaper over fast-but-costly.
+
+**Measure before choosing, and let numbers decide:** Compare candidate designs
+with db_bench (warm and cold, direct I/O for cold reads, cost per found key) or
+with exact counts (bytes per entry, allocations, I/Os). Drop a design the
+numbers reject, even if it is already written; revert an optimization that
+shows no measurable gain. Label estimates as estimates; never state them as
+measured.
+
+**Bounded, accounted memory:** Every new in-memory structure needs a stated
+size per entry and a bound at realistic scale. Large or data-dependent buffers
+should be charged to the block cache (or another existing memory budget), not
+left uncharged.
+
+**Feature-off cost is zero:** Users who do not enable a feature must not pay
+for it: no extra work under the DB mutex, no extra per-file or per-key
+metadata, no new failure modes. Gate new bookkeeping on the feature (or on its
+persisted format marker), and list anything that remains under "Changes
+visible to existing users" in the diff summary.
+
+**Fail loudly, never skip silently:** A rare path may be slow if it is correct
+and reports errors. Never silently ignore a record, a reference or an
+unexpected state. A retry loop must separate retryable conditions (stale
+input, transient I/O) from permanent ones (unresolvable metadata, missing
+file): permanent conditions return an error (for background jobs, a background
+error) instead of retrying forever.
+
+**Data-loss contracts are explicit:** Recovery modes have contracts users rely
+on (for example, best-efforts recovery yields a consistent point-in-time
+state). Do not add silent data loss to an existing mode. Accepting data loss
+(for example, dropping references to a lost blob file) must be an explicit
+user action through a dedicated API or option, and must never be triggered
+automatically by an error that could be transient.
+
+#### Engine invariants and exceptions
+
+**Normal engine invariants are the default contract.** Components should be
+designed and tested against the ordinary RocksDB guarantees. For example,
+ordinary writes and compactions preserve read results through an unreleased
+snapshot of the DB. New components may rely on those guarantees unless their
+required use cases include a feature that explicitly relaxes them.
+
+**Exceptions do not redefine other components' contracts.** Some features
+explicitly relax a guarantee for a specific workload. Examples include
+compaction filters (`include/rocksdb/compaction_filter.h`) and external
+ingestion with `snapshot_consistency=false`, including atomic range replacement
+(`include/rocksdb/options.h`). These examples are not an exhaustive list.
+Applications must satisfy each feature's documented workload assumptions or
+tolerate its documented consequences.
+
+Read [the compatibility guide][engine-invariants] when a design or review
+involves a feature that relaxes an invariant. The guide explains which
+combinations require support and how to preserve the remaining guarantees.
+
+[engine-invariants]: claude_md/engine_invariants_and_exceptions.md
+
+**Prefer supporting over rejecting:** Within the required support scope, prefer
+making a combination work if the change is moderate. Limit or reject support
+when the implementation would be very large or unsafe, and document why. For
+features that relax an invariant, use the guide above to determine the required
+combinations. Apply the Behavioral Compatibility requirements before restricting
+any existing accepted configuration.
 
 ### API Design and Compatibility
 
 **Backwards Compatibility:** RocksDB maintains strong backwards compatibility guarantees. Breaking changes are rare and require extensive justification. When deprecating features, follow the project's deprecation policy (typically spanning multiple releases).
+
+**Behavioral Compatibility:** Behavior changes are human judgment calls that must be intentional, well-documented (including release notes), and well researched for potential downstream production impact. Agents and reviewers must call out potential gaps, ambiguity, or adverse impacts in intentionality, documentation, and production impact. For an existing accepted input—including an undocumented, discouraged, or historically ignored value—the analysis should compare old and new observable behavior, including performance and resource impact, identify known direct callers and stored configurations, and add or update regression coverage as appropriate.
+
+**File Format Changes:** For formats with a version number, show a new
+feature with a version bump, not with an extra field or flag bit. Examples:
+`BlockBasedTableOptions::format_version` (`include/rocksdb/table.h`) adds
+features at each version (2..8) with no capability flags; blob files use the
+`BlobLogHeader` version. Readers reject unknown versions. MANIFEST records and
+table properties have no version: add a new tag or property key. If old
+readers must not silently ignore it, use a MANIFEST tag without
+`kTagSafeIgnoreMask` (or with `kCustomTagNonSafeIgnoreMask` for NewFile custom
+fields), so old readers fail to open the DB.
 
 **API Consistency:** New APIs should be consistent with existing patterns. Use similar naming conventions, parameter ordering, and return types. Reviewers will suggest changes to improve consistency with the broader codebase.
 
@@ -73,7 +173,7 @@ The database core handles write-ahead logging (WAL), memtables, compaction, and 
 
 **Testing:** Database core changes require extensive testing, including unit tests, integration tests, and stress tests. Test with various configurations, compaction styles, and concurrent workloads.
 
-### Public Headers (`include`)
+### Public Headers / "Public API" (`include/rocksdb/`)
 
 Public headers define RocksDB's API surface. Changes here have the highest compatibility impact.
 
@@ -206,7 +306,8 @@ The following patterns emerged as frequent sources of review feedback:
 
 1. **Test Coverage:** Reviewers frequently request additional tests for edge cases, platform-specific behavior, and failure modes. Complex changes require comprehensive test coverage including unit tests, integration tests, and stress tests.
 
-2. **Error Handling:** Ensure proper error propagation using RocksDB's `Status` type. Avoid silent failures and provide clear error messages that include context about what failed and why.
+2. **Error Handling:** Ensure proper error propagation using RocksDB's `Status` type. Avoid silent failures and provide clear error messages that include context about what failed and why. Lead with failure: "Failed appending to manifest" is much clearer
+to a human reader than "Appending to manifest failed".
 
 3. **API Design:** New APIs should be consistent with existing patterns. Use descriptive names that follow established conventions. Avoid breaking changes without strong justification and a clear deprecation plan.
 
@@ -235,6 +336,33 @@ from an implementation detail instead of an explicit option.
 ---
 
 ## Important tips
+
+### Pull request and diff summaries
+* Before writing or updating an external RocksDB pull request summary or its
+  corresponding internal Phabricator diff summary, read and follow
+  `claude_md/pull_request_summary_guideline.md`.
+
+### Multi-diff stacks and change hygiene
+* Each diff must build, pass its tests and be correct on its own.
+* Keep closely related changes in the same diff, so a reviewer can judge each
+  diff without reading later ones. An earlier diff may add code that later
+  diffs build on, but it should use or test that code itself and explain its
+  purpose. Avoid adding code whose only reason to exist is a later diff.
+* Avoid churn inside a stack: do not add a data model, format or interface in
+  one diff that a later diff in the same stack replaces. Put the final design
+  in the first diff that needs it.
+* Fix problems in the diff that introduces them rather than in a follow-up
+  diff. Do not add new diffs to a stack unless the change is very large.
+* Bugs found in existing RocksDB code go into separate diffs on master, not
+  into a feature stack.
+* Remove things that are unused or never verified. If every writer always
+  sets an optional field, make it mandatory.
+* Ask the maintainers before: on-disk or MANIFEST format changes, public API
+  (`include/`) changes, compaction logic changes, deprecating options, or
+  breaking compatibility.
+* Every summary claim must match the code. Include a "Changes visible to
+  existing users" section whenever behavior, cost or failure modes change for
+  users who do not enable the feature.
 
 ### Build system
 * There are 3 build system. Make for git clones, BUCK (meta internal) for hg
@@ -302,6 +430,7 @@ build (and where noted, run tests) across:
 | Axis | Must support |
 |------|--------------|
 | OS | Linux (x86_64 + ARM), macOS, Windows |
+| Architecture | Little-endian and big-endian targets, including Linux on s390x |
 | Compiler | GCC, Clang (libstdc++ **and** libc++), AppleClang, **MSVC (VS2022)**, MinGW (Linux cross-compile, build-only, no gflags) |
 | Build system | Make, CMake, and BUCK (internal) -- keep all in sync (see "Build system" above) |
 | Config | release (`-fno-rtti`), `ASSERT_STATUS_CHECKED`, ASAN/UBSAN/TSAN, folly, unity build, JNI/Java |
@@ -316,12 +445,33 @@ abstractions; otherwise guard with `#ifdef OS_WIN` (POSIX `<unistd.h>` ->
 Windows `<process.h>`). Because libc++ is also tested, include what you use
 rather than relying on libstdc++ transitive includes.
 
+Do not use `static_assert` to reject a supported architecture for an optional
+feature. Check an existing `port::` capability such as `port::kLittleEndian`
+and disable only the unsupported feature so the rest of RocksDB still builds.
+Use a portable representation when the feature itself must work across
+architectures.
+
 ### Unit Test
 * After all of the unit tests are added, review them and try to extract common
     reusable utility functions to reduce code duplication due to copy past between
     unit tests. This should be done every time unit test is updated.
 * Don't use sleep to wait for certain events to happen. This will cause test to
     be flaky. Instead, use sync point to synchronize thread progress.
+* When a test waits for an expected event (a condition variable, sync point or
+    background job) with a timeout, so that it fails instead of hanging, make
+    the timeout several minutes, even if the event normally takes
+    milliseconds. CI machines can stall, and RocksDB CI does not retry failed
+    tests, so tests must be stable. A passing test returns as soon as the event
+    happens, so only a regression waits out the timeout. It is much better to
+    penalize a regressor with a slow result than to disrupt the workflow of the
+    innocent.
+* The gtest unit-test targets, such as `db_flush_test`, are only supported
+    in debug builds, so do not add redundant `#ifndef NDEBUG` guards around
+    sync points or other debug-only hooks in them. Keep guards that
+    deliberately test behavior that differs by build mode. Code that is also
+    built with `NDEBUG`, such as `test_util/`, `db_stress_tool/` and
+    `tools/db_sanity_test.cc` (a tool that `make release` builds despite its
+    name), still needs to guard its debug-only references.
 * Cap unit test execution with 60 seconds timeout.
 * To build and run unit tests locally, prefer these helper scripts:
     * `build_tools/rocksptest.sh <test_binary> [more_binaries...] [args...]`
@@ -354,9 +504,9 @@ rather than relying on libstdc++ transitive includes.
 * Use table-driven tests (struct array + loop) when multiple test cases
     share the same logic but differ only in input/expected data.
 * Prefer randomized tests over exhaustive parameter permutations. Use
-    `Random` from `util/random.h` (not `std::mt19937`). Use a time-based
-    seed with `SCOPED_TRACE("seed=" + std::to_string(seed))` so failures
-    are reproducible.
+    `Random32` or `Random64` from `util/random.h` (not `std::mt19937`).
+    Use a time-based seed with `SCOPED_TRACE("seed=" + std::to_string(seed))`
+    so failures are reproducible.
 * Keep deterministic edge-case tests separate from randomized tests
     (error paths, boundary conditions, format verification).
 * Methods only used in tests should be private with `friend class` +
@@ -365,6 +515,9 @@ rather than relying on libstdc++ transitive includes.
 
 ### Adding new public API
     Refer to claude_md/add_public_api.md
+
+### Changing existing public API behavior
+    Follow the Behavioral Compatibility requirements above.
 
 ### Adding new option
     Refer to claude_md/add_option.md
@@ -379,6 +532,18 @@ rather than relying on libstdc++ transitive includes.
 
 ### Stress test
 * When adding a new feature, make sure stress test covers the new option.
+* The crash test finds bugs through breadth: many randomized configurations
+    and operations, run continuously. A check for one feature or possible
+    regression should be cheap and leave the general workload largely
+    unchanged. Catching a specific regression only occasionally per run is
+    fine, because the crash test runs constantly. Do not add machinery that
+    frequently forces one scenario (for example, calling DB APIs from listener
+    callbacks, or extra compactions or long sleeps to provoke one race). It
+    takes time and operations away from finding other failures. Cover a
+    specific scenario deterministically in unit tests instead.
+* When adding such a check, confirm that it can fire against a deliberately
+    broken build, even if only occasionally, and that it does not fire against
+    correct code.
 
 ### Component docs
 * For component-level design notes and implementation walkthroughs, start with
@@ -393,6 +558,13 @@ rather than relying on libstdc++ transitive includes.
 
 ### Adding release note
 * Release note should be kept short at high level for external user consumption.
+    Release notes identify what users might care about most in a release. They
+    are not exhaustive and are not a guide. PLEASE learn from past agents who
+    tried to build elaborate release notes with implementation details and
+    elsewhere-documented nuance. That wastes time. Fight the bias that
+    "my change" is important so must be worthy of release note mention.
+* Avoid past participle for actual past behaviors: "Version X could lose data"
+    is better than "Version X could have lost data"
 * If more than single markdown line, consider how their formatting will be
     integrated into HISTORY.md.
 
@@ -406,7 +578,10 @@ rather than relying on libstdc++ transitive includes.
     multiple minutes.
 * Run `AUTO_CLEAN=1 ASSERT_STATUS_CHECKED=1 make check` to verify all Status
     objects are properly checked. This catches missing error handling that can
-    lead to silent data corruption.
+    lead to silent data corruption. Merely building with ASSERT_STATUS_CHECKED=1
+    accomplishes nothing; it enables a runtime check. New unit tests missing
+    Status checks is a common failure point, even from agents. Avoid new uses
+    of PermitUncheckedError(). That's the lazy solution.
 
 ### Monitoring make check progress
 * Use `make check-progress` to get machine-parseable JSON progress while

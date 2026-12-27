@@ -3,20 +3,44 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <gtest/gtest.h>
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <limits>
 #include <map>
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "db/db_impl/db_impl.h"
+#include "rocksdb/cleanable.h"
 #include "rocksdb/compaction_filter.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/iterator.h"
 #include "rocksdb/merge_operator.h"
+#include "rocksdb/metadata.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/snapshot.h"
+#include "rocksdb/status.h"
 #include "rocksdb/utilities/db_ttl.h"
 #include "rocksdb/utilities/object_registry.h"
+#include "rocksdb/write_batch.h"
 #include "test_util/testharness.h"
 #include "util/string_util.h"
 #include "utilities/merge_operators/bytesxor.h"
 #include "utilities/ttl/db_ttl_impl.h"
-#ifndef OS_WIN
-#include <unistd.h>
+
+#if USE_COROUTINES
+#include "folly/coro/BlockingWait.h"
+#include "rocksdb/coro_db.h"
 #endif
 
 namespace ROCKSDB_NAMESPACE {
@@ -192,7 +216,7 @@ class TtlTest : public testing::Test {
   }
 
   // Runs a DeleteRange
-  void MakeDeleteRange(std::string start, std::string end,
+  void MakeDeleteRange(const std::string& start, const std::string& end,
                        ColumnFamilyHandle* cf = nullptr) {
     ASSERT_TRUE(db_ttl_);
     static WriteOptions wops;
@@ -411,6 +435,112 @@ class TtlTest : public testing::Test {
   const std::string kNewValue_ = "new_value";
   std::unique_ptr<CompactionFilter> test_comp_filter_;
 };  // class TtlTest
+
+TEST_F(TtlTest, CloseWhileBaseDBPinnedReturnsAbortedAndCanBeRetried) {
+  OpenTtl();
+  ASSERT_OK(db_ttl_->Put(WriteOptions(), "key", "value"));
+  ASSERT_OK(db_ttl_->Flush(FlushOptions()));
+  ASSERT_OK(db_ttl_->DisableFileDeletions());
+  LiveFilesStorageInfoOptions opts;
+  opts.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+  std::vector<LiveFileStorageInfo> files;
+  Cleanable pin;
+  {
+    LiveFilesPinRequest pin_request(&pin);
+    ASSERT_OK(db_ttl_->GetLiveFilesStorageInfo(opts, &files));
+    ASSERT_TRUE(pin_request.pinned());
+  }
+
+  ASSERT_TRUE(db_ttl_->Close().IsAborted());
+  ASSERT_OK(db_ttl_->Put(WriteOptions(), "key2", "value2"));
+  ASSERT_OK(db_ttl_->Flush(FlushOptions()));
+  pin.Reset();
+  ASSERT_OK(db_ttl_->EnableFileDeletions());
+  ASSERT_OK(db_ttl_->Close());
+  CloseTtlNoDBClose();
+}
+
+#if USE_COROUTINES
+TEST_F(TtlTest, GetCoroutine) {
+  options_.env = Env::Default();
+  options_.read_io_executor_threads = 1;
+  OpenTtl();
+  ASSERT_OK(db_ttl_->Put(WriteOptions(), "key", "value"));
+
+  PinnableSlice value;
+  CoroDB* coro_db = db_ttl_->GetCoroDB();
+  ASSERT_NE(nullptr, coro_db);
+  std::string timestamp;
+  ASSERT_TRUE(
+      folly::coro::blockingWait(CoroDB::CoGet(db_ttl_, ReadOptions(),
+                                              db_ttl_->DefaultColumnFamily(),
+                                              "key", &value, &timestamp))
+          .IsNotSupported());
+
+  Status status = folly::coro::blockingWait(CoroDB::CoGet(
+      db_ttl_, ReadOptions(), db_ttl_->DefaultColumnFamily(), "key", &value,
+      /*timestamp=*/nullptr));
+
+  ASSERT_OK(status);
+  ASSERT_EQ("value", value.ToString());
+}
+
+TEST_F(TtlTest, MultiGetCoroutine) {
+  options_.env = Env::Default();
+  options_.read_io_executor_threads = 1;
+  OpenTtl();
+  ASSERT_OK(db_ttl_->Put(WriteOptions(), "key", "value"));
+
+  ColumnFamilyHandle* column_families[] = {db_ttl_->DefaultColumnFamily()};
+  const Slice keys[] = {Slice("key")};
+  PinnableSlice values[1];
+  Status statuses[1];
+  CoroDB* coro_db = db_ttl_->GetCoroDB();
+  ASSERT_NE(nullptr, coro_db);
+  std::string timestamps[1];
+  folly::coro::blockingWait(
+      CoroDB::CoMultiGet(db_ttl_, ReadOptions(), 1, column_families, keys,
+                         values, timestamps, statuses, /*sorted_input=*/false));
+  ASSERT_TRUE(statuses[0].IsNotSupported());
+
+  folly::coro::blockingWait(CoroDB::CoMultiGet(
+      db_ttl_, ReadOptions(), 1, column_families, keys, values,
+      /*timestamps=*/nullptr, statuses, /*sorted_input=*/false));
+
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ("value", values[0].ToString());
+}
+#endif  // USE_COROUTINES
+
+TEST_F(TtlTest, SnapshotNewerVersionMetadata) {
+  OpenTtl();
+  assert(db_ttl_);
+  ASSERT_OK(db_ttl_->Put(WriteOptions(), "key", "old"));
+  const Snapshot* snapshot = db_ttl_->GetSnapshot();
+  ASSERT_OK(db_ttl_->Put(WriteOptions(), "key", "new"));
+
+  ReadOptions read_options;
+  read_options.snapshot = snapshot;
+  OutputMetadata output_metadata;
+  output_metadata.WantNewerVersionPresent();
+  std::string value;
+  ASSERT_OK(
+      db_ttl_->GetWithMetadata(read_options, "key", &value, &output_metadata));
+  ASSERT_EQ("old", value);
+  ASSERT_TRUE(*output_metadata.newer_version_present);
+
+  MultiGetOutputMetadata multiget_output_metadata;
+  multiget_output_metadata.WantNewerVersionPresent();
+  std::vector<Slice> keys{"key"};
+  std::vector<std::string> values;
+  const std::vector<Status> statuses = db_ttl_->MultiGetWithMetadata(
+      read_options, keys, &values, &multiget_output_metadata);
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ("old", values[0]);
+  ASSERT_TRUE((*multiget_output_metadata.newer_version_present)[0]);
+
+  db_ttl_->ReleaseSnapshot(snapshot);
+}
 
 // If TTL is non positive or not provided, the behaviour is TTL = infinity
 // This test opens the db 3 times with such default behavior and inserts a
@@ -644,6 +774,45 @@ TEST_F(TtlTest, MultiGetTest) {
   SimpleMultiGetTest();
 
   CloseTtl();
+}
+
+TEST_F(TtlTest, NewIteratorsStripTimestamps) {
+  OpenTtl();
+  ColumnFamilyHandle* second_cf;
+  ASSERT_OK(
+      db_ttl_->CreateColumnFamilyWithTtl(options_, "second", &second_cf, 0));
+
+  const std::vector<ColumnFamilyHandle*> column_families = {
+      db_ttl_->DefaultColumnFamily(), second_cf};
+  const std::vector<std::string> values = {"default-value", "second-value"};
+  for (size_t i = 0; i < column_families.size(); ++i) {
+    ASSERT_OK(
+        db_ttl_->Put(WriteOptions(), column_families[i], "key", values[i]));
+  }
+
+  const auto verify_iterators = [&](const Status& status,
+                                    std::vector<Iterator*>* iterators) {
+    ASSERT_OK(status);
+    ASSERT_EQ(iterators->size(), column_families.size());
+    for (size_t i = 0; i < iterators->size(); ++i) {
+      std::unique_ptr<Iterator> iterator((*iterators)[i]);
+      iterator->SeekToFirst();
+      ASSERT_TRUE(iterator->Valid());
+      ASSERT_EQ(iterator->value().ToString(), values[i]);
+      ASSERT_OK(iterator->status());
+    }
+  };
+
+  std::vector<Iterator*> iterators;
+  verify_iterators(
+      db_ttl_->NewIterators(ReadOptions(), column_families, &iterators),
+      &iterators);
+  verify_iterators(
+      db_ttl_->NewIterators(std::vector<ReadOptions>(column_families.size()),
+                            column_families, &iterators),
+      &iterators);
+
+  delete second_cf;
 }
 
 TEST_F(TtlTest, TtlFiftenYears) {

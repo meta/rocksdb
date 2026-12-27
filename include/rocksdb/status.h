@@ -17,17 +17,20 @@
 #pragma once
 
 #ifdef ROCKSDB_ASSERT_STATUS_CHECKED
-#include <stdio.h>
-#include <stdlib.h>
+#include <cstdio>
+#include <cstdlib>
 #endif
 
+#include <cassert>
 #include <memory>
 #include <string>
+#include <utility>
 
 #ifdef ROCKSDB_ASSERT_STATUS_CHECKED
 #include "port/stack_trace.h"
 #endif
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -61,11 +64,13 @@ class Status {
   bool operator==(const Status& rhs) const;
   bool operator!=(const Status& rhs) const;
 
+  // NOTE: AVOID NEW USES OF THIS FUNCTION
   // In case of intentionally swallowing an error, user must explicitly call
   // this function. That way we are easily able to search the code to find where
   // error swallowing occurs.
   inline void PermitUncheckedError() const { MarkChecked(); }
 
+  // NOTE: AVOID NEW USES OF THIS FUNCTION (slightly better than the previous)
   // Like PermitUncheckedError(), but documents that this Status is expected to
   // be OK and is permitted to go unread (e.g. a default-constructed member that
   // may legitimately never be checked when a feature is unused). Asserts the
@@ -149,8 +154,26 @@ class Status {
   Status(Code _code, SubCode _subcode, Severity _sev, const Slice& msg)
       : Status(_code, _subcode, msg, "", _sev) {}
 
+  // Returns a copy of `s` preserving its code, subcode, severity, and
+  // `IOStatus` metadata (`GetRetryable()`, `GetDataLoss()`, `GetScope()`),
+  // with `msg` appended to the existing message (separated by `delim` when
+  // both are non-empty). When both parts are empty, the result has no message
+  // (`getState()` returns `nullptr`). If `s.ok()`, returns `s` unchanged
+  // (preserving any OK subcode).
   static Status CopyAppendMessage(const Status& s, const Slice& delim,
                                   const Slice& msg);
+
+  // Returns a copy of `s` preserving its code, subcode, severity, and
+  // `IOStatus` metadata (`GetRetryable()`, `GetDataLoss()`, `GetScope()`),
+  // with `msg` prepended to the existing message (separated by `delim` when
+  // both are non-empty). When both parts are empty, the result has no message
+  // (`getState()` returns `nullptr`). If `s.ok()`, returns `s` unchanged
+  // (preserving any OK subcode).
+  // Preserved `IOStatus` metadata (such as `GetRetryable()`) describes the
+  // underlying I/O failure, not whether the caller can safely run the whole
+  // operation again.
+  static Status CopyPrependMessage(const Status& s, const Slice& delim,
+                                   const Slice& msg);
 
   Severity severity() const {
     MarkChecked();
@@ -559,6 +582,10 @@ class Status {
   Status(Code _code, const Slice& msg, const Slice& msg2)
       : Status(_code, kNone, msg, msg2) {}
 
+  // Copies code, subcode, severity, and IOStatus metadata from `s`, using
+  // `state` as the new message buffer (may be nullptr). Marks `s` checked.
+  Status(const Status& s, std::unique_ptr<const char[]> state);
+
   static std::unique_ptr<const char[]> CopyState(const char* s);
 
   inline void MarkChecked() const {
@@ -587,6 +614,16 @@ inline Status::Status(const Status& s, Severity sev)
       scope_(s.scope_) {
   s.MarkChecked();
   state_ = (s.state_ == nullptr) ? nullptr : CopyState(s.state_.get());
+}
+inline Status::Status(const Status& s, std::unique_ptr<const char[]> state)
+    : code_(s.code_),
+      subcode_(s.subcode_),
+      sev_(s.sev_),
+      retryable_(s.retryable_),
+      data_loss_(s.data_loss_),
+      scope_(s.scope_),
+      state_(std::move(state)) {
+  s.MarkChecked();
 }
 inline Status& Status::operator=(const Status& s) {
   if (this != &s) {

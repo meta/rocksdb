@@ -12,6 +12,8 @@
 #include "db/merge_context.h"
 #include "env/composite_env_wrapper.h"
 #include "env/fs_on_demand.h"
+#include "file/delete_scheduler.h"
+#include "file/sst_file_manager_impl.h"
 #include "logging/auto_roll_logger.h"
 #include "logging/logging.h"
 #include "monitoring/perf_context_imp.h"
@@ -36,7 +38,7 @@ DBImplFollower::DBImplFollower(const DBOptions& db_options,
 }
 
 DBImplFollower::~DBImplFollower() {
-  Status s = Close();
+  Status s = DBImplFollower::Close();
   if (!s.ok()) {
     ROCKS_LOG_INFO(immutable_db_options_.info_log, "Error closing DB : %s",
                    s.ToString().c_str());
@@ -121,7 +123,7 @@ Status DBImplFollower::TryCatchUpWithLeader() {
                         cfd->GetName().c_str());
         continue;
       }
-      VersionStorageInfo::LevelSummaryStorage tmp;
+      VersionStorageInfo::LevelSummaryStorage tmp{};
       ROCKS_LOG_DEBUG(immutable_db_options_.info_log,
                       "[%s] Level summary: %s\n", cfd->GetName().c_str(),
                       cfd->current()->storage_info()->LevelSummary(&tmp));
@@ -131,21 +133,21 @@ Status DBImplFollower::TryCatchUpWithLeader() {
       for (auto cfd : cfds_changed) {
         if (cfd->mem()->GetEarliestSequenceNumber() <
             versions_->LastSequence()) {
-          // Construct a new memtable with earliest sequence number set to the
-          // last sequence number in the VersionSet. This matters when
-          // DBImpl::MultiCFSnapshot tries to get consistent references
-          // to super versions in a lock free manner, it checks the earliest
-          // sequence number to detect if there was a change in version in
-          // the meantime.
-          MemTable* new_mem = cfd->ConstructNewMemtable(
-              cfd->GetLatestMutableCFOptions(), versions_->LastSequence());
-          cfd->mem()->SetNextLogNumber(cfd->GetLogNumber());
-          cfd->mem()->ConstructFragmentedRangeTombstones();
-          cfd->imm()->Add(cfd->mem(), &job_context.memtables_to_free);
-          new_mem->Ref();
-          cfd->SetMemtable(new_mem);
+          // Seal the active memtable so that its replacement gets its earliest
+          // sequence number set to the last sequence number in the VersionSet.
+          // This matters when DBImpl::MultiCFSnapshot tries to get consistent
+          // references to super versions in a lock free manner, it checks the
+          // earliest sequence number to detect if there was a change in
+          // version in the meantime.
+          SealActiveMemtable(cfd, cfd->GetLogNumber(),
+                             versions_->LastSequence(), &job_context);
         }
 
+        // `cfd->GetLogNumber()` is a safe watermark here, unlike in
+        // DBImplSecondary::TryCatchUpWithPrimary(): this catch-up path never
+        // replays WALs, so the memtables it collects hold nothing that only a
+        // not-yet-installed Version could make readable.
+        //
         // This will check if the old memtable is still referenced
         cfd->imm()->RemoveOldMemTables(cfd->GetLogNumber(),
                                        &job_context.memtables_to_free);
@@ -153,6 +155,7 @@ Status DBImplFollower::TryCatchUpWithLeader() {
         cfd->InstallSuperVersion(&sv_context, &mutex_);
         sv_context.NewSuperVersion();
       }
+      PublishSecondaryReadView();
     }
 
     for (auto& file : files_to_delete) {
@@ -164,6 +167,7 @@ Status DBImplFollower::TryCatchUpWithLeader() {
       }
     }
   }
+  CleanupRetiredSecondaryReadViews();
   job_context.Clean();
 
   // Cleanup unused, obsolete files.
@@ -179,7 +183,7 @@ Status DBImplFollower::TryCatchUpWithLeader() {
   }
   purge_files_job_context.Clean();
 
-  TEST_SYNC_POINT("DBImplFollower::TryCatchupWithLeader:End");
+  TEST_SYNC_POINT_CALLBACK("DBImplFollower::TryCatchupWithLeader:End", &s);
 
   return s;
 }
@@ -214,7 +218,8 @@ void DBImplFollower::PeriodicRefresh() {
           &cv_, std::chrono::microseconds(wait_until));
     }
     if (!s.ok()) {
-      ROCKS_LOG_INFO(immutable_db_options_.info_log, "Catch up unsuccessful");
+      ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                     "Catch up unsuccessful: %s", s.ToString().c_str());
     }
   }
 }
@@ -296,7 +301,8 @@ Status DB::OpenAsFollower(
       dbname, &impl->immutable_db_options_, impl->mutable_db_options_,
       impl->file_options_, impl->table_cache_.get(),
       impl->write_buffer_manager_, &impl->write_controller_, impl->io_tracer_,
-      impl->db_id_, impl->db_session_id_));
+      impl->db_id_, impl->db_session_id_,
+      /*defer_sst_file_opening=*/false));
   impl->column_family_memtables_.reset(
       new ColumnFamilyMemTablesImpl(impl->versions_->GetColumnFamilySet()));
   impl->wal_in_db_path_ = impl->immutable_db_options_.IsWalDirSameAsDBPath();
@@ -322,9 +328,33 @@ Status DB::OpenAsFollower(
       sv_context.NewSuperVersion();
       cfd->InstallSuperVersion(&sv_context, &impl->mutex_);
     }
+    impl->PublishSecondaryReadView();
     impl->MarkAsyncFileOpenNotNeeded();
+
+    // MANIFEST recovery opens the column families read-only. The follower
+    // owns its local files, so clean its paths using the local Env, whose
+    // directory listings don't include files on the leader.
+    Status cleanup_status;
+    if (!impl->wal_in_db_path_) {
+      cleanup_status = DeleteScheduler::CleanupWALDirectory(
+          db_options.env, impl->immutable_db_options_.GetWalDir());
+    }
+    auto* sfm = static_cast_with_check<SstFileManagerImpl>(
+        impl->immutable_db_options_.sst_file_manager.get());
+    for (const auto& cf : column_families) {
+      for (const auto& path : cf.options.cf_paths) {
+        cleanup_status.UpdateIfOk(
+            DeleteScheduler::CleanupDirectory(db_options.env, sfm, path.path));
+      }
+    }
+    if (!cleanup_status.ok()) {
+      ROCKS_LOG_WARN(impl->immutable_db_options_.info_log,
+                     "Error cleaning up follower trash files: %s",
+                     cleanup_status.ToString().c_str());
+    }
   }
   impl->mutex_.Unlock();
+  impl->CleanupRetiredSecondaryReadViews();
   sv_context.Clean();
   if (s.ok()) {
     dbptr->reset(impl);

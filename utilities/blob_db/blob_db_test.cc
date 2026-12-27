@@ -6,31 +6,70 @@
 #include "utilities/blob_db/blob_db.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
+#include <initializer_list>
 #include <iomanip>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include "db/blob/blob_constants.h"
 #include "db/blob/blob_index.h"
+#include "db/blob/blob_log_format.h"
+#include "db/db_impl/db_impl.h"
 #include "db/db_test_util.h"
+#include "db/dbformat.h"
+#include "db/snapshot_impl.h"
+#include "db/write_batch_internal.h"
 #include "env/composite_env_wrapper.h"
 #include "file/file_util.h"
 #include "file/sst_file_manager_impl.h"
 #include "port/port.h"
+#include "rocksdb/cleanable.h"
+#include "rocksdb/compaction_filter.h"
+#include "rocksdb/compaction_job_stats.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/metadata.h"
+#include "rocksdb/snapshot.h"
+#include "rocksdb/sst_file_manager.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/types.h"
 #include "rocksdb/utilities/debug.h"
+#include "rocksdb/write_batch.h"
 #include "test_util/mock_time_env.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "util/random.h"
-#include "util/string_util.h"
 #include "utilities/blob_db/blob_db_impl.h"
+#include "utilities/blob_db/blob_file.h"
 #include "utilities/fault_injection_env.h"
 
 namespace ROCKSDB_NAMESPACE::blob_db {
+
+OutputMetadata NewerVersionOutputMetadata() {
+  OutputMetadata output_metadata;
+  output_metadata.WantNewerVersionPresent();
+  return output_metadata;
+}
+
+MultiGetOutputMetadata NewerVersionMultiGetOutputMetadata() {
+  MultiGetOutputMetadata output_metadata;
+  output_metadata.WantNewerVersionPresent();
+  return output_metadata;
+}
 
 class BlobDBTest : public testing::Test {
  public:
@@ -90,7 +129,7 @@ class BlobDBTest : public testing::Test {
 
   void Open(BlobDBOptions bdb_options = BlobDBOptions(),
             Options options = Options()) {
-    ASSERT_OK(TryOpen(bdb_options, options));
+    ASSERT_OK(TryOpen(bdb_options, std::move(options)));
   }
 
   void Reopen(BlobDBOptions bdb_options = BlobDBOptions(),
@@ -98,7 +137,7 @@ class BlobDBTest : public testing::Test {
     assert(blob_db_ != nullptr);
     delete blob_db_;
     blob_db_ = nullptr;
-    Open(bdb_options, options);
+    Open(bdb_options, std::move(options));
   }
 
   void Close() {
@@ -356,6 +395,59 @@ TEST_F(BlobDBTest, StackableDBGet) {
   }
 }
 
+TEST_F(BlobDBTest, GetWithMetadataResolvesBlobValue) {
+  // BlobDB reports newer blob values while returning the snapshot-visible blob.
+  BlobDBOptions bdb_options;
+  bdb_options.disable_background_tasks = true;
+  Open(bdb_options);
+  assert(blob_db_ != nullptr);
+
+  ASSERT_OK(Put("key", "old_blob_value"));
+  const Snapshot* snapshot = blob_db_->GetSnapshot();
+  ASSERT_OK(Put("key", "new_blob_value"));
+
+  ReadOptions read_options;
+  read_options.snapshot = snapshot;
+  std::string value;
+  OutputMetadata output_metadata = NewerVersionOutputMetadata();
+  ASSERT_OK(
+      blob_db_->GetWithMetadata(read_options, "key", &value, &output_metadata));
+  ASSERT_EQ("old_blob_value", value);
+  ASSERT_TRUE(*output_metadata.newer_version_present);
+
+  blob_db_->ReleaseSnapshot(snapshot);
+}
+
+TEST_F(BlobDBTest, MultiGetWithMetadataResolvesBlobValues) {
+  // BlobDB MultiGet preserves per-key newer-version metadata while resolving
+  // blob indexes to values.
+  BlobDBOptions bdb_options;
+  bdb_options.disable_background_tasks = true;
+  Open(bdb_options);
+  assert(blob_db_ != nullptr);
+
+  ASSERT_OK(Put("key", "old_blob_value"));
+  const Snapshot* snapshot = blob_db_->GetSnapshot();
+  ASSERT_OK(Put("key", "new_blob_value"));
+
+  ReadOptions read_options;
+  read_options.snapshot = snapshot;
+  std::vector<Slice> keys{"key", "missing"};
+  std::vector<std::string> values;
+  MultiGetOutputMetadata output_metadata = NewerVersionMultiGetOutputMetadata();
+  std::vector<Status> statuses = blob_db_->MultiGetWithMetadata(
+      read_options, keys, &values, &output_metadata);
+
+  ASSERT_EQ(keys.size(), statuses.size());
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ("old_blob_value", values[0]);
+  ASSERT_TRUE((*output_metadata.newer_version_present)[0]);
+  ASSERT_TRUE(statuses[1].IsNotFound());
+  ASSERT_FALSE((*output_metadata.newer_version_present)[1]);
+
+  blob_db_->ReleaseSnapshot(snapshot);
+}
+
 TEST_F(BlobDBTest, GetExpiration) {
   Options options;
   options.env = mock_env_.get();
@@ -474,6 +566,7 @@ TEST_F(BlobDBTest, MultipleWriters) {
 
   std::vector<port::Thread> workers;
   std::vector<std::map<std::string, std::string>> data_set(10);
+  workers.reserve(10);
   for (uint32_t i = 0; i < 10; i++) {
     workers.emplace_back(
         [&](uint32_t id) {
@@ -751,6 +844,49 @@ TEST_F(BlobDBTest, ColumnFamilyNotSupported) {
   delete handle;
 }
 
+TEST_F(BlobDBTest, CloseWhileBaseDBPinnedReturnsAbortedAndCanBeRetried) {
+  BlobDBOptions bdb_options;
+  bdb_options.disable_background_tasks = true;
+  Open(bdb_options);
+  ASSERT_OK(blob_db_->Put(WriteOptions(), "key", "value"));
+  ASSERT_OK(blob_db_->Flush(FlushOptions()));
+  ASSERT_OK(blob_db_->DisableFileDeletions());
+  LiveFilesStorageInfoOptions opts;
+  opts.wal_size_for_flush = std::numeric_limits<uint64_t>::max();
+  std::vector<LiveFileStorageInfo> files;
+  Cleanable pin;
+  {
+    LiveFilesPinRequest pin_request(&pin);
+    ASSERT_OK(blob_db_->GetLiveFilesStorageInfo(opts, &files));
+    ASSERT_TRUE(pin_request.pinned());
+  }
+
+  ASSERT_TRUE(blob_db_->Close().IsAborted());
+  std::string value;
+  ASSERT_OK(blob_db_->Get(ReadOptions(), "key", &value));
+  ASSERT_EQ(value, "value");
+  pin.Reset();
+  ASSERT_OK(blob_db_->EnableFileDeletions());
+  ASSERT_OK(blob_db_->Close());
+  delete blob_db_;
+  blob_db_ = nullptr;
+}
+
+TEST_F(BlobDBTest, DeleteAfterCloseAbortedBySnapshot) {
+  BlobDBOptions bdb_options;
+  bdb_options.disable_background_tasks = true;
+  Open(bdb_options);
+  WriteOptions write_options;
+  write_options.disableWAL = true;
+  ASSERT_OK(blob_db_->Put(write_options, "key", "value"));
+  const Snapshot* const snapshot = blob_db_->GetSnapshot();
+  ASSERT_TRUE(blob_db_->Close().IsAborted());
+  delete blob_db_;
+  blob_db_ = nullptr;
+  // Freeing a DB doesn't free its unreleased snapshots.
+  delete static_cast<const SnapshotImpl*>(snapshot);
+}
+
 TEST_F(BlobDBTest, GetLiveFilesMetaData) {
   Random rnd(301);
 
@@ -780,13 +916,13 @@ TEST_F(BlobDBTest, GetLiveFilesMetaData) {
   const std::string filename1("/blob_dir/000001.blob");
   ASSERT_EQ(filename1, metadata[0].name);
   ASSERT_EQ(1, metadata[0].file_number);
-  ASSERT_EQ(0, metadata[0].oldest_ancester_time);
+  ASSERT_EQ(0, metadata[0].oldest_ancestor_time);
   ASSERT_EQ(kDefaultColumnFamilyName, metadata[0].column_family_name);
 
   const std::string filename2("/blob_dir/000002.blob");
   ASSERT_EQ(filename2, metadata[1].name);
   ASSERT_EQ(2, metadata[1].file_number);
-  ASSERT_EQ(ttl, metadata[1].oldest_ancester_time);
+  ASSERT_EQ(ttl, metadata[1].oldest_ancestor_time);
   ASSERT_EQ(kDefaultColumnFamilyName, metadata[1].column_family_name);
 
   std::vector<std::string> livefile;
@@ -796,9 +932,24 @@ TEST_F(BlobDBTest, GetLiveFilesMetaData) {
   ASSERT_EQ(filename1, livefile[3]);
   ASSERT_EQ(filename2, livefile[4]);
 
-  std::vector<LiveFileStorageInfo> all_files, blob_files;
-  ASSERT_OK(blob_db_->GetLiveFilesStorageInfo(LiveFilesStorageInfoOptions(),
-                                              &all_files));
+  std::vector<LiveFileStorageInfo> all_files;
+  std::vector<LiveFileStorageInfo> blob_files;
+  Cleanable pin;
+  {
+    LiveFilesPinRequest pin_request(&pin);
+    ASSERT_OK(blob_db_->GetLiveFilesStorageInfo(LiveFilesStorageInfoOptions(),
+                                                &all_files));
+    // The base DB holds its own files, but not the stacked BlobDB's.
+    ASSERT_TRUE(pin_request.pinned());
+    for (const auto& file : all_files) {
+      if (file.file_type == kBlobFile) {
+        ASSERT_EQ(pin_request.pinned_files().count(file.directory + "/" +
+                                                   file.relative_filename),
+                  0U);
+      }
+    }
+  }
+  pin.Reset();
   for (size_t i = 0; i < all_files.size(); i++) {
     if (all_files[i].file_type == kBlobFile) {
       blob_files.push_back(all_files[i]);
@@ -892,6 +1043,156 @@ TEST_F(BlobDBTest, OutOfSpace) {
   ASSERT_TRUE(s.IsNoSpace());
 }
 
+namespace {
+class BlobDBMergeOrderFilter : public CompactionFilter {
+ public:
+  explicit BlobDBMergeOrderFilter(MergeOrder order) : order_(order) {}
+  MergeOrder GetMergeOrder() const override { return order_; }
+  const char* Name() const override { return "BlobDBMergeOrderFilter"; }
+  Decision FilterV2(int /*level*/, const Slice& key, ValueType /*type*/,
+                    const Slice& /*value*/, std::string* /*new_value*/,
+                    std::string* /*skip_until*/) const override {
+    calls.fetch_add(1);
+    return key == "drop" ? Decision::kPurge : Decision::kKeep;
+  }
+  mutable std::atomic<uint64_t> calls{0};
+
+ private:
+  const MergeOrder order_;
+};
+
+class BlobDBMergeOrderFactory : public CompactionFilterFactory {
+ public:
+  explicit BlobDBMergeOrderFactory(CompactionFilter::MergeOrder order)
+      : instance_order(order), order_(order) {}
+  CompactionFilter::MergeOrder GetMergeOrder() const override { return order_; }
+  const char* Name() const override { return "BlobDBMergeOrderFactory"; }
+  std::unique_ptr<CompactionFilter> CreateCompactionFilter(
+      const CompactionFilter::Context& /*context*/) override {
+    creations.fetch_add(1);
+    return std::make_unique<BlobDBMergeOrderFilter>(instance_order);
+  }
+  CompactionFilter::MergeOrder instance_order;
+  std::atomic<uint64_t> creations{0};
+
+ private:
+  const CompactionFilter::MergeOrder order_;
+};
+}  // namespace
+
+TEST_F(BlobDBTest, MergeBeforeFilterRealStackedOpen) {
+  using Order = CompactionFilter::MergeOrder;
+  const Order legacy = Order::kFilterBeforeMerge;
+  const Order post = Order::kMergeBeforeFilter;
+  struct Case {
+    Order direct_order;
+    Order factory_order;
+    bool direct;
+    bool factory;
+    bool not_supported;
+  };
+  const Case cases[] = {
+      {legacy, legacy, false, false, false},
+      {legacy, legacy, true, false, false},
+      {legacy, legacy, false, true, false},
+      {post, legacy, true, false, true},
+      {legacy, post, false, true, true},
+      {post, legacy, true, true, true},
+      {legacy, post, true, true, false},
+  };
+  for (bool gc : {false, true}) {
+    for (const Case& c : cases) {
+      SCOPED_TRACE(gc);
+      SCOPED_TRACE(testing::PrintToString(c.direct_order));
+      SCOPED_TRACE(testing::PrintToString(c.factory_order));
+      BlobDBMergeOrderFilter direct(c.direct_order);
+      auto factory = std::make_shared<BlobDBMergeOrderFactory>(c.factory_order);
+      BlobDBOptions bdb_options;
+      bdb_options.disable_background_tasks = true;
+      bdb_options.enable_garbage_collection = gc;
+      Options options;
+      options.disable_auto_compactions = true;
+      options.compaction_filter = c.direct ? &direct : nullptr;
+      options.compaction_filter_factory = c.factory ? factory : nullptr;
+      Status s = TryOpen(bdb_options, options);
+      if (c.not_supported) {
+        ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+        ASSERT_EQ(nullptr, blob_db_);
+        ASSERT_TRUE(Env::Default()->FileExists(dbname_).IsNotFound());
+        ASSERT_EQ(0, direct.calls.load());
+        ASSERT_EQ(0, factory->creations.load());
+        continue;
+      }
+      ASSERT_OK(s);
+      ASSERT_OK(Put("a", "older"));
+      ASSERT_OK(Put("keep", "older"));
+      ASSERT_OK(blob_db_->Flush(FlushOptions()));
+      CompactRangeOptions move;
+      move.change_level = true;
+      move.target_level = 2;
+      ASSERT_OK(blob_db_->CompactRange(move, nullptr, nullptr));
+      ASSERT_OK(Put("drop", "value"));
+      ASSERT_OK(Put("keep", "value"));
+      ASSERT_OK(blob_db_->Flush(FlushOptions()));
+      std::vector<LiveFileMetaData> files;
+      blob_db_->GetRootDB()->GetLiveFilesMetaData(&files);
+      std::vector<std::string> inputs;
+      for (const auto& file : files) {
+        if (file.level == 0) {
+          inputs.push_back(file.relative_filename);
+        }
+      }
+      ASSERT_FALSE(inputs.empty());
+      ASSERT_OK(
+          blob_db_->GetRootDB()->CompactFiles(CompactionOptions(), inputs, 1));
+      if (c.direct || c.factory) {
+        VerifyDB({{"a", "older"}, {"keep", "value"}});
+        std::vector<KeyVersion> versions;
+        ASSERT_OK(GetAllKeyVersions(blob_db_->GetRootDB(), "drop", "droq", 10,
+                                    &versions));
+        ASSERT_EQ(1, versions.size());
+        ASSERT_EQ(kTypeSingleDeletion, versions.front().type);
+      } else {
+        VerifyDB({{"a", "older"}, {"drop", "value"}, {"keep", "value"}});
+      }
+      if (c.direct) {
+        ASSERT_GT(direct.calls.load(), 0);
+      }
+      Destroy();
+    }
+  }
+}
+
+TEST_F(BlobDBTest, MergeBeforeFilterRealStackedRuntimeMismatch) {
+  for (bool gc : {false, true}) {
+    SCOPED_TRACE(gc);
+    auto factory = std::make_shared<BlobDBMergeOrderFactory>(
+        CompactionFilter::MergeOrder::kFilterBeforeMerge);
+    factory->instance_order = CompactionFilter::MergeOrder::kMergeBeforeFilter;
+    BlobDBOptions bdb_options;
+    bdb_options.disable_background_tasks = true;
+    bdb_options.enable_garbage_collection = gc;
+    Options options;
+    options.disable_auto_compactions = true;
+    options.compaction_filter_factory = factory;
+    Open(bdb_options, options);
+    ASSERT_OK(Put("drop", "value"));
+    ASSERT_OK(blob_db_->Flush(FlushOptions()));
+    std::vector<LiveFileMetaData> before;
+    blob_db_->GetRootDB()->GetLiveFilesMetaData(&before);
+    ASSERT_TRUE(blob_db_->CompactRange(CompactRangeOptions(), nullptr, nullptr)
+                    .IsInvalidArgument());
+    std::vector<LiveFileMetaData> after;
+    blob_db_->GetRootDB()->GetLiveFilesMetaData(&after);
+    ASSERT_EQ(before.size(), after.size());
+    for (size_t i = 0; i < before.size(); ++i) {
+      ASSERT_EQ(before[i].file_number, after[i].file_number);
+    }
+    VerifyDB({{"drop", "value"}});
+    Destroy();
+  }
+}
+
 TEST_F(BlobDBTest, UserCompactionFilter) {
   class CustomerFilter : public CompactionFilter {
    public:
@@ -941,7 +1242,8 @@ TEST_F(BlobDBTest, UserCompactionFilter) {
     if (case_num == 0) {
       options.compaction_filter = new CustomerFilter();
     } else {
-      options.compaction_filter_factory.reset(new CustomerFilterFactory());
+      options.compaction_filter_factory =
+          std::make_shared<CustomerFilterFactory>();
     }
     options.disable_auto_compactions = true;
     options.env = mock_env_.get();
@@ -993,7 +1295,7 @@ TEST_F(BlobDBTest, UserCompactionFilter) {
 }
 
 // Test user comapction filter when there is IO error on blob data.
-TEST_F(BlobDBTest, UserCompactionFilter_BlobIOError) {
+TEST_F(BlobDBTest, UserCompactionFilterBlobIOError) {
   class CustomerFilter : public CompactionFilter {
    public:
     bool Filter(int /*level*/, const Slice& /*key*/, const Slice& value,
@@ -1402,7 +1704,7 @@ TEST_F(BlobDBTest, EvictExpiredFile) {
   ASSERT_OK(PutWithTTL("foo", "bar", 100, &data));
   auto blob_files = blob_db_impl()->TEST_GetBlobFiles();
   ASSERT_EQ(1, blob_files.size());
-  auto blob_file = blob_files[0];
+  const auto& blob_file = blob_files[0];
   ASSERT_FALSE(blob_file->Immutable());
   ASSERT_FALSE(blob_file->Obsolete());
   VerifyDB(data);
@@ -1763,7 +2065,7 @@ TEST_F(BlobDBTest, ShutdownWait) {
   ASSERT_OK(PutWithTTL("foo", "bar", 100, &data));
   auto blob_files = blob_db_impl()->TEST_GetBlobFiles();
   ASSERT_EQ(1, blob_files.size());
-  auto blob_file = blob_files[0];
+  const auto& blob_file = blob_files[0];
   ASSERT_FALSE(blob_file->Immutable());
   ASSERT_FALSE(blob_file->Obsolete());
   VerifyDB(data);

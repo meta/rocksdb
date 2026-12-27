@@ -7,15 +7,22 @@
 
 #pragma once
 
+#include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 
+#include "rocksdb/advanced_options.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/compression_type.h"
+#include "rocksdb/configurable.h"
+#include "rocksdb/customizable.h"
 #include "rocksdb/memory_allocator.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 
@@ -191,19 +198,23 @@ class Cache : public Customizable {
   // No copying allowed
   Cache(const Cache&) = delete;
   Cache& operator=(const Cache&) = delete;
+  Cache(Cache&&) = delete;
+  Cache& operator=(Cache&&) = delete;
 
   // Destroys all remaining entries by calling the associated "deleter"
-  virtual ~Cache() {}
+  ~Cache() override {}
 
   static const char* Type() { return "Cache"; }
 
   // Creates a new Cache based on the input value string and returns the result.
-  // Currently, this method can be used to create LRUCaches only
+  // Currently, this method can be used to create LRUCaches and S3FifoCaches
   // @param config_options
   // @param value  The value might be:
   //   - an old-style cache ("1M") -- equivalent to NewLRUCache(1024*102(
   //   - Name-value option pairs -- "capacity=1M; num_shard_bits=4;
   //     For the LRUCache, the values are defined in LRUCacheOptions.
+  //   - "s3fifo_cache://" followed by name-value pairs of the scalar fields of
+  //     S3FifoCacheOptions other than hash_seed; capacity is required
   // @param result The new Cache object
   // @return OK if the cache was successfully created
   // @return NotFound if an invalid name was specified in the value
@@ -214,7 +225,7 @@ class Cache : public Customizable {
 
  public:  // functions
   // The type of the Cache
-  virtual const char* Name() const = 0;
+  const char* Name() const override = 0;
 
   // The Insert and Lookup APIs below are intended to allow cached objects
   // to be demoted/promoted between the primary block cache and a secondary
@@ -400,12 +411,17 @@ class Cache : public Customizable {
   }
 
   struct ApplyToAllEntriesOptions {
-    // If the Cache uses locks, setting `average_entries_per_lock` to
-    // a higher value suggests iterating over more entries each time a lock
-    // is acquired, likely reducing the time for ApplyToAllEntries but
-    // increasing latency for concurrent users of the Cache. Setting
-    // `average_entries_per_lock` to a smaller value could be helpful if
-    // callback is relatively expensive, such as using large data structures.
+    // Roughly how many entries to process as a batch between steps of
+    // iterating over the whole cache. Despite the name (kept for historical
+    // reasons), this is fundamentally a batch size and applies regardless of
+    // how a Cache implementation synchronizes: for a lock-based Cache a lock
+    // is held for the duration of each batch, but the same batching also
+    // benefits lock-free implementations by amortizing fixed per-batch
+    // overhead. A higher value means fewer, larger batches, likely reducing
+    // the total time for ApplyToAllEntries, but for a lock-based Cache it
+    // increases latency for concurrent users because a lock is held longer
+    // per batch. A smaller value could be helpful if the callback is
+    // relatively expensive, such as using large data structures.
     size_t average_entries_per_lock = 256;
   };
 
@@ -430,7 +446,7 @@ class Cache : public Customizable {
   // Prerequisite: no entry is referenced.
   virtual void EraseUnRefEntries() = 0;
 
-  virtual std::string GetPrintableOptions() const { return ""; }
+  std::string GetPrintableOptions() const override { return ""; }
 
   // Check for any warnings or errors in the operation of the cache and
   // report them to the logger. This is intended only to be called
@@ -651,7 +667,7 @@ class CacheWrapper : public Cache {
     target_->ApplyToAllEntries(callback, opts);
   }
 
-  virtual void ApplyToHandle(
+  void ApplyToHandle(
       Cache* cache, Handle* handle,
       const std::function<void(const Slice& key, ObjectPtr obj, size_t charge,
                                const CacheItemHelper* helper)>& callback)

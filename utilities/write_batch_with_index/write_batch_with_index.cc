@@ -7,18 +7,26 @@
 
 #include <cassert>
 #include <memory>
+#include <new>
+#include <utility>
 
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
 #include "db/dbformat.h"
 #include "db/merge_context.h"
 #include "db/merge_helper.h"
+#include "db/read_callback.h"
 #include "db/wide/wide_columns_helper.h"
+#include "db/write_batch_internal.h"
 #include "memory/arena.h"
+#include "port/likely.h"
 #include "rocksdb/comparator.h"
+#include "rocksdb/db.h"
+#include "rocksdb/env.h"
 #include "rocksdb/iterator.h"
+#include "table/multiget_context.h"
+#include "util/autovector.h"
 #include "util/cast_util.h"
-#include "util/string_util.h"
 #include "utilities/write_batch_with_index/write_batch_with_index_internal.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -236,7 +244,10 @@ Status WriteBatchWithIndex::Rep::ReBuildIndex() {
   // Loop through all entries in Rep and add each one to the index
   uint32_t found = 0;
   while (s.ok() && !input.empty()) {
-    Slice key, value, blob, xid;
+    Slice key;
+    Slice value;
+    Slice blob;
+    Slice xid;
     uint32_t column_family_id = 0;  // default
     uint64_t unix_write_time = 0;
     char tag = 0;

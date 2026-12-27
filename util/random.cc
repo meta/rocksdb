@@ -20,20 +20,20 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-Random* Random::GetTLSInstance() {
-  STORAGE_DECL Random* tls_instance;
-  STORAGE_DECL aligned_storage<Random>::type tls_instance_bytes;
+Random32* Random32::GetTLSInstance() {
+  STORAGE_DECL Random32* tls_instance;
+  STORAGE_DECL aligned_storage<Random32>::type tls_instance_bytes;
 
-  auto rv = tls_instance;
+  Random32* rv = tls_instance;
   if (UNLIKELY(rv == nullptr)) {
     size_t seed = std::hash<std::thread::id>()(std::this_thread::get_id());
-    rv = new (&tls_instance_bytes) Random((uint32_t)seed);
+    rv = new (&tls_instance_bytes) Random32(seed);
     tls_instance = rv;
   }
   return rv;
 }
 
-std::string Random::HumanReadableString(int len) {
+std::string Random32::HumanReadableString(int len) {
   std::string ret;
   ret.resize(len);
   for (int i = 0; i < len; ++i) {
@@ -42,7 +42,7 @@ std::string Random::HumanReadableString(int len) {
   return ret;
 }
 
-std::string Random::RandomString(int len) {
+std::string Random32::RandomString(int len) {
   std::string ret;
   ret.resize(len);
   for (int i = 0; i < len; i++) {
@@ -51,7 +51,7 @@ std::string Random::RandomString(int len) {
   return ret;
 }
 
-std::string Random::RandomBinaryString(int len) {
+std::string Random32::RandomBinaryString(int len) {
   std::string ret;
   ret.resize(len);
   for (int i = 0; i < len; i++) {

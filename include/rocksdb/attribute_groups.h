@@ -5,7 +5,12 @@
 
 #pragma once
 
+#include <utility>
+#include <vector>
+
 #include "rocksdb/iterator_base.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
 #include "rocksdb/wide_columns.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -126,6 +131,8 @@ class AttributeGroupIterator : public IteratorBase {
   // No copy allowed
   AttributeGroupIterator(const AttributeGroupIterator&) = delete;
   AttributeGroupIterator& operator=(const AttributeGroupIterator&) = delete;
+  AttributeGroupIterator(AttributeGroupIterator&&) = delete;
+  AttributeGroupIterator& operator=(AttributeGroupIterator&&) = delete;
 
   virtual const IteratorAttributeGroups& attribute_groups() const = 0;
 };

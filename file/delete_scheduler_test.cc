@@ -7,7 +7,9 @@
 
 #include <atomic>
 #include <cinttypes>
+#include <condition_variable>
 #include <future>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -106,8 +108,8 @@ class DeleteSchedulerTest : public testing::Test {
 
   Env* env_;
   std::vector<std::string> dummy_files_dirs_;
-  int64_t rate_bytes_per_sec_;
-  DeleteScheduler* delete_scheduler_;
+  int64_t rate_bytes_per_sec_ = 0;
+  DeleteScheduler* delete_scheduler_ = nullptr;
   std::unique_ptr<SstFileManagerImpl> sst_file_mgr_;
   std::shared_ptr<Statistics> stats_;
 };
@@ -286,6 +288,7 @@ TEST_F(DeleteSchedulerTest, RateLimitingMultiThreaded) {
       }
     };
 
+    threads.reserve(thread_cnt);
     for (int i = 0; i < thread_cnt; i++) {
       threads.emplace_back(delete_thread);
     }
@@ -405,6 +408,7 @@ TEST_F(DeleteSchedulerTest, ConflictNames) {
 // --- Hold DeleteScheduler::BackgroundEmptyTrash ---
 // 4- Make sure that DeleteScheduler failed to delete the 10 files and
 //    reported 10 background errors
+// 5- Make sure the vanished files no longer count as trash or tracked size
 TEST_F(DeleteSchedulerTest, BackgroundError) {
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->LoadDependency({
       {"DeleteSchedulerTest::BackgroundError:1",
@@ -439,6 +443,8 @@ TEST_F(DeleteSchedulerTest, BackgroundError) {
   for (const auto& it : bg_errors) {
     ASSERT_TRUE(it.second.IsPathNotFound());
   }
+  ASSERT_EQ(0, delete_scheduler_->GetTotalTrashSize());
+  ASSERT_EQ(0, sst_file_mgr_->GetTotalSize());
   ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->DisableProcessing();
 }
 
@@ -752,6 +758,241 @@ TEST_F(DeleteSchedulerTest, DeleteAccountedAndUnaccountedFiles) {
   ASSERT_EQ(0, sst_file_mgr_->GetTotalSize());
 }
 
+TEST_F(DeleteSchedulerTest, WaitForEmptyTrashInDirectory) {
+  rate_bytes_per_sec_ = 1024 * 1024;  // 1 MB / s
+  NewDeleteScheduler();
+
+  const std::string first_file =
+      NewDummyFile("first.data", 1024, /*dummy_files_dirs_idx=*/0);
+  const std::string second_file =
+      NewDummyFile("second.data", 1024, /*dummy_files_dirs_idx=*/1);
+  std::string first_dir_alias = dummy_files_dirs_[0];
+  first_dir_alias.insert(first_dir_alias.find_last_of('/'), "/");
+  std::string second_dir_alias = dummy_files_dirs_[1];
+  second_dir_alias.insert(second_dir_alias.find_last_of('/'), "/");
+  std::string second_trash_file = second_file;
+  second_trash_file.append(".trash");
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool second_delete_started = false;
+  bool allow_second_delete = false;
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DeleteScheduler::DeleteTrashFile::cb", [&](void* arg) {
+        const std::string& path = *static_cast<std::string*>(arg);
+        if (path != second_trash_file) {
+          return;
+        }
+        std::unique_lock<std::mutex> lock(mutex);
+        second_delete_started = true;
+        cv.notify_one();
+        cv.wait(lock, [&] { return allow_second_delete; });
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  ASSERT_OK(delete_scheduler_->DeleteFile(first_file, first_dir_alias));
+  ASSERT_OK(delete_scheduler_->DeleteFile(second_file, dummy_files_dirs_[1]));
+
+  delete_scheduler_->WaitForEmptyTrashInDirectory(dummy_files_dirs_[0]);
+
+  Status second_file_status;
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    cv.wait(lock, [&] { return second_delete_started; });
+    second_file_status = env_->FileExists(second_trash_file);
+    allow_second_delete = true;
+  }
+  cv.notify_one();
+
+  delete_scheduler_->WaitForEmptyTrashInDirectory(second_dir_alias);
+  ASSERT_OK(second_file_status);
+  ASSERT_EQ(0, delete_scheduler_->GetTotalTrashSize());
+  ASSERT_EQ(0, sst_file_mgr_->GetTotalSize());
+}
+
+TEST_F(DeleteSchedulerTest, RetryFailedAccountedTrashDeletion) {
+  rate_bytes_per_sec_ = 1024 * 1024;  // 1 MB / s
+  NewDeleteScheduler();
+
+  constexpr uint64_t file_size = 1024;
+  const std::string file = NewDummyFile("retry.data", file_size);
+  const std::string trash_file = file + DeleteScheduler::kTrashExtension;
+  std::atomic<bool> fail_next_delete{true};
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DeleteScheduler::DeleteTrashFile:BeforeDeleteFile", [&](void* arg) {
+        if (fail_next_delete.exchange(false)) {
+          *static_cast<Status*>(arg) = Status::IOError("injected delete error");
+        }
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  ASSERT_OK(delete_scheduler_->DeleteFile(file, dummy_files_dirs_[0],
+                                          /*force_bg=*/true));
+  delete_scheduler_->WaitForEmptyTrashInDirectory(dummy_files_dirs_[0]);
+  ASSERT_FALSE(fail_next_delete);
+  ASSERT_OK(env_->FileExists(trash_file));
+  ASSERT_EQ(file_size, sst_file_mgr_->GetTotalSize());
+  ASSERT_EQ(file_size, delete_scheduler_->GetTotalTrashSize());
+  auto bg_errors = delete_scheduler_->GetBackgroundErrors();
+  ASSERT_EQ(1, bg_errors.size());
+  for (auto& error : bg_errors) {
+    ASSERT_NOK(error.second);
+  }
+
+  std::optional<int32_t> bucket = delete_scheduler_->NewTrashBucket();
+  ASSERT_TRUE(bucket.has_value());
+  ASSERT_OK(sst_file_mgr_->ScheduleExistingTrashFileDeletion(
+      trash_file, dummy_files_dirs_[0], /*force_bg=*/true, bucket));
+  delete_scheduler_->WaitForEmptyTrashBucket(bucket.value());
+
+  ASSERT_TRUE(env_->FileExists(trash_file).IsNotFound());
+  ASSERT_EQ(0, sst_file_mgr_->GetTotalSize());
+  ASSERT_EQ(0, delete_scheduler_->GetTotalTrashSize());
+  bg_errors = delete_scheduler_->GetBackgroundErrors();
+  ASSERT_EQ(1, bg_errors.size());
+  for (auto& error : bg_errors) {
+    ASSERT_NOK(error.second);
+  }
+}
+
+TEST_F(DeleteSchedulerTest, ImmediateRetryOfVanishedFailedTrashDeletion) {
+  rate_bytes_per_sec_ = 1024 * 1024;  // 1 MB / s
+  NewDeleteScheduler();
+
+  constexpr uint64_t kept_file_size = 2048;
+  NewDummyFile("kept.data", kept_file_size);
+  const std::string file = NewDummyFile("retry.data", 1024);
+  const std::string trash_file = file + DeleteScheduler::kTrashExtension;
+  std::atomic<bool> fail_next_delete{true};
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DeleteScheduler::DeleteTrashFile:BeforeDeleteFile", [&](void* arg) {
+        if (fail_next_delete.exchange(false)) {
+          *static_cast<Status*>(arg) = Status::IOError("injected delete error");
+        }
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  ASSERT_OK(delete_scheduler_->DeleteFile(file, dummy_files_dirs_[0],
+                                          /*force_bg=*/true));
+  delete_scheduler_->WaitForEmptyTrashInDirectory(dummy_files_dirs_[0]);
+  ASSERT_OK(env_->FileExists(trash_file));
+
+  ASSERT_OK(env_->DeleteFile(trash_file));
+  delete_scheduler_->SetRateBytesPerSecond(0);
+  ASSERT_TRUE(sst_file_mgr_
+                  ->ScheduleExistingTrashFileDeletion(
+                      trash_file, dummy_files_dirs_[0], /*force_bg=*/false)
+                  .IsPathNotFound());
+
+  ASSERT_EQ(0, delete_scheduler_->GetTotalTrashSize());
+  ASSERT_EQ(kept_file_size, sst_file_mgr_->GetTotalSize());
+}
+
+TEST_F(DeleteSchedulerTest, DirSyncFailureAfterTrashFileDeleted) {
+  rate_bytes_per_sec_ = 1024 * 1024;  // 1 MB / s
+  NewDeleteScheduler();
+
+  constexpr uint64_t kept_file_size = 2048;
+  NewDummyFile("kept.data", kept_file_size);
+  const std::string file = NewDummyFile("synced.data", 1024);
+  const std::string trash_file = file + DeleteScheduler::kTrashExtension;
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DeleteScheduler::DeleteTrashFile:BeforeSyncDir", [](void* arg) {
+        *static_cast<Status*>(arg) = Status::IOError("injected sync error");
+      });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  ASSERT_OK(delete_scheduler_->DeleteFile(file, dummy_files_dirs_[0],
+                                          /*force_bg=*/true));
+  delete_scheduler_->WaitForEmptyTrashInDirectory(dummy_files_dirs_[0]);
+
+  ASSERT_TRUE(env_->FileExists(trash_file).IsNotFound());
+  auto bg_errors = delete_scheduler_->GetBackgroundErrors();
+  ASSERT_EQ(1, bg_errors.size());
+  for (auto& error : bg_errors) {
+    ASSERT_NOK(error.second);
+  }
+  ASSERT_EQ(0, delete_scheduler_->GetTotalTrashSize());
+  ASSERT_EQ(kept_file_size, sst_file_mgr_->GetTotalSize());
+}
+
+TEST_F(DeleteSchedulerTest, ConcurrentDirectoryWaitStress) {
+  rate_bytes_per_sec_ = 64 * 1024 * 1024;
+  NewDeleteScheduler();
+
+  constexpr int num_rounds = 10;
+  constexpr int files_per_directory = 20;
+  for (int round = 0; round < num_rounds; ++round) {
+    std::vector<std::string> aliases;
+    aliases.reserve(dummy_files_dirs_.size());
+    for (const std::string& dir : dummy_files_dirs_) {
+      std::string alias = dir;
+      alias.insert(alias.find_last_of('/'), "/");
+      aliases.push_back(std::move(alias));
+    }
+
+    for (size_t dir = 0; dir < dummy_files_dirs_.size(); ++dir) {
+      for (int file = 0; file < files_per_directory; ++file) {
+        const std::string name = "stress_" + std::to_string(round) + "_" +
+                                 std::to_string(file) + ".data";
+        const std::string path = NewDummyFile(name, 1024, dir);
+        const std::string& directory_key =
+            (round + static_cast<int>(dir)) % 2 == 0 ? dummy_files_dirs_[dir]
+                                                     : aliases[dir];
+        ASSERT_OK(delete_scheduler_->DeleteFile(path, directory_key,
+                                                /*force_bg=*/true));
+      }
+    }
+
+    std::vector<port::Thread> waiters;
+    waiters.reserve(dummy_files_dirs_.size());
+    for (size_t dir = 0; dir < dummy_files_dirs_.size(); ++dir) {
+      waiters.emplace_back([&, dir] {
+        const std::string& directory_key =
+            (round + static_cast<int>(dir)) % 2 == 0 ? aliases[dir]
+                                                     : dummy_files_dirs_[dir];
+        delete_scheduler_->WaitForEmptyTrashInDirectory(directory_key);
+      });
+    }
+    for (auto& waiter : waiters) {
+      waiter.join();
+    }
+    for (size_t dir = 0; dir < dummy_files_dirs_.size(); ++dir) {
+      ASSERT_EQ(0, CountTrashFiles(dir));
+    }
+  }
+
+  ASSERT_EQ(0, delete_scheduler_->GetTotalTrashSize());
+  ASSERT_EQ(0, sst_file_mgr_->GetTotalSize());
+}
+
+TEST_F(DeleteSchedulerTest, ConcurrentSetRateCreatesOneBackgroundThread) {
+  std::atomic<int> bg_threads_started{0};
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->SetCallBack(
+      "DeleteScheduler::BackgroundEmptyTrash",
+      [&](void* /*arg*/) { bg_threads_started.fetch_add(1); });
+  ROCKSDB_NAMESPACE::SyncPoint::GetInstance()->EnableProcessing();
+
+  constexpr int num_rounds = 1000;
+  constexpr int num_threads = 8;
+  rate_bytes_per_sec_ = 0;
+  for (int round = 0; round < num_rounds; ++round) {
+    NewDeleteScheduler();
+    std::vector<port::Thread> threads;
+    threads.reserve(num_threads);
+    for (int i = 0; i < num_threads; ++i) {
+      threads.emplace_back(
+          [&] { sst_file_mgr_->SetDeleteRateBytesPerSecond(1024 * 1024); });
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+    sst_file_mgr_.reset();
+  }
+
+  ASSERT_EQ(num_rounds, bg_threads_started.load());
+}
+
 TEST_F(DeleteSchedulerTest, ConcurrentlyDeleteUnaccountedFilesInBuckets) {
   int bg_delete_file = 0;
   int fg_delete_file = 0;
@@ -793,6 +1034,7 @@ TEST_F(DeleteSchedulerTest, ConcurrentlyDeleteUnaccountedFilesInBuckets) {
     delete_scheduler_->WaitForEmptyTrashBucket(bucket.value());
   };
 
+  threads.reserve(thread_cnt);
   for (int i = 0; i < thread_cnt; i++) {
     threads.emplace_back(delete_thread);
   }

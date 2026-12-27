@@ -7,29 +7,53 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <array>
 #include <atomic>
+#include <cassert>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
+#include <initializer_list>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "db/arena_wrapped_db_iter.h"
+#include "db/blob/blob_constants.h"
 #include "db/blob/blob_fetcher.h"
 #include "db/blob/blob_index.h"
 #include "db/column_family.h"
-#include "db/db_iter.h"
 #include "db/db_test_util.h"
 #include "db/dbformat.h"
+#include "db/version_set.h"
 #include "db/wide/wide_column_test_util.h"
 #include "db/write_batch_internal.h"
 #include "file/filename.h"
-#include "port/port.h"
 #include "port/stack_trace.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/compaction_filter.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/db.h"
+#include "rocksdb/env.h"
+#include "rocksdb/iterator.h"
+#include "rocksdb/options.h"
 #include "rocksdb/perf_context.h"
+#include "rocksdb/perf_level.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/snapshot.h"
 #include "rocksdb/sst_file_writer.h"
+#include "rocksdb/status.h"
 #include "rocksdb/table.h"
-#include "util/string_util.h"
+#include "rocksdb/types.h"
+#include "rocksdb/wide_columns.h"
+#include "rocksdb/write_batch.h"
+#include "test_util/sync_point.h"
+#include "test_util/testharness.h"
+#include "test_util/testutil.h"
+#include "util/cast_util.h"
 #include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -55,6 +79,11 @@ TEST(BlobIndexTest, SameFileBlobIndex) {
   EXPECT_TRUE(blob_index.IsSameFile());
   EXPECT_EQ(blob_index.file_number(), kCurrentFileBlobIndexFileNumber);
   EXPECT_NE(blob_index.DebugString(false).find("file:same"), std::string::npos);
+}
+
+TEST(BlobIndexTest, EmptyBlobIndexIsCorruption) {
+  BlobIndex blob_index;
+  ASSERT_EQ(blob_index.DecodeFrom(Slice()).code(), Status::Code::kCorruption);
 }
 
 // kTypeBlobIndex is a value type used by BlobDB only. The base rocksdb
@@ -206,6 +235,20 @@ class DBBlobIndexTest : public DBTestBase {
     }
   }
 };
+
+TEST_F(DBBlobIndexTest, EmptyBlobIndexFailsFlushWithCorruption) {
+  Options options = GetTestOptions();
+  options.paranoid_checks = true;
+  DestroyAndReopen(options);
+
+  WriteBatch batch;
+  ASSERT_OK(PutBlobIndex(&batch, "key", Slice()));
+  ASSERT_OK(Write(&batch));
+
+  const Status status = Flush();
+  ASSERT_TRUE(status.IsCorruption());
+  ASSERT_NE(status.ToString().find("Empty blob index"), std::string::npos);
+}
 
 // Note: the following test case pertains to the StackableDB-based BlobDB
 // implementation. We should be able to write kTypeBlobIndex to memtables and
@@ -488,9 +531,9 @@ TEST_F(DBBlobIndexTest, EmbeddedBlobIteratorWithFirstKeyIndex) {
 
 // Backward iteration (Prev / SeekForPrev) over an embedded-blob SST must work,
 // including for wide-column entities whose same-file blob columns are resolved
-// into an iterator-owned buffer. DBIter requires the underlying iterator's
-// value to be pinned for backward iteration; EmbeddedBlobResolvingIterator
-// therefore pins resolved values -- both whole-value blob payloads and rebuilt
+// into an iterator-owned buffer. In backward iteration, DBIter keeps a pinned
+// value instead of copying it; EmbeddedBlobResolvingIterator therefore pins
+// resolved values -- both whole-value blob payloads and rebuilt
 // wide-column values -- and hands their cleanup to the PinnedIteratorsManager
 // across repositioning. Before that, backward iteration over the wide-column
 // entity returned NotSupported (or tripped the IsValuePinned() assertion).
@@ -1032,6 +1075,53 @@ TEST_F(DBBlobIndexTest, EmbeddedBlobWideColumnGetEntityBlockCacheTier) {
   ASSERT_TRUE(s.IsIncomplete()) << s.ToString();
 }
 
+// Companion to the test above (genuine miss -> Incomplete): with a blob cache
+// configured, a warm read populates the embedded record into the blob cache, so
+// a subsequent kBlockCacheTier GetEntity serves it from cache instead of
+// returning Incomplete. This exercises the non-lazy Get/GetEntity embedded path
+// (get_context -> EmbeddedAwareBlobFetcher -> GetSameFileBlob whole ->
+// ResolveEmbeddedBlobCached), which shares the block-cache-tier behavior with
+// the lazy resolver (a same-file column already in the blob cache is served).
+TEST_F(DBBlobIndexTest,
+       EmbeddedBlobWideColumnGetEntityBlockCacheTierServesCached) {
+  Options options = GetTestOptions();
+  options.create_if_missing = true;
+  LRUCacheOptions co;
+  co.capacity = 8 << 20;
+  options.blob_cache = NewLRUCache(co);
+  DestroyAndReopen(options);
+
+  const std::string sst_path = dbname_ + "/embedded_wc_blockcache_hit.sst";
+  SstFileWriterEmbeddedBlobOptions embedded_blob_options;
+  embedded_blob_options.min_blob_size = 8;
+
+  const std::string big1(1024, 'a');
+  const WideColumns columns{{kDefaultWideColumnName, "d"}, {"big", big1}};
+
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.OpenWithEmbeddedBlobs(sst_path, embedded_blob_options));
+  ASSERT_OK(writer.PutEntity("k", columns));
+  ASSERT_OK(writer.Finish());
+  ASSERT_OK(db_->IngestExternalFile({sst_path}, IngestExternalFileOptions()));
+
+  // Warm both the block cache (data block) and the blob cache (embedded record)
+  // with a full read.
+  {
+    PinnableWideColumns result;
+    ASSERT_OK(db_->GetEntity(ReadOptions(), db_->DefaultColumnFamily(), "k",
+                             &result));
+    ASSERT_EQ(result.columns(), columns);
+  }
+
+  // The embedded record is now cached, so a block-cache-only read serves it.
+  ReadOptions read_options;
+  read_options.read_tier = kBlockCacheTier;
+  PinnableWideColumns result;
+  ASSERT_OK(
+      db_->GetEntity(read_options, db_->DefaultColumnFamily(), "k", &result));
+  ASSERT_EQ(result.columns(), columns);
+}
+
 // A corrupt embedded blob record backing a wide-column column must surface an
 // error on GetEntity, not expose the raw same-file BlobIndex.
 // A failure resolving an embedded blob record backing a wide-column column
@@ -1359,8 +1449,9 @@ TEST_F(DBBlobIndexTest, Iterate) {
 
   auto verify = [&](int index, Status::Code expected_status,
                     const Slice& forward_value, const Slice& backward_value,
-                    std::function<Iterator*()> create_iterator,
-                    std::function<void(Iterator*)> extra_check = nullptr) {
+                    const std::function<Iterator*()>& create_iterator,
+                    const std::function<void(Iterator*)>& extra_check =
+                        nullptr) {
     // Seek
     auto* iterator = create_iterator();
     ASSERT_OK(iterator->status());
@@ -2668,7 +2759,7 @@ TEST_F(DBBlobIndexTest, IntegratedBlobIterate) {
     return get_key(index) + "_value" + std::to_string(version);
   };
 
-  auto check_iterator = [&](Iterator* iterator, Status expected_status,
+  auto check_iterator = [&](Iterator* iterator, const Status& expected_status,
                             const Slice& expected_value) {
     ASSERT_EQ(expected_status, iterator->status());
     if (expected_status.ok()) {
@@ -2679,7 +2770,7 @@ TEST_F(DBBlobIndexTest, IntegratedBlobIterate) {
     }
   };
 
-  auto verify = [&](size_t index, Status expected_status,
+  auto verify = [&](size_t index, const Status& expected_status,
                     const Slice& expected_value) {
     // Seek
     {

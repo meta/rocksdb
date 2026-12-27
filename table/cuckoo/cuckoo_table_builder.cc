@@ -7,21 +7,21 @@
 
 #include <algorithm>
 #include <cassert>
-#include <limits>
+#include <cstddef>
 #include <string>
 #include <vector>
 
 #include "db/dbformat.h"
 #include "file/writable_file_writer.h"
 #include "rocksdb/env.h"
+#include "rocksdb/file_checksum.h"
+#include "rocksdb/file_system.h"
 #include "rocksdb/table.h"
 #include "table/block_based/block_builder.h"
 #include "table/cuckoo/cuckoo_table_factory.h"
 #include "table/format.h"
 #include "table/meta_blocks.h"
 #include "util/autovector.h"
-#include "util/random.h"
-#include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
 const std::string CuckooTablePropertyNames::kEmptyKey =
@@ -321,13 +321,13 @@ Status CuckooTableBuilder::Finish() {
   const IOOptions opts;
   for (auto& bucket : buckets) {
     if (bucket.vector_idx == kMaxVectorIdx) {
-      io_status_ = file_->Append(opts, Slice(unused_bucket));
+      io_status_ = file_->Append(Slice(unused_bucket), opts);
     } else {
       ++num_added;
-      io_status_ = file_->Append(opts, GetKey(bucket.vector_idx));
+      io_status_ = file_->Append(GetKey(bucket.vector_idx), opts);
       if (io_status_.ok()) {
         if (value_size_ > 0) {
-          io_status_ = file_->Append(opts, GetValue(bucket.vector_idx));
+          io_status_ = file_->Append(GetValue(bucket.vector_idx), opts);
         }
       }
     }
@@ -383,7 +383,7 @@ Status CuckooTableBuilder::Finish() {
   BlockHandle property_block_handle;
   property_block_handle.set_offset(offset);
   property_block_handle.set_size(property_block.size());
-  io_status_ = file_->Append(opts, property_block);
+  io_status_ = file_->Append(property_block, opts);
   offset += property_block.size();
   if (!io_status_.ok()) {
     status_ = io_status_;
@@ -396,7 +396,7 @@ Status CuckooTableBuilder::Finish() {
   BlockHandle meta_index_block_handle;
   meta_index_block_handle.set_offset(offset);
   meta_index_block_handle.set_size(meta_index_block.size());
-  io_status_ = file_->Append(opts, meta_index_block);
+  io_status_ = file_->Append(meta_index_block, opts);
   if (!io_status_.ok()) {
     status_ = io_status_;
     return status_;
@@ -409,7 +409,7 @@ Status CuckooTableBuilder::Finish() {
     status_ = s;
     return status_;
   }
-  io_status_ = file_->Append(opts, footer.GetSlice());
+  io_status_ = file_->Append(footer.GetSlice(), opts);
   status_ = io_status_;
   return status_;
 }

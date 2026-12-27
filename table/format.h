@@ -48,6 +48,11 @@ extern const uint64_t kPlainTableMagicNumber;
 
 extern const uint64_t kCuckooTableMagicNumber;
 
+// Reads the trailing SST format signature without decoding the footer.
+Status ReadTableMagicNumber(const IOOptions& io_options,
+                            FSRandomAccessFile& file, uint64_t file_size,
+                            uint64_t* magic_number);
+
 // BlockHandle is a pointer to the extent of a file that stores a data
 // block or a meta block.
 class BlockHandle {
@@ -124,13 +129,24 @@ struct IndexValue {
 
   // have_first_key indicates whether the `first_internal_key` is used.
   // If previous_handle is not null, delta encoding is used;
-  // in this case, the two handles must point to consecutive blocks:
+  // in this case, the two handles normally point to consecutive blocks:
   // handle.offset() ==
   //     previous_handle->offset() + previous_handle->size() + kBlockTrailerSize
+  //
+  // use_value_delta_escape enables the format_version >= 8 value-delta codec:
+  // genuine size deltas are remapped (zigzag(delta)+1, always >= 1) so that the
+  // varint 0 is free to act as an escape meaning "a full BlockHandle follows."
+  // The escape is emitted (only) for a non-contiguous handle, so such an entry
+  // does not have to be forced to a restart. When use_value_delta_escape is
+  // false (format_version <= 7), the encoding is byte-identical to the legacy
+  // PutVarsignedint64(size delta). Only meaningful when previous_handle !=
+  // null.
   void EncodeTo(std::string* dst, bool have_first_key,
-                const BlockHandle* previous_handle) const;
+                const BlockHandle* previous_handle,
+                bool use_value_delta_escape = false) const;
   Status DecodeFrom(Slice* input, bool have_first_key,
-                    const BlockHandle* previous_handle);
+                    const BlockHandle* previous_handle,
+                    bool use_value_delta_escape = false);
 
   std::string ToString(bool hex, bool have_first_key) const;
 };
@@ -169,7 +185,11 @@ inline uint32_t ChecksumModifierForContext(uint32_t base_context_checksum,
   return modifier & all_or_nothing;
 }
 
-constexpr uint32_t kLatestBbtFormatVersion = 7;
+// Sentinel for "no format_version known yet," e.g. a Footer that has not been
+// populated by DecodeFrom. Deliberately larger than any real version so that
+// accidentally treating it as one is caught by the FormatVersionUses*
+// predicates below rather than silently reading as "newest of everything."
+constexpr uint32_t kInvalidFormatVersion = 0xffffffffU;
 
 // Minimum format version supported for reading SST files in block-based format.
 //
@@ -191,7 +211,7 @@ static_assert(kMinSupportedBbtFormatVersionForWrite >=
 inline bool IsSupportedFormatVersionForRead(uint64_t magic, uint32_t version) {
   if (magic == kBlockBasedTableMagicNumber) {
     return version >= kMinSupportedBbtFormatVersionForRead &&
-           version <= kLatestBbtFormatVersion;
+           version <= BlockBasedTableOptions::kLatestSupportedFormatVersion;
   } else if (magic == kPlainTableMagicNumber) {
     return version == 0;
   } else if (magic == kCuckooTableMagicNumber) {
@@ -204,7 +224,7 @@ inline bool IsSupportedFormatVersionForRead(uint64_t magic, uint32_t version) {
 inline bool IsSupportedFormatVersionForWrite(uint64_t magic, uint32_t version) {
   if (magic == kBlockBasedTableMagicNumber) {
     return version >= kMinSupportedBbtFormatVersionForWrite &&
-           version <= kLatestBbtFormatVersion;
+           version <= BlockBasedTableOptions::kLatestSupportedFormatVersion;
   } else if (magic == kPlainTableMagicNumber) {
     return version == 0;
   } else if (magic == kCuckooTableMagicNumber) {
@@ -214,18 +234,76 @@ inline bool IsSupportedFormatVersionForWrite(uint64_t magic, uint32_t version) {
   }
 }
 
+// The FormatVersionUses* predicates below answer "does this (known) format
+// version use feature X". Every one of them is a `version >= N` test, so
+// kInvalidFormatVersion would satisfy all of them and quietly report "uses the
+// newest of everything." Callers must therefore pass a real version -- from
+// BlockBasedTableOptions, or from a Footer that has actually been decoded.
+inline void AssertKnownFormatVersion(uint32_t version) {
+  assert(version != kInvalidFormatVersion);
+  (void)version;
+}
+
 // Same as having a unique id in footer.
 inline bool FormatVersionUsesContextChecksum(uint32_t version) {
+  AssertKnownFormatVersion(version);
   return version >= 6;
 }
 
 inline bool FormatVersionUsesIndexHandleInFooter(uint32_t version) {
+  AssertKnownFormatVersion(version);
   return version < 6;
 }
 
 inline bool FormatVersionUsesCompressionManagerName(uint32_t version) {
+  AssertKnownFormatVersion(version);
   return version >= 7;
 }
+
+// format_version >= 8 decouples the index block's value-delta encoding from the
+// key "shared" sentinel by reserving an in-value escape codepoint that means "a
+// full BlockHandle follows" (see IndexValue::EncodeTo/DecodeFrom). This lets a
+// non-contiguous index entry (whose block handle does NOT start where the
+// previous one ended, e.g. because of super_block_alignment padding or
+// interleaved embedded blob records) remain a normal key-delta-encoded,
+// on-cadence index entry instead of being forced to a restart (shared==0).
+inline bool FormatVersionUsesValueDeltaEscape(uint32_t version) {
+  AssertKnownFormatVersion(version);
+  return version >= 8;
+}
+
+// format_version >= 8 repurposes the top 16 bits of the footer's 4-byte
+// "metaindex block size" field to record the number of bytes of gap between the
+// end of the metaindex block (including its trailer) and the start of the
+// footer (space reserved for future file checksum data). The low 16 bits hold
+// the metaindex block size. For format_version < 8 the whole field is the
+// metaindex block size and the metaindex is assumed adjacent to the footer.
+// See Footer format documentation in format.cc. (Note: fv < 6 allowed an
+// arbitrary gap due to inefficient metaindex handle encoding, but that's
+// obsolete.)
+inline bool FormatVersionUsesMetaindexGap(uint32_t version) {
+  AssertKnownFormatVersion(version);
+  return version >= 8;
+}
+
+// format_version >= 8 allows blocks with sorted keys (data and index blocks) to
+// store the common user-key prefix of all keys in the block once (in the
+// leading bytes, before restarts[0]) instead of re-storing it at every restart
+// point. Only used for (reverse-)bytewise comparators without user-defined
+// timestamps; signaled per-block by a nonzero stored prefix length
+// (restarts[0] > 0), not by a footer bit. Older readers reject format_version 8
+// at footer decode (fail-safe).
+inline bool FormatVersionUsesCommonKeyPrefix(uint32_t version) {
+  AssertKnownFormatVersion(version);
+  return version >= 8;
+}
+
+// Incompatible features are stored in checked footer bytes for format_version
+// >= 6. Older readers reject any non-zero feature bits.
+inline constexpr uint64_t kFooterFeatureRequireUserDefinedIndex = uint64_t{1}
+                                                                  << 0;
+inline constexpr uint64_t kKnownFooterFeatures =
+    kFooterFeatureRequireUserDefinedIndex;
 
 // Footer encapsulates the fixed information stored at the tail end of every
 // SST file. In general, it should only include things that cannot go
@@ -242,6 +320,7 @@ class Footer {
     table_magic_number_ = kNullTableMagicNumber;
     format_version_ = kInvalidFormatVersion;
     base_context_checksum_ = 0;
+    incompatible_features_ = 0;
     metaindex_handle_ = BlockHandle::NullBlockHandle();
     index_handle_ = BlockHandle::NullBlockHandle();
     checksum_type_ = kInvalidChecksumType;
@@ -265,8 +344,21 @@ class Footer {
   // BBTO::format_version.)
   uint32_t format_version() const { return format_version_; }
 
+  // Test-only: set just the format_version, for unit tests that construct a
+  // BlockBasedTable::Rep without a real file to decode a footer from.
+  // Production code must populate the whole footer via DecodeFrom.
+  void TEST_SetFormatVersion(uint32_t format_version) {
+    format_version_ = format_version;
+  }
+
   // See ChecksumModifierForContext()
   uint32_t base_context_checksum() const { return base_context_checksum_; }
+
+  uint64_t incompatible_features() const { return incompatible_features_; }
+
+  bool HasIncompatibleFeature(uint64_t feature) const {
+    return (incompatible_features_ & feature) != 0;
+  }
 
   // Block handle for metaindex block.
   const BlockHandle& metaindex_handle() const { return metaindex_handle_; }
@@ -307,8 +399,6 @@ class Footer {
 
   static constexpr uint64_t kNullTableMagicNumber = 0;
 
-  static constexpr uint32_t kInvalidFormatVersion = 0xffffffffU;
-
  private:
   static constexpr int kInvalidChecksumType =
       (1 << (sizeof(ChecksumType) * 8)) | kNoChecksum;
@@ -316,6 +406,7 @@ class Footer {
   uint64_t table_magic_number_ = kNullTableMagicNumber;
   uint32_t format_version_ = kInvalidFormatVersion;
   uint32_t base_context_checksum_ = 0;
+  uint64_t incompatible_features_ = 0;
   BlockHandle metaindex_handle_;
   BlockHandle index_handle_;
   int checksum_type_ = kInvalidChecksumType;
@@ -346,7 +437,17 @@ class FooterBuilder {
                uint64_t footer_offset, ChecksumType checksum_type,
                const BlockHandle& metaindex_handle,
                const BlockHandle& index_handle = BlockHandle::NullBlockHandle(),
-               uint32_t base_context_checksum = 0);
+               uint32_t base_context_checksum = 0) {
+    return Build(table_magic_number, format_version, footer_offset,
+                 checksum_type, metaindex_handle, index_handle,
+                 base_context_checksum, /*incompatible_features=*/0);
+  }
+
+  Status Build(uint64_t table_magic_number, uint32_t format_version,
+               uint64_t footer_offset, ChecksumType checksum_type,
+               const BlockHandle& metaindex_handle,
+               const BlockHandle& index_handle, uint32_t base_context_checksum,
+               uint64_t incompatible_features);
 
   // After Builder, get a Slice for the serialized Footer, backed by this
   // FooterBuilder.
@@ -357,7 +458,7 @@ class FooterBuilder {
 
  private:
   Slice slice_;
-  std::array<char, Footer::kMaxEncodedLength> data_;
+  std::array<char, Footer::kMaxEncodedLength> data_{};
 };
 
 // Set to true to allow unit testing of writing unsupported block-based table
@@ -430,7 +531,7 @@ struct BlockContents {
   BlockContents() {}
 
   // Does not take ownership of the underlying data bytes.
-  BlockContents(const Slice& _data) : data(_data) {}
+  explicit BlockContents(const Slice& _data) : data(_data) {}
 
   // Takes ownership of the underlying data bytes.
   BlockContents(CacheAllocationPtr&& _data, size_t _size)
@@ -487,6 +588,8 @@ struct BlockContents {
     AssertSingleOwner();
     return *this;
   }
+
+  ~BlockContents() = default;
 };
 
 // The `data` points to serialized block contents read in from file, which

@@ -8,9 +8,11 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #pragma once
+#include <cstddef>
 #include <string>
 #include <utility>
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/types.h"
 
@@ -57,12 +59,16 @@ class LookupKey {
   char space_[200];  // Avoid allocation for short keys
 
   // No copying allowed
-  LookupKey(const LookupKey&);
-  void operator=(const LookupKey&);
+  LookupKey(const LookupKey&) = delete;
+  void operator=(const LookupKey&) = delete;
+  LookupKey(LookupKey&&) = delete;
+  void operator=(LookupKey&&) = delete;
 };
 
 inline LookupKey::~LookupKey() {
-  if (start_ != space_) delete[] start_;
+  if (start_ != space_) {
+    delete[] start_;
+  }
 }
 
 }  // namespace ROCKSDB_NAMESPACE

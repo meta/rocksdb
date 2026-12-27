@@ -5,11 +5,14 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <string>
 
+#include "rocksdb/configurable.h"
 #include "rocksdb/customizable.h"
 #include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -42,7 +45,7 @@ class WalFilter : public Customizable {
     kWalProcessingOptionMax = 4
   };
 
-  virtual ~WalFilter() {}
+  ~WalFilter() override = default;
 
   // Provide ColumnFamily->LogNumber map to filter
   // so that filter can determine whether a log number applies to a given

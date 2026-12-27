@@ -6,6 +6,9 @@
 #include "table/block_based/full_filter_block.h"
 
 #include <set>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/status.h"
@@ -15,7 +18,7 @@
 #include "table/format.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
-#include "util/coding.h"
+#include "util/coding_lean.h"
 #include "util/hash.h"
 #include "util/string_util.h"
 

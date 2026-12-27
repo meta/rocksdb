@@ -43,26 +43,6 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-namespace {
-
-bool HasFullTimestampVisibility(const ReadOptions& read_options) {
-  if (read_options.iter_start_ts != nullptr) {
-    return false;
-  }
-  if (read_options.timestamp == nullptr) {
-    return true;
-  }
-  const Slice ts = *read_options.timestamp;
-  for (size_t i = 0; i < ts.size(); ++i) {
-    if (static_cast<unsigned char>(ts[i]) != 0xff) {
-      return false;
-    }
-  }
-  return true;
-}
-
-}  // namespace
-
 DBIter::DBIter(Env* _env, const ReadOptions& read_options,
                const ImmutableOptions& ioptions,
                const MutableCFOptions& mutable_cf_options,
@@ -92,10 +72,17 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
       num_internal_keys_skipped_(0),
       iterate_lower_bound_(read_options.iterate_lower_bound),
       iterate_upper_bound_(read_options.iterate_upper_bound),
+      trace_read_options_(read_options),
       trace_db_(db_impl),
       trace_cf_id_(cfd != nullptr ? cfd->GetID() : 0),
       has_trace_state_(db_impl != nullptr && cfd != nullptr),
       ingest_sst_lock_(cfd != nullptr ? &cfd->GetIngestSstLock() : nullptr),
+      version_number_(version != nullptr ? version->GetVersionNumber() : 0),
+      // Blob indexes exposed to legacy BlobDB are not integrated BlobDB
+      // references.
+      dropped_blob_files_(version != nullptr && !expose_blob_index
+                              ? version->storage_info()->GetDroppedBlobFiles()
+                              : std::vector<uint64_t>()),
       timestamp_ub_(read_options.timestamp),
       timestamp_lb_(read_options.iter_start_ts),
       timestamp_size_(timestamp_ub_ ? timestamp_ub_->size() : 0),
@@ -112,20 +99,48 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
       is_key_seqnum_zero_(false),
       prefix_same_as_start_(
           prefix_extractor_ ? read_options.prefix_same_as_start : false),
+      strict_prefix_same_as_start_(prefix_same_as_start_ &&
+                                   ioptions.prefix_seek_opt_in_only),
+      unbounded_prefix_scan_(false),
       pin_thru_lifetime_(read_options.pin_data),
-      expect_total_order_inner_iter_(prefix_extractor_ == nullptr ||
-                                     read_options.total_order_seek ||
-                                     read_options.auto_prefix_mode),
+      expect_total_order_inner_iter_(
+          GetIteratorPrefixMode(read_options, prefix_extractor_ != nullptr) !=
+          IteratorPrefixMode::kPrefix),
       // Read-path range conversion assumes the scan can observe all interior
-      // live keys. table_filter can hide whole SSTs, and timestamp filtering
-      // can hide newer UDT versions unless the read is at max timestamp with no
-      // lower timestamp bound. Legacy prefix iterators without
-      // prefix_same_as_start do not guarantee complete scans, so conversion
-      // must stay disabled for the iterator lifetime.
+      // live keys. table_filter can hide whole SSTs, and read tiers other than
+      // kReadAllTier can skip SSTs or uncached blocks. Legacy prefix iterators
+      // without prefix_same_as_start do not guarantee complete scans, so
+      // conversion must stay disabled for the iterator lifetime. With
+      // user-defined timestamps, conversion is off for every read. A reader at
+      // timestamp T sees the range tombstones whose end key has a timestamp at
+      // or below T, and a converted range tombstone gets the timestamp of its
+      // end key, which can be older than the timestamps of the deletes that it
+      // replaces. A reader at an older timestamp would then see the converted
+      // range tombstone but not those deletes, and miss keys that it should
+      // read. With unordered_write, a write group publishes its sequence
+      // numbers before it inserts its keys into the memtable, so a scan can
+      // miss a key whose sequence number is below the read sequence number. A
+      // converted range tombstone at the read sequence number would then hide
+      // that key, also after its insert finishes. A WritePrepared or
+      // WriteUnprepared transaction DB (seq_per_batch) writes the data of a
+      // transaction to the memtable before the transaction commits. A
+      // transaction DB iterator has a read callback that skips this
+      // uncommitted data, and MaybeInsertRangeTombstone() refuses a conversion
+      // at or above its oldest uncommitted sequence number. A read without a
+      // read callback, such as a read through the base DB, sees uncommitted
+      // data as committed. A conversion over an uncommitted delete could then
+      // hide a committed value for good, for example when the transaction
+      // rolls back. With two_write_queues, such a read can also miss a prepare
+      // that is still inserting into the memtable, as with unordered_write. So
+      // conversion stays off for such reads.
       min_tombstones_for_range_conversion_(
-          active_mem != nullptr && !HasTableFilter(read_options) &&
-                  (expect_total_order_inner_iter_ || prefix_same_as_start_) &&
-                  HasFullTimestampVisibility(read_options)
+          active_mem != nullptr && timestamp_size_ == 0 &&
+                  !ioptions.unordered_write &&
+                  !(read_callback == nullptr && db_impl != nullptr &&
+                    db_impl->seq_per_batch()) &&
+                  !HasTableFilter(read_options) &&
+                  read_options.read_tier == kReadAllTier &&
+                  (expect_total_order_inner_iter_ || prefix_same_as_start_)
               ? mutable_cf_options.min_tombstones_for_range_conversion
               : 0),
       expose_blob_index_(expose_blob_index),
@@ -181,10 +196,15 @@ Status DBIter::GetProperty(std::string prop_name, std::string* prop) {
     return Status::OK();
   } else if (prop_name == "rocksdb.iterator.is-value-pinned") {
     if (valid_) {
-      *prop = (pin_thru_lifetime_ && iter_.Valid() &&
-               iter_.value().data() == value_columns_state_->value().data())
-                  ? "1"
-                  : "0";
+      // In reverse, the child has moved past the value we are returning.
+      const bool exposes_record_value =
+          !current_entry_is_merged_ &&
+          (ikey_.type == kTypeValue || ikey_.type == kTypeValuePreferredSeqno ||
+           (ikey_.type == kTypeBlobIndex && expose_blob_index_));
+      const bool pinned = pin_thru_lifetime_ && exposes_record_value &&
+                          (direction_ == kReverse ? reverse_value_is_pinned_
+                                                  : iter_.IsValuePinned());
+      *prop = pinned ? "1" : "0";
     } else {
       *prop = "Iterator is not valid.";
     }
@@ -227,6 +247,7 @@ void DBIter::Next() {
   iter_step_since_seek_++;
   bool ok = true;
   if (direction_ == kReverse) {
+    ReleaseOversizedReverseValueCopy();
     is_key_seqnum_zero_ = false;
     ResetContiguousTombstoneTracking();
     if (!ReverseToForward()) {
@@ -312,12 +333,40 @@ bool DBIter::SetValueAndColumnsFromBlob(const Slice& user_key,
   return SetValueAndColumnsFromBlobImpl(user_key, blob_index);
 }
 
+bool DBIter::CheckDeletedByDroppedBlobFiles(ValueType type) {
+  assert(!dropped_blob_files_.empty());
+  return VersionStorageInfo::CheckDroppedBlobReferences(
+             dropped_blob_files_, type, iter_.value(),
+             /*remaining_columns=*/nullptr) ==
+         VersionStorageInfo::DroppedBlobRead::kDeleted;
+}
+
+void DBIter::RemoveDroppedBlobColumns(Slice* entity,
+                                      std::string* remaining_columns) {
+  if (LIKELY(dropped_blob_files_.empty())) {
+    return;
+  }
+  std::string columns;
+  const VersionStorageInfo::DroppedBlobRead read =
+      VersionStorageInfo::CheckDroppedBlobReferences(
+          dropped_blob_files_, kTypeWideColumnEntity, *entity, &columns);
+  assert(read != VersionStorageInfo::DroppedBlobRead::kDeleted);
+  if (read == VersionStorageInfo::DroppedBlobRead::kRemainingColumns) {
+    // `entity` may point into *remaining_columns.
+    *remaining_columns = std::move(columns);
+    *entity = *remaining_columns;
+    RecordTick(statistics_, BLOB_DB_DROPPED_BLOB_READ_COUNT);
+  }
+}
+
 bool DBIter::SetValueAndColumnsFromEntity(Slice slice) {
   // Auto-marks dirty via mut() up front since every successful path below
   // populates wide_columns_ (and possibly the lazy entity/blob column
   // vectors).
   auto& state = *value_columns_state_.mut();
   state.AssertReadyForEntity();
+
+  RemoveDroppedBlobColumns(&slice, &state.saved_value());
 
   // Fast path: if no blob columns, use the simpler Deserialize
   bool has_blob_columns = false;
@@ -574,6 +623,21 @@ bool DBIter::FindNextUserEntryInternal(bool skipping_saved_key) {
                CompareKeyForSkip(ikey_.user_key, saved_key_.GetUserKey()) > 0);
         num_skipped = 0;
         reseek_done = false;
+        if (UNLIKELY(!dropped_blob_files_.empty()) &&
+            (ikey_.type == kTypeBlobIndex ||
+             ikey_.type == kTypeWideColumnEntity)) {
+          if (!PrepareValueInternal()) {
+            return false;
+          }
+          // Preparing the value can move the key.
+          user_key_without_ts =
+              StripTimestampFromUserKey(ikey_.user_key, timestamp_size_);
+          if (IsDeletedByDroppedBlobFiles(ikey_.type)) {
+            RecordTick(statistics_, BLOB_DB_DROPPED_BLOB_READ_COUNT);
+            ikey_.type = timestamp_size_ == 0 ? kTypeDeletion
+                                              : kTypeDeletionWithTimestamp;
+          }
+        }
         switch (ikey_.type) {
           case kTypeDeletion:
           case kTypeDeletionWithTimestamp:
@@ -690,6 +754,14 @@ bool DBIter::FindNextUserEntryInternal(bool skipping_saved_key) {
     // TODO(lth): If we reseek to sequence number greater than ikey_.sequence,
     // then it does not make sense to reseek as we would actually land further
     // away from the desired key. There is opportunity for optimization here.
+    // This could be a long-running operation due to tombstones, etc.
+    bool aborted = ROCKSDB_THREAD_YIELD_CHECK_ABORT();
+    if (UNLIKELY(aborted)) {
+      valid_ = false;
+      status_ = Status::Aborted("Query abort.");
+      return false;
+    }
+
     if (num_skipped > max_skip_ && !reseek_done) {
       is_key_seqnum_zero_ = false;
       num_skipped = 0;
@@ -734,14 +806,6 @@ bool DBIter::FindNextUserEntryInternal(bool skipping_saved_key) {
       RecordTick(statistics_, NUMBER_OF_RESEEKS_IN_ITERATION);
     } else {
       iter_.Next();
-    }
-
-    // This could be a long-running operation due to tombstones, etc.
-    bool aborted = ROCKSDB_THREAD_YIELD_CHECK_ABORT();
-    if (aborted) {
-      valid_ = false;
-      status_ = Status::Aborted("Query abort.");
-      return false;
     }
   } while (iter_.Valid());
 
@@ -790,7 +854,20 @@ bool DBIter::MergeValuesNewToOld() {
   TEST_SYNC_POINT("DBIter::MergeValuesNewToOld:PushedFirstOperand");
 
   ParsedInternalKey ikey;
-  for (iter_.Next(); iter_.Valid(); iter_.Next()) {
+  while (true) {
+    // This could be a long-running operation due to merge operands, etc.
+    bool aborted = ROCKSDB_THREAD_YIELD_CHECK_ABORT();
+    if (UNLIKELY(aborted)) {
+      valid_ = false;
+      status_ = Status::Aborted("Query abort.");
+      return false;
+    }
+
+    iter_.Next();
+    if (!iter_.Valid()) {
+      break;
+    }
+
     TEST_SYNC_POINT("DBIter::MergeValuesNewToOld:SteppedToNextOperand");
     if (!ParseKey(&ikey)) {
       return false;
@@ -810,6 +887,11 @@ bool DBIter::MergeValuesNewToOld() {
     }
     if (!PrepareValueInternal()) {
       return false;
+    }
+    if (IsDeletedByDroppedBlobFiles(ikey.type)) {
+      RecordTick(statistics_, BLOB_DB_DROPPED_BLOB_READ_COUNT);
+      iter_.Next();
+      break;
     }
 
     if (kTypeValue == ikey.type || kTypeValuePreferredSeqno == ikey.type) {
@@ -837,7 +919,8 @@ bool DBIter::MergeValuesNewToOld() {
           iter_.value(), iter_.iter()->IsValuePinned() /* operand_pinned */);
       PERF_COUNTER_ADD(internal_merge_count, 1);
     } else if (kTypeBlobIndex == ikey.type) {
-      if (!MergeWithBlobBaseValue(iter_.value(), ikey.user_key)) {
+      if (!MergeWithBlobBaseValue(iter_.value(), ikey.user_key,
+                                  ikey.user_key)) {
         return false;
       }
 
@@ -896,6 +979,7 @@ void DBIter::Prev() {
   ReleaseTempPinnedData();
   ResetBlobData();
   ResetValueAndColumns();
+  ReleaseOversizedReverseValueCopy();
   ResetInternalKeysSkippedCounter();
   bool ok = true;
   if (direction_ == kForward) {
@@ -1004,11 +1088,29 @@ bool DBIter::ReverseToBackward() {
   return FindUserKeyBeforeSavedKey();
 }
 
-void DBIter::PrevInternal() {
-  // Capture saved_key_ (previous live key) into range_tomb_end_key_ before
-  // saved_key_ is overwritten below.
-  if (min_tombstones_for_range_conversion_ > 0) {
-    range_tomb_end_key_.Swap(saved_key_);
+template <bool kConversion>
+void DBIter::PrevInternalImpl() {
+  // Capture saved_key_ into range_tomb_end_key_ before saved_key_ is
+  // overwritten below. saved_key_ holds the end key of a tombstone run that
+  // this call may find: the previous live key (a user key) for Prev(), the
+  // seek target or the upper bound (an internal key) for SeekForPrev(), or an
+  // empty key (no end key) for an unbounded SeekToLast(). TakeKeyFrom() keeps
+  // the format, so an empty user key from a seek target is still an end key:
+  // its internal key is not empty.
+  //
+  // When the inner iterator has no entry, the loop does not run and nothing
+  // overwrites saved_key_, so it is left in place:
+  // GetProperty("rocksdb.iterator.internal-key") reads it as the key where the
+  // iteration stopped. A pending tombstone run still needs its end key for the
+  // flush after the loop, so the capture also runs when
+  // contiguous_tombstone_count_ > 0. The count is expected to be 0 here: a
+  // seek resets it, Prev() resets it when it turns from forward to reverse,
+  // and in reverse order a Prev() follows a call that returned a key, which
+  // flushed any run. The check keeps the end key correct if it is not 0. In
+  // that case TakeKeyFrom() could leave saved_key_ empty, and the property
+  // would return an empty key.
+  if (kConversion && (iter_.Valid() || contiguous_tombstone_count_ > 0)) {
+    range_tomb_end_key_.TakeKeyFrom(saved_key_);
   }
 
   while (iter_.Valid()) {
@@ -1024,7 +1126,7 @@ void DBIter::PrevInternal() {
     if (!PrefixCheck(saved_key_without_ts)) {
       // Insert any pending tombstone run before leaving the seek prefix.
       // Only insert if end_key (previous live key) is within the seek prefix.
-      if (range_tomb_end_key_.Size() > 0) {
+      if (kConversion && range_tomb_end_key_.Size() > 0) {
         FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                                  /*check_prefix_match=*/true);
       }
@@ -1043,7 +1145,7 @@ void DBIter::PrevInternal() {
             saved_key_.GetUserKey(), /*a_has_ts=*/true, *iterate_lower_bound_,
             /*b_has_ts=*/false) < 0) {
       // We've iterated earlier than the user-specified lower bound.
-      if (range_tomb_end_key_.Size() > 0) {
+      if (kConversion && range_tomb_end_key_.Size() > 0) {
         FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                                  /*check_prefix_match=*/true);
       }
@@ -1063,13 +1165,13 @@ void DBIter::PrevInternal() {
     // treated as a tombstone.  Additionally, ikey_ is only updated when a
     // visible entry is found, so reading ikey_.sequence without this guard
     // would use a stale value.
-    if (min_tombstones_for_range_conversion_ > 0 &&
-        range_tomb_end_key_.Size() > 0 && timestamp_lb_ == nullptr) {
+    if (kConversion && range_tomb_end_key_.Size() > 0 &&
+        timestamp_lb_ == nullptr) {
       if (!valid_ && found_visible && PrefixCheck(saved_key_without_ts)) {
         // Key was deleted and is within the seek prefix -- track it.
         TrackContiguousTombstone(saved_key_.GetUserKey(),
                                  /*always_update_first_key=*/true);
-      } else if (valid_) {
+      } else if (valid_ && contiguous_tombstone_count_ > 0) {
         // Live key breaks the run.
         FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                                  /*check_prefix_match=*/true);
@@ -1092,13 +1194,40 @@ void DBIter::PrevInternal() {
     }
   }
 
-  if (range_tomb_end_key_.Size() > 0) {
+  if (kConversion && range_tomb_end_key_.Size() > 0) {
     FlushPendingTombstoneRun(range_tomb_end_key_.GetUserKey(),
                              /*check_prefix_match=*/true);
   }
 
   // We haven't found any key - iterator is not valid
   valid_ = false;
+}
+
+void DBIter::PrevInternal() {
+  // Range tombstone conversion is fixed for the life of this DBIter
+  // (min_tombstones_for_range_conversion_ is const), so the choice is the same
+  // on every call. With conversion off, PrevInternalImpl<false>() does no
+  // tombstone tracking in its loop; the threshold check here is the only cost
+  // left.
+  if (min_tombstones_for_range_conversion_ > 0) {
+    PrevInternalImpl</*kConversion=*/true>();
+  } else {
+    PrevInternalImpl</*kConversion=*/false>();
+  }
+}
+
+inline bool DBIter::SaveValueForReverseIteration(ValueType value_type,
+                                                 Slice* value) {
+  reverse_value_is_pinned_ = iter_.IsValuePinned();
+  if (!reverse_value_is_pinned_) {
+    return CopyUnpinnedReverseValue(value_type, value);
+  }
+
+  *value = iter_.value();
+  if (value_type == kTypeValuePreferredSeqno) {
+    *value = ParsePackedValueForValue(*value);
+  }
+  return true;
 }
 
 // Used for backwards iteration.
@@ -1127,6 +1256,10 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
   // kTypeBlobIndex, kTypeWideColumnEntity or kTypeValuePreferredSeqno)
   ValueType last_not_merge_type = kTypeDeletion;
   ValueType last_key_entry_type = kTypeDeletion;
+  // Whether the last entry before merge reads as a deletion because of dropped
+  // blob files. Only that entry decides the result, so older entries that it
+  // hides are not counted in BLOB_DB_DROPPED_BLOB_READ_COUNT.
+  bool last_not_merge_dropped = false;
 
   // If false, it indicates that we have not seen any valid entry, even though
   // last_key_entry_type is initialized to kTypeDeletion.
@@ -1187,6 +1320,14 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
     if (!PrepareValueInternal()) {
       return false;
     }
+    const bool dropped = IsDeletedByDroppedBlobFiles(ikey.type);
+    if (dropped) {
+      ikey.type =
+          timestamp_size_ == 0 ? kTypeDeletion : kTypeDeletionWithTimestamp;
+    }
+    if (ikey.type != kTypeMerge) {
+      last_not_merge_dropped = dropped;
+    }
 
     if (timestamp_lb_ != nullptr) {
       saved_key_.SetInternalKey(ikey);
@@ -1206,24 +1347,19 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
       case kTypeValuePreferredSeqno:
       case kTypeBlobIndex:
       case kTypeWideColumnEntity:
-        if (iter_.iter()->IsValuePinned()) {
-          saved_write_unix_time_ = iter_.write_unix_time();
-          if (last_key_entry_type == kTypeValuePreferredSeqno) {
-            pinned_value_ = ParsePackedValueForValue(iter_.value());
-          } else {
-            pinned_value_ = iter_.value();
-          }
-        } else {
-          valid_ = false;
-          status_ = Status::NotSupported(
-              "Backward iteration not supported if underlying iterator's value "
-              "cannot be pinned.");
-        }
-        merge_context_.Clear();
-        last_not_merge_type = last_key_entry_type;
-        if (!status_.ok()) {
+        if (!SaveValueForReverseIteration(last_key_entry_type,
+                                          &pinned_value_)) {
           return false;
         }
+        if (timestamp_size_ > 0 && last_key_entry_type == kTypeBlobIndex) {
+          // Take the key from iter_: preparing the value can move it.
+          const Slice blob_user_key = ExtractUserKey(iter_.key());
+          blob_base_user_key_.assign(blob_user_key.data(),
+                                     blob_user_key.size());
+        }
+        saved_write_unix_time_ = iter_.write_unix_time();
+        merge_context_.Clear();
+        last_not_merge_type = last_key_entry_type;
         break;
       case kTypeDeletion:
       case kTypeDeletionWithTimestamp:
@@ -1247,6 +1383,15 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
     }
 
     PERF_COUNTER_ADD(internal_key_skipped_count, 1);
+
+    // This could be a long-running operation due to tombstones, etc.
+    bool aborted = ROCKSDB_THREAD_YIELD_CHECK_ABORT();
+    if (UNLIKELY(aborted)) {
+      valid_ = false;
+      status_ = Status::Aborted("Query abort.");
+      return false;
+    }
+
     iter_.Prev();
     ++num_skipped;
 
@@ -1276,6 +1421,9 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
   if (timestamp_lb_ != nullptr) {
     assert(last_key_entry_type == ikey_.type);
   }
+  if (last_not_merge_dropped) {
+    RecordTick(statistics_, BLOB_DB_DROPPED_BLOB_READ_COUNT);
+  }
 
   switch (last_key_entry_type) {
     case kTypeDeletion:
@@ -1297,7 +1445,14 @@ bool DBIter::FindValueForCurrentKey(bool& found_visible) {
         }
         return true;
       } else if (last_not_merge_type == kTypeBlobIndex) {
-        if (!MergeWithBlobBaseValue(pinned_value_, saved_key_.GetUserKey())) {
+        // With timestamps, saved_key_ has the timestamp of the newest merge
+        // operand at this point, not the timestamp of the blob. The merge
+        // operator gets saved_key_.
+        const Slice blob_user_key = timestamp_size_ > 0
+                                        ? Slice(blob_base_user_key_)
+                                        : saved_key_.GetUserKey();
+        if (!MergeWithBlobBaseValue(pinned_value_, blob_user_key,
+                                    saved_key_.GetUserKey())) {
           return false;
         }
 
@@ -1399,6 +1554,14 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
       break;
     }
 
+    // This could be a long-running operation due to tombstones, etc.
+    bool aborted = ROCKSDB_THREAD_YIELD_CHECK_ABORT();
+    if (UNLIKELY(aborted)) {
+      valid_ = false;
+      status_ = Status::Aborted("Query abort.");
+      return false;
+    }
+
     iter_.Next();
   }
 
@@ -1406,6 +1569,20 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
   ikey_ = ikey;
   TEST_SYNC_POINT_CALLBACK(
       "DBIter::FindValueForCurrentKeyUsingSeek:ikey_updated", &ikey_);
+
+  if (UNLIKELY(!dropped_blob_files_.empty()) &&
+      (ikey.type == kTypeBlobIndex || ikey.type == kTypeWideColumnEntity)) {
+    if (!PrepareValueInternal()) {
+      return false;
+    }
+    // Preparing the value can move the key.
+    ikey = ikey_;
+    if (IsDeletedByDroppedBlobFiles(ikey.type)) {
+      RecordTick(statistics_, BLOB_DB_DROPPED_BLOB_READ_COUNT);
+      ikey.type = ikey_.type =
+          timestamp_size_ == 0 ? kTypeDeletion : kTypeDeletionWithTimestamp;
+    }
+  }
 
   if (ikey.type == kTypeDeletion || ikey.type == kTypeSingleDeletion ||
       kTypeDeletionWithTimestamp == ikey.type) {
@@ -1426,13 +1603,10 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
   }
   if (ikey.type == kTypeValue || ikey.type == kTypeValuePreferredSeqno ||
       ikey.type == kTypeBlobIndex || ikey.type == kTypeWideColumnEntity) {
-    assert(iter_.iter()->IsValuePinned());
-    saved_write_unix_time_ = iter_.write_unix_time();
-    if (ikey.type == kTypeValuePreferredSeqno) {
-      pinned_value_ = ParsePackedValueForValue(iter_.value());
-    } else {
-      pinned_value_ = iter_.value();
+    if (!SaveValueForReverseIteration(ikey.type, &pinned_value_)) {
+      return false;
     }
+    saved_write_unix_time_ = iter_.write_unix_time();
     if (ikey.type == kTypeBlobIndex) {
       if (!SetValueAndColumnsFromBlob(ikey.user_key, pinned_value_)) {
         return false;
@@ -1468,6 +1642,14 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
   PERF_COUNTER_ADD(internal_merge_count, 1);
 
   while (true) {
+    // This could be a long-running operation due to merge operands, etc.
+    bool aborted = ROCKSDB_THREAD_YIELD_CHECK_ABORT();
+    if (UNLIKELY(aborted)) {
+      valid_ = false;
+      status_ = Status::Aborted("Query abort.");
+      return false;
+    }
+
     iter_.Next();
 
     if (!iter_.Valid()) {
@@ -1491,13 +1673,17 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
     if (!PrepareValueInternal()) {
       return false;
     }
+    if (IsDeletedByDroppedBlobFiles(ikey.type)) {
+      RecordTick(statistics_, BLOB_DB_DROPPED_BLOB_READ_COUNT);
+      break;
+    }
 
     if (ikey.type == kTypeValue || ikey.type == kTypeValuePreferredSeqno) {
-      Slice value = iter_.value();
-      if (ikey.type == kTypeValuePreferredSeqno) {
-        value = ParsePackedValueForValue(value);
-      }
-      if (!MergeWithPlainBaseValue(value, saved_key_.GetUserKey())) {
+      // A merge operator can return the base value itself, so save it first to
+      // keep the result valid after iter_ moves.
+      Slice value;
+      if (!SaveValueForReverseIteration(ikey.type, &value) ||
+          !MergeWithPlainBaseValue(value, saved_key_.GetUserKey())) {
         return false;
       }
       return true;
@@ -1506,7 +1692,11 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
           iter_.value(), iter_.iter()->IsValuePinned() /* operand_pinned */);
       PERF_COUNTER_ADD(internal_merge_count, 1);
     } else if (ikey.type == kTypeBlobIndex) {
-      if (!MergeWithBlobBaseValue(iter_.value(), saved_key_.GetUserKey())) {
+      // Read the blob with the key of its own entry, which with timestamps can
+      // differ from saved_key_. Take it from iter_: preparing the value can
+      // move it. The merge operator gets saved_key_.
+      if (!MergeWithBlobBaseValue(iter_.value(), ExtractUserKey(iter_.key()),
+                                  saved_key_.GetUserKey())) {
         return false;
       }
 
@@ -1550,6 +1740,28 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
   return true;
 }
 
+bool DBIter::CopyUnpinnedReverseValue(ValueType value_type, Slice* value) {
+  if (iter_.iter()->IsValueMutable()) {
+    // TODO: Copy the value under the per-key read lock in MemTableIterator.
+    valid_ = false;
+    status_ = Status::NotSupported(
+        "Backward iteration requires pinned values with in-place memtable "
+        "updates.");
+    return false;
+  }
+
+  Slice current = iter_.value();
+  if (value_type == kTypeValuePreferredSeqno) {
+    current = ParsePackedValueForValue(current);
+  }
+  if (!unpinned_reverse_value_copy_) {
+    unpinned_reverse_value_copy_ = std::make_unique<std::string>();
+  }
+  unpinned_reverse_value_copy_->assign(current.data(), current.size());
+  *value = Slice(*unpinned_reverse_value_copy_);
+  return true;
+}
+
 bool DBIter::MergeWithNoBaseValue(const Slice& user_key) {
   // `op_failure_scope` (an output parameter) is not provided (set to nullptr)
   // since a failure must be propagated regardless of its value.
@@ -1576,6 +1788,7 @@ bool DBIter::MergeWithPlainBaseValue(const Slice& value,
 }
 
 bool DBIter::MergeWithBlobBaseValue(const Slice& blob_index,
+                                    const Slice& blob_user_key,
                                     const Slice& user_key) {
   assert(!blob_state_->is_blob);
 
@@ -1586,33 +1799,33 @@ bool DBIter::MergeWithBlobBaseValue(const Slice& blob_index,
     return false;
   }
 
-  const Status s =
-      blob_state_.mut()->reader.RetrieveAndSetBlobValue(user_key, blob_index);
+  const Status s = blob_state_.mut()->reader.RetrieveAndSetBlobValue(
+      blob_user_key, blob_index);
   if (!s.ok()) {
     status_ = s;
     valid_ = false;
     return false;
   }
 
-  valid_ = true;
-
-  if (!MergeWithPlainBaseValue(blob_state_->reader.GetBlobValue(), user_key)) {
-    return false;
-  }
-
-  blob_state_.Reset();
-
-  return true;
+  // The merge result can alias the fetched value. Keep it until the iterator
+  // moves.
+  return MergeWithPlainBaseValue(blob_state_->reader.GetBlobValue(), user_key);
 }
 
 bool DBIter::MergeWithWideColumnBaseValue(const Slice& entity,
                                           const Slice& user_key) {
+  // The merge result is written to saved_value_, so the base cannot be kept
+  // there.
+  Slice base_entity = entity;
+  std::string remaining_columns;
+  RemoveDroppedBlobColumns(&base_entity, &remaining_columns);
+
   // Resolve V2 entity blob columns if present, since TimedFullMerge only
   // supports V1 format.
   std::string resolved_entity;
   Slice effective_entity;
   Status s_resolve = WideColumnSerialization::ResolveEntityForMerge(
-      entity, user_key, &blob_state_->reader.blob_fetcher(),
+      base_entity, user_key, &blob_state_->reader.blob_fetcher(),
       nullptr /* prefetch_buffers */, resolved_entity, effective_entity);
   if (!s_resolve.ok()) {
     status_ = std::move(s_resolve);
@@ -1661,6 +1874,14 @@ bool DBIter::FindUserKeyBeforeSavedKey() {
       PERF_COUNTER_ADD(internal_recent_skipped_count, 1);
     } else {
       PERF_COUNTER_ADD(internal_key_skipped_count, 1);
+    }
+
+    // This could be a long-running operation due to tombstones, etc.
+    bool aborted = ROCKSDB_THREAD_YIELD_CHECK_ABORT();
+    if (UNLIKELY(aborted)) {
+      valid_ = false;
+      status_ = Status::Aborted("Query abort.");
+      return false;
     }
 
     if (num_skipped >= max_skip_) {
@@ -1729,7 +1950,10 @@ void DBIter::FlushPendingTombstoneRun(const Slice& end_key,
 }
 
 void DBIter::MaybeInsertRangeTombstone(const Slice& end_key) {
-  if (contiguous_tombstone_count_ < min_tombstones_for_range_conversion_) {
+  // Conversion is off with user-defined timestamps (see the constructor).
+  assert(timestamp_size_ == 0 || min_tombstones_for_range_conversion_ == 0);
+  if (contiguous_tombstone_count_ < min_tombstones_for_range_conversion_ ||
+      unbounded_prefix_scan_) {
     return;
   }
 
@@ -1741,12 +1965,32 @@ void DBIter::MaybeInsertRangeTombstone(const Slice& end_key) {
   assert(PrefixCheck(end_key));
   assert(user_comparator_.Compare(range_tomb_first_key_.GetUserKey(),
                                   end_key) <= 0);
+  // A range whose start is not below its end covers nothing, so it is not
+  // inserted. Like a run below the threshold, it is not counted as a discarded
+  // conversion. A run can end at its own last key: a forward scan that reaches
+  // the end of the data, iterate_upper_bound or the end of the prefix
+  // (prefix_same_as_start), or a reverse scan from SeekForPrev(K) that lands
+  // on a point tombstone at K. A run of one point tombstone would then give an
+  // empty range. The threshold is at least 2 (1 is rejected when the option is
+  // set), and each point tombstone of a run has its own user key, so such a
+  // run keeps its start below its end. The check is a guard: an empty range
+  // would make a later flush fail (see AddLogicallyRedundantRangeTombstone()).
+  if (user_comparator_.Compare(range_tomb_first_key_.GetUserKey(), end_key) >=
+      0) {
+    return;
+  }
 
   auto earliest_seq = active_mem_->GetEarliestSequenceNumber();
   // Skip if the iterator's snapshot predates the memtable. Otherwise entries
   // added with seqno between sequence_ and earliest_seq will be unintentionally
-  // covered.
-  if (sequence_ < earliest_seq) {
+  // covered. Skip also if sequence_ equals earliest_seq. earliest_seq is a
+  // bound, not a sequence number that only this memtable uses. For example, a
+  // memtable created by a flush or a memtable switch starts with the DB's last
+  // sequence number, so an older memtable or an SST file can hold an entry
+  // with that number. A converted range tombstone must have a larger sequence
+  // number than every entry of an older sorted run (see
+  // MemTable::AddLogicallyRedundantRangeTombstone()).
+  if (sequence_ <= earliest_seq) {
     RecordTick(statistics_, READ_PATH_RANGE_TOMBSTONES_DISCARDED);
     return;
   }
@@ -1762,30 +2006,10 @@ void DBIter::MaybeInsertRangeTombstone(const Slice& end_key) {
     return;
   }
 
-  // Check if the memtable already has a range tombstone covering [start, end).
-  {
-    ReadOptions ro;
-    // Assumption is that this should be relatively cheap as other read requests
-    // should be building the cached core fragmented list.
-    std::unique_ptr<FragmentedRangeTombstoneIterator> range_iter(
-        active_mem_->NewRangeTombstoneIterator(ro, sequence_,
-                                               false /* immutable_memtable */));
-    if (range_iter) {
-      range_iter->Seek(range_tomb_first_key_.GetUserKey());
-      if (range_iter->Valid() &&
-          user_comparator_.Compare(range_iter->start_key(),
-                                   range_tomb_first_key_.GetUserKey()) <= 0 &&
-          user_comparator_.Compare(range_iter->end_key(), end_key) >= 0) {
-        RecordTick(statistics_, READ_PATH_RANGE_TOMBSTONES_DISCARDED);
-        return;
-      }
-    }
-  }
-
   assert(ingest_sst_lock_ != nullptr);
   if (active_mem_->AddLogicallyRedundantRangeTombstone(
           insert_seq, range_tomb_first_key_.GetUserKey(), end_key,
-          *ingest_sst_lock_)) {
+          version_number_, *ingest_sst_lock_)) {
     RecordTick(statistics_, READ_PATH_RANGE_TOMBSTONES_INSERTED);
     ROCKS_LOG_DEBUG(logger_,
                     "Inserted range tombstone [%s, %s) @ seq %" PRIu64
@@ -1883,6 +2107,15 @@ Status DBIter::ValidateScanOptions(const MultiScanArgs& multiscan_opts) const {
     return Status::InvalidArgument("Empty MultiScanArgs");
   }
 
+  if (multiscan_opts.rolling_prefetch &&
+      (!multiscan_opts.use_async_io || multiscan_opts.reverse ||
+       multiscan_opts.rolling_prefetch_window_size == 0)) {
+    ROCKS_LOG_WARN(
+        logger_,
+        "Ignoring MultiScanArgs::rolling_prefetch because its async, "
+        "forward, nonzero-window prerequisites are not satisfied");
+  }
+
   const std::vector<ScanOptions>& scan_opts = multiscan_opts.GetScanRanges();
   const bool has_limit = scan_opts.front().range.limit.has_value();
   if (multiscan_opts.reverse && !has_limit) {
@@ -1929,6 +2162,9 @@ Status DBIter::ValidateScanOptions(const MultiScanArgs& multiscan_opts) const {
 }
 
 Status DBIter::SetScanOptionsForPrepare(const MultiScanArgs& scan_opts) {
+  // Prepare() discards the current position, because child iterators may
+  // release the data blocks that key() and value() point into.
+  valid_ = false;
   status_ = ValidateScanOptions(scan_opts);
   if (!status_.ok()) {
     return status_;
@@ -1969,6 +2205,9 @@ void DBIter::Seek(const Slice& target) {
   PERF_COUNTER_ADD(iter_seek_count, 1);
   PERF_CPU_TIMER_GUARD(iter_seek_cpu_nanos, clock_);
   StopWatch sw(clock_, statistics_, DB_SEEK);
+  if (!CheckSeekTargetPrefix(target)) {
+    return;
+  }
 
   if (scan_opts_.has_value()) {
     if (scan_opts_->reverse) {
@@ -2019,7 +2258,8 @@ void DBIter::Seek(const Slice& target) {
 
   if (has_trace_state_) {
     // TODO: What do we do if this returns an error?
-    Slice lower_bound, upper_bound;
+    Slice lower_bound;
+    Slice upper_bound;
     if (iterate_lower_bound_ != nullptr) {
       lower_bound = *iterate_lower_bound_;
     } else {
@@ -2030,7 +2270,9 @@ void DBIter::Seek(const Slice& target) {
     } else {
       upper_bound = Slice("");
     }
-    trace_db_->TraceIteratorSeek(trace_cf_id_, target, lower_bound, upper_bound)
+    trace_db_
+        ->TraceIteratorSeek(trace_cf_id_, target, lower_bound, upper_bound,
+                            trace_read_options_)
         .PermitUncheckedError();
   }
 
@@ -2082,6 +2324,9 @@ void DBIter::SeekForPrev(const Slice& target) {
   PERF_COUNTER_ADD(iter_seek_count, 1);
   PERF_CPU_TIMER_GUARD(iter_seek_cpu_nanos, clock_);
   StopWatch sw(clock_, statistics_, DB_SEEK);
+  if (!CheckSeekTargetPrefix(target)) {
+    return;
+  }
 
   if (scan_opts_.has_value()) {
     if (!scan_opts_->reverse) {
@@ -2140,7 +2385,8 @@ void DBIter::SeekForPrev(const Slice& target) {
 
   if (has_trace_state_) {
     // TODO: What do we do if this returns an error?
-    Slice lower_bound, upper_bound;
+    Slice lower_bound;
+    Slice upper_bound;
     if (iterate_lower_bound_ != nullptr) {
       lower_bound = *iterate_lower_bound_;
     } else {
@@ -2153,7 +2399,7 @@ void DBIter::SeekForPrev(const Slice& target) {
     }
     trace_db_
         ->TraceIteratorSeekForPrev(trace_cf_id_, target, lower_bound,
-                                   upper_bound)
+                                   upper_bound, trace_read_options_)
         .PermitUncheckedError();
   }
 
@@ -2201,11 +2447,35 @@ void DBIter::SeekForPrev(const Slice& target) {
   }
 }
 
+bool DBIter::CheckSeekTargetPrefix(const Slice& target) {
+  unbounded_prefix_scan_ = false;
+  if (expect_total_order_inner_iter_ || prefix_extractor_->InDomain(target)) {
+    return true;
+  }
+  if (strict_prefix_same_as_start_) {
+    valid_ = false;
+    status_ = Status::InvalidArgument(
+        "Seek target outside the prefix extractor's domain is not supported "
+        "with prefix_same_as_start under prefix_seek_opt_in_only");
+    return false;
+  }
+  unbounded_prefix_scan_ = true;
+  return true;
+}
+
 void DBIter::SeekToFirst() {
+  if (strict_prefix_same_as_start_) {
+    valid_ = false;
+    status_ = Status::NotSupported(
+        "SeekToFirst() is not supported with prefix_same_as_start under "
+        "prefix_seek_opt_in_only; Seek() to a key in the wanted prefix");
+    return;
+  }
   if (iterate_lower_bound_ != nullptr) {
     Seek(*iterate_lower_bound_);
     return;
   }
+  unbounded_prefix_scan_ = !expect_total_order_inner_iter_;
   PERF_COUNTER_ADD(iter_seek_count, 1);
   PERF_CPU_TIMER_GUARD(iter_seek_cpu_nanos, clock_);
   // Don't use iter_::Seek() if we set a prefix extractor
@@ -2256,6 +2526,14 @@ void DBIter::SeekToFirst() {
 }
 
 void DBIter::SeekToLast() {
+  if (strict_prefix_same_as_start_) {
+    valid_ = false;
+    status_ = Status::NotSupported(
+        "SeekToLast() is not supported with prefix_same_as_start under "
+        "prefix_seek_opt_in_only; SeekForPrev() to a key in the wanted "
+        "prefix");
+    return;
+  }
   if (iterate_upper_bound_ != nullptr) {
     // Seek to last key strictly less than ReadOptions.iterate_upper_bound.
     SeekForPrev(*iterate_upper_bound_);
@@ -2270,6 +2548,7 @@ void DBIter::SeekToLast() {
 #endif
     return;
   }
+  unbounded_prefix_scan_ = !expect_total_order_inner_iter_;
 
   PERF_COUNTER_ADD(iter_seek_count, 1);
   PERF_CPU_TIMER_GUARD(iter_seek_cpu_nanos, clock_);
@@ -2288,9 +2567,15 @@ void DBIter::SeekToLast() {
   ClearSavedValue();
   is_key_seqnum_zero_ = false;
 
-  // Clear stale saved_key_ so PrevInternal()'s Swap does not pollute
-  // range_tomb_end_key_ with a key from a previous seek operation.
-  saved_key_.Clear();
+  // Reset saved_key_ to an empty user key. A previous seek can leave a key
+  // there, for example the internal key of a Seek() or SeekForPrev() target.
+  // With range tombstone conversion, PrevInternal() moves saved_key_ into
+  // range_tomb_end_key_ as the end key of a tombstone run, so a stale key must
+  // not stay. GetProperty("rocksdb.iterator.internal-key") reads saved_key_
+  // even when this seek finds no key, so saved_key_ must stay a valid key.
+  // Clear() alone keeps the format. After a Seek() or SeekForPrev() that is the
+  // internal-key format, and an internal key with no bytes is not valid.
+  saved_key_.SetUserKey(Slice());
 
   {
     PERF_TIMER_GUARD(seek_internal_seek_time);

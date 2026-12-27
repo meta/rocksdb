@@ -9,29 +9,47 @@
 
 #include "rocksdb/filter_policy.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <climits>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <deque>
+#include <initializer_list>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "cache/cache_reservation_manager.h"
 #include "logging/logging.h"
 #include "port/lang.h"
+#include "port/port.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/env.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/table.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/filter_policy_internal.h"
-#include "table/block_based/full_filter_block.h"
+#include "table/multiget_context.h"
+#include "test_util/sync_point.h"
 #include "util/atomic.h"
 #include "util/bloom_impl.h"
+#include "util/coding_lean.h"
 #include "util/hash.h"
 #include "util/math.h"
+#include "util/math128.h"
+#include "util/ribbon_alg.h"
 #include "util/ribbon_config.h"
 #include "util/ribbon_impl.h"
 #include "util/string_util.h"
@@ -379,6 +397,8 @@ class FastLocalBloomBitsBuilder : public XXPH3FilterBitsBuilder {
   // No Copy allowed
   FastLocalBloomBitsBuilder(const FastLocalBloomBitsBuilder&) = delete;
   void operator=(const FastLocalBloomBitsBuilder&) = delete;
+  FastLocalBloomBitsBuilder(FastLocalBloomBitsBuilder&&) = delete;
+  void operator=(FastLocalBloomBitsBuilder&&) = delete;
 
   ~FastLocalBloomBitsBuilder() override = default;
 
@@ -593,6 +613,8 @@ class FastLocalBloomBitsReader : public BuiltinFilterBitsReader {
   // No Copy allowed
   FastLocalBloomBitsReader(const FastLocalBloomBitsReader&) = delete;
   void operator=(const FastLocalBloomBitsReader&) = delete;
+  FastLocalBloomBitsReader(FastLocalBloomBitsReader&&) = delete;
+  void operator=(FastLocalBloomBitsReader&&) = delete;
 
   ~FastLocalBloomBitsReader() override = default;
 
@@ -674,6 +696,8 @@ class Standard128RibbonBitsBuilder : public XXPH3FilterBitsBuilder {
   // No Copy allowed
   Standard128RibbonBitsBuilder(const Standard128RibbonBitsBuilder&) = delete;
   void operator=(const Standard128RibbonBitsBuilder&) = delete;
+  Standard128RibbonBitsBuilder(Standard128RibbonBitsBuilder&&) = delete;
+  void operator=(Standard128RibbonBitsBuilder&&) = delete;
 
   ~Standard128RibbonBitsBuilder() override = default;
 
@@ -1034,6 +1058,8 @@ class Standard128RibbonBitsReader : public BuiltinFilterBitsReader {
   // No Copy allowed
   Standard128RibbonBitsReader(const Standard128RibbonBitsReader&) = delete;
   void operator=(const Standard128RibbonBitsReader&) = delete;
+  Standard128RibbonBitsReader(Standard128RibbonBitsReader&&) = delete;
+  void operator=(Standard128RibbonBitsReader&&) = delete;
 
   ~Standard128RibbonBitsReader() override = default;
 
@@ -1083,6 +1109,8 @@ class LegacyBloomBitsBuilder : public FilterBitsBuilder {
   // No Copy allowed
   LegacyBloomBitsBuilder(const LegacyBloomBitsBuilder&) = delete;
   void operator=(const LegacyBloomBitsBuilder&) = delete;
+  LegacyBloomBitsBuilder(LegacyBloomBitsBuilder&&) = delete;
+  void operator=(LegacyBloomBitsBuilder&&) = delete;
 
   ~LegacyBloomBitsBuilder() override;
 
@@ -1179,7 +1207,8 @@ Slice LegacyBloomBitsBuilder::Finish(std::unique_ptr<const char[]>* buf) {
     return FinishAlwaysFalse(buf);
   }
 
-  uint32_t total_bits, num_lines;
+  uint32_t total_bits;
+  uint32_t num_lines;
   char* data =
       ReserveSpace(static_cast<int>(num_entries), &total_bits, &num_lines);
   assert(data);
@@ -1202,7 +1231,7 @@ Slice LegacyBloomBitsBuilder::Finish(std::unique_ptr<const char[]>* buf) {
 
       if (est_fp_rate >= 1.50 * vs_fp_rate) {
         // For more details, see
-        // https://github.com/facebook/rocksdb/wiki/RocksDB-Bloom-Filter
+        // https://github.com/meta/rocksdb/wiki/RocksDB-Bloom-Filter
         ROCKS_LOG_WARN(
             info_log_,
             "Using legacy SST/BBT Bloom filter with excessive key count "
@@ -1318,6 +1347,8 @@ class LegacyBloomBitsReader : public BuiltinFilterBitsReader {
   // No Copy allowed
   LegacyBloomBitsReader(const LegacyBloomBitsReader&) = delete;
   void operator=(const LegacyBloomBitsReader&) = delete;
+  LegacyBloomBitsReader(LegacyBloomBitsReader&&) = delete;
+  void operator=(LegacyBloomBitsReader&&) = delete;
 
   ~LegacyBloomBitsReader() override = default;
 
@@ -1536,7 +1567,7 @@ FilterBitsBuilder* BloomLikeFilterPolicy::GetLegacyBloomBuilderWithContext(
       adjective = "Significant";
     }
     // For more details, see
-    // https://github.com/facebook/rocksdb/wiki/RocksDB-Bloom-Filter
+    // https://github.com/meta/rocksdb/wiki/RocksDB-Bloom-Filter
     ROCKS_LOG_WARN(context.info_log,
                    "Using legacy Bloom filter with high (%d) bits/key. "
                    "%s filter space and/or accuracy improvement is available "

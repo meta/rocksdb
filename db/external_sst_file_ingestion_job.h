@@ -82,12 +82,12 @@ class ExternalFileRangeChecker {
                              range2_largest) <= 0;
   }
 
-  bool Contains(const KeyRangeInfo& range1, const KeyRangeInfo& range2) {
+  bool Contains(const KeyRangeInfo& range1, const KeyRangeInfo& range2) const {
     return Contains(range1, range2.smallest_internal_key,
                     range2.largest_internal_key);
   }
   bool Contains(const KeyRangeInfo& range1, const InternalKey& range2_smallest,
-                const InternalKey& range2_largest) {
+                const InternalKey& range2_largest) const {
     bool any_unset =
         range1.unset() || range2_smallest.unset() || range2_largest.unset();
     if (any_unset) {
@@ -133,9 +133,6 @@ struct IngestedFileInfo : public KeyRangeInfo {
   std::string limit_ukey;
   // Sequence number for keys in external file
   SequenceNumber original_seqno;
-  // Offset of the global sequence number field in the file, will
-  // be zero if version is 1 (global seqno is not supported)
-  size_t global_seqno_offset;
   // External file size
   uint64_t file_size;
   // total number of keys in external file
@@ -153,6 +150,9 @@ struct IngestedFileInfo : public KeyRangeInfo {
   FileDescriptor fd;
   // file path that we picked for file inside the DB
   std::string internal_file_path;
+  // When the file was linked, copied or written into the DB directory, i.e.
+  // when this DB began holding it (FileMetaData::db_ownership_start_time)
+  uint64_t db_ownership_start_time = kUnknownDbOwnershipStartTime;
   // Global sequence number that we picked for the file inside the DB
   SequenceNumber assigned_seqno = 0;
   // Level inside the DB we picked for the external file.
@@ -184,6 +184,11 @@ struct IngestedFileInfo : public KeyRangeInfo {
   // Whether Lmax commit-time table opening should prefetch index/filter blocks.
   bool prefetch_lmax_index_and_filter_blocks = true;
 
+  // Whether RocksDB generated this file as part of the ingestion job. Such a
+  // file is already in the DB directory and must not be unlinked as a caller
+  // input when move_files is enabled.
+  bool generated_for_ingestion = false;
+
   SequenceNumber largest_seqno = kMaxSequenceNumber;
   SequenceNumber smallest_seqno = kMaxSequenceNumber;
 };
@@ -212,13 +217,48 @@ struct FileBatchInfo : public KeyRangeInfo {
       : track_batch_range(_track_batch_range) {}
 };
 
+// Determines the file_creation_time and oldest_ancestor_time to record in the
+// MANIFEST for an ingested or imported file, from the times carried by the
+// file or its import metadata (0 = unknown) and the current time `now`
+// (0 = unknown). A known carried time is kept unless it is later than `now`,
+// which suggests an unreliable clock, so it is logged as a warning and
+// replaced by `now`. An unknown file_creation_time becomes `now`, and an
+// unknown oldest ancestor time becomes the resolved file_creation_time, an
+// upper bound on when the data was written.
+void ResolveExternalFileTimes(const std::string& file_path,
+                              uint64_t carried_file_creation_time,
+                              uint64_t carried_oldest_ancestor_time,
+                              uint64_t now, Logger* info_log,
+                              uint64_t* file_creation_time,
+                              uint64_t* oldest_ancestor_time);
+
+// Implements `reject_too_old_file` (IngestExternalFileOptions and
+// ImportColumnFamilyOptions) for one file, using the file's creation time
+// carried by the file or its import metadata, and the file's table properties
+// (times of 0 = unknown). Returns InvalidArgument (and logs a warning) if, as
+// of `now`,
+// * for leveled or universal compaction, the file's contents (per
+//   `file_creation_time`) are older than periodic_compaction_seconds, or
+// * for FIFO compaction, its newest data, estimated as FIFO TTL compaction
+//   does (the newest key time table property, else the oldest ancestor time
+//   table property, else `file_creation_time`), is older than ttl.
+// `mutable_cf_options` must be sanitized (as in a SuperVersion), so that these
+// are the effective limits.
+Status CheckExternalFileNotTooOld(const std::string& file_path,
+                                  uint64_t file_creation_time,
+                                  const TableProperties& table_properties,
+                                  uint64_t now,
+                                  CompactionStyle compaction_style,
+                                  const MutableCFOptions& mutable_cf_options,
+                                  Logger* info_log);
+
 class ExternalSstFileIngestionJob {
  public:
   ExternalSstFileIngestionJob(
       VersionSet* versions, ColumnFamilyData* cfd,
       const ImmutableDBOptions& db_options,
       const MutableDBOptions& mutable_db_options, const EnvOptions& env_options,
-      SnapshotList* db_snapshots,
+      const ShardedSnapshotList* db_snapshots,
       const IngestExternalFileOptions& ingestion_options,
       Directories* directories, EventLogger* event_logger,
       const std::shared_ptr<IOTracer>& io_tracer)
@@ -243,9 +283,23 @@ class ExternalSstFileIngestionJob {
     assert(ucmp_);
   }
 
-  ~ExternalSstFileIngestionJob() { UnregisterRange(); }
+  // No copying allowed
+  ExternalSstFileIngestionJob(const ExternalSstFileIngestionJob&) = delete;
+  ExternalSstFileIngestionJob& operator=(const ExternalSstFileIngestionJob&) =
+      delete;
+  ExternalSstFileIngestionJob(ExternalSstFileIngestionJob&&) = delete;
+  ExternalSstFileIngestionJob& operator=(ExternalSstFileIngestionJob&&) =
+      delete;
+
+  ~ExternalSstFileIngestionJob() {
+    UnregisterRange(/*restore_compaction_candidates=*/false);
+  }
 
   ColumnFamilyData* GetColumnFamilyData() const { return cfd_; }
+
+  const IngestExternalFileOptions& GetIngestionOptions() const {
+    return ingestion_options_;
+  }
 
   // Prepare the job by copying external files into the DB.
   Status Prepare(const std::vector<std::string>& external_files_paths,
@@ -268,18 +322,37 @@ class ExternalSstFileIngestionJob {
 
   void SetFlushedBeforeRun() { flushed_before_run_ = true; }
 
+  // Whole-CF replacement that keeps the replaced Version for older snapshots
+  // (see DBImpl::TEST_ReplaceColumnFamilyFilesKeepHistory()). In this mode
+  // NeedsFlush() also asks for a flush when an immutable memtable has data,
+  // and Run() reserves one new sequence number, the cutoff: snapshots below
+  // it read ReplacedVersion(). The files keep the base sequence number
+  // assignment (see Run()).
+  void SetKeepReplacedVersion() { keep_replaced_version_ = true; }
+  bool KeepsReplacedVersion() const { return keep_replaced_version_; }
+
+  // Valid after a successful Run() in this mode. ReplacedVersion() is valid
+  // between a successful Run() and UnregisterRange().
+  SequenceNumber ReplaceCutoff() const { return replace_cutoff_; }
+  Version* ReplacedVersion() const { return files_to_replace_version_; }
+
   // Will execute the ingestion job and prepare edit() to be applied.
   // REQUIRES: Mutex held
   Status Run();
 
   // Register key range involved in this ingestion job
-  // to prevent key range conflict with other ongoing compaction/file ingestion
+  // to prevent key range conflict with other ongoing compaction/file ingestion.
+  // Also marks the existing files this job deletes (atomic replace) as being
+  // compacted, so that no compaction picks them while LogAndApply() releases
+  // the DB mutex to write the MANIFEST.
   // REQUIRES: Mutex held
   void RegisterRange();
 
-  // Unregister key range registered for this ingestion job
+  // Unregister key range registered for this ingestion job, and clear the
+  // being-compacted mark set by RegisterRange() on replaced files.
+  // Restore compaction eligibility when the commit failed.
   // REQUIRES: Mutex held
-  void UnregisterRange();
+  void UnregisterRange(bool restore_compaction_candidates);
 
   // Update column family stats.
   // REQUIRES: Mutex held
@@ -311,6 +384,10 @@ class ExternalSstFileIngestionJob {
     return ingestion_options_.file_opening_threads;
   }
 
+  size_t NumFilesToPrepare(
+      size_t num_external_files,
+      const std::optional<RangeOpt>& atomic_replace_range) const;
+
   // Merge another already-Prepare()d job for the SAME column family into this
   // one so both sets of files are committed by a single Run(). The other job's
   // files are appended after this job's, so for any overlapping keys the other
@@ -320,6 +397,20 @@ class ExternalSstFileIngestionJob {
   Status MergeForSameColumnFamily(ExternalSstFileIngestionJob* other);
 
  private:
+  bool SupportsAtomicReplaceRangeTombstone() const;
+
+  bool CanUseAtomicReplaceRangeTombstone(
+      const std::optional<RangeOpt>& atomic_replace_range) const;
+
+  bool HasPartialOverlap(const VersionStorageInfo* vstorage) const;
+
+  Status PrepareAtomicReplaceRangeTombstone(const Slice& start,
+                                            const Slice& limit,
+                                            uint64_t file_number,
+                                            SuperVersion* super_version);
+
+  void ActivateAtomicReplaceRangeTombstone();
+
   Status ResetTableReader(const std::string& external_file,
                           uint64_t new_file_number,
                           bool user_defined_timestamps_persisted,
@@ -383,9 +474,7 @@ class ExternalSstFileIngestionJob {
   // The uppermost level used by this batch of files is tracked too, so that it
   // can be used by the next batch.
   // REQUIRES: Mutex held
-  Status AssignLevelsForOneBatch(FileBatchInfo& batch,
-                                 SuperVersion* super_version,
-                                 bool force_global_seqno,
+  Status AssignLevelsForOneBatch(FileBatchInfo& batch, bool force_global_seqno,
                                  SequenceNumber* last_seqno,
                                  int* batch_uppermost_level,
                                  std::optional<int> prev_batch_uppermost_level);
@@ -396,9 +485,9 @@ class ExternalSstFileIngestionJob {
   // assigned to levels tha are higher than `prev_batch_uppermost_level`.
   // REQUIRES: Mutex held
   Status AssignLevelAndSeqnoForIngestedFile(
-      SuperVersion* sv, bool force_global_seqno,
-      CompactionStyle compaction_style, SequenceNumber last_seqno,
-      IngestedFileInfo* file_to_ingest, SequenceNumber* assigned_seqno,
+      bool force_global_seqno, CompactionStyle compaction_style,
+      SequenceNumber last_seqno, IngestedFileInfo* file_to_ingest,
+      SequenceNumber* assigned_seqno,
       std::optional<int> prev_batch_uppermost_level);
 
   // File that we want to ingest behind always goes to the lowest level;
@@ -407,20 +496,14 @@ class ExternalSstFileIngestionJob {
   // REQUIRES: Mutex held
   Status CheckLevelForIngestedBehindFile(IngestedFileInfo* file_to_ingest);
 
-  // Set the file global sequence number to `seqno`
+  // Set the file's assigned global sequence number to `seqno`.
   Status AssignGlobalSeqnoForIngestedFile(IngestedFileInfo* file_to_ingest,
                                           SequenceNumber seqno);
-  // Generate the file checksum and store in the IngestedFileInfo
-  IOStatus GenerateChecksumForIngestedFile(IngestedFileInfo* file_to_ingest);
 
   // Check if `file_to_ingest` can fit in level `level`
   // REQUIRES: Mutex held
   bool IngestedFileFitInLevel(const IngestedFileInfo* file_to_ingest,
                               int level);
-
-  // Helper method to sync given file.
-  template <typename TWritableFile>
-  Status SyncIngestedFile(TWritableFile* file);
 
   // Helper function to obtain the smallest and largest sequence number from a
   // file. When OK is returned, file_to_ingest->smallest_seqno and
@@ -434,6 +517,11 @@ class ExternalSstFileIngestionJob {
   // compactions.
   void CreateEquivalentFileIngestingCompactions();
 
+  // Add `file` at `level` to the files deleted by this job's atomic replace.
+  // Fails if `file` is already being compacted.
+  // REQUIRES: Mutex held
+  Status AddFileToReplace(int level, FileMetaData* file);
+
   // Remove all the internal files created, called when ingestion job fails.
   void DeleteInternalFiles();
 
@@ -446,11 +534,13 @@ class ExternalSstFileIngestionJob {
   const ImmutableDBOptions& db_options_;
   const MutableDBOptions& mutable_db_options_;
   const EnvOptions& env_options_;
-  SnapshotList* db_snapshots_;
+  const ShardedSnapshotList* db_snapshots_;
   autovector<IngestedFileInfo> files_to_ingest_;
   std::vector<FileBatchInfo> file_batches_to_ingest_;
   const IngestExternalFileOptions ingestion_options_;
   std::optional<KeyRangeInfo> atomic_replace_range_;
+  std::optional<IngestedFileInfo> atomic_replace_range_tombstone_;
+  bool atomic_replace_range_tombstone_active_{false};
   Directories* directories_;
   EventLogger* event_logger_;
   VersionEdit edit_;
@@ -459,9 +549,6 @@ class ExternalSstFileIngestionJob {
   // Set in ExternalSstFileIngestionJob::Prepare(), if true all files are
   // ingested in L0
   bool files_overlap_{false};
-  // Set in ExternalSstFileIngestionJob::Prepare(), if true and DB
-  // file_checksum_gen_factory is set, DB will generate checksum each file.
-  bool need_generate_file_checksum_{true};
   std::shared_ptr<IOTracer> io_tracer_;
 
   // Flag indicating whether the column family is flushed after `Prepare` and
@@ -475,6 +562,16 @@ class ExternalSstFileIngestionJob {
   std::vector<FileMetaData*> compaction_input_metdatas_;
   // Compactions equivalent to this ingestion job
   std::vector<Compaction*> file_ingesting_compactions_;
+
+  // Existing files deleted by atomic replace. Their version is retained until
+  // UnregisterRange() clears their being_compacted flags.
+  std::vector<FileMetaData*> files_to_replace_;
+  Version* files_to_replace_version_{nullptr};
+  bool files_to_replace_marked_{false};
+
+  // See SetKeepReplacedVersion().
+  bool keep_replaced_version_{false};
+  SequenceNumber replace_cutoff_{0};
 };
 
 }  // namespace ROCKSDB_NAMESPACE

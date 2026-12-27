@@ -5,9 +5,13 @@
 
 #pragma once
 
+#include <cstdint>
+#include <memory>
 #include <string>
 
 #include "rocksdb/customizable.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
 #include "rocksdb/table.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -29,7 +33,7 @@ class FlushBlockPolicy {
   // determine if table builder should flush current data block.
   virtual bool Update(const Slice& key, const Slice& value) = 0;
 
-  virtual ~FlushBlockPolicy() {}
+  virtual ~FlushBlockPolicy() = default;
 };
 
 class FlushBlockPolicyFactory : public Customizable {
@@ -53,7 +57,7 @@ class FlushBlockPolicyFactory : public Customizable {
       const BlockBasedTableOptions& table_options,
       const BlockBuilder& data_block_builder) const = 0;
 
-  virtual ~FlushBlockPolicyFactory() {}
+  ~FlushBlockPolicyFactory() override = default;
 };
 
 class FlushBlockBySizePolicyFactory : public FlushBlockPolicyFactory {

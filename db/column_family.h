@@ -10,23 +10,44 @@
 #pragma once
 
 #include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "cache/cache_reservation_manager.h"
+#include "db/dbformat.h"
+#include "db/memtable.h"
 #include "db/memtable_list.h"
+#include "db/seqno_to_time_mapping.h"
 #include "db/snapshot_checker.h"
 #include "db/table_cache.h"
 #include "db/table_properties_collector.h"
 #include "db/write_batch_internal.h"
 #include "db/write_controller.h"
+#include "monitoring/instrumented_mutex.h"
 #include "options/cf_options.h"
+#include "options/db_options.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/compaction_job_stats.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
 #include "rocksdb/options.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/types.h"
+#include "rocksdb/write_buffer_manager.h"
 #include "trace_replay/block_cache_tracer.h"
+#include "trace_replay/io_tracer.h"
+#include "trace_replay/trace_replay.h"
+#include "util/atomic.h"
 #include "util/cast_util.h"
 #include "util/hash_containers.h"
 #include "util/mutexlock.h"
@@ -52,6 +73,7 @@ struct SuperVersionContext;
 class BlobFileCache;
 class BlobFilePartitionManager;
 class BlobSource;
+class FlushInitiator;
 
 extern const double kIncSlowdownRatio;
 // This file contains a list of data structures for managing column family
@@ -170,7 +192,7 @@ class ColumnFamilyHandleImpl : public ColumnFamilyHandle {
   ColumnFamilyHandleImpl(ColumnFamilyData* cfd, DBImpl* db,
                          InstrumentedMutex* mutex);
   // destroy without mutex
-  virtual ~ColumnFamilyHandleImpl();
+  ~ColumnFamilyHandleImpl() override;
   virtual ColumnFamilyData* cfd() const { return cfd_; }
   virtual DBImpl* db() const { return db_; }
 
@@ -208,15 +230,27 @@ class ColumnFamilyHandleInternal : public ColumnFamilyHandleImpl {
 struct SuperVersion {
   // Accessing members of this class is not thread-safe and requires external
   // synchronization (ie db mutex held or on write thread).
-  ColumnFamilyData* cfd;
-  ReadOnlyMemTable* mem;
-  MemTableListVersion* imm;
-  Version* current;
+  ColumnFamilyData* cfd = nullptr;
+  ReadOnlyMemTable* mem = nullptr;
+  MemTableListVersion* imm = nullptr;
+  Version* current = nullptr;
   // TODO: do we really need this in addition to what's in current Version?
   MutableCFOptions mutable_cf_options;
   // Version number of the current SuperVersion
-  uint64_t version_number;
-  WriteStallCondition write_stall_condition;
+  uint64_t version_number = 0;
+  WriteStallCondition write_stall_condition = WriteStallCondition::kNormal;
+
+  // True for a per-read view of a replaced Version, which lives as long as
+  // the read or iterator that holds it (see
+  // ColumnFamilyData::NewReplacedVersionView()). A view reads only the SST
+  // and blob files of the old Version: its `mem` and `imm` are nullptr, and it
+  // is the only SuperVersion with a null `mem`. So code that can get a view
+  // must check this flag or a null `mem` before it uses them. An iterator
+  // over a view gets no active memtable, and DBImpl never caches a view in
+  // the thread-local slot. It sits here to use the padding after
+  // write_stall_condition.
+  bool is_replaced_version_view = false;
+
   // Each time `full_history_ts_low` collapses history, a new SuperVersion is
   // installed. This field tracks the effective `full_history_ts_low` for that
   // SuperVersion, to be used by read APIs for sanity checks. This field is
@@ -227,6 +261,16 @@ struct SuperVersion {
   // An immutable snapshot of the DB's seqno to time mapping, usually shared
   // between SuperVersions.
   std::shared_ptr<const SeqnoToTimeMapping> seqno_to_time_mapping{nullptr};
+
+  // For a view: the SuperVersion it was built from, on which the view holds a
+  // reference. An iterator over the view refreshes to it when its column
+  // family is dropped and has no installed SuperVersion left (see
+  // ArenaWrappedDBIter::GetReferencedSuperVersionForRefresh()), as an
+  // iterator does with its own SuperVersion.
+  SuperVersion* view_base = nullptr;
+  // Set by Cleanup() when the view held the last reference to view_base.
+  // Deleted with the view, so its memtables are freed outside the DB mutex.
+  SuperVersion* view_base_to_delete = nullptr;
 
   // should be called outside the mutex
   SuperVersion() = default;
@@ -316,6 +360,46 @@ class ColumnFamilyData {
   // be called while holding a DB mutex, or during single-threaded recovery.
   bool UnrefAndTryDelete();
 
+  // UnrefIfNotLastTwo() drops one reference and returns true if the count is
+  // above 2. Otherwise it returns false and leaves the count unchanged, and
+  // the caller must drop the reference with UnrefAndTryDelete() while holding
+  // the DB mutex. The caller must hold a reference. It need not hold the DB
+  // mutex.
+  //
+  // Why two: UnrefAndTryDelete() frees the SuperVersion or this object only
+  // when it drops one of the last two references. From 2, if super_version_
+  // is set, it drops its reference to the current SuperVersion. If that was
+  // the SuperVersion's last reference, the SuperVersion cleanup drops the last
+  // reference to this object and deletes it. From 1, it deletes this object.
+  // This function never decrements from 2 or 1, so those decrements stay
+  // under the DB mutex.
+  //
+  // While the column family is live (not dropped), the column family set and
+  // the current SuperVersion each hold a reference, and so does each column
+  // family handle. With the caller's reference, the count is then above 2. A
+  // reference can be one of the last two only after the column family is
+  // dropped and all its handles are destroyed.
+  //
+  // Memory order: a successful CAS uses release. The thread that later deletes
+  // this object first does its own fetch_sub in UnrefAndTryDelete(), which is
+  // seq_cst and so also an acquire. Every change to refs_ in between is a
+  // read-modify-write, which continues the release sequence. So the caller's
+  // earlier accesses to this object happen before its deletion. The first
+  // load and a failed CAS can be relaxed: they only read the count to choose
+  // the next CAS, and they write nothing. After them, the loop either retries
+  // the CAS or returns false, and the caller then takes the DB mutex.
+  bool UnrefIfNotLastTwo() {
+    int old_refs = refs_.load(std::memory_order_relaxed);
+    while (old_refs > 2) {
+      if (refs_.compare_exchange_weak(old_refs, old_refs - 1,
+                                      std::memory_order_release,
+                                      std::memory_order_relaxed)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // SetDropped() can only be called under following conditions:
   // 1) Holding a DB mutex,
   // 2) from single-threaded write thread, AND
@@ -367,6 +451,12 @@ class ColumnFamilyData {
 
   bool is_delete_range_supported() { return is_delete_range_supported_; }
 
+  // False when the table factory cannot write tables, so the column family is
+  // never compacted.
+  bool is_table_builder_supported() const {
+    return is_table_builder_supported_;
+  }
+
   // Validate CF options against DB options
   static Status ValidateOptions(const DBOptions& db_options,
                                 const ColumnFamilyOptions& cf_options);
@@ -374,6 +464,19 @@ class ColumnFamilyData {
   Status SetOptions(
       const DBOptions& db_options,
       const std::unordered_map<std::string, std::string>& options_map);
+  // REQUIRES: DB mutex held
+  // Returns true if the column family is not dropped, SetOptions(db_options,
+  // options_map) would succeed without changing any option, and options from
+  // an earlier SetOptions() are not still waiting for MarkOptionsInstalled().
+  // Can return false for a request that changes nothing, for example one that
+  // sets a table factory field.
+  bool SetOptionsIsNoOp(
+      const DBOptions& db_options,
+      const std::unordered_map<std::string, std::string>& options_map) const;
+  // REQUIRES: DB mutex held
+  // Call after the options from SetOptions() are in the current SuperVersion
+  // and every other user of them is updated.
+  void MarkOptionsInstalled() { options_install_pending_ = false; }
 
   InternalStats* internal_stats() { return internal_stats_.get(); }
 
@@ -445,8 +548,8 @@ class ColumnFamilyData {
   // Check if the passed range overlap with any running compactions.
   // REQUIRES: DB mutex held
   bool RangeOverlapWithCompaction(const Slice& smallest_user_key,
-                                  const Slice& largest_user_key,
-                                  int level) const;
+                                  const Slice& largest_user_key, int level,
+                                  bool range_limit_exclusive) const;
 
   // Check if the passed ranges overlap with any unflushed memtables
   // (immutable or mutable).
@@ -457,7 +560,8 @@ class ColumnFamilyData {
   // Thread-safe
   Status RangesOverlapWithMemtables(const autovector<UserKeyRange>& ranges,
                                     SuperVersion* super_version,
-                                    bool allow_data_in_errors, bool* overlap);
+                                    bool allow_data_in_errors, bool* overlap,
+                                    bool range_limit_exclusive);
 
   // A flag to tell a manual compaction is to compact all levels together
   // instead of a specific level.
@@ -507,6 +611,109 @@ class ColumnFamilyData {
   uint64_t GetSuperVersionNumberRelaxed() const {
     return super_version_number_.load(std::memory_order_relaxed);
   }
+
+  // The number of the Version that installed the latest successful file
+  // ingestion, or 0. See DBImpl::SuperVersionMissesIngestion().
+  uint64_t GetLastIngestVersionNumber() const {
+    return last_ingest_version_number_.LoadRelaxed();
+  }
+
+  // Called under the DB mutex by the ingestion, after LogAndApply() and before
+  // the ingested sequence numbers are published.
+  void SetLastIngestVersionNumber(uint64_t version_number) {
+    if (last_ingest_version_number_.LoadRelaxed() < version_number) {
+      last_ingest_version_number_.StoreRelaxed(version_number);
+    }
+  }
+
+  // Replaced Versions: the read state of snapshots that predate a whole-CF
+  // replacement.
+  //
+  // Background: DBImpl::TEST_ReplaceColumnFamilyFilesKeepHistory() replaces all
+  // SST files of this column family in one VersionEdit. It first flushes the
+  // memtables, so the Version just before the edit holds every write of this
+  // column family below the cutoff. The cutoff is one new sequence number
+  // that the replacement reserves; the files keep the base sequence number
+  // assignment (see ExternalSstFileIngestionJob::Run()). A snapshot with a
+  // sequence number below the cutoff must keep reading that old Version, so
+  // the column family keeps one entry {cutoff, Version} per replacement. The
+  // entry owns its own Version reference, separate from the references of
+  // reads and iterators, which still pin SuperVersions.
+  //
+  // Routing: a read at snapshot sequence number S uses the entry with the
+  // smallest cutoff above S, or the SuperVersion the read holds if there is
+  // none.
+  //
+  // Lifecycle: an entry is added as pending before the MANIFEST write (for
+  // transactions, see CommitFileIngestionHandles()). A failed MANIFEST write
+  // removes it. After the new SuperVersion is installed, the entry is no
+  // longer pending, and the drop pass removes it once no snapshot is in its
+  // interval [previous cutoff, cutoff), also for a dropped column family. The
+  // pass runs at the end of a replacement and at the next DB mutex holder that
+  // processes snapshot releases (see
+  // DBImpl::UpdateOldestSnapshotAndScheduleWork()). All entries are dropped at
+  // DB close.
+  //
+  // Reads at a snapshot in the interval of a pending entry are also routed to
+  // it. They would get the same data from their own SuperVersion, because the
+  // replacement always leads its own MANIFEST write (see
+  // VersionEdit::MarkLeadsManifestWrite()), so no SuperVersion with the new
+  // files is installed before the cutoff is published. With the routing,
+  // those reads can report newer versions (see GetImpl()).
+  //
+  // All functions below require the DB mutex, except MaxReplacedCutoff(),
+  // ConflictCutoff() and MayReadReplacedVersion().
+
+  // Adds a pending entry and takes a reference on `version`.
+  void AddReplacedVersion(SequenceNumber cutoff, Version* version);
+
+  // Removes the entry of a replacement that failed before it was published.
+  void RemoveReplacedVersion(SequenceNumber cutoff);
+
+  // Marks the entry as published after its SuperVersion is installed.
+  void PublishReplacedVersion(SequenceNumber cutoff);
+
+  // Drops every published entry with no snapshot in its interval.
+  // `snapshots` is in ascending order.
+  void DropUnusedReplacedVersions(const std::vector<SequenceNumber>& snapshots);
+
+  // Drops all entries.
+  void DropAllReplacedVersions();
+
+  size_t NumReplacedVersions() const { return replaced_versions_.size(); }
+  SequenceNumber MaxReplacedCutoff() const {
+    return max_replaced_cutoff_.load(std::memory_order_acquire);
+  }
+
+  // The cutoff for the transaction conflict check (see
+  // DBImpl::GetLatestSequenceForKey()): the larger of MaxReplacedCutoff() and
+  // the cutoff of the last successful replacement. A drop does not lower it,
+  // because an optimistic transaction without a snapshot holds no snapshot
+  // that keeps the entry, but can still track a key below the cutoff.
+  SequenceNumber ConflictCutoff() const {
+    return conflict_cutoff_.load(std::memory_order_acquire);
+  }
+
+  // Returns a new read view of the old Version for a read at `read_seq`, or
+  // nullptr if `read_seq` is at or above every cutoff. The view is a
+  // SuperVersion that holds the old Version and no memtable (see
+  // SuperVersion::is_replaced_version_view). It holds one reference. It is
+  // freed like any SuperVersion reference outside the thread-local slot, and
+  // must never be put in that slot.
+  //
+  // `base_sv` is a SuperVersion of this column family that the caller holds,
+  // never a view. The view copies the options of `base_sv`, except the prefix
+  // extractor, which comes from the replaced Version. It also copies the
+  // seqno-to-time mapping and the number of `base_sv`, and holds a reference
+  // on it (see SuperVersion::view_base).
+  SuperVersion* NewReplacedVersionView(SequenceNumber read_seq,
+                                       SuperVersion* base_sv);
+
+  // This check takes no lock. Returns false if no entry can serve `read_seq`.
+  bool MayReadReplacedVersion(SequenceNumber read_seq) const {
+    return read_seq < max_replaced_cutoff_.load(std::memory_order_acquire);
+  }
+
   // Only intended for use by DBImpl::InstallSuperVersion() and variants
   void InstallSuperVersion(SuperVersionContext* sv_context,
                            InstrumentedMutex* db_mutex,
@@ -547,12 +754,15 @@ class ColumnFamilyData {
     --num_in_flight_compactions_;
   }
 
+  // L0 files and pending compaction bytes stall writes only when the column
+  // family can be compacted automatically, which requires
+  // 'table_builder_supported' and no disable_auto_compactions.
   static std::pair<WriteStallCondition, WriteStallCause>
-  GetWriteStallConditionAndCause(
-      int num_unflushed_memtables, int num_l0_files,
-      uint64_t num_compaction_needed_bytes,
-      const MutableCFOptions& mutable_cf_options,
-      const ImmutableCFOptions& immutable_cf_options);
+  GetWriteStallConditionAndCause(int num_unflushed_memtables, int num_l0_files,
+                                 uint64_t num_compaction_needed_bytes,
+                                 const MutableCFOptions& mutable_cf_options,
+                                 const ImmutableCFOptions& immutable_cf_options,
+                                 bool table_builder_supported);
 
   // Recalculate some stall conditions, which are changed only during
   // compaction, adding new memtable and/or recalculation of compaction score.
@@ -646,25 +856,28 @@ class ColumnFamilyData {
     return ioptions_.cf_allow_ingest_behind || ioptions_.allow_ingest_behind;
   }
 
-  // Per-CF reader-writer lock that serializes IngestExternalFiles with range
-  // tombstone conversion.
+  // Per-CF reader-writer lock that serializes IngestExternalFiles and file
+  // drops (DeleteFilesInRanges, FIFO compaction) with range tombstone
+  // conversion.
   port::RWMutex& GetIngestSstLock() { return ingest_sst_lock_; }
 
  private:
   friend class ColumnFamilySet;
-  ColumnFamilyData(uint32_t id, const std::string& name,
-                   Version* dummy_versions, Cache* table_cache,
-                   WriteBufferManager* write_buffer_manager,
-                   const ColumnFamilyOptions& options,
-                   const ImmutableDBOptions& db_options,
-                   const FileOptions* file_options,
-                   ColumnFamilySet* column_family_set,
-                   BlockCacheTracer* const block_cache_tracer,
-                   const std::shared_ptr<IOTracer>& io_tracer,
-                   const std::string& db_id, const std::string& db_session_id,
-                   bool read_only, bool fast_sst_open = false);
+  ColumnFamilyData(
+      uint32_t id, const std::string& name, Version* dummy_versions,
+      Cache* table_cache, WriteBufferManager* write_buffer_manager,
+      const ColumnFamilyOptions& options, const ImmutableDBOptions& db_options,
+      const FileOptions* file_options, ColumnFamilySet* column_family_set,
+      BlockCacheTracer* const block_cache_tracer,
+      const std::shared_ptr<IOTracer>& io_tracer, const std::string& db_id,
+      const std::string& db_session_id, bool read_only,
+      bool options_are_sanitized, bool fast_sst_open = false);
 
   std::vector<std::string> GetDbPaths() const;
+
+  // Recomputes max_replaced_cutoff_ and conflict_cutoff_. Requires the DB
+  // mutex.
+  void UpdateMaxReplacedCutoff();
 
   uint32_t id_;
   const std::string name_;
@@ -692,6 +905,12 @@ class ColumnFamilyData {
   MutableCFOptions mutable_cf_options_;
 
   const bool is_delete_range_supported_;
+  const bool is_table_builder_supported_;
+
+  // True from a successful SetOptions() until MarkOptionsInstalled(). A
+  // DB::SetOptions() call that fails on a later column family leaves it set
+  // for the column families it already changed.
+  bool options_install_pending_ = false;
 
   std::unique_ptr<TableCache> table_cache_;
   std::unique_ptr<BlobFileCache> blob_file_cache_;
@@ -711,6 +930,29 @@ class ColumnFamilyData {
   // InstallSuperVersion(), i.e. incremented every time super_version_
   // changes.
   std::atomic<uint64_t> super_version_number_;
+
+  // See GetLastIngestVersionNumber(). Written under the DB mutex and read
+  // without it. Readers load it after they load the last sequence number
+  // (acquire), and the ingestion stores it before it publishes the sequence
+  // number (release), so a reader that sees an ingested sequence number also
+  // sees this value.
+  RelaxedAtomic<uint64_t> last_ingest_version_number_{0};
+
+  // See AddReplacedVersion(). Ordered by cutoff. Guarded by the DB mutex.
+  struct ReplacedVersion {
+    SequenceNumber cutoff;
+    Version* version;
+    bool pending;
+  };
+  std::vector<ReplacedVersion> replaced_versions_;
+  // The largest cutoff in replaced_versions_, or 0 if it is empty. Written
+  // under the DB mutex before the entry can serve a read.
+  std::atomic<SequenceNumber> max_replaced_cutoff_{0};
+  // The cutoff of the last successful replacement, or 0. A failed replacement
+  // does not change it. Guarded by the DB mutex.
+  SequenceNumber last_published_cutoff_ = 0;
+  // See ConflictCutoff(). Written under the DB mutex.
+  std::atomic<SequenceNumber> conflict_cutoff_{0};
 
   // Thread's local copy of SuperVersion pointer
   // This needs to be destructed before mutex_
@@ -780,8 +1022,10 @@ class ColumnFamilyData {
 
   std::atomic<uint64_t> next_epoch_number_;
 
-  // Used to synchronize IngestExternalFile with range tombstone conversion. See
-  // also Memtable::ingest_seqno_barrier_.
+  // Taken in read mode by IngestExternalFiles() and by file drops
+  // (DeleteFilesInRanges(), FIFO compaction), and tried in write mode by range
+  // tombstone conversion. See also MemTable::ingest_seqno_barrier_ and
+  // MemTable::ingest_version_barrier_.
   port::RWMutex ingest_sst_lock_;
 };
 
@@ -848,7 +1092,8 @@ class ColumnFamilySet {
   ColumnFamilyData* CreateColumnFamily(const std::string& name, uint32_t id,
                                        Version* dummy_version,
                                        const ColumnFamilyOptions& options,
-                                       bool read_only);
+                                       bool read_only,
+                                       bool options_are_sanitized);
 
   const UnorderedMap<uint32_t, size_t>& GetRunningColumnFamiliesTimestampSize()
       const {
@@ -869,6 +1114,19 @@ class ColumnFamilySet {
   void SetFastSstOpen(bool v) { fast_sst_open_ = v; }
 
   WriteBufferManager* write_buffer_manager() { return write_buffer_manager_; }
+
+  void SetFlushInitiator(FlushInitiator* flush_initiator) {
+    flush_initiator_ = flush_initiator;
+  }
+
+  FlushInitiator* flush_initiator() const { return flush_initiator_; }
+
+  void RefreshFlushableMemAccounting();
+
+  // Coalesces accounting rebuilds while a caller removes multiple column
+  // families. Both methods require the DB mutex.
+  void BeginBulkFlushableMemAccountingUpdate();
+  void EndBulkFlushableMemAccountingUpdate();
 
   WriteController* write_controller() { return write_controller_; }
 
@@ -897,6 +1155,9 @@ class ColumnFamilySet {
   // column families with non-zero user-defined timestamp size.
   UnorderedMap<uint32_t, size_t> ts_sz_for_record_;
 
+  int bulk_flushable_mem_accounting_depth_ = 0;
+  bool bulk_flushable_mem_accounting_dirty_ = false;
+
   uint32_t max_column_family_;
   const FileOptions file_options_;
 
@@ -911,6 +1172,7 @@ class ColumnFamilySet {
   const ImmutableDBOptions* const db_options_;
   Cache* table_cache_;
   WriteBufferManager* write_buffer_manager_;
+  FlushInitiator* flush_initiator_ = nullptr;
   WriteController* write_controller_;
   BlockCacheTracer* const block_cache_tracer_;
   std::shared_ptr<IOTracer> io_tracer_;
@@ -932,6 +1194,11 @@ class RefedColumnFamilySet {
     explicit iterator(ColumnFamilySet::iterator wrapped) : wrapped_(wrapped) {
       MaybeRef(*wrapped_);
     }
+    // No copying allowed
+    iterator(const iterator&) = delete;
+    iterator& operator=(const iterator&) = delete;
+    iterator(iterator&&) = delete;
+    iterator& operator=(iterator&&) = delete;
     ~iterator() { MaybeUnref(*wrapped_); }
     inline void MaybeRef(ColumnFamilyData* cfd) {
       if (cfd->GetID() != ColumnFamilyData::kDummyColumnFamilyDataId) {

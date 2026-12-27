@@ -5,6 +5,10 @@
 
 #pragma once
 
+#include <cstdint>
+#include <type_traits>
+
+#include "rocksdb/rocksdb_namespace.h"
 #include "util/coding_lean.h"
 #include "util/math.h"
 
@@ -31,7 +35,7 @@ struct Unsigned128 {
     hi = 0;
   }
 
-  inline Unsigned128(uint64_t lower) {
+  inline Unsigned128(uint64_t lower) {  // NOLINT(google-explicit-constructor)
     lo = lower;
     hi = 0;
   }

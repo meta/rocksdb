@@ -5,15 +5,20 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <utility>
 
+#include "db/blob/blob_constants.h"
 #include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
 
 class BlobFileCache;
 class Version;
+class VersionStorageInfo;
 class Slice;
 class FilePrefetchBuffer;
 class PinnableSlice;
@@ -44,6 +49,17 @@ class BlobFetcher {
   // EmbeddedAwareBlobFetcher decorator) to resolve same-file blob references,
   // which need the current read_tier.
   virtual const ReadOptions& read_options() const = 0;
+
+  // The storage of the Version this fetcher reads through if that Version has
+  // dropped blob files (see VersionStorageInfo::GetDroppedBlobFiles()), or
+  // null. Reads treat values in those files as deleted, which they decide
+  // before fetching anything.
+  const VersionStorageInfo* storage_with_dropped_blob_files() const {
+    return storage_with_dropped_blob_files_;
+  }
+
+ protected:
+  const VersionStorageInfo* storage_with_dropped_blob_files_ = nullptr;
 };
 
 // Shared implementation of the two Version-backed BlobFetchers below. Reads
@@ -63,6 +79,26 @@ class VersionBlobFetcherBase : public BlobFetcher {
                    PinnableSlice* blob_value,
                    uint64_t* bytes_read) const override;
 
+  // Fetches the value of a separate-file blob reference into *blob_value,
+  // applying `verify_policy` (see BlobVerifyPolicy). range_length ==
+  // kWholeBlobLength reads the whole value (delegating to FetchBlob, which also
+  // handles the direct-write fallback, and forcing whole-record checksum
+  // verification for kVerifyIfPresent even when ReadOptions::verify_checksums
+  // is off). Any other length reads only the sub-range [range_offset,
+  // range_offset + range_length) directly from the blob file, reading just
+  // those bytes on a cache miss -- no record-header/key read, no whole-record
+  // checksum, no cache fill (see Version::GetBlobRange /
+  // BlobSource::GetBlobRange). A strict sub-range is only valid when
+  // SupportsRangeRead() is true and verify_policy != kVerifyIfPresent
+  // (verifying a strict sub-range would have to amplify the read to the whole
+  // record); callers check that first and take the whole-value path otherwise.
+  // Not routed through the same-file (embedded) decorator -- same-file
+  // references are resolved by the caller through a SameFileBlobReader.
+  Status FetchBlobRange(const Slice& user_key, const BlobIndex& blob_index,
+                        uint64_t range_offset, size_t range_length,
+                        BlobVerifyPolicy verify_policy,
+                        PinnableSlice* blob_value, uint64_t* bytes_read) const;
+
   // True if this fetcher has enough context to resolve a (non-inlined,
   // non-same-file) blob reference: either a Version to read through, or the
   // direct-write fallback (a blob file cache) enabled. Callers that may hold a
@@ -73,12 +109,22 @@ class VersionBlobFetcherBase : public BlobFetcher {
            (allow_write_path_fallback_ && blob_file_cache_ != nullptr);
   }
 
+  // True if this fetcher can serve an I/O-saving byte-range read: it reads
+  // through a Version (FetchBlobRange goes to Version::GetBlobRange) and is not
+  // in direct-write fallback mode (whose reads resolve whole records instead).
+  bool SupportsRangeRead() const {
+    return version_ != nullptr && !allow_write_path_fallback_;
+  }
+
+  // The Version this fetcher reads separate-file blob references through (may
+  // be null for a direct-write-fallback-only fetcher). Used by the cross-key
+  // lazy coalescing path to group and dispatch reads via
+  // Version::MultiGetBlobLazy.
+  const Version* version() const { return version_; }
+
  protected:
   VersionBlobFetcherBase(const Version* version, BlobFileCache* blob_file_cache,
-                         bool allow_write_path_fallback)
-      : version_(version),
-        blob_file_cache_(blob_file_cache),
-        allow_write_path_fallback_(allow_write_path_fallback) {}
+                         bool allow_write_path_fallback);
 
   const Version* version_;
   BlobFileCache* blob_file_cache_;

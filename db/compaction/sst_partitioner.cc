@@ -7,7 +7,10 @@
 #include "rocksdb/sst_partitioner.h"
 
 #include <algorithm>
+#include <mutex>
+#include <unordered_map>
 
+#include "rocksdb/convenience.h"
 #include "rocksdb/utilities/customizable_util.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
@@ -23,6 +26,18 @@ static std::unordered_map<std::string, OptionTypeInfo>
 SstPartitionerFixedPrefixFactory::SstPartitionerFixedPrefixFactory(size_t len)
     : len_(len) {
   RegisterOptions("Length", &len_, &sst_fixed_prefix_type_info);
+}
+
+OptSlice SstPartitionerFixedPrefix::ShouldPartitionByPrefix(
+    const Slice& user_key) {
+  if (user_key.size() >= len_) {
+    return {user_key.data(), len_};
+  } else {
+    // ShouldPartition() cuts a partition for EVERY UNIQUE KEY outside the
+    // prefix length domain, for better or worse. We can't directly represent
+    // that so we defer to ShouldPartition().
+    return {};
+  }
 }
 
 PartitionerResult SstPartitionerFixedPrefix::ShouldPartition(

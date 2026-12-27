@@ -6,6 +6,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <string>
+#include <unordered_map>
 #ifdef GFLAGS
 
 #include "db/wide/wide_column_serialization.h"
@@ -13,6 +16,7 @@
 #include "db_stress_tool/db_stress_common.h"
 #include "db_stress_tool/db_stress_shared_state.h"
 #include "db_stress_tool/expected_state.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/trace_reader_writer.h"
 #include "rocksdb/trace_record_result.h"
 
@@ -20,7 +24,8 @@ namespace ROCKSDB_NAMESPACE {
 ExpectedState::ExpectedState(size_t max_key, size_t num_column_families)
     : max_key_(max_key),
       num_column_families_(num_column_families),
-      values_(nullptr) {}
+      values_(nullptr),
+      persisted_seqno_(nullptr) {}
 
 void ExpectedState::ClearColumnFamily(int cf) {
   const uint32_t del_mask = ExpectedValue::GetDelMask();
@@ -339,10 +344,9 @@ Status FileExpectedStateManager::Open() {
   }
 
   if (s.ok()) {
-    latest_.reset(
-        new FileExpectedState(std::move(expected_state_file_path),
-                              std::move(expected_persisted_seqno_file_path),
-                              max_key_, num_column_families_));
+    latest_.reset(new FileExpectedState(expected_state_file_path,
+                                        expected_persisted_seqno_file_path,
+                                        max_key_, num_column_families_));
     s = latest_->Open(false /* create */);
   }
   return s;
@@ -531,7 +535,7 @@ class ExpectedStateTraceRecordHandler : public TraceRecord::Handler,
 
     if (buffered_writes_ != nullptr) {
       return WriteBatchInternal::Put(buffered_writes_.get(), column_family_id,
-                                     key, value);
+                                     key_with_ts, value);
     }
 
     state_->SyncPut(column_family_id, expected_key_id, value_base);
@@ -553,7 +557,7 @@ class ExpectedStateTraceRecordHandler : public TraceRecord::Handler,
 
     if (buffered_writes_ != nullptr) {
       return WriteBatchInternal::TimedPut(buffered_writes_.get(),
-                                          column_family_id, key, value,
+                                          column_family_id, key_with_ts, value,
                                           write_unix_time);
     }
 
@@ -588,8 +592,8 @@ class ExpectedStateTraceRecordHandler : public TraceRecord::Handler,
     }
 
     if (buffered_writes_) {
-      return WriteBatchInternal::PutEntity(buffered_writes_.get(),
-                                           column_family_id, key, columns);
+      return WriteBatchInternal::PutEntity(
+          buffered_writes_.get(), column_family_id, key_with_ts, columns);
     }
 
     const uint32_t value_base =
@@ -612,7 +616,7 @@ class ExpectedStateTraceRecordHandler : public TraceRecord::Handler,
 
     if (buffered_writes_ != nullptr) {
       return WriteBatchInternal::Delete(buffered_writes_.get(),
-                                        column_family_id, key);
+                                        column_family_id, key_with_ts);
     }
 
     state_->SyncDelete(column_family_id, expected_key_id);
@@ -657,7 +661,8 @@ class ExpectedStateTraceRecordHandler : public TraceRecord::Handler,
 
     if (buffered_writes_ != nullptr) {
       return WriteBatchInternal::DeleteRange(
-          buffered_writes_.get(), column_family_id, begin_key, end_key);
+          buffered_writes_.get(), column_family_id, begin_key_with_ts,
+          end_key_with_ts);
     }
 
     state_->SyncDeleteRange(column_family_id,
@@ -669,16 +674,16 @@ class ExpectedStateTraceRecordHandler : public TraceRecord::Handler,
 
   Status MergeCF(uint32_t column_family_id, const Slice& key_with_ts,
                  const Slice& value) override {
-    Slice key =
-        StripTimestampFromUserKey(key_with_ts, FLAGS_user_timestamp_size);
-
     bool should_buffer_write = !(buffered_writes_ == nullptr);
     if (should_buffer_write) {
       return WriteBatchInternal::Merge(buffered_writes_.get(), column_family_id,
-                                       key, value);
+                                       key_with_ts, value);
     }
 
-    return PutCF(column_family_id, key, value);
+    // The stress merge operators return the newest operand, so a merge has
+    // the same effect on the expected state as a put. `PutCF()` removes the
+    // timestamp itself, so pass the key with its timestamp.
+    return PutCF(column_family_id, key_with_ts, value);
   }
 
   Status PutBlobIndexCF(uint32_t column_family_id, const Slice& key_with_ts,
@@ -693,8 +698,8 @@ class ExpectedStateTraceRecordHandler : public TraceRecord::Handler,
     const int64_t expected_key_id = static_cast<int64_t>(key_id);
 
     if (buffered_writes_ != nullptr) {
-      return WriteBatchInternal::PutBlobIndex(buffered_writes_.get(),
-                                              column_family_id, key, value);
+      return WriteBatchInternal::PutBlobIndex(
+          buffered_writes_.get(), column_family_id, key_with_ts, value);
     }
 
     // Blob direct-write traces record the transformed BlobIndex write rather
@@ -708,6 +713,10 @@ class ExpectedStateTraceRecordHandler : public TraceRecord::Handler,
     return Status::OK();
   }
 
+  // A prepared transaction buffers its writes until `MarkCommit()`, which
+  // replays them through the handlers above. Those handlers remove the user
+  // timestamp from each key, so the buffered writes keep the key with its
+  // timestamp, as received from the trace.
   Status MarkBeginPrepare(bool = false) override {
     assert(!buffered_writes_);
     buffered_writes_.reset(new WriteBatch());
@@ -796,8 +805,13 @@ Status FileExpectedStateManager::Restore(DB* db) {
   std::string trace_file_path = GetPathForFilename(trace_filename);
 
   std::unique_ptr<TraceReader> trace_reader;
-  Status s = NewFileTraceReader(Env::Default(), EnvOptions(), trace_file_path,
-                                &trace_reader);
+  Status s = Status::OK();
+  // If the DB recovered exactly to `saved_seqno_`, skip opening/replaying the
+  // trace and reuse the normal state promotion and cleanup flow below.
+  if (replay_write_ops > 0) {
+    s = NewFileTraceReader(Env::Default(), EnvOptions(), trace_file_path,
+                           &trace_reader);
+  }
 
   std::string persisted_seqno_file_path = GetPathForFilename(
       kPersistedSeqnoBasename + kPersistedSeqnoFilenameSuffix);
@@ -821,7 +835,7 @@ Status FileExpectedStateManager::Restore(DB* db) {
                                         num_column_families_));
       s = state->Open(false /* create */);
     }
-    if (s.ok()) {
+    if (s.ok() && replay_write_ops > 0) {
       handler.reset(
           new ExpectedStateTraceRecordHandler(replay_write_ops, state.get()));
       // TODO(ajkr): An API limitation requires we provide `handles` although
@@ -831,10 +845,10 @@ Status FileExpectedStateManager::Restore(DB* db) {
                                  std::move(trace_reader), &replayer);
     }
 
-    if (s.ok()) {
+    if (s.ok() && replay_write_ops > 0) {
       s = replayer->Prepare();
     }
-    for (; s.ok();) {
+    for (; s.ok() && replay_write_ops > 0;) {
       std::unique_ptr<TraceRecord> record;
       s = replayer->Next(&record);
       if (!s.ok()) {
@@ -857,7 +871,7 @@ Status FileExpectedStateManager::Restore(DB* db) {
       std::unique_ptr<TraceRecordResult> res;
       s = record->Accept(handler.get(), &res);
     }
-    if (s.ok() && !handler->IsDone()) {
+    if (s.ok() && replay_write_ops > 0 && !handler->IsDone()) {
       s = Status::Corruption(
           "Trace ended before replaying all expected write ops",
           std::to_string(handler->NumWriteOps()) + " < " +
@@ -871,10 +885,13 @@ Status FileExpectedStateManager::Restore(DB* db) {
                                           nullptr /* dbg */);
   }
   if (s.ok()) {
-    latest_.reset(new FileExpectedState(latest_file_path,
-                                        persisted_seqno_file_path, max_key_,
-                                        num_column_families_));
-    s = latest_->Open(false /* create */);
+    std::unique_ptr<ExpectedState> new_latest(
+        new FileExpectedState(latest_file_path, persisted_seqno_file_path,
+                              max_key_, num_column_families_));
+    s = new_latest->Open(false /* create */);
+    if (s.ok()) {
+      latest_ = std::move(new_latest);
+    }
   }
 
   // Delete old state/trace files. We must delete the state file first.

@@ -5,9 +5,17 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "rocksdb/file_system.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -72,7 +80,7 @@ class SimulatedHybridRaf : public FSRandomAccessFileOwnerWrapper {
         rate_limiter_(rate_limiter),
         temperature_(temperature) {}
 
-  ~SimulatedHybridRaf() override {}
+  ~SimulatedHybridRaf() override = default;
 
   IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
                 Slice* result, char* scratch,

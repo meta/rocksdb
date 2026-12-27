@@ -5,11 +5,19 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "rocksdb/env.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/status.h"
 #include "rocksdb/utilities/ldb_cmd.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -215,10 +223,16 @@ class UpdateManifestCommand : public LDBCommand {
  private:
   bool verbose_;
   bool update_temperatures_;
+  bool rebind_options_file_;
+  std::string options_file_;
+  std::vector<std::string> file_number_paths_;
   // TODO future: checksum_func for populating checksums
 
   static const std::string ARG_VERBOSE;
   static const std::string ARG_UPDATE_TEMPERATURES;
+  static const std::string ARG_REBIND_OPTIONS_FILE;
+  static const std::string ARG_OPTIONS_FILE;
+  static const std::string ARG_FILE_NUMBER_PATHS;
 };
 
 class FileChecksumDumpCommand : public LDBCommand {
@@ -504,6 +518,9 @@ class ScanCommand : public LDBCommand {
 
   static void Help(std::string& ret);
 
+  static const std::string ARG_SEEK_FOR_PREV;
+  static const std::string ARG_REVERSE;
+
  private:
   std::string start_key_;
   std::string end_key_;
@@ -512,6 +529,18 @@ class ScanCommand : public LDBCommand {
   int max_keys_scanned_;
   bool no_value_;
   bool get_write_unix_time_;
+  bool seek_for_prev_;
+  bool reverse_;
+
+  // Returns true for a bare `--<name>` flag or `--<name>=true`, and false when
+  // the switch is absent or `--<name>=false`. Any other value (including an
+  // empty one) and any mix of the bare and valued forms fails the command. A
+  // repeated valued form keeps its last value, as for other options.
+  bool ParseSwitch(const std::string& name);
+
+  // Returns NotSupported if the column family's table format cannot run the
+  // requested --seek_for_prev or --reverse iteration.
+  Status CheckIterationModeSupported(ColumnFamilyHandle* cfh);
 };
 
 class DeleteCommand : public LDBCommand {
@@ -769,14 +798,12 @@ class IngestExternalSstFilesCommand : public LDBCommand {
   bool allow_global_seqno_;
   bool allow_blocking_flush_;
   bool ingest_behind_;
-  bool write_global_seqno_;
 
   static const std::string ARG_MOVE_FILES;
   static const std::string ARG_SNAPSHOT_CONSISTENCY;
   static const std::string ARG_ALLOW_GLOBAL_SEQNO;
   static const std::string ARG_ALLOW_BLOCKING_FLUSH;
   static const std::string ARG_INGEST_BEHIND;
-  static const std::string ARG_WRITE_GLOBAL_SEQNO;
 };
 
 // Command that prints out range delete tombstones in SST files.

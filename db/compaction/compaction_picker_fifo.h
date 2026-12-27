@@ -9,7 +9,18 @@
 
 #pragma once
 
+#include <cstdint>
+#include <string>
+
+#include "db/compaction/compaction.h"
 #include "db/compaction/compaction_picker.h"
+#include "db/dbformat.h"
+#include "db/version_set.h"
+#include "logging/log_buffer.h"
+#include "options/cf_options.h"
+#include "options/db_options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/types.h"
 
 namespace ROCKSDB_NAMESPACE {
 class FIFOCompactionPicker : public CompactionPicker {
@@ -41,6 +52,13 @@ class FIFOCompactionPicker : public CompactionPicker {
   int MaxOutputLevel() const override { return 0; }
 
   bool NeedsCompaction(const VersionStorageInfo* vstorage) const override;
+
+  // Whether a file with `file_temperature` needs a temperature change
+  // compaction when its age matches a `file_temperature_age_thresholds` entry
+  // with `threshold_temperature`
+  static bool NeedsTemperatureChange(const MutableCFOptions& mutable_cf_options,
+                                     Temperature file_temperature,
+                                     Temperature threshold_temperature);
 
  private:
   Compaction* PickTTLCompaction(const std::string& cf_name,

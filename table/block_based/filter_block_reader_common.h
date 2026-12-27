@@ -7,9 +7,19 @@
 #pragma once
 
 #include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <utility>
 
+#include "rocksdb/comparator.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/slice_transform.h"
+#include "rocksdb/status.h"
 #include "table/block_based/cachable_entry.h"
 #include "table/block_based/filter_block.h"
+#include "trace_replay/block_cache_tracer.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -63,6 +73,9 @@ class FilterBlockReaderCommon : public FilterBlockReader {
                               CachableEntry<TBlocklike>* filter_block,
                               const ReadOptions& read_options) const;
 
+  const CachableEntry<TBlocklike>& pinned_filter_block() const {
+    return filter_block_;
+  }
   size_t ApproximateFilterBlockMemoryUsage() const;
 
  private:

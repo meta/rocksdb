@@ -10,9 +10,13 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 #include "rocksdb/types.h"
 #include "rocksdb/write_batch.h"
@@ -40,7 +44,7 @@ enum WalFileType {
 class WalFile {
  public:
   WalFile() {}
-  virtual ~WalFile() {}
+  virtual ~WalFile() = default;
 
   // Returns log file's pathname relative to the main db dir
   // Eg. For a live-log-file = /000003.log
@@ -115,6 +119,16 @@ struct BatchResult {
 // that uses either of them can still be followed up to the first such hole,
 // but cannot be followed continuously.
 //
+// A WAL append that returns IOError is indeterminate: its physical record may
+// be absent, incomplete, or complete. After RocksDB successfully resumes live
+// from a supported file-scoped WAL error, the error-returned write is abandoned
+// and its sequence range is reserved. For the lifetime of that DB instance,
+// this iterator stops before the range rather than returning a physically
+// complete record that is not part of the recovered DB. Other WAL errors, or a
+// close before successful live resumption, do not provide this guarantee; a
+// complete record may instead be replayed on the next open and appear normally
+// here.
+//
 // The WAL is also not retained indefinitely. Set Options::WAL_ttl_seconds
 // and/or Options::WAL_size_limit_MB large enough to cover how far behind a
 // consumer may fall; otherwise WAL files are recycled or deleted aggressively
@@ -164,7 +178,9 @@ struct BatchResult {
 //     from the WAL. A new iterator may be able to continue from here.
 //   * Status::NotFound("Gap in sequence numbers") -- the batch just read is
 //     not contiguous with the previous one, i.e. a discontinuity in the WAL
-//     (see SOURCE OF DATA and GAPS).
+//     (see SOURCE OF DATA and GAPS). This status is also returned before a
+//     sequence range reserved by live resumption from a file-scoped WAL write
+//     error.
 //   * Status::Corruption and I/O errors -- the WAL could not be read.
 //
 // These are hints, not a classification to branch on. The same underlying
@@ -198,7 +214,7 @@ struct BatchResult {
 class WalIterator {
  public:
   WalIterator() {}
-  virtual ~WalIterator() {}
+  virtual ~WalIterator() = default;
 
   // An iterator is either positioned at a WriteBatch or not valid.
   // This method returns true if the iterator is valid.

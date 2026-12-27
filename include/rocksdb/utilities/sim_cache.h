@@ -5,13 +5,14 @@
 
 #pragma once
 
-#include <stdint.h>
-
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 
 #include "rocksdb/advanced_cache.h"
 #include "rocksdb/env.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/status.h"
@@ -84,9 +85,13 @@ class SimCache : public CacheWrapper {
   // Status of cache logging happening in background
   virtual Status GetActivityLoggingStatus() = 0;
 
- private:
-  SimCache(const SimCache&);
-  SimCache& operator=(const SimCache&);
+  ~SimCache() override = default;
+
+  // No copying allowed
+  SimCache(const SimCache&) = delete;
+  SimCache& operator=(const SimCache&) = delete;
+  SimCache(SimCache&&) = delete;
+  SimCache& operator=(SimCache&&) = delete;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

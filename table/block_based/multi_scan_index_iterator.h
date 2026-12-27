@@ -6,12 +6,20 @@
 #pragma once
 
 #include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <vector>
 
 #include "db/dbformat.h"
 #include "rocksdb/io_dispatcher.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/statistics.h"
+#include "rocksdb/status.h"
 #include "table/format.h"
 #include "table/internal_iterator.h"
 #include "util/user_comparator_wrapper.h"

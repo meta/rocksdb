@@ -5,6 +5,8 @@
 
 #include "rocksdb/sst_file_writer.h"
 
+#include <cstddef>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -13,16 +15,166 @@
 #include "db/wide/wide_column_serialization.h"
 #include "db/wide/wide_columns_helper.h"
 #include "file/writable_file_writer.h"
+#include "rocksdb/convenience.h"
+#include "rocksdb/db.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/table.h"
+#include "rocksdb/utilities/options_type.h"
 #include "table/block_based/block_based_table_builder.h"
 #include "table/embedded_blob_sst.h"
 #include "table/format.h"
 #include "table/prepared_file_info.h"
 #include "table/sst_file_writer_collectors.h"
+#include "table/table_properties_internal.h"
 #include "test_util/sync_point.h"
+#include "util/coding.h"
+#include "util/crc32c.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+OptionTypeInfo InternalKeyOptionTypeInfo(int offset) {
+  OptionTypeInfo info(offset, OptionType::kUnknown);
+  info.SetParseFunc([](const ConfigOptions&, const std::string& name,
+                       const std::string& value, void* addr) {
+    std::string decoded;
+    if (!Slice(value).DecodeHex(&decoded)) {
+      return Status::InvalidArgument("Invalid encoded ", name);
+    }
+    auto* key = static_cast<InternalKey*>(addr);
+    key->DecodeFrom(decoded);
+    if (!key->Valid()) {
+      return Status::InvalidArgument("Invalid ", name);
+    }
+    return Status::OK();
+  });
+  info.SetSerializeFunc([](const ConfigOptions&, const std::string& name,
+                           const void* addr, std::string* value) {
+    const auto* key = static_cast<const InternalKey*>(addr);
+    if (!key->Valid()) {
+      return Status::InvalidArgument("Invalid ", name);
+    }
+    *value = key->Encode().ToString(true);
+    return Status::OK();
+  });
+  return info;
+}
+
+OptionTypeInfo TablePropertiesOptionTypeInfo(int offset) {
+  OptionTypeInfo info(offset, OptionType::kUnknown);
+  info.SetParseFunc([](const ConfigOptions& config_options,
+                       const std::string& name, const std::string& value,
+                       void* addr) {
+    std::string decoded;
+    if (!Slice(value).DecodeHex(&decoded)) {
+      return Status::InvalidArgument("Invalid encoded ", name);
+    }
+    return TableProperties::Parse(config_options, decoded,
+                                  static_cast<TableProperties*>(addr));
+  });
+  info.SetSerializeFunc([](const ConfigOptions& config_options,
+                           const std::string&, const void* addr,
+                           std::string* value) {
+    std::string serialized;
+    Status s = SerializeTablePropertiesForPreparedFileInfo(
+        config_options, *static_cast<const TableProperties*>(addr),
+        &serialized);
+    if (s.ok()) {
+      *value = Slice(serialized).ToString(true);
+    }
+    return s;
+  });
+  return info;
+}
+
+const std::unordered_map<std::string, OptionTypeInfo>&
+PreparedFileInfoTypeInfo() {
+  static const std::unordered_map<std::string, OptionTypeInfo> type_info = {
+      {"file_size",
+       {offsetof(PreparedFileInfo, file_size), OptionType::kUInt64T}},
+      {"smallest_internal_key",
+       InternalKeyOptionTypeInfo(offsetof(PreparedFileInfo, smallest))},
+      {"largest_internal_key",
+       InternalKeyOptionTypeInfo(offsetof(PreparedFileInfo, largest))},
+      {"table_properties", TablePropertiesOptionTypeInfo(
+                               offsetof(PreparedFileInfo, table_properties))},
+  };
+  return type_info;
+}
+
+}  // namespace
+
+Status SerializePreparedFileInfo(const PreparedFileInfo& prepared_file_info,
+                                 std::string* output) {
+  if (output == nullptr) {
+    return Status::InvalidArgument("Null PreparedFileInfo output");
+  }
+
+  ConfigOptions config_options;
+  config_options.invoke_prepare_options = false;
+  std::string serialized;
+  Status s =
+      OptionTypeInfo::SerializeType(config_options, PreparedFileInfoTypeInfo(),
+                                    &prepared_file_info, &serialized);
+  if (!s.ok()) {
+    return s;
+  }
+
+  *output = std::move(serialized);
+  PutFixed32(output,
+             crc32c::Mask(crc32c::Value(output->data(), output->size())));
+  return Status::OK();
+}
+
+Status DeserializePreparedFileInfo(
+    const Slice& input,
+    std::shared_ptr<const PreparedFileInfo>* prepared_file_info) {
+  if (prepared_file_info == nullptr) {
+    return Status::InvalidArgument("Null PreparedFileInfo output");
+  }
+  prepared_file_info->reset();
+
+  if (input.size() < sizeof(uint32_t)) {
+    return Status::Corruption("PreparedFileInfo is too short");
+  }
+  Slice encoded(input.data(), input.size() - sizeof(uint32_t));
+  const uint32_t stored_checksum =
+      DecodeFixed32(input.data() + input.size() - sizeof(uint32_t));
+  const uint32_t actual_checksum =
+      crc32c::Mask(crc32c::Value(encoded.data(), encoded.size()));
+  if (stored_checksum != actual_checksum) {
+    return Status::Corruption("PreparedFileInfo checksum mismatch");
+  }
+
+  std::unordered_map<std::string, std::string> fields;
+  Status s = StringToMap(encoded.ToString(), &fields);
+  if (!s.ok()) {
+    return s;
+  }
+  for (const auto& field : PreparedFileInfoTypeInfo()) {
+    if (fields.find(field.first) == fields.end()) {
+      return Status::Corruption("PreparedFileInfo is missing ", field.first);
+    }
+  }
+
+  ConfigOptions config_options;
+  config_options.invoke_prepare_options = false;
+  config_options.ignore_unknown_options = true;
+  auto result = std::make_shared<PreparedFileInfo>();
+  s = OptionTypeInfo::ParseType(config_options, fields,
+                                PreparedFileInfoTypeInfo(), result.get());
+  if (!s.ok()) {
+    return s;
+  }
+
+  if (!result->smallest.Valid() || !result->largest.Valid()) {
+    return Status::Corruption("PreparedFileInfo has invalid key bounds");
+  }
+
+  *prepared_file_info = std::move(result);
+  return Status::OK();
+}
 
 const std::string ExternalSstFilePropertyNames::kVersion =
     "rocksdb.external_sst_file.version";
@@ -43,7 +195,7 @@ struct SstFileWriter::Rep {
         internal_comparator(_user_comparator),
         cfh(_cfh),
         invalidate_page_cache(_invalidate_page_cache),
-        db_session_id(_db_session_id),
+        db_session_id(std::move(_db_session_id)),
         ts_sz(_user_comparator->timestamp_size()),
         strip_timestamp(ts_sz > 0 &&
                         !ioptions.persist_user_defined_timestamps) {
@@ -177,7 +329,7 @@ struct SstFileWriter::Rep {
     WideColumnsHelper::SortColumns(sorted_columns);
 
     std::string entity;
-    const Status s = WideColumnSerialization::Serialize(sorted_columns, entity);
+    Status s = WideColumnSerialization::Serialize(sorted_columns, entity);
     if (!s.ok()) {
       return s;
     }
@@ -265,36 +417,39 @@ struct SstFileWriter::Rep {
     return DeleteRangeImpl(begin_key, end_key);
   }
 
+  // Returns `user_key` with `timestamp` appended. When the two are already
+  // adjacent in memory the result aliases them, otherwise `buf` supplies the
+  // backing storage and must outlive the returned slice. A single timestamp
+  // slice can be adjacent to at most one key, so each key has to be tested on
+  // its own; extending a key that is not ts-adjacent reads out of bounds.
+  static Slice AppendTimestamp(const Slice& user_key, const Slice& timestamp,
+                               std::string* buf) {
+    const size_t user_key_size = user_key.size();
+    const size_t timestamp_size = timestamp.size();
+
+    if (user_key.data() + user_key_size == timestamp.data()) {
+      return Slice(user_key.data(), user_key_size + timestamp_size);
+    }
+
+    buf->reserve(user_key_size + timestamp_size);
+    buf->append(user_key.data(), user_key_size);
+    buf->append(timestamp.data(), timestamp_size);
+    return Slice(*buf);
+  }
+
   // begin_key and end_key should be users keys without timestamp.
   Status DeleteRange(const Slice& begin_key, const Slice& end_key,
                      const Slice& timestamp) {
-    const size_t timestamp_size = timestamp.size();
-
     if (internal_comparator.user_comparator()->timestamp_size() !=
-        timestamp_size) {
+        timestamp.size()) {
       return Status::InvalidArgument("Timestamp size mismatch");
     }
 
-    const size_t begin_key_size = begin_key.size();
-    const size_t end_key_size = end_key.size();
-    if (begin_key.data() + begin_key_size == timestamp.data() ||
-        end_key.data() + begin_key_size == timestamp.data()) {
-      assert(memcmp(begin_key.data() + begin_key_size,
-                    end_key.data() + end_key_size, timestamp_size) == 0);
-      Slice begin_key_with_ts(begin_key.data(),
-                              begin_key_size + timestamp_size);
-      Slice end_key_with_ts(end_key.data(), end_key.size() + timestamp_size);
-      return DeleteRangeImpl(begin_key_with_ts, end_key_with_ts);
-    }
-    std::string begin_key_with_ts;
-    begin_key_with_ts.reserve(begin_key_size + timestamp_size);
-    begin_key_with_ts.append(begin_key.data(), begin_key_size);
-    begin_key_with_ts.append(timestamp.data(), timestamp_size);
-    std::string end_key_with_ts;
-    end_key_with_ts.reserve(end_key_size + timestamp_size);
-    end_key_with_ts.append(end_key.data(), end_key_size);
-    end_key_with_ts.append(timestamp.data(), timestamp_size);
-    return DeleteRangeImpl(begin_key_with_ts, end_key_with_ts);
+    std::string begin_key_buf;
+    std::string end_key_buf;
+    return DeleteRangeImpl(
+        AppendTimestamp(begin_key, timestamp, &begin_key_buf),
+        AppendTimestamp(end_key, timestamp, &end_key_buf));
   }
 
   Status InvalidatePageCache(bool closing) {
@@ -348,6 +503,9 @@ SstFileWriter::~SstFileWriter() {
 
 Status SstFileWriter::Open(const std::string& file_path, Temperature temp) {
   Rep* r = rep_.get();
+  if (r->builder) {
+    return Status::InvalidArgument("File is already opened");
+  }
   Status s;
   std::unique_ptr<FSWritableFile> sst_file;
   FileOptions cur_file_opts(r->env_options);
@@ -383,10 +541,9 @@ Status SstFileWriter::Open(const std::string& file_path, Temperature temp) {
 
   InternalTblPropCollFactories internal_tbl_prop_coll_factories;
 
-  // SstFileWriter properties collector to add SstFileWriter version.
+  // SstFileWriter properties collector to add SstFileWriter properties.
   internal_tbl_prop_coll_factories.emplace_back(
-      new SstFileWriterPropertiesCollectorFactory(2 /* version */,
-                                                  0 /* global_seqno*/));
+      new SstFileWriterPropertiesCollectorFactory(2 /* version */));
 
   // User collector factories
   auto user_collector_factories =
@@ -412,15 +569,16 @@ Status SstFileWriter::Open(const std::string& file_path, Temperature temp) {
   // TODO: it would be better to set oldest_key_time to be used for getting the
   //  approximate time of ingested keys.
   // TODO: plumb Env::IOActivity, Env::IOPriority
+  const ReadOptions read_options;
   TableBuilderOptions table_builder_options(
-      r->ioptions, r->mutable_cf_options, ReadOptions(), r->write_options,
+      r->ioptions, r->mutable_cf_options, read_options, r->write_options,
       r->internal_comparator, &internal_tbl_prop_coll_factories,
       compression_type, compression_opts, cf_id, r->column_family_name,
       unknown_level, kUnknownNewestKeyTime, false /* is_bottommost */,
-      TableFileCreationReason::kMisc, 0 /* oldest_key_time */,
-      0 /* file_creation_time */, "SST Writer" /* db_id */, r->db_session_id,
-      0 /* target_file_size */, r->next_file_number, kMaxSequenceNumber,
-      r->embedded_blob_options.get());
+      TableFileCreationReason::kSstFileWriter, 0 /* oldest_key_time */,
+      "SST Writer" /* db_id */, r->db_session_id, 0 /* target_file_size */,
+      r->next_file_number, kMaxSequenceNumber, Slice() /* db_name */,
+      false /* is_remote_compaction */, r->embedded_blob_options.get());
   // External SST files used to each get a unique session id. Now for
   // slightly better uniqueness probability in constructing cache keys, we
   // assign fake file numbers to each file (into table properties) and keep
@@ -431,7 +589,8 @@ Status SstFileWriter::Open(const std::string& file_path, Temperature temp) {
       std::move(sst_file), file_path, r->env_options, r->ioptions.clock,
       nullptr /* io_tracer */, r->ioptions.stats, Histograms::SST_WRITE_MICROS,
       r->ioptions.listeners, r->ioptions.file_checksum_gen_factory.get(),
-      tmp_set.Contains(FileType::kTableFile), false));
+      tmp_set.Contains(FileType::kTableFile),
+      tmp_set.Contains(FileType::kTableFile)));
 
   // TODO(tec) : If table_factory is using compressed block cache, we will
   // be adding the external sst file blocks into it, which is wasteful.
@@ -532,7 +691,8 @@ Status SstFileWriter::Finish(ExternalSstFileInfo* file_info) {
     s = WritableFileWriter::PrepareIOOptions(r->write_options, opts);
   }
   if (s.ok()) {
-    s = r->file_writer->Sync(opts, r->ioptions.use_fsync);
+    s = r->ioptions.use_fsync ? r->file_writer->Fsync(opts)
+                              : r->file_writer->Sync(opts);
     r->InvalidatePageCache(true /* closing */).PermitUncheckedError();
     if (s.ok()) {
       s = r->file_writer->Close(opts);

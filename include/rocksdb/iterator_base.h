@@ -6,6 +6,7 @@
 #pragma once
 
 #include "rocksdb/cleanable.h"
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
 
@@ -17,6 +18,8 @@ class IteratorBase : public Cleanable {
   // No copying allowed
   IteratorBase(const IteratorBase&) = delete;
   void operator=(const IteratorBase&) = delete;
+  IteratorBase(IteratorBase&&) = delete;
+  void operator=(IteratorBase&&) = delete;
 
   virtual ~IteratorBase() {}
 
@@ -66,10 +69,26 @@ class IteratorBase : public Cleanable {
   // Note that you will need to call a Seek*() function to get the iterator
   // back into a valid state before calling a function that assumes the
   // state is already valid, like Next().
+  // Refresh can release the memory backing keys and values that the iterator
+  // reported as pinned (see the "rocksdb.iterator.is-key-pinned" and
+  // "rocksdb.iterator.is-value-pinned" properties and ReadOptions::pin_data).
+  // With ReadOptions::auto_refresh_iterator_with_snapshot, Seek(),
+  // SeekForPrev(), Next() and Prev() can refresh the iterator too.
+  // With ReadOptions::timestamp, Refresh() returns InvalidArgument under the
+  // same condition as DB::NewIterator(): the read timestamp is below
+  // full_history_ts_low as of the column family's latest memtable switch or
+  // change to its files or options. A raise by IncreaseFullHistoryTsLow() takes
+  // effect at the next such switch or change. The iterator then keeps its
+  // position and keeps reading the same DB state as before the call, so it
+  // also keeps holding the memtables and SST files of that state.
+  // full_history_ts_low never decreases, so every later Refresh() at the same
+  // read timestamp fails in the same way. Only destroying the iterator releases
+  // those resources.
   virtual Status Refresh() { return Refresh(nullptr); }
 
   // Similar to Refresh() but the iterator will be reading the latest DB state
-  // under the given snapshot.
+  // under the given snapshot. Pinned keys and values are affected as with
+  // Refresh().
   virtual Status Refresh(const class Snapshot*) {
     return Status::NotSupported("Refresh() is not supported");
   }

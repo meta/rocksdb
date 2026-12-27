@@ -18,17 +18,21 @@
 #include <cstdio>
 #include <exception>
 #include <functional>
+#include <new>
 #include <numeric>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <vector>
 
 #include "cache/cache_key.h"
 #include "cache/secondary_cache_adapter.h"
 #include "logging/logging.h"
+#include "port/lang.h"
 #include "port/likely.h"
 #include "rocksdb/env.h"
 #include "util/autovector.h"
+#include "util/fastrange.h"
 #include "util/hash.h"
 #include "util/math.h"
 #include "util/random.h"
@@ -975,7 +979,8 @@ void FixedHyperClockTable::Erase(const UniqueId64x2& hashed_key) {
         // Could be multiple entries in rare cases. Erase them all.
         // Optimistically increment acquire counter
         auto add_acquire = AcquireCounter::PlusTransformPromiseNoOverflow(1);
-        SlotMeta old_meta, meta;
+        SlotMeta old_meta;
+        SlotMeta meta;
         h->meta.Apply(add_acquire, &old_meta, &meta);
         // Check if it's an entry visible to lookups
         if (meta.IsVisible()) {
@@ -1738,7 +1743,8 @@ inline bool MatchAndRef(const UniqueId64x2* hashed_key, const ClockHandle& h,
   // Must be at least something to match
   assert(hashed_key || shift > 0);
 
-  SlotMeta old_meta, new_meta;
+  SlotMeta old_meta;
+  SlotMeta new_meta;
   // (Optimistically) increment acquire counter.
   auto add_acquire = AcquireCounter::PlusTransformPromiseNoOverflow(1);
   h.meta.Apply(add_acquire, &old_meta, &new_meta);
@@ -1855,6 +1861,12 @@ class AutoHyperClockTable::ChainRewriteLock {
     // already locked or end
     assert(saved_head_.IsLocked());
   }
+
+  // No copying allowed
+  ChainRewriteLock(const ChainRewriteLock&) = delete;
+  ChainRewriteLock& operator=(const ChainRewriteLock&) = delete;
+  ChainRewriteLock(ChainRewriteLock&&) = delete;
+  ChainRewriteLock& operator=(ChainRewriteLock&&) = delete;
 
   ~ChainRewriteLock() {
     if (!IsEnd()) {
@@ -3122,7 +3134,8 @@ AutoHyperClockTable::HandleImpl* AutoHyperClockTable::Lookup(
     if (probably_equal) {
       // Increment acquire counter for definitive check
       auto add_acquire = AcquireCounter::PlusTransformPromiseNoOverflow(1);
-      SlotMeta old_meta, new_meta;
+      SlotMeta old_meta;
+      SlotMeta new_meta;
       h->meta.Apply(add_acquire, &old_meta, &new_meta);
       // Check if it's a referencable (sharable) entry
       if (LIKELY(old_meta.IsShareable())) {

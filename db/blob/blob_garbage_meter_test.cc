@@ -5,13 +5,17 @@
 
 #include "db/blob/blob_garbage_meter.h"
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
+#include "db/blob/blob_constants.h"
 #include "db/blob/blob_index.h"
 #include "db/blob/blob_log_format.h"
 #include "db/dbformat.h"
 #include "db/wide/wide_column_serialization.h"
+#include "rocksdb/compression_type.h"
+#include "rocksdb/types.h"
 #include "test_util/testharness.h"
 
 namespace ROCKSDB_NAMESPACE {

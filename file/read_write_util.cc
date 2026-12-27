@@ -10,8 +10,8 @@
 #include "file/read_write_util.h"
 
 #include <cassert>
-#include <sstream>
 
+#include "rocksdb/types.h"
 #include "test_util/sync_point.h"
 
 namespace ROCKSDB_NAMESPACE {

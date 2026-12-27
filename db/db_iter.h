@@ -9,6 +9,7 @@
 
 #pragma once
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -122,8 +123,6 @@ class DBIter final : public Iterator {
   // The purpose of this approach is to avoid perf regression happening
   // when multiple threads bump the atomic counters from a DBIter::Next().
   struct LocalStatistics {
-    explicit LocalStatistics() { ResetCounters(); }
-
     void ResetCounters() {
       next_count_ = 0;
       next_found_count_ = 0;
@@ -145,22 +144,24 @@ class DBIter final : public Iterator {
     }
 
     // Map to Tickers::NUMBER_DB_NEXT
-    uint64_t next_count_;
+    uint64_t next_count_ = 0;
     // Map to Tickers::NUMBER_DB_NEXT_FOUND
-    uint64_t next_found_count_;
+    uint64_t next_found_count_ = 0;
     // Map to Tickers::NUMBER_DB_PREV
-    uint64_t prev_count_;
+    uint64_t prev_count_ = 0;
     // Map to Tickers::NUMBER_DB_PREV_FOUND
-    uint64_t prev_found_count_;
+    uint64_t prev_found_count_ = 0;
     // Map to Tickers::ITER_BYTES_READ
-    uint64_t bytes_read_;
+    uint64_t bytes_read_ = 0;
     // Map to Tickers::NUMBER_ITER_SKIP
-    uint64_t skip_count_;
+    uint64_t skip_count_ = 0;
   };
 
   // No copying allowed
   DBIter(const DBIter&) = delete;
   void operator=(const DBIter&) = delete;
+  DBIter(DBIter&&) = delete;
+  void operator=(DBIter&&) = delete;
 
   ~DBIter() override {
     MarkMemtableForFlushForAvgTrigger();
@@ -175,6 +176,15 @@ class DBIter final : public Iterator {
     RecordTick(statistics_, NO_ITERATOR_DELETED);
     ResetInternalKeysSkippedCounter();
     local_stats_.BumpGlobalStatistics(statistics_);
+    // Release pinned blob values before the internal iterator. Its cleanup can
+    // release the last reference to the SuperVersion and, with it, free the
+    // column family, whose options can hold the last reference to the blob
+    // cache those values pin. Only lazily resolved entity columns pin blob
+    // values in value_columns_state_.
+    ResetBlobData();
+    if (UNLIKELY(value_columns_state_->HasLazyEntityColumns())) {
+      ResetValueAndColumns();
+    }
     iter_.DeleteIter(arena_mode_);
     ThreadStatusUtil::SetThreadOperation(cur_op_type);
   }
@@ -222,6 +232,11 @@ class DBIter final : public Iterator {
       return status_;
     }
   }
+  // The status of the internal iterator only, without the errors that DBIter
+  // sets itself (for example, a seek that does not match a prepared scan).
+  Status InternalIteratorStatus() const {
+    return iter_.iter() != nullptr ? iter_.status() : Status::OK();
+  }
   Slice timestamp() const override {
     assert(valid_);
     assert(timestamp_size_ > 0);
@@ -239,14 +254,14 @@ class DBIter final : public Iterator {
 
   Status GetProperty(std::string prop_name, std::string* prop) override;
 
-  void Next() final override;
-  void Prev() final override;
+  void Next() final;
+  void Prev() final;
   // 'target' does not contain timestamp, even if user timestamp feature is
   // enabled.
-  void Seek(const Slice& target) final override;
-  void SeekForPrev(const Slice& target) final override;
-  void SeekToFirst() final override;
-  void SeekToLast() final override;
+  void Seek(const Slice& target) final;
+  void SeekForPrev(const Slice& target) final;
+  void SeekToFirst() final;
+  void SeekToLast() final;
   Env* env() const { return env_; }
   void set_sequence(uint64_t s) {
     sequence_ = s;
@@ -308,6 +323,10 @@ class DBIter final : public Iterator {
     }
   };
 
+  // Movement frees a value buffer whose capacity exceeds this, so that one
+  // large value does not hold its memory for the life of the iterator.
+  static constexpr size_t kMaxRetainedValueBufferCapacity = 1 << 20;
+
   // Groups the current iterator result together with the backing storage and
   // lazy entity-resolution metadata it depends on. Resetting this object drops
   // all aliases into the saved entity buffer and resolver cache at once.
@@ -315,7 +334,7 @@ class DBIter final : public Iterator {
    public:
     ValueColumnsState(const Version* version, const ReadOptions& read_options,
                       ColumnFamilyData* cfd)
-        : entity_blob_resolver_(
+        : lazy_entity_(
               version, read_options, cfd ? cfd->blob_file_cache() : nullptr,
               cfd != nullptr && cfd->blob_partition_manager() != nullptr) {}
 
@@ -324,30 +343,30 @@ class DBIter final : public Iterator {
     WideColumns& wide_columns() { return wide_columns_; }
     const WideColumns& wide_columns() const { return wide_columns_; }
     bool HasMaterializedColumns() const { return !wide_columns_.empty(); }
-    bool HasLazyEntityColumns() const { return !lazy_entity_columns_.empty(); }
+    bool HasLazyEntityColumns() const { return !lazy_entity_->columns.empty(); }
 
     std::string& saved_value() { return saved_value_; }
     const std::string& saved_value() const { return saved_value_; }
 
     std::vector<WideColumn>& lazy_entity_columns() {
-      return lazy_entity_columns_;
+      return lazy_entity_.mut()->columns;
     }
     const std::vector<WideColumn>& lazy_entity_columns() const {
-      return lazy_entity_columns_;
+      return lazy_entity_->columns;
     }
 
     std::vector<std::pair<size_t, BlobIndex>>& lazy_blob_columns() {
-      return lazy_blob_columns_;
+      return lazy_entity_.mut()->blob_columns;
     }
     const std::vector<std::pair<size_t, BlobIndex>>& lazy_blob_columns() const {
-      return lazy_blob_columns_;
+      return lazy_entity_->blob_columns;
     }
 
     ReadPathBlobResolver& entity_blob_resolver() {
-      return entity_blob_resolver_;
+      return lazy_entity_.mut()->resolver;
     }
     const ReadPathBlobResolver& entity_blob_resolver() const {
-      return entity_blob_resolver_;
+      return lazy_entity_->resolver;
     }
 
     std::mutex& lazy_entity_columns_mutex() const {
@@ -359,12 +378,12 @@ class DBIter final : public Iterator {
     void AssertReadyForEntity() const {
       assert(value_.empty());
       assert(wide_columns_.empty());
-      assert(lazy_entity_columns_.empty());
-      assert(lazy_blob_columns_.empty());
+      assert(lazy_entity_->columns.empty());
+      assert(lazy_entity_->blob_columns.empty());
     }
 
     inline void ClearSavedValue() {
-      if (saved_value_.capacity() > 1048576) {
+      if (saved_value_.capacity() > kMaxRetainedValueBufferCapacity) {
         std::string empty;
         swap(empty, saved_value_);
       } else {
@@ -390,16 +409,12 @@ class DBIter final : public Iterator {
 
     // Publishes the deserialized lazy entity metadata to the blob resolver.
     void BindLazyEntity(const Slice& user_key) {
-      entity_blob_resolver_.Reset(user_key, &lazy_entity_columns_,
-                                  &lazy_blob_columns_);
+      LazyEntityState* lazy = lazy_entity_.mut();
+      lazy->resolver.Reset(user_key, &lazy->columns, &lazy->blob_columns);
     }
 
     // Drops the lazy entity metadata and any resolver aliases into it.
-    void ClearLazyEntity() {
-      lazy_entity_columns_.clear();
-      lazy_blob_columns_.clear();
-      entity_blob_resolver_.Reset(Slice(), nullptr, nullptr);
-    }
+    void ClearLazyEntity() { lazy_entity_.Reset(); }
 
     // Clears materialized wide columns on error before DBIter invalidates
     // itself.
@@ -416,8 +431,8 @@ class DBIter final : public Iterator {
     void SetFromPlain(const Slice& slice) {
       assert(value_.empty());
       assert(wide_columns_.empty());
-      assert(lazy_entity_columns_.empty());
-      assert(lazy_blob_columns_.empty());
+      assert(lazy_entity_->columns.empty());
+      assert(lazy_entity_->blob_columns.empty());
 
       value_ = slice;
       wide_columns_.emplace_back(kDefaultWideColumnName, slice);
@@ -430,15 +445,30 @@ class DBIter final : public Iterator {
     }
 
    private:
+    struct LazyEntityState {
+      template <typename... Args>
+      explicit LazyEntityState(Args&&... args)
+          : resolver(std::forward<Args>(args)...) {}
+
+      void Reset() {
+        columns.clear();
+        blob_columns.clear();
+        resolver.Reset(Slice(), nullptr, nullptr);
+      }
+
+      ReadPathBlobResolver resolver;
+      std::vector<WideColumn> columns;
+      std::vector<std::pair<size_t, BlobIndex>> blob_columns;
+    };
+
     std::string saved_value_;
     // Value of the default column.
     Slice value_;
     // All columns (i.e. name-value pairs).
     WideColumns wide_columns_;
-    // Lazy resolution state for V2 entities with blob columns.
-    ReadPathBlobResolver entity_blob_resolver_;
-    std::vector<WideColumn> lazy_entity_columns_;
-    std::vector<std::pair<size_t, BlobIndex>> lazy_blob_columns_;
+    // Lazy resolution state for V2 entities with blob columns. Only those
+    // entities mark it dirty, so resets skip it for every other entry.
+    DirtyTracked<LazyEntityState> lazy_entity_;
     mutable std::mutex lazy_entity_columns_mutex_;
   };
 
@@ -458,6 +488,15 @@ class DBIter final : public Iterator {
   void SetSavedKeyToSeekForPrevTarget(const Slice& target);
   bool FindValueForCurrentKey(bool& found_visible);
   bool FindValueForCurrentKeyUsingSeek();
+  // Backward iteration moves iter_ past an entry before it returns the
+  // entry's value, so it saves the value first. SaveValueForReverseIteration()
+  // keeps the slice when iter_ pins the value. Otherwise
+  // CopyUnpinnedReverseValue() copies it into unpinned_reverse_value_copy_,
+  // which the next copy overwrites, or fails with NotSupported when an
+  // in-place memtable update can change the value. A saved value stays valid
+  // until this iterator moves.
+  bool SaveValueForReverseIteration(ValueType value_type, Slice* value);
+  bool CopyUnpinnedReverseValue(ValueType value_type, Slice* value);
   bool FindUserKeyBeforeSavedKey();
   // If `skipping_saved_key` is true, the function will keep iterating until it
   // finds a user key that is larger than `saved_key_`.
@@ -472,6 +511,12 @@ class DBIter final : public Iterator {
   // When prefix_ is set, we need to set the iterator to invalid if no more
   // entry can be found within the prefix.
   void PrevInternal();
+
+  // The body of PrevInternal(). kConversion is true when range tombstone
+  // conversion is on (min_tombstones_for_range_conversion_ > 0); with false,
+  // the compiler drops the tombstone tracking code from the loop.
+  template <bool kConversion>
+  void PrevInternalImpl();
   bool TooManyInternalKeysSkipped(bool increment = true);
   bool IsVisible(SequenceNumber sequence, const Slice& ts,
                  bool* more_recent = nullptr);
@@ -493,6 +538,14 @@ class DBIter final : public Iterator {
 
   inline void ClearSavedValue() {
     value_columns_state_.mut()->ClearSavedValue();
+  }
+
+  void ReleaseOversizedReverseValueCopy() {
+    if (unpinned_reverse_value_copy_ &&
+        unpinned_reverse_value_copy_->capacity() >
+            kMaxRetainedValueBufferCapacity) {
+      unpinned_reverse_value_copy_.reset();
+    }
   }
 
   inline void ResetInternalKeysSkippedCounter() {
@@ -541,8 +594,28 @@ class DBIter final : public Iterator {
   // If user-defined timestamp is enabled, `user_key` includes timestamp.
   bool MergeWithNoBaseValue(const Slice& user_key);
   bool MergeWithPlainBaseValue(const Slice& value, const Slice& user_key);
-  bool MergeWithBlobBaseValue(const Slice& blob_index, const Slice& user_key);
+  // Reads the blob that `blob_index` refers to with `blob_user_key`, the user
+  // key of the blob index entry, and passes `user_key` to the merge operator.
+  bool MergeWithBlobBaseValue(const Slice& blob_index,
+                              const Slice& blob_user_key,
+                              const Slice& user_key);
   bool MergeWithWideColumnBaseValue(const Slice& entity, const Slice& user_key);
+
+  // True if the current entry, of `type`, reads as a deletion because its
+  // value, or every column of it, is stored in dropped blob files (see
+  // VersionStorageInfo::CheckDroppedBlobReferences()).
+  // REQUIRES: The current entry's value is prepared.
+  bool IsDeletedByDroppedBlobFiles(ValueType type) {
+    return UNLIKELY(!dropped_blob_files_.empty()) &&
+           (type == kTypeBlobIndex || type == kTypeWideColumnEntity) &&
+           CheckDeletedByDroppedBlobFiles(type);
+  }
+  bool CheckDeletedByDroppedBlobFiles(ValueType type);
+
+  // Replaces *entity with its columns not stored in dropped blob files, kept
+  // in *remaining_columns, if it has columns stored in them.
+  // REQUIRES: Not every column of *entity is stored in dropped blob files.
+  void RemoveDroppedBlobColumns(Slice* entity, std::string* remaining_columns);
 
   bool PrepareValueInternal() {
     // Capture this before PrepareValue(): PrepareValue() updates the wrapper
@@ -610,10 +683,17 @@ class DBIter final : public Iterator {
            prefix_extractor_->InDomain(target);
   }
 
+  // Called at the start of Seek() and SeekForPrev(). Returns false, with
+  // status_ set, if target is outside the prefix extractor's domain under
+  // strict_prefix_same_as_start_. Otherwise sets unbounded_prefix_scan_ when
+  // target gives no prefix to bound a prefix seek.
+  bool CheckSeekTargetPrefix(const Slice& target);
+
   void ResetSeekState() {
     ReleaseTempPinnedData();
     ResetBlobData();
     ResetValueAndColumns();
+    ReleaseOversizedReverseValueCopy();
     ResetInternalKeysSkippedCounter();
     ResetContiguousTombstoneTracking();
     prefix_.reset();
@@ -680,7 +760,7 @@ class DBIter final : public Iterator {
   // sequence number if the seqno to time mapping is available. For a
   // kTypeValuePreferredSeqno entry, this is the write time specified by the
   // user.
-  uint64_t saved_write_unix_time_;
+  uint64_t saved_write_unix_time_ = std::numeric_limits<uint64_t>::max();
   DirtyTracked<ValueColumnsState> value_columns_state_;
   Slice pinned_value_;
   Statistics* statistics_;
@@ -707,14 +787,26 @@ class DBIter final : public Iterator {
   MergeContext merge_context_;
   LocalStatistics local_stats_;
   PinnedIteratorsManager pinned_iters_mgr_;
+  // The read options a traced seek records (Tracer::IteratorSeek()).
+  TracedReadOptions trace_read_options_;
   DBImpl* trace_db_;
   uint32_t trace_cf_id_;
   bool has_trace_state_;
   port::RWMutex* ingest_sst_lock_;
+  // Number of the Version this iterator reads, or 0 if unknown.
+  const uint64_t version_number_;
+  // The dropped blob files of the Version this iterator reads, whose values
+  // read as deleted (see VersionStorageInfo::GetDroppedBlobFiles()). A copy,
+  // because a tailing iterator keeps reading after that Version is freed.
+  const std::vector<uint64_t> dropped_blob_files_;
   const Slice* const timestamp_ub_;
   const Slice* const timestamp_lb_;
   const size_t timestamp_size_;
   std::string saved_timestamp_;
+  // Used only inside FindValueForCurrentKey(), when timestamp_size_ > 0: the
+  // user key of the blob index entry in pinned_value_. A member, like ikey_,
+  // so that its buffer is reused from key to key.
+  std::string blob_base_user_key_;
   std::optional<MultiScanArgs> scan_opts_;
   size_t scan_index_{0};
   ReadOnlyMemTable* const active_mem_;
@@ -727,11 +819,27 @@ class DBIter final : public Iterator {
   Direction direction_;
   bool valid_;
   bool current_entry_is_merged_;
+  // Whether the value saved in backward iteration is pinned, which
+  // is-value-pinned reports after iter_ moved past the entry.
+  bool reverse_value_is_pinned_ = false;
   // True if we know that the current entry's seqnum is 0.
   // This information is used as that the next entry will be for another
   // user key.
   bool is_key_seqnum_zero_;
   const bool prefix_same_as_start_;
+  // prefix_same_as_start_ under DBOptions::prefix_seek_opt_in_only. Every scan
+  // must take its prefix from an in-domain seek key: SeekToFirst() and
+  // SeekToLast() set NotSupported, and Seek() and SeekForPrev() with a target
+  // outside the prefix extractor's domain set InvalidArgument.
+  const bool strict_prefix_same_as_start_;
+  // True while the current scan uses prefix seek in the child iterators but
+  // has no prefix to bound it: after SeekToFirst() without
+  // iterate_lower_bound, SeekToLast() without iterate_upper_bound, or a
+  // Seek()/SeekForPrev() target outside the prefix extractor's domain. Prefix
+  // seek in the child iterators can then skip live keys, so read-path range
+  // tombstone conversion is disabled so that a skipped live key cannot be
+  // covered by a new tombstone.
+  bool unbounded_prefix_scan_;
   // Means that we will pin all data blocks we read as long the Iterator
   // is not deleted, will be true if ReadOptions::pin_data is true
   const bool pin_thru_lifetime_;
@@ -747,5 +855,9 @@ class DBIter final : public Iterator {
 
   IterKey range_tomb_first_key_;
   IterKey range_tomb_end_key_;
+
+  // An unpinned value can outlive movement of iter_ and construction of the
+  // merge result in ValueColumnsState::saved_value().
+  std::unique_ptr<std::string> unpinned_reverse_value_copy_;
 };
 }  // namespace ROCKSDB_NAMESPACE

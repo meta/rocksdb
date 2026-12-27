@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include <utility>
+
 #include "db/version_builder.h"
 #include "db/version_edit.h"
 #include "db/version_set.h"
@@ -23,7 +25,7 @@ class VersionEditHandlerBase {
       : read_options_(read_options),
         max_manifest_read_size_(std::numeric_limits<uint64_t>::max()) {}
 
-  virtual ~VersionEditHandlerBase() {}
+  virtual ~VersionEditHandlerBase() = default;
 
   void Iterate(log::Reader& reader, Status* log_read_status);
 
@@ -48,7 +50,10 @@ class VersionEditHandlerBase {
   virtual void CheckIterationResult(const log::Reader& /*reader*/,
                                     Status* /*s*/) {}
 
-  void ClearReadBuffer() { read_buffer_.Clear(); }
+  void ResetReadState() {
+    read_buffer_.Clear();
+    last_valid_record_end_ = 0;
+  }
 
   Status status_;
 
@@ -70,7 +75,7 @@ class ListColumnFamiliesHandler : public VersionEditHandlerBase {
   explicit ListColumnFamiliesHandler(const ReadOptions& read_options)
       : VersionEditHandlerBase(read_options) {}
 
-  ~ListColumnFamiliesHandler() override {}
+  ~ListColumnFamiliesHandler() override = default;
 
   const std::map<uint32_t, std::string> GetColumnFamilyNames() const {
     return column_family_names_;
@@ -91,7 +96,7 @@ class FileChecksumRetriever : public VersionEditHandlerBase {
   FileChecksumRetriever(const ReadOptions& read_options, uint64_t max_read_size)
       : VersionEditHandlerBase(read_options, max_read_size) {}
 
-  ~FileChecksumRetriever() override {}
+  ~FileChecksumRetriever() override = default;
 
   Status FetchFileChecksumList(FileChecksumList& file_checksum_list);
 
@@ -162,7 +167,7 @@ class VersionEditHandler : public VersionEditHandlerBase {
             read_options, skip_load_table_files, allow_incomplete_valid_version,
             epoch_number_requirement) {}
 
-  ~VersionEditHandler() override {}
+  ~VersionEditHandler() override = default;
 
   const VersionEditParams& GetVersionEditParams() const {
     return version_edit_params_;
@@ -246,6 +251,10 @@ class VersionEditHandler : public VersionEditHandlerBase {
   std::unordered_map<uint32_t, std::string> do_not_open_column_families_;
   VersionEditParams version_edit_params_;
   bool no_error_if_files_missing_;
+  // Set by ManifestTailer when it starts reading another MANIFEST file, and
+  // cleared by the first record in that file with a last sequence number.
+  // That record is not required to be at least the previous file's.
+  bool last_sequence_from_previous_manifest_ = false;
   std::shared_ptr<IOTracer> io_tracer_;
   bool skip_load_table_files_;
   bool initialized_;
@@ -255,6 +264,10 @@ class VersionEditHandler : public VersionEditHandlerBase {
   // incomplete Version with only a suffix of L0 files missing is also
   // considered valid if the Version is never edited in an atomic group.
   const bool allow_incomplete_valid_version_;
+  // If true, every column family's VersionBuilder records missing blob files
+  // as dropped instead of treating them as missing (see
+  // VersionBuilder::RecordMissingBlobFilesAsDropped()).
+  bool record_missing_blob_files_as_dropped_ = false;
   EpochNumberRequirement epoch_number_requirement_;
   std::unordered_set<uint32_t> cfds_to_mark_no_udt_;
 
@@ -292,20 +305,34 @@ class VersionEditHandler : public VersionEditHandlerBase {
 // VersionEditHandlerPointInTime is shared by multiple threads.
 class VersionEditHandlerPointInTime : public VersionEditHandler {
  public:
+  // `record_missing_blob_files_as_dropped` requires
+  // `allow_incomplete_valid_version`.
   VersionEditHandlerPointInTime(
       bool read_only, std::vector<ColumnFamilyDescriptor> column_families,
       VersionSet* version_set, const std::shared_ptr<IOTracer>& io_tracer,
       const ReadOptions& read_options, bool allow_incomplete_valid_version,
-      EpochNumberRequirement epoch_number_requirement =
-          EpochNumberRequirement::kMustPresent);
+      bool record_missing_blob_files_as_dropped, bool trust_manifest_recovery,
+      bool defer_sst_file_opening,
+      EpochNumberRequirement epoch_number_requirement);
   ~VersionEditHandlerPointInTime() override;
 
   bool HasMissingFiles() const;
 
-  virtual Status VerifyFile(ColumnFamilyData* cfd, const std::string& fpath,
-                            int level, const FileMetaData& fmeta) override;
-  virtual Status VerifyBlobFile(ColumnFamilyData* cfd, uint64_t blob_file_num,
-                                const BlobFileAddition& blob_addition) override;
+  // Returns the column family's log number as of the Version most recently
+  // installed for it by this handler, i.e. the log number that the MANIFEST
+  // records reflected by that Version had put in effect. Data in WALs older
+  // than the returned number is readable from the files that Version
+  // references, without those WALs.
+  //
+  // Returns 0 when no Version has been installed for `cf_id`.
+  //
+  // REQUIRES: db mutex
+  uint64_t GetInstalledVersionLogNumber(uint32_t cf_id) const;
+
+  Status VerifyFile(ColumnFamilyData* cfd, const std::string& fpath, int level,
+                    const FileMetaData& fmeta) override;
+  Status VerifyBlobFile(ColumnFamilyData* cfd, uint64_t blob_file_num,
+                        const BlobFileAddition& blob_addition) override;
 
  protected:
   Status OnAtomicGroupReplayBegin() override;
@@ -326,31 +353,76 @@ class VersionEditHandlerPointInTime : public VersionEditHandler {
                     bool prefetch_index_and_filter_in_cache,
                     bool is_initial_load) override;
 
-  std::unordered_map<uint32_t, Version*> versions_;
+  // Returns whether the builder of column family `cf_id` holds a state of the
+  // MANIFEST being read, so that a Version may be created from it.
+  virtual bool BuilderHoldsPointInTime(uint32_t /*cf_id*/) const {
+    return true;
+  }
+
+  // A Version built from the MANIFEST records read up to some point in time,
+  // together with the column family's log number that those records had put in
+  // effect. Keeping the two together is what lets an installed Version report
+  // the log number it covers.
+  struct PointInTimeVersion {
+    Version* version = nullptr;
+    uint64_t log_number = 0;
+  };
+
+  std::unordered_map<uint32_t, PointInTimeVersion> versions_;
 
   // `atomic_update_versions_` is for ensuring all-or-nothing AtomicGroup
   // recoveries.  When `atomic_update_versions_` is nonempty, it serves as a
   // barrier to updating `versions_` until all its values are populated.
-  std::unordered_map<uint32_t, Version*> atomic_update_versions_;
-  // `atomic_update_versions_missing_` counts the nullptr values in
+  std::unordered_map<uint32_t, PointInTimeVersion> atomic_update_versions_;
+  // `atomic_update_versions_missing_` counts the null `version`s in
   // `atomic_update_versions_`.
   size_t atomic_update_versions_missing_;
 
   bool in_atomic_group_ = false;
+
+  // When true (set only via the OpenAndCompact remote-compaction path),
+  // recovery trusts the MANIFEST when reconstructing the LSM version: it does
+  // not stat/open SST or blob files to classify them found/missing (VerifyFile
+  // / VerifyBlobFile return OK) and does not open candidate-version table
+  // handlers (LoadTableHandlers is skipped). This prevents both a fatal open of
+  // a transient/obsolete file (added then later deleted in the MANIFEST,
+  // already physically removed by a live primary) and a rollback to an earlier,
+  // wrong LSM shape. Safe because the compaction's input files are
+  // ref-protected from deletion by the primary, so any missing file is
+  // necessarily a non-input file the compaction never reads; inputs are opened
+  // (and unique-id verified) on demand by the compaction itself.
+  //
+  // NOTE: This does not yet suppress the bounded file-property sampling in
+  // Version::PrepareAppend -> UpdateAccumulatedStats, which still reads some
+  // non-input files' properties (tolerating any that are missing). That path is
+  // needed today to populate input FileMetaData::num_entries for compaction
+  // input-record-count verification. A strict "open only compaction inputs"
+  // recovery is a planned follow-up that also skips that sampling and sources
+  // input num_entries from the worker's own input-table-properties read.
+  const bool trust_manifest_recovery_ = false;
+
+  // When true, initial recovery trusts the MANIFEST's SST metadata and leaves
+  // opening the installed Version's SSTs to the DB's background file-opening
+  // job. ManifestTailer clears this after initial recovery so catch-up keeps
+  // validating and opening newly discovered SSTs synchronously.
+  bool defer_sst_file_opening_ = false;
 
  private:
   bool AtomicUpdateVersionsCompleted();
   bool AtomicUpdateVersionsContains(uint32_t cfid);
   void AtomicUpdateVersionsDropCf(uint32_t cfid);
 
-  // This function is called for `Version*` updates for column families in an
-  // incomplete atomic update. It buffers `Version*` updates in
-  // `atomic_update_versions_`.
-  void AtomicUpdateVersionsPut(Version* version);
+  // This function is called for Version updates for column families in an
+  // incomplete atomic update. It buffers them in `atomic_update_versions_`.
+  void AtomicUpdateVersionsPut(PointInTimeVersion pit_version);
 
-  // This function is called upon completion of an atomic update. It applies
-  // `Version*` updates in `atomic_update_versions_` to `versions_`.
+  // This function is called upon completion of an atomic update. It applies the
+  // updates buffered in `atomic_update_versions_` to `versions_`.
   void AtomicUpdateVersionsApply();
+
+  // The log number of the Version last installed for each column family. See
+  // GetInstalledVersionLogNumber().
+  std::unordered_map<uint32_t, uint64_t> installed_version_log_numbers_;
 };
 
 // A class similar to `VersionEditHandlerPointInTime` that parse MANIFEST and
@@ -365,12 +437,17 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
                           VersionSet* version_set,
                           const std::shared_ptr<IOTracer>& io_tracer,
                           const ReadOptions& read_options,
+                          bool trust_manifest_recovery,
+                          bool defer_sst_file_opening,
                           EpochNumberRequirement epoch_number_requirement =
                               EpochNumberRequirement::kMustPresent)
       : VersionEditHandlerPointInTime(
-            /*read_only=*/true, column_families, version_set, io_tracer,
-            read_options,
-            /*allow_incomplete_valid_version=*/false, epoch_number_requirement),
+            /*read_only=*/true, std::move(column_families), version_set,
+            io_tracer, read_options,
+            /*allow_incomplete_valid_version=*/false,
+            /*record_missing_blob_files_as_dropped=*/false,
+            trust_manifest_recovery, defer_sst_file_opening,
+            epoch_number_requirement),
         mode_(Mode::kRecovery) {}
 
   Status VerifyFile(ColumnFamilyData* cfd, const std::string& fpath, int level,
@@ -378,8 +455,37 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
 
   void PrepareToReadNewManifest() {
     initialized_ = false;
-    ClearReadBuffer();
+    ResetReadState();
+    // The new file restates the last sequence number in its first record that
+    // has one. Until that record, version_edit_params_ keeps the previous
+    // file's number, so that a read that stops before it still has a last
+    // sequence number for CheckIterationResult().
+    last_sequence_from_previous_manifest_ = true;
+    cfs_awaiting_from_previous_manifest_ = cfs_awaiting_file_list_;
+    cfs_not_yet_in_manifest_.clear();
+    for (const auto& builder : builders_) {
+      cfs_not_yet_in_manifest_.insert(builder.first);
+    }
   }
+
+  // ReactiveVersionSet::ReadAndApply() calls this before it reads with a new
+  // reader that starts at GetLastValidRecordEnd(), after a failed MANIFEST read
+  // stopped the last Iterate(). Any other error stops all later reads, so
+  // status_ holds at most the read error, and clearing it is safe. The read
+  // buffer can hold the first records of an atomic group that the failed read
+  // cut. This clears them, and the new reader reads the group again.
+  void PrepareToResumeAfterReadError() {
+    status_ = Status::OK();
+    GetReadBuffer().Clear();
+  }
+
+  // Returns whether catch-up cannot build a Version of the newest state of a
+  // column family that this instance opened, because a file of that state was
+  // not found or failed verification. A column family that the current
+  // MANIFEST left out does not count: the primary dropped it before this
+  // instance read the drop record, and its builder keeps the state from the
+  // previous MANIFEST.
+  bool NewestStateHasMissingFiles();
 
   std::unordered_set<ColumnFamilyData*>& GetUpdatedColumnFamilies() {
     return cfds_changed_;
@@ -396,7 +502,13 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
 
   Status OnColumnFamilyAdd(VersionEdit& edit, ColumnFamilyData** cfd) override;
 
+  bool BuilderHoldsPointInTime(uint32_t cf_id) const override {
+    return cfs_awaiting_file_list_.count(cf_id) == 0;
+  }
+
   void CheckIterationResult(const log::Reader& reader, Status* s) override;
+
+  void AwaitFileList(uint32_t cf_id);
 
   enum Mode : uint8_t {
     kRecovery = 0,
@@ -405,6 +517,19 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
 
   Mode mode_;
   std::unordered_set<ColumnFamilyData*> cfds_changed_;
+  // Column families whose builder was reset to their empty initial Version to
+  // replay a new MANIFEST, and that have not yet applied the record in it that
+  // lists their files.
+  std::unordered_set<uint32_t> cfs_awaiting_file_list_;
+  // Column families that were awaiting their file list when the tailer
+  // switched to the current MANIFEST, and that it has not added again.
+  std::unordered_set<uint32_t> cfs_awaiting_from_previous_manifest_;
+  // Column families with a builder that the current MANIFEST has not added
+  // again since the tailer switched to it.
+  std::unordered_set<uint32_t> cfs_not_yet_in_manifest_;
+  // Column families that the snapshot opening a MANIFEST left out, because the
+  // primary dropped them. Their builders are never reset again.
+  std::unordered_set<uint32_t> cfs_left_out_of_manifest_;
 };
 
 class DumpManifestHandler : public VersionEditHandler {
@@ -415,7 +540,7 @@ class DumpManifestHandler : public VersionEditHandler {
                       const ReadOptions& read_options, bool verbose, bool hex,
                       bool json)
       : VersionEditHandler(
-            /*read_only=*/true, column_families, version_set,
+            /*read_only=*/true, std::move(column_families), version_set,
             /*track_found_and_missing_files=*/false,
             /*no_error_if_files_missing=*/false, io_tracer, read_options,
             /*skip_load_table_files=*/true,
@@ -428,7 +553,7 @@ class DumpManifestHandler : public VersionEditHandler {
     cf_to_cmp_names_.reset(new std::unordered_map<uint32_t, std::string>());
   }
 
-  ~DumpManifestHandler() override {}
+  ~DumpManifestHandler() override = default;
 
   Status ApplyVersionEdit(VersionEdit& edit, ColumnFamilyData** cfd) override {
     // Write out each individual edit

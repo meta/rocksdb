@@ -7,16 +7,19 @@
 #include "util/coro_stats_util.h"
 
 #if defined(USE_COROUTINES)
-
 #include <cassert>
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <thread>
 #include <utility>
 
 #include "folly/io/async/Request.h"
 #include "monitoring/iostats_context_imp.h"
 #include "monitoring/perf_context_imp.h"
 #include "rocksdb/env.h"
+#include "rocksdb/system_clock.h"
+#include "util/atomic.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
@@ -28,111 +31,110 @@ struct CoroutineStatsRequestDataTraits {
 const folly::RequestToken CoroutineStatsRequestDataTraits::kToken(
     "rocksdb_coroutine_stats_context");
 
-class CoroutineStatsRequestData;
+class EnabledCoroutineStatsRequestData;
 
 #ifndef NDEBUG
-CoroutineStatsRequestData* GetCoroutineStatsData();
+EnabledCoroutineStatsRequestData* GetCoroutineStatsData();
 #endif
 
 #ifndef NPERF_CONTEXT
 struct CoroutineStatsThreadLocalState {
-  CoroutineStatsRequestData* data = nullptr;
+  EnabledCoroutineStatsRequestData* data = nullptr;
   uint64_t get_cpu_nanos_start = 0;
 };
 
 thread_local CoroutineStatsThreadLocalState coroutine_stats_thread_local_state;
 #endif
 
-class CoroutineStatsRequestData : public folly::RequestData {
- public:
-  explicit CoroutineStatsRequestData(CoroutineStatsConfig stats_config,
-                                     Env* env)
-      : env_(env), perf_level_(stats_config.perf_level) {
-    (void)env_;
-    assert(env_ != nullptr);
-#ifndef NDEBUG
-    owner_thread_id_ = env_->GetThreadID();
+void InstallCoroutineStatsConfigToTLS(
+    const CoroutineStatsConfig& stats_config) {
+#ifndef NPERF_CONTEXT
+  if (stats_config.per_level_perf_context_enabled) {
+    get_perf_context()->EnablePerLevelPerfContext();
+  } else {
+    get_perf_context()->per_level_perf_context_enabled = false;
+  }
 #endif
+#ifndef NIOSTATS_CONTEXT
+  get_iostats_context()->disable_iostats = stats_config.iostats_disabled;
+#endif
+  SetPerfLevel(stats_config.perf_level);
+}
+
+void DisableCoroutineStatsInTLS() {
+#ifndef NIOSTATS_CONTEXT
+  get_iostats_context()->disable_iostats = true;
+#endif
+  // PerfLevel gates per-level updates, so keep published per-level stats
+  // readable until the next request installs its configuration.
+  SetPerfLevel(PerfLevel::kDisable);
+  SetAsyncReadCPUTimeEnabled(false);
+}
+
+// Owns the counters collected by one request, moving them to and from TLS
+// whenever the coroutine suspends or resumes.
+class EnabledCoroutineStatsRequestData final : public folly::RequestData {
+ public:
+  explicit EnabledCoroutineStatsRequestData(CoroutineStatsConfig stats_config,
+                                            Env* env)
+      : stats_config_(std::move(stats_config)), env_(env) {
+    assert(env_ != nullptr);
     assert(CapturedPerfLevel() > PerfLevel::kUninitialized);
     assert(CapturedPerfLevel() < PerfLevel::kOutOfBounds);
 #ifndef NPERF_CONTEXT
-    if (stats_config.per_level_perf_context_enabled) {
+    if (stats_config_.per_level_perf_context_enabled) {
       perf_context_.EnablePerLevelPerfContext();
     }
 #endif
 #ifndef NIOSTATS_CONTEXT
     iostats_context_.Reset();
-    iostats_context_.disable_iostats = stats_config.iostats_disabled;
+    iostats_context_.disable_iostats = stats_config_.iostats_disabled;
 #endif
   }
 
-  bool hasCallback() override { return true; }
+  bool hasCallback() noexcept override { return true; }
 
+  // RequestContext may be restored on downstream workers, but these stats are
+  // owned by the thread that created this object.
   void onSet() override {
-    AssertSameThread();
-    SetPerfLevel(CapturedPerfLevel());
+    if (!IsActiveOnThisThread()) {
+      return;
+    }
     LoadThreadLocalStats();
+    InstallCoroutineStatsConfigToTLS(stats_config_);
     StartGetCpuTimer();
   }
 
   void onUnset() override {
+    if (!IsActiveOnThisThread()) {
+      return;
+    }
     StopGetCpuTimer();
     SaveThreadLocalStats();
+    DisableCoroutineStatsInTLS();
   }
 
   bool PerfLevelAtLeast(PerfLevel perf_level) const {
     return CapturedPerfLevel() >= perf_level;
   }
 
-  PerfLevel CapturedPerfLevel() const { return perf_level_; }
+  PerfLevel CapturedPerfLevel() const { return stats_config_.perf_level; }
 
-  void Finalize() {
-    assert(GetCoroutineStatsData() == this);
-    assert(!finalized_);
-    finalized_ = true;
-    StopGetCpuTimer();
+  // A context the read cannot update stays out of TLS swaps. IO stats timers
+  // follow the perf level, not disable_iostats.
+  bool PerfContextEnabled() const {
+    return PerfLevelAtLeast(PerfLevel::kEnableCount);
   }
 
- private:
-  void LoadThreadLocalStats() {
-#ifndef NPERF_CONTEXT
-    *get_perf_context() = std::move(perf_context_);
-#endif
-#ifndef NIOSTATS_CONTEXT
-    *get_iostats_context() = std::move(iostats_context_);
-#endif
+  bool IOStatsContextEnabled() const {
+    return !stats_config_.iostats_disabled ||
+           PerfLevelAtLeast(PerfLevel::kEnableTimeExceptForMutex);
   }
 
-  void SaveThreadLocalStats() {
-#ifndef NPERF_CONTEXT
-    perf_context_ = std::move(*get_perf_context());
-#endif
-#ifndef NIOSTATS_CONTEXT
-    iostats_context_ = std::move(*get_iostats_context());
-#endif
-  }
-
-  // Folly event bases resume requests on the thread where they suspended.
-  void AssertSameThread() {
-#ifndef NDEBUG
-    const uint64_t current_thread_id = env_->GetThreadID();
-    assert(owner_thread_id_ == current_thread_id);
-#endif
-  }
-
-  void StartGetCpuTimer() {
-#ifndef NPERF_CONTEXT
-    if (finalized_) {
-      return;
-    }
-    if (!PerfLevelAtLeast(PerfLevel::kEnableTimeAndCPUTimeExceptForMutex)) {
-      return;
-    }
-    coroutine_stats_thread_local_state.data = this;
-    coroutine_stats_thread_local_state.get_cpu_nanos_start =
-        env_->GetSystemClock()->CPUNanos();
-#endif
-  }
+  // Work scheduled during the call can capture its RequestContext and restore
+  // it after the call ends, when env_ may be destroyed and the owner thread
+  // collects stats for other work.
+  void End() { ended_.Store(true); }
 
   void StopGetCpuTimer() {
 #ifndef NPERF_CONTEXT
@@ -149,27 +151,73 @@ class CoroutineStatsRequestData : public folly::RequestData {
 #endif
   }
 
+ private:
+  void LoadThreadLocalStats() {
+#ifndef NPERF_CONTEXT
+    if (PerfContextEnabled()) {
+      *get_perf_context() = std::move(perf_context_);
+    }
+#endif
+#ifndef NIOSTATS_CONTEXT
+    if (IOStatsContextEnabled()) {
+      *get_iostats_context() = std::move(iostats_context_);
+    }
+#endif
+  }
+
+  void SaveThreadLocalStats() {
+#ifndef NPERF_CONTEXT
+    if (PerfContextEnabled()) {
+      perf_context_ = std::move(*get_perf_context());
+    }
+#endif
+#ifndef NIOSTATS_CONTEXT
+    if (IOStatsContextEnabled()) {
+      iostats_context_ = std::move(*get_iostats_context());
+    }
+#endif
+  }
+
+  bool IsActiveOnThisThread() const {
+    return !ended_.Load() && std::this_thread::get_id() == owner_thread_id_;
+  }
+
+  bool GetCpuTimeEnabled() const {
+    return PerfLevelAtLeast(PerfLevel::kEnableTimeAndCPUTimeExceptForMutex) ||
+           (stats_config_.cpu_time_enabled &&
+            PerfLevelAtLeast(PerfLevel::kEnableCount));
+  }
+
+  void StartGetCpuTimer() {
+#ifndef NPERF_CONTEXT
+    if (!GetCpuTimeEnabled()) {
+      return;
+    }
+    coroutine_stats_thread_local_state.data = this;
+    coroutine_stats_thread_local_state.get_cpu_nanos_start =
+        env_->GetSystemClock()->CPUNanos();
+#endif
+  }
+
+  CoroutineStatsConfig stats_config_;
   Env* const env_;
-  PerfLevel perf_level_;
 #ifndef NPERF_CONTEXT
   PerfContext perf_context_;
 #endif
 #ifndef NIOSTATS_CONTEXT
   IOStatsContext iostats_context_;
 #endif
-  bool finalized_ = false;
-#ifndef NDEBUG
-  uint64_t owner_thread_id_ = 0;
-#endif
+  const std::thread::id owner_thread_id_ = std::this_thread::get_id();
+  Atomic<bool> ended_{false};
 };
 
 #ifndef NDEBUG
-CoroutineStatsRequestData* GetCoroutineStatsData() {
+EnabledCoroutineStatsRequestData* GetCoroutineStatsData() {
   auto* context = folly::RequestContext::try_get();
   if (context == nullptr) {
     return nullptr;
   }
-  return static_cast<CoroutineStatsRequestData*>(
+  return static_cast<EnabledCoroutineStatsRequestData*>(
       context->getThreadCachedContextData<CoroutineStatsRequestDataTraits>());
 }
 #endif
@@ -186,26 +234,95 @@ CoroutineStatsConfig CaptureCoroutineStatsConfig() {
 #ifndef NIOSTATS_CONTEXT
   stats_config.iostats_disabled = get_iostats_context()->disable_iostats;
 #endif
+  stats_config.cpu_time_enabled = GetAsyncReadCPUTimeEnabled();
   return stats_config;
 }
 
+CoroutineStatsConfig CaptureAndDisableCoroutineStatsConfig() {
+  CoroutineStatsConfig stats_config = CaptureCoroutineStatsConfig();
+  DisableCoroutineStatsInTLS();
+  return stats_config;
+}
+
+CoroutineStatsConfig WithoutAsyncReadCPUTime(
+    CoroutineStatsConfig stats_config) {
+  stats_config.cpu_time_enabled = false;
+  return stats_config;
+}
+
+bool IsCoroutineStatsEnabled(const CoroutineStatsConfig& stats_config) {
+  (void)stats_config;
+#ifndef NPERF_CONTEXT
+  if (stats_config.perf_level != PerfLevel::kDisable) {
+    return true;
+  }
+#endif
+#ifndef NIOSTATS_CONTEXT
+  if (!stats_config.iostats_disabled) {
+    return true;
+  }
+#endif
+  return false;
+}
+
 CoroutineStatsContextScope::CoroutineStatsContextScope(
-    CoroutineStatsConfig stats_config, Env* env)
-    : request_data_(nullptr) {
+    CoroutineStatsConfig stats_config, Env* env) {
   assert(GetCoroutineStatsData() == nullptr);  // NO nesting allowed
-  auto data =
-      std::make_unique<CoroutineStatsRequestData>(std::move(stats_config), env);
+  if (!IsCoroutineStatsEnabled(stats_config)) {
+    DisableCoroutineStatsInTLS();
+    return;
+  }
+
+  auto data = std::make_unique<EnabledCoroutineStatsRequestData>(
+      std::move(stats_config), env);
   request_data_ = data.get();
   guard_ = std::make_unique<folly::ShallowCopyRequestContextScopeGuard>(
       CoroutineStatsRequestDataTraits::kToken, std::move(data));
 }
 
-CoroutineStatsContextScope::~CoroutineStatsContextScope() = default;
+CoroutineStatsContextScope::~CoroutineStatsContextScope() {
+  if (guard_ == nullptr) {
+    assert(GetCoroutineStatsData() == nullptr);
+    DisableCoroutineStatsInTLS();
+    return;
+  }
 
-void CoroutineStatsContextScope::Finalize() const {
-  auto* data = static_cast<CoroutineStatsRequestData*>(request_data_);
-  assert(data != nullptr);
-  data->Finalize();
+  auto* request_data =
+      static_cast<EnabledCoroutineStatsRequestData*>(request_data_);
+  assert(GetCoroutineStatsData() == request_data);
+  request_data->StopGetCpuTimer();
+  request_data->End();
+  // After End(), this request's onUnset() leaves the TLS stats alone, so
+  // guard_.reset() does not move them out. A context the request did not swap
+  // in is published empty.
+#ifndef NPERF_CONTEXT
+  const bool reset_perf_context = !request_data->PerfContextEnabled();
+#endif
+#ifndef NIOSTATS_CONTEXT
+  const bool reset_iostats_context = !request_data->IOStatsContextEnabled();
+#endif
+  guard_.reset();
+#ifndef NPERF_CONTEXT
+  if (reset_perf_context) {
+    PerfContext* tls_perf_context = get_perf_context();
+    tls_perf_context->Reset();
+    // Publish no per-level counters, as a fresh context would: Reset() keeps
+    // them while per-level stats are disabled.
+    if (tls_perf_context->level_to_perf_context != nullptr) {
+      if (tls_perf_context->per_level_perf_context_enabled) {
+        tls_perf_context->level_to_perf_context->clear();
+      } else {
+        tls_perf_context->ClearPerLevelPerfContext();
+      }
+    }
+  }
+#endif
+#ifndef NIOSTATS_CONTEXT
+  if (reset_iostats_context) {
+    get_iostats_context()->Reset();
+  }
+#endif
+  DisableCoroutineStatsInTLS();
 }
 
 }  // namespace ROCKSDB_NAMESPACE

@@ -5,6 +5,8 @@
 
 #include "cache/tiered_secondary_cache.h"
 
+#include <vector>
+
 #include "monitoring/statistics_impl.h"
 
 namespace ROCKSDB_NAMESPACE {

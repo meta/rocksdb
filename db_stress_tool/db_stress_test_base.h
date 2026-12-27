@@ -11,10 +11,15 @@
 #ifdef GFLAGS
 #pragma once
 
+#include <cstddef>
+#include <string>
+#include <vector>
+
 #include "db_stress_tool/db_stress_common.h"
 #include "db_stress_tool/db_stress_shared_state.h"
 #include "env/composite_env_wrapper.h"
 #include "rocksdb/experimental.h"
+#include "rocksdb/iterator.h"
 #include "rocksdb/user_defined_index.h"
 #include "rocksdb/utilities/checkpoint.h"
 #include "utilities/fault_injection_fs.h"
@@ -25,8 +30,81 @@ class Transaction;
 class TransactionDB;
 class OptimisticTransactionDB;
 class DbStressFSWrapper;
+class DbStressListener;
+class Iterator;
 struct TransactionDBOptions;
 using experimental::SstQueryFilterConfigsManager;
+
+std::string FormatDiagnosticSlice(const Slice& value);
+std::string SanitizeDiagnosticValue(const std::string& value);
+std::string FormatReadOptionsForDiagnostics(const ReadOptions& ro);
+
+class ScanWitnessLog {
+ public:
+  ScanWitnessLog(ThreadState* thread, const char* scan_type);
+
+  bool Enabled() const;
+
+  void Add(const std::string& event);
+
+  void AddIteratorState(const char* action, const char* label,
+                        const Iterator& iter, bool include_value);
+
+  void AddIteratorState(const char* action, size_t label, const Iterator& iter,
+                        bool include_value);
+
+  void Flush(const char* reason) const;
+
+ private:
+  ThreadState* thread_;
+  const char* scan_type_;
+  std::vector<std::string> entries_;
+  size_t next_entry_;
+  bool wrapped_;
+};
+
+// Turns off this thread's read and metadata-read error injection for the
+// lifetime of this object, then restores each of the two switches to the
+// state it had before. Does nothing when `fs` is null. Used around reads that
+// must not see injected errors.
+class ScopedReadErrorInjectionOff {
+ public:
+  explicit ScopedReadErrorInjectionOff(FaultInjectionTestFS* fs) : fs_(fs) {
+    if (fs_ != nullptr) {
+      read_was_on_ =
+          fs_->IsThreadLocalErrorInjectionEnabled(FaultInjectionIOType::kRead);
+      metadata_read_was_on_ = fs_->IsThreadLocalErrorInjectionEnabled(
+          FaultInjectionIOType::kMetadataRead);
+      fs_->DisableThreadLocalErrorInjection(FaultInjectionIOType::kRead);
+      fs_->DisableThreadLocalErrorInjection(
+          FaultInjectionIOType::kMetadataRead);
+    }
+  }
+
+  ~ScopedReadErrorInjectionOff() {
+    if (fs_ == nullptr) {
+      return;
+    }
+    if (read_was_on_) {
+      fs_->EnableThreadLocalErrorInjection(FaultInjectionIOType::kRead);
+    }
+    if (metadata_read_was_on_) {
+      fs_->EnableThreadLocalErrorInjection(FaultInjectionIOType::kMetadataRead);
+    }
+  }
+
+  ScopedReadErrorInjectionOff(const ScopedReadErrorInjectionOff&) = delete;
+  ScopedReadErrorInjectionOff& operator=(const ScopedReadErrorInjectionOff&) =
+      delete;
+  ScopedReadErrorInjectionOff(ScopedReadErrorInjectionOff&&) = delete;
+  ScopedReadErrorInjectionOff& operator=(ScopedReadErrorInjectionOff&&) =
+      delete;
+
+ private:
+  FaultInjectionTestFS* const fs_;
+  bool read_was_on_ = false;
+  bool metadata_read_was_on_ = false;
+};
 
 class StressTest {
  public:
@@ -42,6 +120,28 @@ class StressTest {
   // FLAGS_fs_uri, which db_stress_common.h declares only after it includes this
   // header, so they are not visible here.
   static bool IsErrorInjectedAndRetryable(const Status& error_s);
+
+  // Returns true if `error_s` is a non-injected, non-data-loss IO error that
+  // --tolerate_non_injected_io_errors_for_remote_dbs asks us to tolerate while
+  // a remote backend (--env_uri / --fs_uri) is in use. Infrastructure behind a
+  // remote backend can fail a read transiently with no RocksDB bug involved.
+  //
+  // Defined out-of-line in db_stress_test_base.cc for the same reason as
+  // IsErrorInjectedAndRetryable.
+  static bool IsTolerableNonInjectedRemoteIOError(const Status& error_s);
+
+  // Returns true if `error_s`, surfaced by an operation during which
+  // `injected_error_count` faults were injected, is retryable rather than a
+  // verification failure.
+  //
+  // An injected-error status is only trusted when this operation actually
+  // injected a fault, because otherwise the status did not come from fault
+  // injection. A tolerated non-injected remote IO error has no injected fault
+  // to correlate with, so `injected_error_count` must not gate it -- gating it
+  // would make --tolerate_non_injected_io_errors_for_remote_dbs a no-op
+  // whenever fault injection is disabled.
+  static bool IsRetryableOperationError(int injected_error_count,
+                                        const Status& error_s);
 
   static bool IsTolerableCompactionFailure(const Status& s) {
     // TOOD (hx235): allow an exact list of tolerable failures under stress
@@ -105,6 +205,14 @@ class StressTest {
 
  private:
   void InitializeListenersForOpen(
+      SharedState* shared,
+      const std::vector<ColumnFamilyDescriptor>& cf_descriptors);
+
+  // Opens the pessimistic TransactionDB into txn_db_, db_, db_owner_ and
+  // db_aptr_. On failure, TransactionDB::Open() has already deleted the column
+  // family handles, so this function clears column_families_ without deleting
+  // them and resets txn_db_.
+  Status OpenTransactionDB(
       SharedState* shared,
       const std::vector<ColumnFamilyDescriptor>& cf_descriptors);
 
@@ -407,7 +515,13 @@ class StressTest {
     kLastOpSeekToLast
   };
 
-  // Enum used to track MANIFEST verification mode during DB reopen
+  // Enum used to track MANIFEST verification mode during DB reopen.
+  // Verification is skipped when metadata write fault injection is enabled
+  // because recovery may have to abandon a partially written MANIFEST. A
+  // reopen that had a fault injected while opening the DB, or whose opened DB
+  // has avoid_flush_during_recovery=false, is verified in NO_WRITE mode instead
+  // of STRICT mode, and a reopen whose recovery flushed a memtable is not
+  // checked for MANIFEST growth (see VerifyManifestNotRewritten()).
   enum ManifestVerifyMode {
     MANIFEST_VERIFY_NONE,
     // MANIFEST file should be reused (same file number), CURRENT should not
@@ -425,14 +539,28 @@ class StressTest {
     // Conditions for STRICT mode:
     // - Both reuse_manifest_on_open=1 and optimize_manifest_for_recovery=1
     // - Not in best_efforts_recovery mode
-    // - avoid_flush_during_recovery=true (no flush during recovery)
+    // - avoid_flush_during_recovery=true (no flush during recovery), in the
+    //   flag and in the opened DB (checked per reopen), since DB::Open() turns
+    //   it off when allow_2pc is set, as for a TransactionDB
+    // - No WriteBufferManager limit enforced during recovery
     // - write_dbid_to_manifest=0 (no DB_ID write on open)
     // - metadata_write_fault_one_in=0 (no fault injection)
     // - open_metadata_write_fault_one_in=0 (no fault injection)
-    // - MANIFEST not corrupted, not at size limit
-    // Note: avoid_flush_during_shutdown is NOT required. If it leaves data
-    // in WAL but avoid_flush_during_recovery=true prevents flushing it,
-    // MANIFEST still won't be written.
+    // - No fault injected while reopening the DB (checked per reopen)
+    // - MANIFEST not corrupted
+    // A reopen whose recovery flushed a memtable (checked per reopen) may grow
+    // the MANIFEST, because a memtable that fills up during WAL replay is
+    // flushed despite avoid_flush_during_recovery. It must still reuse the
+    // MANIFEST and leave CURRENT unchanged, unless the MANIFEST had reached
+    // max_manifest_file_size before the reopen (see the table in
+    // VerifyManifestNotRewritten()).
+    // The check reads the MANIFEST that CURRENT names before and after the
+    // reopen.
+    // Note: avoid_flush_during_shutdown is NOT required. If
+    // avoid_flush_during_shutdown=true leaves data in the WAL,
+    // avoid_flush_during_recovery=true keeps recovery from flushing it unless
+    // a memtable fills up during WAL replay, which
+    // VerifyManifestNotRewritten() checks per reopen.
     MANIFEST_VERIFY_STRICT
   };
 
@@ -441,18 +569,22 @@ class StressTest {
   // upper or lower bounds, or prefix extractor.
   // Will flag failure if the verification fails.
   // diverged = true if the two iterator is already diverged.
-  // True if verification passed, false if not.
+  // Returns true only when this call reports a verification failure. A false
+  // return with diverged = true means verification was intentionally skipped.
   // op_logs is the information to print when validation fails.
+  // verify_key is the seek target, or for SeekToFirst() under
+  // prefix_same_as_start the first key returned. Its prefix bounds the scan.
   template <typename IterType, typename VerifyFuncType>
-  void VerifyIterator(ThreadState* thread, ColumnFamilyHandle* cmp_cfh,
+  bool VerifyIterator(ThreadState* thread, ColumnFamilyHandle* cmp_cfh,
                       const ReadOptions& ro, IterType* iter, Iterator* cmp_iter,
-                      LastIterateOp op, const Slice& seek_key,
+                      LastIterateOp op, const Slice& verify_key,
                       const std::vector<int>& rand_column_families,
                       const std::string& op_logs, VerifyFuncType verifyFunc,
                       bool* diverged);
 
   void DumpIteratorDivergenceDiagnostics(
-      ColumnFamilyHandle* cmp_cfh, const ReadOptions& ro, const Slice& seek_key,
+      ColumnFamilyHandle* cmp_cfh, const ReadOptions& ro,
+      const Slice& verify_key,
       const std::vector<int>& rand_column_families) const;
 
   virtual Status TestBackupRestore(ThreadState* thread,
@@ -478,6 +610,8 @@ class StressTest {
 
   Status TestDisableManualCompaction(ThreadState* thread);
 
+  bool ShouldAbortAndResumeCompactions() const;
+
   Status TestAbortAndResumeCompactions(ThreadState* thread);
 
   Status TestAbortAndResumeCfCompactions(ThreadState* thread);
@@ -495,7 +629,7 @@ class StressTest {
   Status TestGetSortedWalFiles() const;
   Status TestGetCurrentWalFile() const;
   void TestGetProperty(ThreadState* thread) const;
-  Status TestGetPropertiesOfAllTables() const;
+  Status TestGetPropertiesOfAllTables(ThreadState* thread) const;
 
   virtual Status TestApproximateSize(
       ThreadState* thread, uint64_t iteration,
@@ -508,15 +642,23 @@ class StressTest {
     return Status::NotSupported("TestCustomOperations() must be overridden");
   }
 
-  void ProcessStatus(SharedState* shared, std::string msg, const Status& s,
-                     bool ignore_injected_error = true) const;
+  // Scans the default column family of `db` with `ropt`. For each key that
+  // GetIntVal() parses to an integer k, sets (*key_set)[k]. `key_set` must have
+  // FLAGS_max_key entries, and `db` must use this test's fault injection file
+  // system. Turns off this thread's read and metadata-read error injection
+  // during the scan. Returns the iterator status.
+  Status ScanKeySet(DB* db, const ReadOptions& ropt,
+                    std::vector<bool>* key_set);
 
-  void VerificationAbort(SharedState* shared, std::string msg) const;
+  void ProcessStatus(SharedState* shared, const std::string& msg,
+                     const Status& s, bool ignore_injected_error = true) const;
 
-  void VerificationAbort(SharedState* shared, std::string msg, int cf,
+  void VerificationAbort(SharedState* shared, const std::string& msg) const;
+
+  void VerificationAbort(SharedState* shared, const std::string& msg, int cf,
                          int64_t key) const;
 
-  void VerificationAbort(SharedState* shared, std::string msg, int cf,
+  void VerificationAbort(SharedState* shared, const std::string& msg, int cf,
                          int64_t key, Slice value_from_db,
                          Slice value_from_expected) const;
 
@@ -564,6 +706,11 @@ class StressTest {
 
   void CleanUpColumnFamilies();
 
+  Status VerifyOptionsFileStateBeforeOpen(
+      const std::vector<ColumnFamilyDescriptor>& cf_descriptors,
+      bool db_exists);
+  Status VerifyPersistedOptionsAfterOpen();
+
   void RecordManifestStateBeforeReopen();
   void VerifyManifestNotRewritten();
 
@@ -588,6 +735,10 @@ class StressTest {
   // Currently only used in MultiOpsTxnsStressTest
   std::atomic<DB*> db_aptr_;
 
+  // The DbStressListener in options_.listeners for the current open; null
+  // when the open path does not install one.
+  std::shared_ptr<DbStressListener> db_stress_listener_;
+
   Options options_;
   SystemClock* clock_;
   std::vector<ColumnFamilyHandle*> column_families_;
@@ -598,7 +749,7 @@ class StressTest {
   std::vector<std::string> options_index_;
   std::atomic<bool> db_preload_finished_;
   std::shared_ptr<SstQueryFilterConfigsManager::Factory> sqfc_factory_;
-  std::shared_ptr<UserDefinedIndexFactory> udi_factory_;
+  std::shared_ptr<IndexFactory> udi_factory_;
 
   std::unique_ptr<DB> secondary_db_;
   std::vector<ColumnFamilyHandle*> secondary_cfhs_;
@@ -611,6 +762,23 @@ class StressTest {
   uint64_t manifest_file_number_before_reopen_;
   uint64_t manifest_file_size_before_reopen_;
   std::string current_file_content_before_reopen_;
+  // Faults injected while the latest Open() opened the DB, counted over all of
+  // its open attempts, because a failed attempt can leave changes, such as a
+  // new WAL or a MANIFEST edit, that the next attempt inherits.
+  int num_open_faults_injected_ = 0;
+  bool verify_options_manifest_tracking_ = false;
+  // True while a reopen holds auto compactions off so that a background
+  // compaction cannot append to the MANIFEST before
+  // VerifyManifestNotRewritten() measures it.
+  bool auto_compactions_paused_for_manifest_verify_ = false;
+
+  // The disable_auto_compactions value that the user configured, before
+  // db_stress pauses auto compactions for its own checks. It comes from the
+  // default column family of --options_file when that flag is set, and from
+  // --disable_auto_compactions otherwise. Open() sets it, and Reopen() uses it
+  // to restore and check the auto compaction state of the column families that
+  // Open() returned.
+  bool configured_disable_auto_compactions_ = false;
 };
 
 // Load options from OPTIONS file and populate `options`.
@@ -623,8 +791,7 @@ bool InitializeOptionsFromFile(Options& options);
 void InitializeOptionsFromFlags(
     const std::shared_ptr<Cache>& cache,
     const std::shared_ptr<const FilterPolicy>& filter_policy,
-    const std::shared_ptr<UserDefinedIndexFactory>& udi_factory,
-    Options& options);
+    const std::shared_ptr<IndexFactory>& udi_factory, Options& options);
 
 // Initialize `options` on which `InitializeOptionsFromFile()` and
 // `InitializeOptionsFromFlags()` have both been called already.

@@ -12,14 +12,18 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "db/blob/blob_file_cache.h"
 #include "db/blob/blob_file_partition_manager.h"
 #include "db/blob/blob_source.h"
+#include "db/compaction/compaction.h"
 #include "db/compaction/compaction_picker.h"
 #include "db/compaction/compaction_picker_fifo.h"
 #include "db/compaction/compaction_picker_level.h"
@@ -28,17 +32,32 @@
 #include "db/internal_stats.h"
 #include "db/job_context.h"
 #include "db/range_del_aggregator.h"
+#include "db/range_tombstone_fragmenter.h"
 #include "db/table_properties_collector.h"
+#include "db/version_edit.h"
 #include "db/version_set.h"
 #include "db/write_controller.h"
+#include "file/delete_scheduler.h"
 #include "file/sst_file_manager_impl.h"
 #include "logging/logging.h"
-#include "monitoring/thread_status_util.h"
+#include "memory/arena.h"
+#include "memtable/flush_initiator.h"
 #include "options/options_helper.h"
-#include "port/port.h"
+#include "rocksdb/advanced_compression.h"
+#include "rocksdb/advanced_options.h"
+#include "rocksdb/cache.h"
+#include "rocksdb/compression_type.h"
 #include "rocksdb/convenience.h"
+#include "rocksdb/env.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/memtablerep.h"
+#include "rocksdb/rate_limiter.h"
 #include "rocksdb/table.h"
+#include "rocksdb/universal_compaction.h"
+#include "table/internal_iterator.h"
 #include "table/merging_iterator.h"
+#include "test_util/sync_point.h"
 #include "util/autovector.h"
 #include "util/cast_util.h"
 #include "util/compression.h"
@@ -372,13 +391,15 @@ ColumnFamilyOptions SanitizeCfOptions(const ImmutableDBOptions& db_options,
   // When the DB is stopped, it's possible that there are some .trash files that
   // were not deleted yet, when we open the DB we will find these .trash files
   // and schedule them to be deleted (or delete immediately if SstFileManager
-  // was not used)
-  auto sfm =
-      static_cast<SstFileManagerImpl*>(db_options.sst_file_manager.get());
-  for (size_t i = 0; i < result.cf_paths.size(); i++) {
-    DeleteScheduler::CleanupDirectory(db_options.env, sfm,
-                                      result.cf_paths[i].path)
-        .PermitUncheckedError();
+  // was not used). A read-only or secondary instance does not own them.
+  if (!read_only) {
+    auto sfm =
+        static_cast<SstFileManagerImpl*>(db_options.sst_file_manager.get());
+    for (size_t i = 0; i < result.cf_paths.size(); i++) {
+      DeleteScheduler::CleanupDirectory(db_options.env, sfm,
+                                        result.cf_paths[i].path)
+          .PermitUncheckedError();
+    }
   }
 
   if (result.cf_paths.empty()) {
@@ -474,6 +495,9 @@ ColumnFamilyOptions SanitizeCfOptions(const ImmutableDBOptions& db_options,
                     result.preclude_last_level_data_seconds > 0)) {
     // With no writes coming in, we don't need periodic SeqnoToTime entries.
     // Existing SST files may or may not have that info associated with them.
+    // Remote compaction runs in a secondary (read-only) instance but writes
+    // files, so it restores both from the primary. See
+    // DBImplSecondary::CompactWithoutInstallation().
     ROCKS_LOG_WARN(
         db_options.info_log.get(),
         "preserve_internal_time_seconds and preclude_last_level_data_seconds "
@@ -517,6 +541,7 @@ SuperVersion::~SuperVersion() {
   for (auto td : to_delete) {
     delete td;
   }
+  delete view_base_to_delete;
 }
 
 SuperVersion* SuperVersion::Ref() {
@@ -533,11 +558,23 @@ bool SuperVersion::Unref() {
 
 void SuperVersion::Cleanup() {
   assert(refs.load(std::memory_order_relaxed) == 0);
+  // Release the base of a view first. The view still holds its column family
+  // reference, so the base's cleanup cannot free the column family.
+  if (view_base != nullptr) {
+    if (view_base->Unref()) {
+      view_base->Cleanup();
+      view_base_to_delete = view_base;
+    }
+    view_base = nullptr;
+  }
   // Since this SuperVersion object is being deleted,
   // decrement reference to the immutable MemtableList
-  // this SV object was pointing to.
-  imm->Unref(&to_delete);
-  ReadOnlyMemTable* m = mem->Unref();
+  // this SV object was pointing to. A replaced Version view has no memtable
+  // (see is_replaced_version_view).
+  if (imm != nullptr) {
+    imm->Unref(&to_delete);
+  }
+  ReadOnlyMemTable* m = mem != nullptr ? mem->Unref() : nullptr;
   if (m != nullptr) {
     auto* memory_usage = current->cfd()->imm()->current_memory_usage();
     assert(*memory_usage >= m->ApproximateMemoryUsage());
@@ -559,8 +596,12 @@ void SuperVersion::Init(
   full_history_ts_low = cfd->GetFullHistoryTsLow();
   seqno_to_time_mapping = std::move(new_seqno_to_time_mapping);
   cfd->Ref();
-  mem->Ref();
-  imm->Ref();
+  // A replaced Version view has no memtable (see is_replaced_version_view).
+  assert((mem == nullptr) == (imm == nullptr));
+  if (mem != nullptr) {
+    mem->Ref();
+    imm->Ref();
+  }
   current->Ref();
   refs.store(1, std::memory_order_relaxed);
 
@@ -612,7 +653,8 @@ ColumnFamilyData::ColumnFamilyData(
     const FileOptions* file_options, ColumnFamilySet* column_family_set,
     BlockCacheTracer* const block_cache_tracer,
     const std::shared_ptr<IOTracer>& io_tracer, const std::string& db_id,
-    const std::string& db_session_id, bool read_only, bool fast_sst_open)
+    const std::string& db_session_id, bool read_only,
+    bool options_are_sanitized, bool fast_sst_open)
     : id_(id),
       name_(name),
       dummy_versions_(_dummy_versions),
@@ -622,11 +664,16 @@ ColumnFamilyData::ColumnFamilyData(
       dropped_(false),
       flush_skip_reschedule_(false),
       internal_comparator_(cf_options.comparator),
-      initial_cf_options_(SanitizeCfOptions(db_options, read_only, cf_options)),
+      initial_cf_options_(
+          options_are_sanitized
+              ? cf_options
+              : SanitizeCfOptions(db_options, read_only, cf_options)),
       ioptions_(db_options, initial_cf_options_),
       mutable_cf_options_(initial_cf_options_),
       is_delete_range_supported_(
           cf_options.table_factory->IsDeleteRangeSupported()),
+      is_table_builder_supported_(
+          cf_options.table_factory->IsTableBuilderSupported()),
       write_buffer_manager_(write_buffer_manager),
       mem_(nullptr),
       imm_(ioptions_.min_write_buffer_number_to_merge,
@@ -672,7 +719,7 @@ ColumnFamilyData::ColumnFamilyData(
         new InternalStats(ioptions_.num_levels, ioptions_.clock, this));
     table_cache_.reset(new TableCache(ioptions_, file_options, _table_cache,
                                       block_cache_tracer, io_tracer,
-                                      db_session_id, fast_sst_open));
+                                      db_session_id, fast_sst_open, name_));
     blob_file_cache_.reset(
         new BlobFileCache(_table_cache, &ioptions(), soptions(), id_,
                           internal_stats_->GetBlobFileReadHist(), io_tracer));
@@ -732,10 +779,11 @@ ColumnFamilyData::ColumnFamilyData(
       // TODO(hx235): Add a `ConcurrentCacheReservationManager` at DB scope
       // responsible for reservation of `ObsoleteFileInfo` so that we can keep
       // this `file_metadata_cache_res_mgr_` nonconcurrent
-      file_metadata_cache_res_mgr_.reset(new ConcurrentCacheReservationManager(
-          std::make_shared<
-              CacheReservationManagerImpl<CacheEntryRole::kFileMetadata>>(
-              bbto->block_cache)));
+      file_metadata_cache_res_mgr_ =
+          std::make_shared<ConcurrentCacheReservationManager>(
+              std::make_shared<
+                  CacheReservationManagerImpl<CacheEntryRole::kFileMetadata>>(
+                  bbto->block_cache));
     }
   }
 }
@@ -756,6 +804,9 @@ ColumnFamilyData::~ColumnFamilyData() {
     column_family_set_->RemoveColumnFamily(this);
   }
 
+  // DBImpl drops the entries when no snapshot needs them and at close. This
+  // covers a column family that is freed before either happens.
+  DropAllReplacedVersions();
   if (current_ != nullptr) {
     current_->Unref();
   }
@@ -801,6 +852,107 @@ void ColumnFamilyData::SetBlobPartitionManager(
   blob_partition_manager_ = std::move(mgr);
 }
 
+void ColumnFamilyData::UpdateMaxReplacedCutoff() {
+  const SequenceNumber max_cutoff =
+      replaced_versions_.empty() ? 0 : replaced_versions_.back().cutoff;
+  max_replaced_cutoff_.store(max_cutoff, std::memory_order_release);
+  conflict_cutoff_.store(std::max(max_cutoff, last_published_cutoff_),
+                         std::memory_order_release);
+}
+
+void ColumnFamilyData::AddReplacedVersion(SequenceNumber cutoff,
+                                          Version* version) {
+  // Each replacement reserves a new cutoff above all earlier ones.
+  assert(replaced_versions_.empty() ||
+         replaced_versions_.back().cutoff < cutoff);
+  version->Ref();
+  replaced_versions_.push_back({cutoff, version, /*pending=*/true});
+  UpdateMaxReplacedCutoff();
+}
+
+void ColumnFamilyData::RemoveReplacedVersion(SequenceNumber cutoff) {
+  assert(!replaced_versions_.empty());
+  assert(replaced_versions_.back().cutoff == cutoff);
+  assert(replaced_versions_.back().pending);
+  (void)cutoff;
+  replaced_versions_.back().version->Unref();
+  replaced_versions_.pop_back();
+  UpdateMaxReplacedCutoff();
+}
+
+void ColumnFamilyData::PublishReplacedVersion(SequenceNumber cutoff) {
+  assert(!replaced_versions_.empty());
+  assert(replaced_versions_.back().cutoff == cutoff);
+  replaced_versions_.back().pending = false;
+  last_published_cutoff_ = cutoff;
+}
+
+void ColumnFamilyData::DropUnusedReplacedVersions(
+    const std::vector<SequenceNumber>& snapshots) {
+  // An entry serves the snapshots in [previous cutoff, cutoff). Decide for
+  // every entry before removing any, so each interval uses the original
+  // previous cutoff.
+  std::vector<bool> keep(replaced_versions_.size());
+  SequenceNumber lower = 0;
+  for (size_t i = 0; i < replaced_versions_.size(); ++i) {
+    const ReplacedVersion& entry = replaced_versions_[i];
+    std::vector<SequenceNumber>::const_iterator it =
+        std::lower_bound(snapshots.begin(), snapshots.end(), lower);
+    keep[i] = entry.pending || (it != snapshots.end() && *it < entry.cutoff);
+    lower = entry.cutoff;
+  }
+  size_t out = 0;
+  for (size_t i = 0; i < replaced_versions_.size(); ++i) {
+    if (keep[i]) {
+      replaced_versions_[out++] = replaced_versions_[i];
+    } else {
+      replaced_versions_[i].version->Unref();
+    }
+  }
+  replaced_versions_.resize(out);
+  UpdateMaxReplacedCutoff();
+}
+
+void ColumnFamilyData::DropAllReplacedVersions() {
+  for (const ReplacedVersion& entry : replaced_versions_) {
+    entry.version->Unref();
+  }
+  replaced_versions_.clear();
+  UpdateMaxReplacedCutoff();
+}
+
+SuperVersion* ColumnFamilyData::NewReplacedVersionView(SequenceNumber read_seq,
+                                                       SuperVersion* base_sv) {
+  assert(!base_sv->is_replaced_version_view);
+  std::vector<ReplacedVersion>::iterator it = std::upper_bound(
+      replaced_versions_.begin(), replaced_versions_.end(), read_seq,
+      [](SequenceNumber seq, const ReplacedVersion& entry) {
+        return seq < entry.cutoff;
+      });
+  if (it == replaced_versions_.end()) {
+    return nullptr;
+  }
+  // The prefix extractor comes from the replaced Version, so DBIter and the
+  // Version's iterators use the same one, as for an iterator created before a
+  // later SetOptions(). The other options, the seqno-to-time mapping and the
+  // number come from the caller's SuperVersion, not from super_version_: a
+  // dropped column family with no handle left has no installed SuperVersion.
+  // SuperVersion::Init() checks that the options and the mapping agree on
+  // time tracking.
+  auto* view = new SuperVersion();
+  view->mutable_cf_options = base_sv->mutable_cf_options;
+  view->mutable_cf_options.prefix_extractor =
+      it->version->GetMutableCFOptions().prefix_extractor;
+  view->Init(this, /*new_mem=*/nullptr, /*new_imm=*/nullptr, it->version,
+             base_sv->seqno_to_time_mapping);
+  // The caller's number keeps iterator auto-refresh from rebuilding the
+  // iterator on every operation.
+  view->version_number = base_sv->version_number;
+  view->is_replaced_version_view = true;
+  view->view_base = base_sv->Ref();
+  return view;
+}
+
 bool ColumnFamilyData::UnrefAndTryDelete() {
   int old_refs = refs_.fetch_sub(1);
   assert(old_refs > 0);
@@ -834,6 +986,11 @@ void ColumnFamilyData::SetDropped() {
   // can't drop default CF
   assert(id_ != 0);
   dropped_ = true;
+  // A tracker can still contain accounting published while a different WBM
+  // policy was active. Cleanup therefore cannot depend on the current policy.
+  if (mem_ != nullptr) {
+    mem_->StopWBMTracking();
+  }
   write_controller_token_.reset();
 
   // remove from column_family_set
@@ -848,7 +1005,8 @@ uint64_t ColumnFamilyData::OldestLogToKeep() {
   auto current_log = GetLogNumber();
 
   if (allow_2pc_) {
-    auto imm_prep_log = imm()->PrecomputeMinLogContainingPrepSection();
+    auto imm_prep_log = imm()->PrecomputeMinLogContainingPrepSection(
+        /*newest_committed_memtables=*/{});
     auto mem_prep_log = mem()->GetMinLogContainingPrepSection();
 
     if (imm_prep_log > 0 && imm_prep_log < current_log) {
@@ -1012,13 +1170,16 @@ ColumnFamilyData::GetWriteStallConditionAndCause(
     int num_unflushed_memtables, int num_l0_files,
     uint64_t num_compaction_needed_bytes,
     const MutableCFOptions& mutable_cf_options,
-    const ImmutableCFOptions& immutable_cf_options) {
+    const ImmutableCFOptions& immutable_cf_options,
+    bool table_builder_supported) {
+  const bool auto_compactions =
+      table_builder_supported && !mutable_cf_options.disable_auto_compactions;
   if (num_unflushed_memtables >= mutable_cf_options.max_write_buffer_number) {
     return {WriteStallCondition::kStopped, WriteStallCause::kMemtableLimit};
-  } else if (!mutable_cf_options.disable_auto_compactions &&
+  } else if (auto_compactions &&
              num_l0_files >= mutable_cf_options.level0_stop_writes_trigger) {
     return {WriteStallCondition::kStopped, WriteStallCause::kL0FileCountLimit};
-  } else if (!mutable_cf_options.disable_auto_compactions &&
+  } else if (auto_compactions &&
              mutable_cf_options.hard_pending_compaction_bytes_limit > 0 &&
              num_compaction_needed_bytes >=
                  mutable_cf_options.hard_pending_compaction_bytes_limit) {
@@ -1030,12 +1191,12 @@ ColumnFamilyData::GetWriteStallConditionAndCause(
              num_unflushed_memtables - 1 >=
                  immutable_cf_options.min_write_buffer_number_to_merge) {
     return {WriteStallCondition::kDelayed, WriteStallCause::kMemtableLimit};
-  } else if (!mutable_cf_options.disable_auto_compactions &&
+  } else if (auto_compactions &&
              mutable_cf_options.level0_slowdown_writes_trigger >= 0 &&
              num_l0_files >=
                  mutable_cf_options.level0_slowdown_writes_trigger) {
     return {WriteStallCondition::kDelayed, WriteStallCause::kL0FileCountLimit};
-  } else if (!mutable_cf_options.disable_auto_compactions &&
+  } else if (auto_compactions &&
              mutable_cf_options.soft_pending_compaction_bytes_limit > 0 &&
              num_compaction_needed_bytes >=
                  mutable_cf_options.soft_pending_compaction_bytes_limit) {
@@ -1057,7 +1218,7 @@ WriteStallCondition ColumnFamilyData::RecalculateWriteStallConditions(
     auto write_stall_condition_and_cause = GetWriteStallConditionAndCause(
         imm()->NumNotFlushed(), vstorage->l0_delay_trigger_count(),
         vstorage->estimated_compaction_needed_bytes(), mutable_cf_options,
-        ioptions());
+        ioptions(), is_table_builder_supported_);
     write_stall_condition = write_stall_condition_and_cause.first;
     auto write_stall_cause = write_stall_condition_and_cause.second;
 
@@ -1246,7 +1407,10 @@ uint64_t ColumnFamilyData::GetLiveSstFilesSize() const {
 MemTable* ColumnFamilyData::ConstructNewMemtable(
     const MutableCFOptions& mutable_cf_options, SequenceNumber earliest_seq) {
   return new MemTable(internal_comparator_, ioptions_, mutable_cf_options,
-                      write_buffer_manager_, earliest_seq, id_);
+                      write_buffer_manager_, earliest_seq, id_,
+                      column_family_set_ != nullptr
+                          ? column_family_set_->flush_initiator()
+                          : nullptr);
 }
 
 void ColumnFamilyData::CreateNewMemtable(SequenceNumber earliest_seq) {
@@ -1260,7 +1424,8 @@ void ColumnFamilyData::CreateNewMemtable(SequenceNumber earliest_seq) {
 }
 
 bool ColumnFamilyData::NeedsCompaction() const {
-  return !mutable_cf_options_.disable_auto_compactions &&
+  return is_table_builder_supported_ &&
+         !mutable_cf_options_.disable_auto_compactions &&
          compaction_picker_->NeedsCompaction(current_->storage_info());
 }
 
@@ -1281,15 +1446,15 @@ Compaction* ColumnFamilyData::PickCompaction(
 }
 
 bool ColumnFamilyData::RangeOverlapWithCompaction(
-    const Slice& smallest_user_key, const Slice& largest_user_key,
-    int level) const {
+    const Slice& smallest_user_key, const Slice& largest_user_key, int level,
+    bool range_limit_exclusive) const {
   return compaction_picker_->RangeOverlapWithCompaction(
-      smallest_user_key, largest_user_key, level);
+      smallest_user_key, largest_user_key, level, range_limit_exclusive);
 }
 
 Status ColumnFamilyData::RangesOverlapWithMemtables(
     const autovector<UserKeyRange>& ranges, SuperVersion* super_version,
-    bool allow_data_in_errors, bool* overlap) {
+    bool allow_data_in_errors, bool* overlap, bool range_limit_exclusive) {
   assert(overlap != nullptr);
   *overlap = false;
   // Create an InternalIterator over all unflushed memtables
@@ -1309,8 +1474,11 @@ Status ColumnFamilyData::RangesOverlapWithMemtables(
 
   auto read_seq = super_version->current->version_set()->LastSequence();
   ReadRangeDelAggregator range_del_agg(&internal_comparator_, read_seq);
+  // Set refresh_if_lagging to true because overlap checks need every range
+  // tombstone, including conversions missing from the cache.
   auto* active_range_del_iter = super_version->mem->NewRangeTombstoneIterator(
-      read_opts, read_seq, false /* immutable_memtable */);
+      read_opts, read_seq, false /* immutable_memtable */,
+      true /* refresh_if_lagging */);
   range_del_agg.AddTombstones(
       std::unique_ptr<FragmentedRangeTombstoneIterator>(active_range_del_iter));
   Status status;
@@ -1334,12 +1502,15 @@ Status ColumnFamilyData::RangesOverlapWithMemtables(
     }
 
     if (status.ok()) {
+      const int limit_cmp = memtable_iter->Valid()
+                                ? ucmp->CompareWithoutTimestamp(
+                                      seek_result.user_key, ranges[i].limit)
+                                : 1;
       if (memtable_iter->Valid() &&
-          ucmp->CompareWithoutTimestamp(seek_result.user_key,
-                                        ranges[i].limit) <= 0) {
+          (range_limit_exclusive ? limit_cmp < 0 : limit_cmp <= 0)) {
         *overlap = true;
-      } else if (range_del_agg.IsRangeOverlapped(ranges[i].start,
-                                                 ranges[i].limit)) {
+      } else if (range_del_agg.IsRangeOverlapped(
+                     ranges[i].start, ranges[i].limit, range_limit_exclusive)) {
         *overlap = true;
       }
     }
@@ -1371,6 +1542,8 @@ Compaction* ColumnFamilyData::CompactRange(
 
 SuperVersion* ColumnFamilyData::GetReferencedSuperVersion(DBImpl* db) {
   SuperVersion* sv = GetThreadLocalSuperVersion(db);
+  TEST_SYNC_POINT_CALLBACK(
+      "ColumnFamilyData::GetReferencedSuperVersion:ThreadLocalInUse", this);
   sv->Ref();
   if (!ReturnThreadLocalSuperVersion(sv)) {
     // This Unref() corresponds to the Ref() in GetThreadLocalSuperVersion()
@@ -1414,6 +1587,8 @@ SuperVersion* ColumnFamilyData::GetThreadLocalSuperVersion(DBImpl* db) {
 
 bool ColumnFamilyData::ReturnThreadLocalSuperVersion(SuperVersion* sv) {
   assert(sv != nullptr);
+  // A replaced Version view must never be cached in the thread-local slot.
+  assert(!sv->is_replaced_version_view);
   // Put the SuperVersion back
   void* expected = SuperVersion::kSVInUse;
   if (local_sv_->CompareAndSwap(static_cast<void*>(sv), expected)) {
@@ -1438,6 +1613,10 @@ void ColumnFamilyData::InstallSuperVersion(
 
   SuperVersion* new_superversion = sv_context->new_superversion.release();
   new_superversion->mutable_cf_options = GetLatestMutableCFOptions();
+  // A replacement memtable can be constructed with an older options copy.
+  mem_->SetRangeTombstoneConversionCacheInvalidationThreshold(
+      new_superversion->mutable_cf_options
+          .range_tombstone_conversion_cache_invalidation_threshold);
   new_superversion->Init(this, mem_, imm_.current(), current_,
                          new_seqno_to_time_mapping.has_value()
                              ? std::move(new_seqno_to_time_mapping.value())
@@ -1518,26 +1697,18 @@ Status ColumnFamilyData::ValidateOptions(
   if (s.ok()) {
     s = CheckCFPathsSupported(db_options, cf_options);
   }
+  if (s.ok() && cf_options.memtable_factory != nullptr) {
+    s = cf_options.memtable_factory->ValidateOptions(db_options, cf_options);
+  }
   if (!s.ok()) {
     return s;
   }
 
-  if (cf_options.ttl > 0 && cf_options.ttl != kDefaultTtl) {
-    if (!cf_options.table_factory->IsInstanceOf(
-            TableFactory::kBlockBasedTableName())) {
-      return Status::NotSupported(
-          "TTL is only supported in Block-Based Table format. ");
-    }
-  }
-
-  if (cf_options.periodic_compaction_seconds > 0 &&
-      cf_options.periodic_compaction_seconds != kDefaultPeriodicCompSecs) {
-    if (!cf_options.table_factory->IsInstanceOf(
-            TableFactory::kBlockBasedTableName())) {
-      return Status::NotSupported(
-          "Periodic Compaction is only supported in "
-          "Block-Based Table format. ");
-    }
+  if (!cf_options.table_factory->IsTableBuilderSupported() &&
+      !cf_options.disallow_memtable_writes) {
+    return Status::InvalidArgument(
+        "A table factory that cannot build tables requires "
+        "disallow_memtable_writes");
   }
 
   const auto* ucmp = cf_options.comparator;
@@ -1606,6 +1777,14 @@ Status ColumnFamilyData::ValidateOptions(
           "The garbage ratio threshold for forcing blob garbage collection "
           "should be in the range [0.0, 1.0].");
     }
+  }
+
+  // A run of one point tombstone gains nothing from a conversion, and it can
+  // end at its own key, which gives an empty range (see
+  // min_tombstones_for_range_conversion in advanced_options.h).
+  if (cf_options.min_tombstones_for_range_conversion == 1) {
+    return Status::InvalidArgument(
+        "min_tombstones_for_range_conversion must be 0 (off) or at least 2");
   }
 
   if (cf_options.read_triggered_compaction_threshold < 0.0 ||
@@ -1719,11 +1898,38 @@ Status ColumnFamilyData::SetOptions(
     // ValidateOptions().
     s = ValidateOptions(db_opts, cf_opts);
   }
+  // A switch to another table format can break a running column family:
+  // existing files are opened with the new factory, and settings derived from
+  // the old one are not updated. For compatibility, only reject a switch to a
+  // non-block-based factory with a different Name() while ttl or
+  // periodic_compaction_seconds is nonzero. Some applications switch with
+  // both options at 0.
+  if (s.ok() && cf_opts.table_factory != mutable_cf_options_.table_factory &&
+      (cf_opts.ttl > 0 || cf_opts.periodic_compaction_seconds > 0) &&
+      !cf_opts.table_factory->IsInstanceOf(
+          TableFactory::kBlockBasedTableName()) &&
+      strcmp(cf_opts.table_factory->Name(),
+             mutable_cf_options_.table_factory->Name()) != 0) {
+    s = Status::NotSupported(
+        "Cannot switch to a non-block-based table factory while ttl or "
+        "periodic compaction is enabled");
+  }
   if (s.ok()) {
     mutable_cf_options_ = MutableCFOptions(cf_opts);
     mutable_cf_options_.RefreshDerivedOptions(ioptions_);
+    options_install_pending_ = true;
   }
   return s;
+}
+
+bool ColumnFamilyData::SetOptionsIsNoOp(
+    const DBOptions& db_opts,
+    const std::unordered_map<std::string, std::string>& options_map) const {
+  // SetOptions() validates the resulting options, so a request that changes
+  // nothing must pass the same check to return the same status.
+  return !IsDropped() && !options_install_pending_ &&
+         MutableCFOptionsUnchangedByMap(mutable_cf_options_, options_map) &&
+         ValidateOptions(db_opts, GetLatestCFOptions()).ok();
 }
 
 Status ColumnFamilyData::AddDirectories(
@@ -1826,7 +2032,7 @@ ColumnFamilySet::ColumnFamilySet(
           ColumnFamilyData::kDummyColumnFamilyDataId, "", nullptr, nullptr,
           nullptr, ColumnFamilyOptions(), *db_options, &file_options_, nullptr,
           block_cache_tracer, io_tracer, db_id, db_session_id,
-          /*read_only*/ true)),
+          /*read_only=*/true, /*options_are_sanitized=*/false)),
       default_cfd_cache_(nullptr),
       db_name_(dbname),
       db_options_(db_options),
@@ -1896,15 +2102,112 @@ size_t ColumnFamilySet::NumberOfColumnFamilies() const {
   return column_families_.size();
 }
 
+void ColumnFamilySet::RefreshFlushableMemAccounting() {
+  if (flush_initiator_ == nullptr || write_buffer_manager_ == nullptr ||
+      !write_buffer_manager_->ShouldTrackFlushInitiator()) {
+    return;
+  }
+
+  if (bulk_flushable_mem_accounting_depth_ > 0) {
+    bulk_flushable_mem_accounting_dirty_ = true;
+    flush_initiator_->InvalidateLargestFlushableCFMem();
+    return;
+  }
+
+  // Keep candidate readers from consuming a mixture of the previous snapshot
+  // and the values published by this rebuild.
+  flush_initiator_->InvalidateLargestFlushableCFMem();
+  constexpr int kMaxRefreshAttempts = 3;
+  for (int attempt = 0; attempt < kMaxRefreshAttempts; ++attempt) {
+    const uint64_t update_seq =
+        flush_initiator_->GetFlushableMemUpdateSequence();
+    bool has_mutable_mem = false;
+    bool has_ineligible_cf = false;
+    size_t largest = 0;
+    size_t waiting_immutable_mem = 0;
+    for (auto cfd : *this) {
+      if (cfd->IsDropped() || !cfd->initialized()) {
+        continue;
+      }
+      const bool mutable_not_empty = !cfd->mem()->IsEmpty();
+      if (mutable_not_empty) {
+        cfd->mem()->RefreshWBMTracking();
+      }
+      const bool has_mutable =
+          mutable_not_empty && cfd->mem()->IsWBMTrackingActive();
+      has_mutable_mem = has_mutable_mem || has_mutable;
+      if (flush_initiator_->UsesTotalMutableMem()) {
+        waiting_immutable_mem +=
+            cfd->imm()->WBMTrackedUnstartedMemTablesMemoryUsage();
+        continue;
+      }
+      if (cfd->imm()->IsFlushPendingOrRunning()) {
+        has_ineligible_cf = true;
+        continue;
+      }
+      const size_t mutable_mem =
+          has_mutable ? cfd->mem()->WBMTrackedMemoryUsage() : 0;
+      const size_t immutable_mem =
+          cfd->imm()->WBMTrackedUnflushedMemTablesMemoryUsage();
+      waiting_immutable_mem += immutable_mem;
+      largest = std::max(largest, mutable_mem + immutable_mem);
+    }
+    if (flush_initiator_->UsesTotalMutableMem()) {
+      flush_initiator_->SetHasIneligibleCF(false);
+      flush_initiator_->SetHasFlushableCF(has_mutable_mem ||
+                                          waiting_immutable_mem > 0);
+      if (flush_initiator_->TrySetLargestFlushableCFMem(
+              0, waiting_immutable_mem, update_seq)) {
+        write_buffer_manager_->NotifyFlushInitiatorChanged();
+        return;
+      }
+      continue;
+    }
+    flush_initiator_->SetHasIneligibleCF(has_ineligible_cf);
+    flush_initiator_->SetHasFlushableCF(largest > 0);
+    if (flush_initiator_->TrySetLargestFlushableCFMem(
+            largest, waiting_immutable_mem, update_seq)) {
+      write_buffer_manager_->NotifyFlushInitiatorChanged();
+      return;
+    }
+  }
+  flush_initiator_->InvalidateLargestFlushableCFMem();
+}
+
+void ColumnFamilySet::BeginBulkFlushableMemAccountingUpdate() {
+  ++bulk_flushable_mem_accounting_depth_;
+  if (bulk_flushable_mem_accounting_depth_ == 1) {
+    bulk_flushable_mem_accounting_dirty_ = true;
+    if (flush_initiator_ != nullptr && write_buffer_manager_ != nullptr &&
+        write_buffer_manager_->ShouldTrackFlushInitiator()) {
+      flush_initiator_->InvalidateLargestFlushableCFMem();
+      write_buffer_manager_->NotifyFlushInitiatorChanged();
+    }
+  }
+}
+
+void ColumnFamilySet::EndBulkFlushableMemAccountingUpdate() {
+  assert(bulk_flushable_mem_accounting_depth_ > 0);
+  --bulk_flushable_mem_accounting_depth_;
+  if (bulk_flushable_mem_accounting_depth_ == 0 &&
+      bulk_flushable_mem_accounting_dirty_) {
+    bulk_flushable_mem_accounting_dirty_ = false;
+    TEST_SYNC_POINT(
+        "ColumnFamilySet::EndBulkFlushableMemAccountingUpdate:Refresh");
+    RefreshFlushableMemAccounting();
+  }
+}
+
 // under a DB mutex AND write thread
 ColumnFamilyData* ColumnFamilySet::CreateColumnFamily(
     const std::string& name, uint32_t id, Version* dummy_versions,
-    const ColumnFamilyOptions& options, bool read_only) {
+    const ColumnFamilyOptions& options, bool read_only,
+    bool options_are_sanitized) {
   assert(column_families_.find(name) == column_families_.end());
   ColumnFamilyData* new_cfd = new ColumnFamilyData(
       id, name, dummy_versions, table_cache_, write_buffer_manager_, options,
       *db_options_, &file_options_, this, block_cache_tracer_, io_tracer_,
-      db_id_, db_session_id_, read_only, fast_sst_open_);
+      db_id_, db_session_id_, read_only, options_are_sanitized, fast_sst_open_);
   column_families_.insert({name, id});
   column_family_data_.insert({id, new_cfd});
   auto ucmp = new_cfd->user_comparator();
@@ -1936,6 +2239,15 @@ void ColumnFamilySet::RemoveColumnFamily(ColumnFamilyData* cfd) {
   column_families_.erase(cfd->GetName());
   running_ts_sz_.erase(cf_id);
   ts_sz_for_record_.erase(cf_id);
+  if (bulk_flushable_mem_accounting_depth_ > 0) {
+    bulk_flushable_mem_accounting_dirty_ = true;
+    if (flush_initiator_ != nullptr) {
+      flush_initiator_->InvalidateLargestFlushableCFMem();
+    }
+    return;
+  }
+  TEST_SYNC_POINT("ColumnFamilySet::RemoveColumnFamily:Refresh");
+  RefreshFlushableMemAccounting();
 }
 
 // under a DB mutex OR from a write thread

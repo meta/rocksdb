@@ -5,16 +5,35 @@
 
 #pragma once
 
+#include <cassert>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <set>
+#include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "file/random_access_file_reader.h"
 #include "file/writable_file_writer.h"
+#include "rocksdb/advanced_cache.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/secondary_cache.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/table.h"
 #include "rocksdb/utilities/cache_dump_load.h"
 #include "table/block_based/block.h"
 #include "table/block_based/block_type.h"
 #include "table/block_based/cachable_entry.h"
 #include "table/block_based/parsed_full_filter_block.h"
 #include "table/block_based/reader_common.h"
+#include "util/coding.h"
 #include "util/hash_containers.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -62,21 +81,21 @@ struct DumpUnitMeta {
 struct DumpUnit {
   // The timestamp when the block is identified, copied, and dumped from block
   // cache
-  uint64_t timestamp;
+  uint64_t timestamp = 0;
   // The type of the block
-  CacheDumpUnitType type;
+  CacheDumpUnitType type = CacheDumpUnitType::kBlockTypeMax;
   // The key of this block when the block is referenced by this Cache
   Slice key;
   // The block size
-  size_t value_len;
+  size_t value_len = 0;
   // The Crc32c checksum of the block
-  uint32_t value_checksum;
+  uint32_t value_checksum = 0;
   // Pointer to the block. Note that, in the dump process, it points to a memory
   // buffer copied from cache block. The buffer is freed when we process the
   // next block. In the load process, we use an std::string to store the
   // serialized dump_unit read from the reader. So it points to the memory
   // address of the begin of the block in this string.
-  void* value;
+  void* value = nullptr;
 
   DumpUnit() { reset(); }
 
@@ -99,7 +118,12 @@ class CacheDumperImpl : public CacheDumper {
       : options_(dump_options), cache_(cache), writer_(std::move(writer)) {
     dumped_size_bytes_ = 0;
   }
-  ~CacheDumperImpl() { writer_.reset(); }
+  // No copying allowed
+  CacheDumperImpl(const CacheDumperImpl&) = delete;
+  CacheDumperImpl& operator=(const CacheDumperImpl&) = delete;
+  CacheDumperImpl(CacheDumperImpl&&) = delete;
+  CacheDumperImpl& operator=(CacheDumperImpl&&) = delete;
+  ~CacheDumperImpl() override { writer_.reset(); }
   Status SetDumpFilter(const std::vector<DB*>& db_list) override;
   IOStatus DumpCacheEntriesToWriter() override;
 
@@ -116,15 +140,15 @@ class CacheDumperImpl : public CacheDumper {
   CacheDumpOptions options_;
   std::shared_ptr<Cache> cache_;
   std::unique_ptr<CacheDumpWriter> writer_;
-  SystemClock* clock_;
-  uint32_t sequence_num_;
+  SystemClock* clock_ = nullptr;
+  uint32_t sequence_num_ = 0;
   // The cache key prefix filter. Currently, we use db_session_id as the prefix,
   // so using std::set to store the prefixes as filter is enough. Further
   // improvement can be applied like BloomFilter or others to speedup the
   // filtering.
   std::set<std::string> prefix_filter_;
   // Deadline for dumper in microseconds.
-  std::chrono::microseconds deadline_;
+  std::chrono::microseconds deadline_{};
   uint64_t dumped_size_bytes_;
   // dump all keys of cache if user doesn't call SetDumpFilter
   bool dump_all_keys_ = true;
@@ -140,7 +164,7 @@ class CacheDumpedLoaderImpl : public CacheDumpedLoader {
       : options_(dump_options),
         secondary_cache_(secondary_cache),
         reader_(std::move(reader)) {}
-  ~CacheDumpedLoaderImpl() {}
+  ~CacheDumpedLoaderImpl() override = default;
   IOStatus RestoreCacheEntriesToSecondaryCache() override;
 
  private:
@@ -162,7 +186,15 @@ class ToFileCacheDumpWriter : public CacheDumpWriter {
       std::unique_ptr<WritableFileWriter>&& file_writer)
       : file_writer_(std::move(file_writer)) {}
 
-  ~ToFileCacheDumpWriter() { Close().PermitUncheckedError(); }
+  // No copying allowed
+  ToFileCacheDumpWriter(const ToFileCacheDumpWriter&) = delete;
+  ToFileCacheDumpWriter& operator=(const ToFileCacheDumpWriter&) = delete;
+  ToFileCacheDumpWriter(ToFileCacheDumpWriter&&) = delete;
+  ToFileCacheDumpWriter& operator=(ToFileCacheDumpWriter&&) = delete;
+
+  ~ToFileCacheDumpWriter() override {
+    ToFileCacheDumpWriter::Close().PermitUncheckedError();
+  }
 
   // Write the serialized metadata to the file
   IOStatus WriteMetadata(const Slice& metadata) override {
@@ -170,11 +202,11 @@ class ToFileCacheDumpWriter : public CacheDumpWriter {
     std::string prefix;
     PutFixed32(&prefix, static_cast<uint32_t>(metadata.size()));
     const IOOptions opts;
-    IOStatus io_s = file_writer_->Append(opts, Slice(prefix));
+    IOStatus io_s = file_writer_->Append(Slice(prefix), opts);
     if (!io_s.ok()) {
       return io_s;
     }
-    io_s = file_writer_->Append(opts, metadata);
+    io_s = file_writer_->Append(metadata, opts);
     return io_s;
   }
 
@@ -184,11 +216,11 @@ class ToFileCacheDumpWriter : public CacheDumpWriter {
     std::string prefix;
     PutFixed32(&prefix, static_cast<uint32_t>(data.size()));
     const IOOptions opts;
-    IOStatus io_s = file_writer_->Append(opts, Slice(prefix));
+    IOStatus io_s = file_writer_->Append(Slice(prefix), opts);
     if (!io_s.ok()) {
       return io_s;
     }
-    io_s = file_writer_->Append(opts, data);
+    io_s = file_writer_->Append(data, opts);
     return io_s;
   }
 
@@ -196,7 +228,7 @@ class ToFileCacheDumpWriter : public CacheDumpWriter {
   IOStatus Close() override {
     IOStatus io_s;
     if (file_writer_ != nullptr && !file_writer_->seen_error()) {
-      io_s = file_writer_->Sync(IOOptions(), false /* use_fsync */);
+      io_s = file_writer_->Sync(IOOptions());
     }
     file_writer_.reset();
     return io_s;
@@ -217,7 +249,13 @@ class FromFileCacheDumpReader : public CacheDumpReader {
         offset_(0),
         buffer_(new char[kDumpReaderBufferSize]) {}
 
-  ~FromFileCacheDumpReader() { delete[] buffer_; }
+  // No copying allowed
+  FromFileCacheDumpReader(const FromFileCacheDumpReader&) = delete;
+  FromFileCacheDumpReader& operator=(const FromFileCacheDumpReader&) = delete;
+  FromFileCacheDumpReader(FromFileCacheDumpReader&&) = delete;
+  FromFileCacheDumpReader& operator=(FromFileCacheDumpReader&&) = delete;
+
+  ~FromFileCacheDumpReader() override { delete[] buffer_; }
 
   IOStatus ReadMetadata(std::string* metadata) override {
     uint32_t metadata_len = 0;
@@ -261,7 +299,7 @@ class FromFileCacheDumpReader : public CacheDumpReader {
                                : bytes_to_read;
 
     while (to_read > 0) {
-      io_s = file_reader_->Read(IOOptions(), offset_, to_read, &result_,
+      io_s = file_reader_->Read(offset_, to_read, IOOptions(), &result_,
                                 buffer_, nullptr);
       if (!io_s.ok()) {
         return io_s;

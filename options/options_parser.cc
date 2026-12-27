@@ -5,24 +5,34 @@
 
 #include "options/options_parser.h"
 
+#include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <map>
+#include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
+#include "env/mock_env.h"
 #include "file/file_util.h"
 #include "file/line_file_reader.h"
 #include "file/writable_file_writer.h"
-#include "options/cf_options.h"
-#include "options/db_options.h"
 #include "options/options_helper.h"
-#include "port/port.h"
+#include "rocksdb/configurable.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
-#include "rocksdb/utilities/options_type.h"
+#include "rocksdb/env.h"
+#include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
+#include "rocksdb/listener.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/table.h"
+#include "rocksdb/version.h"
 #include "test_util/sync_point.h"
-#include "util/cast_util.h"
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -35,11 +45,7 @@ static const std::string option_file_header =
     "#\n"
     "\n";
 
-Status PersistRocksDBOptions(const WriteOptions& write_options,
-                             const DBOptions& db_opt,
-                             const std::vector<std::string>& cf_names,
-                             const std::vector<ColumnFamilyOptions>& cf_opts,
-                             const std::string& file_name, FileSystem* fs) {
+ConfigOptions OptionsFileConfigOptions(const DBOptions& db_opt) {
   ConfigOptions
       config_options;  // Use default for escaped(true) and check (exact)
   config_options.delimiter = "\n  ";
@@ -49,8 +55,95 @@ Status PersistRocksDBOptions(const WriteOptions& write_options,
   if (db_opt.log_readahead_size > 0) {
     config_options.file_readahead_size = db_opt.log_readahead_size;
   }
-  return PersistRocksDBOptions(write_options, config_options, db_opt, cf_names,
-                               cf_opts, file_name, fs);
+  return config_options;
+}
+
+Status PersistRocksDBOptions(const WriteOptions& write_options,
+                             const DBOptions& db_opt,
+                             const std::vector<std::string>& cf_names,
+                             const std::vector<ColumnFamilyOptions>& cf_opts,
+                             const std::string& file_name, FileSystem* fs) {
+  return PersistRocksDBOptions(write_options, OptionsFileConfigOptions(db_opt),
+                               db_opt, cf_names, cf_opts, file_name, fs);
+}
+
+Status SerializeRocksDBOptions(const ConfigOptions& config_options_in,
+                               const DBOptions& db_opt,
+                               const std::vector<std::string>& cf_names,
+                               const std::vector<ColumnFamilyOptions>& cf_opts,
+                               std::string* contents) {
+  ConfigOptions config_options = config_options_in;
+  // Callers may pass any ConfigOptions. The OPTIONS file format needs one
+  // option per line, so set the delimiter here.
+  config_options.delimiter = "\n  ";
+
+  // Test sync point named PersistRocksDBOptions:start, so that tests of both
+  // OPTIONS writers use one name. It runs for PersistRocksDBOptions() and also
+  // for DBImpl::PersistOptionsFile(), which calls this function directly.
+  TEST_SYNC_POINT("PersistRocksDBOptions:start");
+  contents->clear();
+  if (cf_names.size() != cf_opts.size()) {
+    return Status::InvalidArgument(
+        "cf_names.size() and cf_opts.size() must be the same");
+  }
+  std::string section_text;
+  contents->append(
+      option_file_header + "[" + opt_section_titles[kOptionSectionVersion] +
+      "]\n"
+      "  rocksdb_version=" +
+      std::to_string(ROCKSDB_MAJOR) + "." + std::to_string(ROCKSDB_MINOR) +
+      "." + std::to_string(ROCKSDB_PATCH) + "\n");
+  contents->append(
+      "  options_file_version=" + std::to_string(ROCKSDB_OPTION_FILE_MAJOR) +
+      "." + std::to_string(ROCKSDB_OPTION_FILE_MINOR) + "\n");
+  contents->append("\n[" + opt_section_titles[kOptionSectionDBOptions] +
+                   "]\n  ");
+
+  Status s = GetStringFromDBOptions(config_options, db_opt, &section_text);
+  if (s.ok()) {
+    contents->append(section_text + "\n");
+  }
+
+  for (size_t i = 0; s.ok() && i < cf_opts.size(); ++i) {
+    // CFOptions section
+    contents->append("\n[" + opt_section_titles[kOptionSectionCFOptions] +
+                     " \"" + EscapeOptionString(cf_names[i]) + "\"]\n  ");
+    s = GetStringFromColumnFamilyOptions(config_options, cf_opts[i],
+                                         &section_text);
+    if (s.ok()) {
+      contents->append(section_text + "\n");
+    }
+    // TableOptions section
+    auto* tf = cf_opts[i].table_factory.get();
+    if (s.ok() && tf != nullptr) {
+      contents->append("[" + opt_section_titles[kOptionSectionTableOptions] +
+                       tf->Name() + " \"" + EscapeOptionString(cf_names[i]) +
+                       "\"]\n  ");
+      section_text.clear();
+      s = tf->GetOptionString(config_options, &section_text);
+      if (s.ok()) {
+        contents->append(section_text + "\n");
+      }
+    }
+  }
+  return s;
+}
+
+Status VerifySerializedRocksDBOptions(
+    const ConfigOptions& config_options, const DBOptions& db_opt,
+    const std::vector<std::string>& cf_names,
+    const std::vector<ColumnFamilyOptions>& cf_opts,
+    const std::string& contents) {
+  // The parser reads from a file system, so put the text into a file of an
+  // in-memory file system first.
+  MockFileSystem mem_fs(SystemClock::Default());
+  const std::string file_name = "/OPTIONS";
+  Status s = WriteStringToFile(&mem_fs, contents, file_name);
+  if (s.ok()) {
+    s = RocksDBOptionsParser::VerifyRocksDBOptionsFromFile(
+        config_options, db_opt, cf_names, cf_opts, file_name, &mem_fs);
+  }
+  return s;
 }
 
 Status PersistRocksDBOptions(const WriteOptions& write_options,
@@ -62,87 +155,38 @@ Status PersistRocksDBOptions(const WriteOptions& write_options,
   ConfigOptions config_options = config_options_in;
   config_options.delimiter = "\n  ";  // Override the default to nl
 
-  TEST_SYNC_POINT("PersistRocksDBOptions:start");
-  if (cf_names.size() != cf_opts.size()) {
-    return Status::InvalidArgument(
-        "cf_names.size() and cf_opts.size() must be the same");
+  std::string contents;
+  Status s = SerializeRocksDBOptions(config_options, db_opt, cf_names, cf_opts,
+                                     &contents);
+  if (!s.ok()) {
+    return s;
   }
   std::unique_ptr<FSWritableFile> wf;
 
   FileOptions file_options;
   file_options.temperature = db_opt.metadata_write_temperature;
-  Status s = fs->NewWritableFile(file_name, file_options, &wf, nullptr);
+  file_options.io_options.type = IOType::kMetadata;
+  s = fs->NewWritableFile(file_name, file_options, &wf, nullptr);
   if (!s.ok()) {
     return s;
   }
+  // The writer keeps its default settings and only adds the IO type. Reusing
+  // file_options would also pass its temperature to the writer, which reports
+  // it to listeners.
+  FileOptions writer_options;
+  writer_options.io_options.type = IOType::kMetadata;
   std::unique_ptr<WritableFileWriter> writable;
-  writable.reset(new WritableFileWriter(std::move(wf), file_name, EnvOptions(),
-                                        nullptr /* statistics */));
+  writable.reset(new WritableFileWriter(
+      std::move(wf), file_name, writer_options, nullptr /* statistics */));
   TEST_SYNC_POINT("PersistRocksDBOptions:create");
-
-  std::string options_file_content;
 
   IOOptions opts;
   s = WritableFileWriter::PrepareIOOptions(write_options, opts);
   if (s.ok()) {
-    s = writable->Append(opts, option_file_header + "[" +
-                                   opt_section_titles[kOptionSectionVersion] +
-                                   "]\n"
-                                   "  rocksdb_version=" +
-                                   std::to_string(ROCKSDB_MAJOR) + "." +
-                                   std::to_string(ROCKSDB_MINOR) + "." +
-                                   std::to_string(ROCKSDB_PATCH) + "\n");
+    s = writable->Append(contents, opts);
   }
   if (s.ok()) {
-    s = writable->Append(
-        opts,
-        "  options_file_version=" + std::to_string(ROCKSDB_OPTION_FILE_MAJOR) +
-            "." + std::to_string(ROCKSDB_OPTION_FILE_MINOR) + "\n");
-  }
-  if (s.ok()) {
-    s = writable->Append(
-        opts, "\n[" + opt_section_titles[kOptionSectionDBOptions] + "]\n  ");
-  }
-
-  if (s.ok()) {
-    s = GetStringFromDBOptions(config_options, db_opt, &options_file_content);
-  }
-  if (s.ok()) {
-    s = writable->Append(opts, options_file_content + "\n");
-  }
-
-  for (size_t i = 0; s.ok() && i < cf_opts.size(); ++i) {
-    // CFOptions section
-    s = writable->Append(
-        opts, "\n[" + opt_section_titles[kOptionSectionCFOptions] + " \"" +
-                  EscapeOptionString(cf_names[i]) + "\"]\n  ");
-    if (s.ok()) {
-      s = GetStringFromColumnFamilyOptions(config_options, cf_opts[i],
-                                           &options_file_content);
-    }
-    if (s.ok()) {
-      s = writable->Append(opts, options_file_content + "\n");
-    }
-    // TableOptions section
-    auto* tf = cf_opts[i].table_factory.get();
-    if (tf != nullptr) {
-      if (s.ok()) {
-        s = writable->Append(
-            opts, "[" + opt_section_titles[kOptionSectionTableOptions] +
-                      tf->Name() + " \"" + EscapeOptionString(cf_names[i]) +
-                      "\"]\n  ");
-      }
-      if (s.ok()) {
-        options_file_content.clear();
-        s = tf->GetOptionString(config_options, &options_file_content);
-      }
-      if (s.ok()) {
-        s = writable->Append(opts, options_file_content + "\n");
-      }
-    }
-  }
-  if (s.ok()) {
-    s = writable->Sync(opts, true /* use_fsync */);
+    s = writable->Fsync(opts);
   }
   if (s.ok()) {
     s = writable->Close(opts);
@@ -155,7 +199,14 @@ Status PersistRocksDBOptions(const WriteOptions& write_options,
   return s;
 }
 
-RocksDBOptionsParser::RocksDBOptionsParser() { Reset(); }
+RocksDBOptionsParser::RocksDBOptionsParser()
+    : has_version_section_(false),
+      has_db_options_(false),
+      has_default_cf_options_(false),
+      db_version{},
+      opt_file_version{} {
+  Reset();
+}
 
 void RocksDBOptionsParser::Reset() {
   db_opt_ = DBOptions();
@@ -163,6 +214,7 @@ void RocksDBOptionsParser::Reset() {
   cf_names_.clear();
   cf_opts_.clear();
   cf_opt_maps_.clear();
+  cf_table_options_sections_.clear();
   has_version_section_ = false;
   has_db_options_ = false;
   has_default_cf_options_ = false;
@@ -272,7 +324,9 @@ Status RocksDBOptionsParser::Parse(const ConfigOptions& config_options_in,
   bool retry = false;
   do {
     std::unique_ptr<FSSequentialFile> seq_file;
-    s = fs->NewSequentialFile(file_name, FileOptions(), &seq_file, nullptr);
+    FileOptions file_options;
+    file_options.io_options.type = IOType::kMetadata;
+    s = fs->NewSequentialFile(file_name, file_options, &seq_file, nullptr);
     if (!s.ok()) {
       return s;
     }
@@ -280,6 +334,7 @@ Status RocksDBOptionsParser::Parse(const ConfigOptions& config_options_in,
     LineFileReader lf_reader(
         std::move(seq_file), file_name, config_options.file_readahead_size,
         nullptr, std::vector<std::shared_ptr<EventListener>>{}, nullptr, retry);
+    lf_reader.SetIOType(IOType::kMetadata);
 
     OptionSection section = kOptionSectionUnknown;
     std::string title;
@@ -304,12 +359,8 @@ Status RocksDBOptionsParser::Parse(const ConfigOptions& config_options_in,
         // If the option file is not generated by a higher version, unknown
         // option should only mean corruption.
         if (config_options.ignore_unknown_options &&
-            section == kOptionSectionVersion) {
-          using VTuple = std::tuple<int, int, int>;
-          if (VTuple(db_version[0], db_version[1], db_version[2]) <=
-              VTuple(ROCKSDB_MAJOR, ROCKSDB_MINOR, ROCKSDB_PATCH)) {
-            config_options.ignore_unknown_options = false;
-          }
+            section == kOptionSectionVersion && !WrittenByNewerVersion()) {
+          config_options.ignore_unknown_options = false;
         }
 
         s = ParseSection(&section, &title, &argument, line, line_num);
@@ -483,13 +534,13 @@ Status RocksDBOptionsParser::EndSection(
           "TableOptions section:",
           section_arg);
     }
+    const std::string table_factory_id = section_title.substr(
+        opt_section_titles[kOptionSectionTableOptions].size());
+    cf_table_options_sections_[section_arg] = {table_factory_id, opt_map};
     // Ignore error as table factory deserialization is optional
     cf_opt->table_factory.reset();
-    s = TableFactory::CreateFromString(
-        config_options,
-        section_title.substr(
-            opt_section_titles[kOptionSectionTableOptions].size()),
-        &(cf_opt->table_factory));
+    s = TableFactory::CreateFromString(config_options, table_factory_id,
+                                       &(cf_opt->table_factory));
     if (s.ok() && cf_opt->table_factory != nullptr) {
       s = cf_opt->table_factory->ConfigureFromMap(config_options, opt_map);
       // Translate any errors (NotFound, NotSupported, to InvalidArgument
@@ -524,6 +575,12 @@ Status RocksDBOptionsParser::EndSection(
     }
   }
   return s;
+}
+
+bool RocksDBOptionsParser::WrittenByNewerVersion() const {
+  using VTuple = std::tuple<int, int, int>;
+  return VTuple(db_version[0], db_version[1], db_version[2]) >
+         VTuple(ROCKSDB_MAJOR, ROCKSDB_MINOR, ROCKSDB_PATCH);
 }
 
 Status RocksDBOptionsParser::ValidityCheck() {
@@ -576,10 +633,12 @@ std::string RocksDBOptionsParser::TrimAndRemoveComment(const std::string& line,
   return "";
 }
 
-Status RocksDBOptionsParser::VerifyRocksDBOptionsFromFile(
+namespace {
+Status VerifyRocksDBOptionsFromFileImpl(
     const ConfigOptions& config_options_in, const DBOptions& db_opt,
     const std::vector<std::string>& cf_names,
     const std::vector<ColumnFamilyOptions>& cf_opts,
+    const std::unordered_set<std::string>* live_cf_names,
     const std::string& file_name, FileSystem* fs) {
   RocksDBOptionsParser parser;
   ConfigOptions config_options = config_options_in;
@@ -597,20 +656,29 @@ Status RocksDBOptionsParser::VerifyRocksDBOptionsFromFile(
   }
 
   // Verify DBOptions
-  s = VerifyDBOptions(config_options, db_opt, *parser.db_opt(),
-                      parser.db_opt_map());
+  s = RocksDBOptionsParser::VerifyDBOptions(
+      config_options, db_opt, *parser.db_opt(), parser.db_opt_map());
   if (!s.ok()) {
     return s;
   }
 
+  std::vector<size_t> persisted_cf_indices;
+  persisted_cf_indices.reserve(parser.cf_names()->size());
+  for (size_t i = 0; i < parser.cf_names()->size(); ++i) {
+    if (live_cf_names == nullptr ||
+        live_cf_names->count(parser.cf_names()->at(i)) != 0) {
+      persisted_cf_indices.push_back(i);
+    }
+  }
+
   // Verify ColumnFamily Name
-  if (cf_names.size() != parser.cf_names()->size()) {
+  if (cf_names.size() != persisted_cf_indices.size()) {
     if (config_options.sanity_level >=
         ConfigOptions::kSanityLevelLooselyCompatible) {
       return Status::InvalidArgument(
           "[RocksDBOptionParser Error] The persisted options does not have "
           "the same number of column family names as the db instance.");
-    } else if (cf_opts.size() > parser.cf_opts()->size()) {
+    } else if (cf_opts.size() > persisted_cf_indices.size()) {
       return Status::InvalidArgument(
           "[RocksDBOptionsParser Error]",
           "The persisted options file has less number of column family "
@@ -618,7 +686,7 @@ Status RocksDBOptionsParser::VerifyRocksDBOptionsFromFile(
     }
   }
   for (size_t i = 0; i < cf_names.size(); ++i) {
-    if (cf_names[i] != parser.cf_names()->at(i)) {
+    if (cf_names[i] != parser.cf_names()->at(persisted_cf_indices[i])) {
       return Status::InvalidArgument(
           "[RocksDBOptionParser Error] The persisted options and the db"
           "instance does not have the same name for column family ",
@@ -627,14 +695,14 @@ Status RocksDBOptionsParser::VerifyRocksDBOptionsFromFile(
   }
 
   // Verify Column Family Options
-  if (cf_opts.size() != parser.cf_opts()->size()) {
+  if (cf_opts.size() != persisted_cf_indices.size()) {
     if (config_options.sanity_level >=
         ConfigOptions::kSanityLevelLooselyCompatible) {
       return Status::InvalidArgument(
           "[RocksDBOptionsParser Error]",
           "The persisted options does not have the same number of "
           "column families as the db instance.");
-    } else if (cf_opts.size() > parser.cf_opts()->size()) {
+    } else if (cf_opts.size() > persisted_cf_indices.size()) {
       return Status::InvalidArgument(
           "[RocksDBOptionsParser Error]",
           "The persisted options file has less number of column families "
@@ -642,19 +710,42 @@ Status RocksDBOptionsParser::VerifyRocksDBOptionsFromFile(
     }
   }
   for (size_t i = 0; i < cf_opts.size(); ++i) {
-    s = VerifyCFOptions(config_options, cf_opts[i], parser.cf_opts()->at(i),
-                        &(parser.cf_opt_maps()->at(i)));
+    const size_t persisted_index = persisted_cf_indices[i];
+    s = RocksDBOptionsParser::VerifyCFOptions(
+        config_options, cf_opts[i], parser.cf_opts()->at(persisted_index),
+        &(parser.cf_opt_maps()->at(persisted_index)));
     if (!s.ok()) {
       return s;
     }
-    s = VerifyTableFactory(config_options, cf_opts[i].table_factory.get(),
-                           parser.cf_opts()->at(i).table_factory.get());
+    s = RocksDBOptionsParser::VerifyTableFactory(
+        config_options, cf_opts[i].table_factory.get(),
+        parser.cf_opts()->at(persisted_index).table_factory.get());
     if (!s.ok()) {
       return s;
     }
   }
 
   return Status::OK();
+}
+}  // namespace
+
+Status RocksDBOptionsParser::VerifyRocksDBOptionsFromFile(
+    const ConfigOptions& config_options, const DBOptions& db_opt,
+    const std::vector<std::string>& cf_names,
+    const std::vector<ColumnFamilyOptions>& cf_opts,
+    const std::string& file_name, FileSystem* fs) {
+  return VerifyRocksDBOptionsFromFileImpl(config_options, db_opt, cf_names,
+                                          cf_opts, nullptr, file_name, fs);
+}
+
+Status RocksDBOptionsParser::VerifyRocksDBOptionsFromFile(
+    const ConfigOptions& config_options, const DBOptions& db_opt,
+    const std::vector<std::string>& cf_names,
+    const std::vector<ColumnFamilyOptions>& cf_opts,
+    const std::unordered_set<std::string>& live_cf_names,
+    const std::string& file_name, FileSystem* fs) {
+  return VerifyRocksDBOptionsFromFileImpl(
+      config_options, db_opt, cf_names, cf_opts, &live_cf_names, file_name, fs);
 }
 
 Status RocksDBOptionsParser::VerifyDBOptions(

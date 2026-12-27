@@ -4,8 +4,36 @@
 //  (found in the LICENSE.Apache file in the root directory).
 
 #pragma once
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+
+#include "db/dbformat.h"
+#include "db/lookup_key.h"
 #include "db/memtable.h"
+#include "db/merge_context.h"
+#include "db/read_callback.h"
+#include "db/version_edit.h"
+#include "options/cf_options.h"
+#include "rocksdb/advanced_iterator.h"
+#include "rocksdb/comparator.h"
+#include "rocksdb/options.h"
+#include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "rocksdb/status.h"
+#include "rocksdb/system_clock.h"
+#include "rocksdb/types.h"
 #include "rocksdb/utilities/write_batch_with_index.h"
+#include "rocksdb/wide_columns.h"
+#include "rocksdb/write_batch.h"
+#include "table/get_context.h"
+#include "table/internal_iterator.h"
+#include "util/cast_util.h"
 
 namespace ROCKSDB_NAMESPACE {
 // An implementation of the ReadOnlyMemTable interface based on the content
@@ -67,6 +95,8 @@ class WBWIMemTable final : public ReadOnlyMemTable {
   // No copying allowed
   WBWIMemTable(const WBWIMemTable&) = delete;
   WBWIMemTable& operator=(const WBWIMemTable&) = delete;
+  WBWIMemTable(WBWIMemTable&&) = delete;
+  WBWIMemTable& operator=(WBWIMemTable&&) = delete;
 
   ~WBWIMemTable() override { assert(refs_ == 0); }
 
@@ -84,6 +114,8 @@ class WBWIMemTable final : public ReadOnlyMemTable {
     //   Used in MemTableList to trim memtable history.
     return 0;
   }
+
+  size_t WBMTrackedMemoryUsage() const override { return 0; }
 
   void UniqueRandomSample(
       const uint64_t& /* target_sample_size */,
@@ -113,7 +145,7 @@ class WBWIMemTable final : public ReadOnlyMemTable {
   }
 
   FragmentedRangeTombstoneIterator* NewRangeTombstoneIterator(
-      const ReadOptions&, SequenceNumber, bool) override {
+      const ReadOptions&, SequenceNumber, bool, bool = false) override {
     // TODO: support DeleteRange
     assert(!wbwi_->GetWriteBatch()->HasDeleteRange());
     return nullptr;
@@ -193,7 +225,7 @@ class WBWIMemTable final : public ReadOnlyMemTable {
 
   uint64_t ApproximateOldestKeyTime() const override {
     // FIXME: can use the time when this is added to the DB.
-    return kUnknownOldestAncesterTime;
+    return kUnknownOldestAncestorTime;
   }
 
   bool IsFragmentedRangeTombstonesConstructed() const override {
@@ -226,6 +258,14 @@ class WBWIMemTable final : public ReadOnlyMemTable {
  private:
   inline InternalIterator* NewIterator() const;
 
+  bool GetImpl(const LookupKey& key, std::string* value,
+               PinnableWideColumns* columns, std::string* timestamp, Status* s,
+               MergeContext* merge_context,
+               SequenceNumber* max_covering_tombstone_seq, SequenceNumber* seq,
+               const ReadOptions& read_opts, bool immutable_memtable,
+               ReadCallback* callback, bool* is_blob_index, bool do_merge,
+               const BlobFetcher* blob_fetcher, bool* newer_version_present);
+
   std::shared_ptr<WriteBatchWithIndex> wbwi_;
   const Comparator* comparator_;
   InternalKeyComparator ikey_comparator_;
@@ -256,6 +296,10 @@ class WBWIMemTableIterator final : public InternalIterator {
   // No copying allowed
   WBWIMemTableIterator(const WBWIMemTableIterator&) = delete;
   WBWIMemTableIterator& operator=(const WBWIMemTableIterator&) = delete;
+  WBWIMemTableIterator(WBWIMemTableIterator&&) = delete;
+  WBWIMemTableIterator& operator=(WBWIMemTableIterator&&) = delete;
+
+  ~WBWIMemTableIterator() override = default;
 
   bool Valid() const override { return valid_; }
 

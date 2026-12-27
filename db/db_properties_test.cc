@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <memory>
 #include <string>
 
 #include "db/db_test_util.h"
@@ -125,7 +126,9 @@ TEST_F(DBPropertiesTest, Empty) {
 }
 
 TEST_F(DBPropertiesTest, CurrentVersionNumber) {
-  uint64_t v1, v2, v3;
+  uint64_t v1;
+  uint64_t v2;
+  uint64_t v3;
   ASSERT_TRUE(
       dbfull()->GetIntProperty("rocksdb.current-super-version-number", &v1));
   ASSERT_OK(Put("12345678", ""));
@@ -263,6 +266,8 @@ void VerifyTableProperties(
 
   ASSERT_EQ(base_tp.raw_key_size, new_tp.raw_key_size);
   ASSERT_EQ(base_tp.raw_value_size, new_tp.raw_value_size);
+  ASSERT_EQ(base_tp.referenced_blob_bytes.value_or(0),
+            new_tp.referenced_blob_bytes.value_or(0));
   ASSERT_EQ(base_tp.num_entries, new_tp.num_entries);
   ASSERT_EQ(base_tp.num_deletions, new_tp.num_deletions);
   ASSERT_EQ(base_tp.num_range_deletions, new_tp.num_range_deletions);
@@ -370,7 +375,7 @@ TEST_F(DBPropertiesTest, AggregatedTableProperties) {
     options.level0_file_num_compaction_trigger = 8;
     options.compression = kNoCompression;
     options.create_if_missing = true;
-    options.merge_operator.reset(new TestPutOperator());
+    options.merge_operator = std::make_shared<TestPutOperator>();
 
     BlockBasedTableOptions table_options;
     table_options.filter_policy.reset(
@@ -571,7 +576,7 @@ TEST_F(DBPropertiesTest, AggregatedTablePropertiesAtLevel) {
   options.max_bytes_for_level_multiplier = 2;
   // The checks assume kTableCount number of files
   options.disable_auto_compactions = true;
-  options.merge_operator.reset(new TestPutOperator());
+  options.merge_operator = std::make_shared<TestPutOperator>();
 
   BlockBasedTableOptions table_options;
   table_options.filter_policy.reset(
@@ -587,7 +592,9 @@ TEST_F(DBPropertiesTest, AggregatedTablePropertiesAtLevel) {
   std::string level_tp_strings[kMaxLevel];
   std::string tp_string;
   TableProperties level_tps[kMaxLevel];
-  TableProperties tp, sum_tp, expected_tp;
+  TableProperties tp;
+  TableProperties sum_tp;
+  TableProperties expected_tp;
   for (int table = 1; table <= kTableCount; ++table) {
     for (int i = 0; i < kPutsPerTable; ++i) {
       ASSERT_OK(db_->Put(WriteOptions(), rnd.RandomString(kKeySize),
@@ -620,11 +627,14 @@ TEST_F(DBPropertiesTest, AggregatedTablePropertiesAtLevel) {
       sum_tp.filter_size += level_tps[level].filter_size;
       sum_tp.raw_key_size += level_tps[level].raw_key_size;
       sum_tp.raw_value_size += level_tps[level].raw_value_size;
+      *sum_tp.referenced_blob_bytes +=
+          level_tps[level].referenced_blob_bytes.value_or(0);
       sum_tp.num_data_blocks += level_tps[level].num_data_blocks;
       sum_tp.num_entries += level_tps[level].num_entries;
       sum_tp.num_deletions += level_tps[level].num_deletions;
       sum_tp.num_merge_operands += level_tps[level].num_merge_operands;
       sum_tp.num_range_deletions += level_tps[level].num_range_deletions;
+      sum_tp.standard_index_is_stub += level_tps[level].standard_index_is_stub;
     }
     db_->GetProperty(DB::Properties::kAggregatedTableProperties, &tp_string);
     ParseTablePropertiesString(tp_string, &tp);
@@ -635,11 +645,14 @@ TEST_F(DBPropertiesTest, AggregatedTablePropertiesAtLevel) {
     ASSERT_EQ(sum_tp.filter_size, tp.filter_size);
     ASSERT_EQ(sum_tp.raw_key_size, tp.raw_key_size);
     ASSERT_EQ(sum_tp.raw_value_size, tp.raw_value_size);
+    ASSERT_EQ(sum_tp.referenced_blob_bytes.value_or(0),
+              tp.referenced_blob_bytes.value_or(0));
     ASSERT_EQ(sum_tp.num_data_blocks, tp.num_data_blocks);
     ASSERT_EQ(sum_tp.num_entries, tp.num_entries);
     ASSERT_EQ(sum_tp.num_deletions, tp.num_deletions);
     ASSERT_EQ(sum_tp.num_merge_operands, tp.num_merge_operands);
     ASSERT_EQ(sum_tp.num_range_deletions, tp.num_range_deletions);
+    ASSERT_EQ(sum_tp.standard_index_is_stub, tp.standard_index_is_stub);
     if (table > 3) {
       GetExpectedTableProperties(
           &expected_tp, kKeySize, kValueSize, kPutsPerTable, kDeletionsPerTable,
@@ -1145,6 +1158,60 @@ TEST_F(DBPropertiesTest, EstimatePendingCompBytes) {
   ASSERT_OK(dbfull()->TEST_WaitForCompact());
   ASSERT_TRUE(dbfull()->GetIntProperty(
       "rocksdb.estimate-pending-compaction-bytes", &int_num));
+  ASSERT_EQ(int_num, 0U);
+}
+
+TEST_F(DBPropertiesTest, NumUnscheduledCompactions) {
+  if (env_ == nullptr) {
+    ADD_FAILURE() << "Missing test environment";
+    return;
+  }
+  auto& env = *env_;
+  env.SetBackgroundThreads(1, Env::HIGH);
+  env.SetBackgroundThreads(1, Env::LOW);
+
+  Options options = CurrentOptions();
+  WriteOptions writeOpt = WriteOptions();
+  writeOpt.disableWAL = true;
+  options.compaction_style = kCompactionStyleLevel;
+  options.level0_file_num_compaction_trigger = 2;
+  options.max_background_compactions = 1;
+  options.max_background_flushes = 1;
+  options.write_buffer_size = 1000000;
+  DestroyAndReopen(options);
+  CreateAndReopenWithCF({"one"}, options);
+
+  uint64_t int_num;
+
+  ASSERT_TRUE(dbfull()->GetIntProperty(
+      DB::Properties::kNumUnscheduledCompactions, &int_num));
+  ASSERT_EQ(int_num, 0U);
+
+  // Keep one scheduled compaction from completing.
+  test::SleepingBackgroundTask sleeping_task_low;
+  env.Schedule(&test::SleepingBackgroundTask::DoSleepTask, &sleeping_task_low,
+               Env::Priority::LOW);
+  sleeping_task_low.WaitUntilSleeping();
+
+  std::string big_value(1000000 * 2, 'x');
+  for (int cf = 0; cf < 2; cf++) {
+    for (int i = 0; i < 4; i++) {
+      ASSERT_OK(dbfull()->Put(writeOpt, handles_[cf], "k" + std::to_string(i),
+                              big_value));
+      ASSERT_OK(Flush(cf));
+    }
+  }
+
+  ASSERT_TRUE(dbfull()->GetIntProperty(
+      DB::Properties::kNumUnscheduledCompactions, &int_num));
+  ASSERT_GT(int_num, 0U);
+
+  sleeping_task_low.WakeUp();
+  sleeping_task_low.WaitUntilDone();
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+
+  ASSERT_TRUE(dbfull()->GetIntProperty(
+      DB::Properties::kNumUnscheduledCompactions, &int_num));
   ASSERT_EQ(int_num, 0U);
 }
 
@@ -1911,13 +1978,10 @@ TEST_F(DBPropertiesTest, MinObsoleteSstNumberToKeep) {
 
     void SetDB(DB* db) { db_ = db; }
 
-    int GetNumCompactions() { return num_compactions_; }
-
     // True if we've verified the property for at least one output file
     bool Validated() { return validated_; }
 
    private:
-    int num_compactions_ = 0;
     bool validated_ = false;
     DB* db_ = nullptr;
   };
@@ -2301,8 +2365,8 @@ TEST_F(DBPropertiesTest, GetMapPropertyWriteStallStats) {
   for (auto test_cause : {WriteStallCause::kWriteBufferManagerLimit,
                           WriteStallCause::kMemtableLimit}) {
     if (test_cause == WriteStallCause::kWriteBufferManagerLimit) {
-      options.write_buffer_manager.reset(
-          new WriteBufferManager(100000, nullptr, true));
+      options.write_buffer_manager =
+          std::make_shared<WriteBufferManager>(100000, nullptr, true);
     } else if (test_cause == WriteStallCause::kMemtableLimit) {
       options.max_write_buffer_number = 2;
       options.disable_auto_compactions = true;

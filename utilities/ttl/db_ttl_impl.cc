@@ -5,8 +5,15 @@
 
 #include "utilities/ttl/db_ttl_impl.h"
 
+#include <array>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+
+#include "db/db_impl/db_impl_metadata.h"
 #include "db/write_batch_internal.h"
-#include "file/filename.h"
 #include "logging/logging.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/env.h"
@@ -15,9 +22,45 @@
 #include "rocksdb/utilities/db_ttl.h"
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/utilities/options_type.h"
-#include "util/coding.h"
+#include "rocksdb/write_batch.h"
+#include "table/multiget_context.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+Status CheckAndStripTimestamp(PinnableSlice* value) {
+  Status status = DBWithTTLImpl::SanityCheckTimestamp(*value);
+  if (status.ok()) {
+    status = DBWithTTLImpl::StripTS(value);
+  }
+  return status;
+}
+
+void ProcessMultiGetResults(size_t num_keys, PinnableSlice* values,
+                            Status* statuses) {
+  for (size_t i = 0; i < num_keys; ++i) {
+    if (!statuses[i].ok()) {
+      continue;
+    }
+    PinnableSlice tmp_val = std::move(values[i]);
+    values[i].PinSelf(tmp_val);
+    assert(!values[i].IsPinned());
+    statuses[i] = CheckAndStripTimestamp(&values[i]);
+  }
+}
+
+Status WrapTtlIterators(Status status, std::vector<Iterator*>* iterators) {
+  if (status.ok()) {
+    for (Iterator*& iterator : *iterators) {
+      iterator = new TtlIterator(iterator);
+    }
+  }
+  return status;
+}
+
+}  // namespace
+
 static std::unordered_map<std::string, OptionTypeInfo> ttl_merge_op_type_info =
     {{"user_operator", OptionTypeInfo::AsCustomSharedPtr<MergeOperator>(
                            0, OptionVerificationType::kByNameAllowNull,
@@ -166,8 +209,8 @@ void DBWithTTLImpl::SanitizeOptions(int32_t ttl, ColumnFamilyOptions* options,
   }
 
   if (options->merge_operator) {
-    options->merge_operator.reset(
-        new TtlMergeOperator(options->merge_operator, clock));
+    options->merge_operator =
+        std::make_shared<TtlMergeOperator>(options->merge_operator, clock);
   }
 }
 
@@ -306,11 +349,18 @@ int RegisterTtlObjects(ObjectLibrary& library, const std::string& /*arg*/) {
 }
 // Open the db inside DBWithTTLImpl because options needs pointer to its ttl
 DBWithTTLImpl::DBWithTTLImpl(std::unique_ptr<DB>&& db)
-    : DBWithTTL(std::move(db)), closed_(false) {}
+    : DBWithTTLImplBase(std::move(db)), closed_(false) {}
 
 DBWithTTLImpl::~DBWithTTLImpl() {
-  if (!closed_) {
-    Close().PermitUncheckedError();
+  if (closed_) {
+    return;
+  }
+  const CompactionFilter* const filter = GetOptions().compaction_filter;
+  if (DBWithTTLImpl::Close().IsAborted()) {
+    // The base DB's background work can still call the filter.
+    shared_db_ptr_.reset();
+    db_ = nullptr;
+    delete filter;
   }
 }
 
@@ -318,9 +368,10 @@ Status DBWithTTLImpl::Close() {
   Status ret = Status::OK();
   if (!closed_) {
     Options default_options = GetOptions();
-    // Need to stop background compaction before getting rid of the filter
-    CancelAllBackgroundWork(db_, /* wait = */ true);
     ret = db_->Close();
+    if (ret.IsAborted()) {
+      return ret;
+    }
     delete default_options.compaction_filter;
     closed_ = true;
   }
@@ -490,29 +541,60 @@ Status DBWithTTLImpl::Put(const WriteOptions& options,
   return st;
 }
 
-Status DBWithTTLImpl::Get(const ReadOptions& options,
-                          ColumnFamilyHandle* column_family, const Slice& key,
-                          PinnableSlice* value, std::string* timestamp) {
+Status DBWithTTLImpl::GetWithMetadata(const ReadOptions& options,
+                                      ColumnFamilyHandle* column_family,
+                                      const Slice& key, PinnableSlice* value,
+                                      OutputMetadata* output_metadata) {
+  std::string* timestamp = GetOutputTimestamp(output_metadata);
+  bool* newer_version_present = GetOutputNewerVersionPresent(output_metadata);
+  if (newer_version_present != nullptr) {
+    *newer_version_present = false;
+  }
+  if (value == nullptr) {
+    return Status::InvalidArgument(
+        "Cannot call GetWithMetadata with a null value");
+  }
   if (timestamp) {
     return Status::NotSupported(
         "Get() that returns timestamp is not supported");
   }
-  Status st = db_->Get(options, column_family, key, value);
+  Status st = newer_version_present != nullptr && options.snapshot != nullptr
+                  ? DBWithTTLImplBase::GetWithMetadata(
+                        options, column_family, key, value, output_metadata)
+                  : DBWithTTLImplBase::Get(options, column_family, key, value,
+                                           /*timestamp=*/nullptr);
   if (!st.ok()) {
     return st;
   }
-  st = SanityCheckTimestamp(*value);
-  if (!st.ok()) {
-    return st;
-  }
-  return StripTS(value);
+  return CheckAndStripTimestamp(value);
 }
 
-void DBWithTTLImpl::MultiGet(const ReadOptions& options, const size_t num_keys,
-                             ColumnFamilyHandle** column_families,
-                             const Slice* keys, PinnableSlice* values,
-                             std::string* timestamps, Status* statuses,
-                             const bool /*sorted_input*/) {
+void DBWithTTLImpl::MultiGetWithMetadata(
+    const ReadOptions& options, const size_t num_keys,
+    ColumnFamilyHandle* const* column_families, const Slice* keys,
+    PinnableSlice* values, Status* statuses,
+    MultiGetOutputMetadata* output_metadata, const bool sorted_input) {
+  std::vector<std::string>* timestamps = GetOutputTimestamps(output_metadata);
+  if (timestamps != nullptr) {
+    timestamps->resize(num_keys);
+  }
+  std::vector<uint8_t>* newer_version_present =
+      GetOutputNewerVersionPresent(output_metadata);
+  if (newer_version_present != nullptr) {
+    newer_version_present->assign(num_keys, false);
+  }
+  MultiGetInternal(options, num_keys, column_families, keys, values,
+                   timestamps != nullptr ? timestamps->data() : nullptr,
+                   statuses, output_metadata, newer_version_present,
+                   sorted_input);
+}
+
+void DBWithTTLImpl::MultiGetInternal(
+    const ReadOptions& options, const size_t num_keys,
+    ColumnFamilyHandle* const* column_families, const Slice* keys,
+    PinnableSlice* values, std::string* timestamps, Status* statuses,
+    MultiGetOutputMetadata* output_metadata,
+    std::vector<uint8_t>* newer_version_present, const bool sorted_input) {
   if (timestamps) {
     for (size_t i = 0; i < num_keys; ++i) {
       statuses[i] = Status::NotSupported(
@@ -521,21 +603,27 @@ void DBWithTTLImpl::MultiGet(const ReadOptions& options, const size_t num_keys,
     return;
   }
 
-  db_->MultiGet(options, num_keys, column_families, keys, values, timestamps,
-                statuses);
-  for (size_t i = 0; i < num_keys; ++i) {
-    if (!statuses[i].ok()) {
-      continue;
+  if (newer_version_present != nullptr && options.snapshot != nullptr) {
+    DBWithTTLImplBase::MultiGetWithMetadata(options, num_keys, column_families,
+                                            keys, values, statuses,
+                                            output_metadata, sorted_input);
+  } else {
+    std::array<ColumnFamilyHandle*, MultiGetContext::MAX_BATCH_SIZE>
+        stack_column_families{};
+    std::unique_ptr<ColumnFamilyHandle*[]> heap_column_families;
+    ColumnFamilyHandle** mutable_column_families = stack_column_families.data();
+    if (num_keys > stack_column_families.size()) {
+      heap_column_families.reset(new ColumnFamilyHandle*[num_keys]);
+      mutable_column_families = heap_column_families.get();
     }
-    PinnableSlice tmp_val = std::move(values[i]);
-    values[i].PinSelf(tmp_val);
-    assert(!values[i].IsPinned());
-    statuses[i] = SanityCheckTimestamp(values[i]);
-    if (!statuses[i].ok()) {
-      continue;
+    for (size_t i = 0; i < num_keys; ++i) {
+      mutable_column_families[i] = column_families[i];
     }
-    statuses[i] = StripTS(&values[i]);
+    DBWithTTLImplBase::MultiGet(
+        options, num_keys, num_keys == 0 ? nullptr : mutable_column_families,
+        keys, values, /*timestamps=*/nullptr, statuses, sorted_input);
   }
+  ProcessMultiGetResults(num_keys, values, statuses);
 }
 
 bool DBWithTTLImpl::KeyMayExist(const ReadOptions& options,
@@ -624,6 +712,22 @@ Iterator* DBWithTTLImpl::NewIterator(const ReadOptions& _read_options,
   return new TtlIterator(db_->NewIterator(read_options, column_family));
 }
 
+Status DBWithTTLImpl::NewIterators(
+    const ReadOptions& read_options,
+    const std::vector<ColumnFamilyHandle*>& column_families,
+    std::vector<Iterator*>* iterators) {
+  return WrapTtlIterators(
+      db_->NewIterators(read_options, column_families, iterators), iterators);
+}
+
+Status DBWithTTLImpl::NewIterators(
+    const std::vector<ReadOptions>& read_options,
+    const std::vector<ColumnFamilyHandle*>& column_families,
+    std::vector<Iterator*>* iterators) {
+  return WrapTtlIterators(
+      db_->NewIterators(read_options, column_families, iterators), iterators);
+}
+
 void DBWithTTLImpl::SetTtl(ColumnFamilyHandle* h, int32_t ttl) {
   std::shared_ptr<TtlCompactionFilterFactory> filter;
   Options opts;
@@ -655,3 +759,12 @@ Status DBWithTTLImpl::GetTtl(ColumnFamilyHandle* h, int32_t* ttl) {
 }
 
 }  // namespace ROCKSDB_NAMESPACE
+
+// clang-format off
+#define WITHOUT_COROUTINES
+#include "utilities/ttl/db_ttl_impl_sync_and_async.h"
+#undef WITHOUT_COROUTINES
+#define WITH_COROUTINES
+#include "utilities/ttl/db_ttl_impl_sync_and_async.h"
+#undef WITH_COROUTINES
+// clang-format on

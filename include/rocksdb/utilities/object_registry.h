@@ -5,15 +5,20 @@
 
 #pragma once
 
+#include <cassert>
+#include <cstddef>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -44,7 +49,12 @@ class ObjectLibrary {
   // Base class for an Entry in the Registry.
   class Entry {
    public:
-    virtual ~Entry() {}
+    Entry() = default;
+    Entry(const Entry&) = default;
+    Entry& operator=(const Entry&) = default;
+    Entry(Entry&&) = default;
+    Entry& operator=(Entry&&) = default;
+    virtual ~Entry() = default;
     virtual bool Matches(const std::string& target) const = 0;
     virtual const char* Name() const = 0;
   };

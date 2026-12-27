@@ -7,22 +7,165 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
+#include <atomic>
+#include <string>
+
 #include "db/dbformat.h"
 #include "db_stress_tool/db_stress_listener.h"
 #include "db_stress_tool/db_stress_shared_state.h"
-#include "db_stress_tool/expected_state.h"
 #include "rocksdb/status.h"
+#include "rocksdb/wide_columns.h"
 #ifdef GFLAGS
+#include <algorithm>
 #include <cinttypes>
 #include <deque>
+#include <optional>
+#include <set>
+#include <sstream>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "db/wide/wide_columns_helper.h"
 #include "db_stress_tool/db_stress_common.h"
+#include "db_stress_tool/db_stress_stat.h"
+#include "monitoring/thread_status_util.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "utilities/fault_injection_fs.h"
 
 namespace ROCKSDB_NAMESPACE {
+namespace {
+
+constexpr int kCfLifecycleOptionsFault = 1;
+constexpr int kCfLifecycleManifestFault = 2;
+constexpr int kExpectedCfLifecycleFaultExitCode = 86;
+
+// Finds a run of overwriteable keys strictly inside `file`'s key span, stopping
+// at `desired_width` keys. Runs shorter than two keys are not worth replacing
+// and are skipped. Returns the run as a half-open [begin, limit) key range, or
+// `nullopt` if the file has no such run.
+std::optional<std::pair<int64_t, int64_t>> FindOverwriteableRunInFile(
+    const SstFileMetaData& file, SharedState* shared, uint64_t max_key,
+    uint64_t desired_width) {
+  uint64_t smallest_key = 0;
+  uint64_t largest_key = 0;
+  if (!GetIntVal(file.smallestkey, &smallest_key) ||
+      !GetIntVal(file.largestkey, &largest_key) || smallest_key >= max_key) {
+    return std::nullopt;
+  }
+
+  const uint64_t search_limit = std::min(largest_key, max_key);
+  uint64_t run_begin = 0;
+  uint64_t run_size = 0;
+  for (uint64_t key = smallest_key + 1; key < search_limit; ++key) {
+    if (!shared->AllowsOverwrite(static_cast<int64_t>(key))) {
+      if (run_size >= 2) {
+        return std::make_pair(static_cast<int64_t>(run_begin),
+                              static_cast<int64_t>(key));
+      }
+      run_size = 0;
+      continue;
+    }
+    if (run_size == 0) {
+      run_begin = key;
+    }
+    ++run_size;
+    if (run_size == desired_width) {
+      return std::make_pair(static_cast<int64_t>(run_begin),
+                            static_cast<int64_t>(key + 1));
+    }
+  }
+  if (run_size >= 2) {
+    return std::make_pair(static_cast<int64_t>(run_begin),
+                          static_cast<int64_t>(run_begin + run_size));
+  }
+  return std::nullopt;
+}
+
+std::optional<std::pair<int64_t, int64_t>> PickAtomicReplaceRange(
+    ThreadState* thread, DB* db, ColumnFamilyHandle* column_family,
+    SharedState* shared) {
+  ColumnFamilyMetaData metadata;
+  db->GetColumnFamilyMetaData(column_family, &metadata);
+
+  std::vector<std::pair<int64_t, int64_t>> candidates;
+  const uint64_t max_key = static_cast<uint64_t>(shared->GetMaxKey());
+  const uint64_t desired_width =
+      static_cast<uint64_t>(FLAGS_ingest_external_file_width);
+  for (const auto& level : metadata.levels) {
+    for (const auto& file : level.files) {
+      std::optional<std::pair<int64_t, int64_t>> candidate =
+          FindOverwriteableRunInFile(file, shared, max_key, desired_width);
+      if (candidate.has_value()) {
+        candidates.push_back(*candidate);
+      }
+    }
+  }
+
+  if (candidates.empty()) {
+    return std::nullopt;
+  }
+  return candidates[thread->rand.Uniform(static_cast<int>(candidates.size()))];
+}
+
+bool IsRetryableAtomicReplaceError(const Status& status) {
+  return status.IsTryAgain() ||
+         (status.IsInvalidArgument() &&
+          status.ToString().find(
+              "Atomic replace range overlaps with pending compaction") !=
+              std::string::npos);
+}
+
+// The read-your-own-write check in TestMultiGet() and TestMultiGetEntity()
+// adds random writes to a transaction, reads, and then rolls the transaction
+// back. With the WRITE_UNPREPARED write policy and a nonzero
+// --txn_write_batch_flush_threshold, these writes and the rollback write to the
+// DB. An object of this class covers one such write or rollback:
+// - It sets the thread operation to OP_UNKNOWN. The caller runs under
+//   OP_MULTIGET or OP_MULTIGETENTITY, and the env wrapper then expects every IO
+//   on this thread to be a read of that kind.
+// - It turns off injected write faults on this thread. The check tests reads,
+//   and without the flush threshold these writes do no IO at all, so no fault
+//   coverage is lost.
+// The destructor restores the thread operation and turns write faults back on
+// without reading the earlier state, because OperateDb() keeps the write fault
+// types turned on between operations.
+// If a thread has no fault context of a type, turning it on does nothing.
+class ScopedReadYourOwnWriteTxnWrite {
+ public:
+  explicit ScopedReadYourOwnWriteTxnWrite(FaultInjectionTestFS* fault_fs)
+      : fault_fs_(fault_fs),
+        saved_thread_op_(ThreadStatusUtil::GetThreadOperation()) {
+    ThreadStatusUtil::SetThreadOperation(
+        ThreadStatus::OperationType::OP_UNKNOWN);
+    if (fault_fs_) {
+      fault_fs_->DisableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
+      fault_fs_->DisableThreadLocalErrorInjection(
+          FaultInjectionIOType::kMetadataWrite);
+    }
+  }
+  ~ScopedReadYourOwnWriteTxnWrite() {
+    if (fault_fs_) {
+      fault_fs_->EnableThreadLocalErrorInjection(FaultInjectionIOType::kWrite);
+      fault_fs_->EnableThreadLocalErrorInjection(
+          FaultInjectionIOType::kMetadataWrite);
+    }
+    ThreadStatusUtil::SetThreadOperation(saved_thread_op_);
+  }
+  ScopedReadYourOwnWriteTxnWrite(const ScopedReadYourOwnWriteTxnWrite&) =
+      delete;
+  ScopedReadYourOwnWriteTxnWrite& operator=(
+      const ScopedReadYourOwnWriteTxnWrite&) = delete;
+  ScopedReadYourOwnWriteTxnWrite(ScopedReadYourOwnWriteTxnWrite&&) = delete;
+  ScopedReadYourOwnWriteTxnWrite& operator=(ScopedReadYourOwnWriteTxnWrite&&) =
+      delete;
+
+ private:
+  FaultInjectionTestFS* const fault_fs_;
+  const ThreadStatus::OperationType saved_thread_op_;
+};
+}  // namespace
+
 class NonBatchedOpsStressTest : public StressTest {
  public:
   NonBatchedOpsStressTest(int db_index, const std::string& db_path,
@@ -30,7 +173,7 @@ class NonBatchedOpsStressTest : public StressTest {
                           const std::string& sec_path)
       : StressTest(db_index, db_path, ev_path, sec_path) {}
 
-  virtual ~NonBatchedOpsStressTest() = default;
+  ~NonBatchedOpsStressTest() override = default;
 
   void VerifyDb(ThreadState* thread) const override {
     // This `ReadOptions` is for validation purposes. Ignore
@@ -94,10 +237,12 @@ class NonBatchedOpsStressTest : public StressTest {
         method = VerificationMethod::kGet;
       }
       if (method == VerificationMethod::kGetMergeOperands &&
-          (!FLAGS_use_merge || FLAGS_enable_blob_files)) {
+          (!FLAGS_use_merge ||
+           (FLAGS_enable_blob_files && !FLAGS_enable_blob_direct_write))) {
         // GetMergeOperands only makes sense when merge operands are being
-        // generated, and stacked BlobDB does not support exposing raw merge
-        // operands for blob-indexed values.
+        // generated. Blob direct write runs use it to check the raw operands
+        // of blob base values. Other blob runs keep their earlier exclusion,
+        // which this test does not revisit.
         method = VerificationMethod::kGet;
       }
 
@@ -247,6 +392,10 @@ class NonBatchedOpsStressTest : public StressTest {
             }
           }
 
+          // The catch-up and the reads below check the secondary, so they
+          // run without injected read errors.
+          ScopedReadErrorInjectionOff no_read_errors(
+              db_fault_injection_fs_.get());
           Status s = secondary_db_->TryCatchUpWithPrimary();
 #ifndef NDEBUG
           uint64_t manifest_num =
@@ -257,9 +406,18 @@ class NonBatchedOpsStressTest : public StressTest {
 #endif
 
           if (!s.ok()) {
-            VerificationAbort(shared,
-                              "Secondary failed to catch up to the primary");
+            VerificationAbort(
+                shared,
+                "Secondary failed to catch up to the primary: " + s.ToString());
           }
+
+          ManagedSnapshot secondary_snapshot(secondary_db_.get());
+          if (secondary_snapshot.snapshot() == nullptr) {
+            VerificationAbort(shared, "Secondary failed to acquire a snapshot");
+            continue;
+          }
+          ReadOptions secondary_options = options;
+          secondary_options.snapshot = secondary_snapshot.snapshot();
 
           for (int64_t i = start; i < end; ++i) {
             if (thread->shared->HasVerificationFailedYet()) {
@@ -269,16 +427,8 @@ class NonBatchedOpsStressTest : public StressTest {
             const std::string key = Key(i);
             std::string from_db;
 
-            // Temporarily disable error injection to verify the secondary
-            if (db_fault_injection_fs_) {
-              db_fault_injection_fs_->DisableThreadLocalErrorInjection(
-                  FaultInjectionIOType::kRead);
-              db_fault_injection_fs_->DisableThreadLocalErrorInjection(
-                  FaultInjectionIOType::kMetadataRead);
-            }
-
-            s = DbStressGet(secondary_db_.get(), options, secondary_cfhs_[cf],
-                            key, &from_db);
+            s = DbStressGet(secondary_db_.get(), secondary_options,
+                            secondary_cfhs_[cf], key, &from_db);
 
             // Also exercise the lazy wide-column read path on the secondary
             // (self-checks lazy vs eager on the secondary, read at latest). A
@@ -288,19 +438,11 @@ class NonBatchedOpsStressTest : public StressTest {
                                    key, /*eager_reference=*/nullptr,
                                    secondary_db_.get());
 
-            // Re-enable error injection after verifying the secondary
-            if (db_fault_injection_fs_) {
-              db_fault_injection_fs_->EnableThreadLocalErrorInjection(
-                  FaultInjectionIOType::kRead);
-              db_fault_injection_fs_->EnableThreadLocalErrorInjection(
-                  FaultInjectionIOType::kMetadataRead);
-            }
-
             assert(!pre_read_expected_values.empty() &&
                    static_cast<size_t>(i - start) <
                        pre_read_expected_values.size());
             VerifyValueRange(
-                static_cast<int>(cf), i, options, shared, from_db,
+                static_cast<int>(cf), i, secondary_options, shared, from_db,
                 /* msg_prefix */ "Secondary get verification, manifest: " +
                     std::to_string(manifest_num),
                 s, pre_read_expected_values[i - start]);
@@ -525,12 +667,9 @@ class NonBatchedOpsStressTest : public StressTest {
       read_opts.timestamp = &ts;
     }
 
-    std::unique_ptr<ManagedSnapshot> snapshot = nullptr;
-    if (FLAGS_auto_refresh_iterator_with_snapshot) {
-      snapshot = std::make_unique<ManagedSnapshot>(db_);
-      read_opts.snapshot = snapshot->snapshot();
-      read_opts.auto_refresh_iterator_with_snapshot = true;
-    }
+    // Secondary mode does not support snapshots. This verifier reads from the
+    // secondary, so ignore auto_refresh_iterator_with_snapshot here; the
+    // primary iterator verification path still exercises that option.
 
     static Random64 rand64(shared->GetSeed());
 
@@ -557,10 +696,6 @@ class NonBatchedOpsStressTest : public StressTest {
         s.PermitUncheckedError();
       } else {
         // Use range scan
-        if (read_opts.auto_refresh_iterator_with_snapshot) {
-          snapshot = std::make_unique<ManagedSnapshot>(db_);
-          read_opts.snapshot = snapshot->snapshot();
-        }
         std::unique_ptr<Iterator> iter(
             secondary_db_->NewIterator(read_opts, handle));
         // Skip SeekToFirst, SeekToLast, SeekForPrev, and Prev when backward
@@ -594,9 +729,6 @@ class NonBatchedOpsStressTest : public StressTest {
           for (int i = 0; i < 5 && iter->Valid(); ++i, iter->Prev()) {
           }
         }
-        if (read_opts.auto_refresh_iterator_with_snapshot) {
-          read_opts.snapshot = nullptr;
-        }
       }
     }
   }
@@ -616,21 +748,117 @@ class NonBatchedOpsStressTest : public StressTest {
               cf, new_name.c_str());
         }
         thread->shared->LockColumnFamily(cf);
+        // Sometimes keep an iterator across the drop and the destruction of
+        // the column family's handle, then seek, refresh and destroy it.
+        // Iterators must keep working after both.
+        std::string read_ts_str;
+        Slice read_ts;
+        ReadOptions dropped_cf_read_opts;
+        std::unique_ptr<Iterator> dropped_cf_iter;
+        if (thread->rand.OneIn(2)) {
+          if (FLAGS_user_timestamp_size > 0) {
+            read_ts_str = GetReadTimestamp();
+            read_ts = read_ts_str;
+            dropped_cf_read_opts.timestamp = &read_ts;
+          }
+          dropped_cf_iter.reset(
+              db_->NewIterator(dropped_cf_read_opts, column_families_[cf]));
+          if (thread->rand.OneIn(2)) {
+            dropped_cf_iter->SeekToFirst();
+          }
+        }
         Status s = db_->DropColumnFamily(column_families_[cf]);
-        delete column_families_[cf];
         if (!s.ok()) {
           fprintf(stderr, "dropping column family error: %s\n",
                   s.ToString().c_str());
           thread->shared->SafeTerminate();
         }
+        delete column_families_[cf];
+        if (dropped_cf_iter != nullptr) {
+          // Only memory safety is checked here. The status can be an injected
+          // error, or NotSupported where the iterator cannot refresh.
+          dropped_cf_iter->SeekToFirst();
+          Status iter_s = dropped_cf_iter->Refresh();
+          if (iter_s.ok()) {
+            dropped_cf_iter->SeekToFirst();
+            iter_s = dropped_cf_iter->status();
+          }
+          if (!iter_s.ok()) {
+            fprintf(stdout, "[CF %d] iterator after drop: %s\n", cf,
+                    iter_s.ToString().c_str());
+          }
+          dropped_cf_iter.reset();
+        }
+        if (FLAGS_test_cf_lifecycle) {
+          column_families_[cf] = nullptr;
+          thread->shared->ClearColumnFamily(cf);
+        }
+
+        if (FLAGS_cf_lifecycle_fault_target != 0) {
+          assert(FLAGS_test_cf_lifecycle);
+          assert(db_fault_injection_fs_);
+          std::set<FileType> excluded = {
+              kWalFile,        kDBLockFile,   kTableFile,
+              kDescriptorFile, kCurrentFile,  kTempFile,
+              kInfoLogFile,    kMetaDatabase, kIdentityFile,
+              kOptionsFile,    kBlobFile,     kCompactionProgressFile,
+          };
+          if (FLAGS_cf_lifecycle_fault_target == kCfLifecycleOptionsFault) {
+            excluded.erase(kTempFile);
+            excluded.erase(kOptionsFile);
+          } else if (FLAGS_cf_lifecycle_fault_target ==
+                     kCfLifecycleManifestFault) {
+            excluded.erase(kDescriptorFile);
+          } else {
+            assert(false);
+          }
+          db_fault_injection_fs_->SetFileTypesExcludedFromFaultInjection(
+              excluded);
+          db_fault_injection_fs_->SetThreadLocalErrorContext(
+              FaultInjectionIOType::kWrite, thread->shared->GetSeed(), 1,
+              false /* retryable */, false /* has_data_loss */);
+          db_fault_injection_fs_->EnableThreadLocalErrorInjection(
+              FaultInjectionIOType::kWrite);
+        }
+
+        ColumnFamilyHandle* replacement = nullptr;
         s = db_->CreateColumnFamily(ColumnFamilyOptions(options_), new_name,
-                                    &column_families_[cf]);
-        column_family_names_[cf] = new_name;
-        thread->shared->ClearColumnFamily(cf);
+                                    &replacement);
+        if (FLAGS_cf_lifecycle_fault_target != 0) {
+          const int injected_errors =
+              db_fault_injection_fs_->GetAndResetInjectedThreadLocalErrorCount(
+                  FaultInjectionIOType::kWrite);
+          if (!s.ok() && injected_errors > 0 &&
+              FaultInjectionTestFS::IsInjectedError(s)) {
+            const char* target =
+                FLAGS_cf_lifecycle_fault_target == kCfLifecycleOptionsFault
+                    ? "options"
+                    : "manifest";
+            fprintf(stdout, "EXPECTED_CF_LIFECYCLE_FAULT target=%s\n", target);
+            fflush(stdout);
+            port::ImmediateExit(kExpectedCfLifecycleFaultExitCode);
+          }
+          fprintf(stderr,
+                  "targeted CF lifecycle fault was not observed: target=%d "
+                  "status=%s injected_errors=%d\n",
+                  FLAGS_cf_lifecycle_fault_target, s.ToString().c_str(),
+                  injected_errors);
+          fflush(stderr);
+          port::ImmediateExit(1);
+        }
         if (!s.ok()) {
           fprintf(stderr, "creating column family error: %s\n",
                   s.ToString().c_str());
           thread->shared->SafeTerminate();
+        }
+        column_families_[cf] = replacement;
+        column_family_names_[cf] = new_name;
+        if (!FLAGS_test_cf_lifecycle) {
+          thread->shared->ClearColumnFamily(cf);
+        }
+        if (FLAGS_test_cf_lifecycle) {
+          fprintf(stdout, "CF_LIFECYCLE_SUCCESS\n");
+          fflush(stdout);
         }
         thread->shared->UnlockColumnFamily(cf);
       }
@@ -778,7 +1006,7 @@ class NonBatchedOpsStressTest : public StressTest {
                   key.ToString(true).c_str(), rand_keys[0]);
         }
       }
-    } else if (injected_error_count == 0 || !IsErrorInjectedAndRetryable(s)) {
+    } else if (!IsRetryableOperationError(injected_error_count, s)) {
       thread->shared->SetVerificationFailure();
       fprintf(stderr, "error : Get() returns %s for key: %s (%" PRIi64 ").\n",
               s.ToString().c_str(), key.ToString(true).c_str(), rand_keys[0]);
@@ -995,8 +1223,10 @@ class NonBatchedOpsStressTest : public StressTest {
             ThreadStatus::OperationType::OP_MULTIGET);
       }
       if (!tmp_s.ok() && !tmp_s.IsNotFound()) {
-        fprintf(stderr, "Get error: %s\n", s.ToString().c_str());
-        is_consistent = false;
+        if (!IsTolerableNonInjectedRemoteIOError(tmp_s)) {
+          fprintf(stderr, "Get error: %s\n", tmp_s.ToString().c_str());
+          is_consistent = false;
+        }
       } else if (!s.ok() && tmp_s.ok()) {
         fprintf(stderr,
                 "MultiGet(%d) returned different results with key %s. "
@@ -1052,7 +1282,7 @@ class NonBatchedOpsStressTest : public StressTest {
       } else if (s.IsMergeInProgress() && use_txn) {
         // With txn this is sometimes expected.
         thread->stats.AddGets(1, 1);
-      } else if (injected_error_count == 0 || !IsErrorInjectedAndRetryable(s)) {
+      } else if (!IsRetryableOperationError(injected_error_count, s)) {
         fprintf(stderr, "MultiGet error: %s\n", s.ToString().c_str());
         thread->stats.AddErrors(1);
         shared->SetVerificationFailure();
@@ -1099,7 +1329,11 @@ class NonBatchedOpsStressTest : public StressTest {
       db_->ReleaseSnapshot(readoptionscopy.snapshot);
     }
     if (use_txn) {
-      txn->Rollback().PermitUncheckedError();
+      {
+        ScopedReadYourOwnWriteTxnWrite scoped_write(
+            db_fault_injection_fs_.get());
+        txn->Rollback().PermitUncheckedError();
+      }
       // Enable back error injection disbled for transactions
       if (db_fault_injection_fs_) {
         db_fault_injection_fs_->EnableThreadLocalErrorInjection(
@@ -1254,7 +1488,7 @@ class NonBatchedOpsStressTest : public StressTest {
                   StringToHex(key_str).c_str(), rand_keys[0]);
         }
       }
-    } else if (injected_error_count == 0 || !IsErrorInjectedAndRetryable(s)) {
+    } else if (!IsRetryableOperationError(injected_error_count, s)) {
       fprintf(stderr,
               "error : GetEntity() returns %s for key: %s (%" PRIi64 ").\n",
               s.ToString().c_str(), StringToHex(key_str).c_str(), rand_keys[0]);
@@ -1421,9 +1655,11 @@ class NonBatchedOpsStressTest : public StressTest {
             ran_cmp_get_entity = true;
 
             if (!cmp_s.ok() && !cmp_s.IsNotFound()) {
-              fprintf(stderr, "GetEntity error: %s\n",
-                      cmp_s.ToString().c_str());
-              is_consistent = false;
+              if (!IsTolerableNonInjectedRemoteIOError(cmp_s)) {
+                fprintf(stderr, "GetEntity error: %s\n",
+                        cmp_s.ToString().c_str());
+                is_consistent = false;
+              }
             } else if (cmp_s.IsNotFound()) {
               if (s.ok()) {
                 fprintf(
@@ -1542,8 +1778,7 @@ class NonBatchedOpsStressTest : public StressTest {
           thread->stats.AddGets(1, 1);
         } else if (s.IsNotFound()) {
           thread->stats.AddGets(1, 0);
-        } else if (injected_error_count == 0 ||
-                   !IsErrorInjectedAndRetryable(s)) {
+        } else if (!IsRetryableOperationError(injected_error_count, s)) {
           fprintf(stderr, "MultiGetEntity error: %s\n", s.ToString().c_str());
           thread->stats.AddErrors(1);
           thread->shared->SetVerificationFailure();
@@ -1634,7 +1869,11 @@ class NonBatchedOpsStressTest : public StressTest {
                       return txn->GetEntity(read_opts_copy, cfh, key, result);
                     });
 
-      txn->Rollback().PermitUncheckedError();
+      {
+        ScopedReadYourOwnWriteTxnWrite scoped_write(
+            db_fault_injection_fs_.get());
+        txn->Rollback().PermitUncheckedError();
+      }
       // Enable back error injection disbled for transactions
       if (db_fault_injection_fs_) {
         db_fault_injection_fs_->EnableThreadLocalErrorInjection(
@@ -1685,6 +1924,8 @@ class NonBatchedOpsStressTest : public StressTest {
           eager_refs[i].columns = &results[i][0].columns();
         }
       }
+      ThreadStatusUtil::SetThreadOperation(
+          ThreadStatus::OperationType::OP_MULTIGETENTITY);
       MaybeTestMultiGetEntityLazy(thread, read_opts_copy, cfh, num_keys,
                                   key_slices.data(), &eager_refs);
     } else {
@@ -1723,6 +1964,8 @@ class NonBatchedOpsStressTest : public StressTest {
           eager_refs[i].columns = &results[i].columns();
         }
       }
+      ThreadStatusUtil::SetThreadOperation(
+          ThreadStatus::OperationType::OP_MULTIGETENTITY);
       MaybeTestMultiGetEntityLazy(thread, read_opts_copy, cfh, num_keys,
                                   key_slices.data(), &eager_refs);
     }
@@ -1739,6 +1982,8 @@ class NonBatchedOpsStressTest : public StressTest {
 
     const std::string key = Key(rand_keys[0]);
     const Slice prefix(key.data(), FLAGS_prefix_size);
+
+    ScanWitnessLog witness(thread, "prefix_scan");
 
     std::string upper_bound;
     Slice ub_slice;
@@ -1783,15 +2028,37 @@ class NonBatchedOpsStressTest : public StressTest {
     }
     std::unique_ptr<Iterator> iter(db_->NewIterator(ro_copy, cfh));
 
+    if (witness.Enabled()) {
+      std::ostringstream start_oss;
+      start_oss << "action=start cf=" << rand_column_families[0] << " key={"
+                << FormatDiagnosticSlice(Slice(key)) << "}"
+                << " prefix={" << FormatDiagnosticSlice(prefix) << "}"
+                << " next_prefix={"
+                << (upper_bound.empty()
+                        ? "none"
+                        : FormatDiagnosticSlice(Slice(upper_bound)))
+                << "} read_options={"
+                << FormatReadOptionsForDiagnostics(ro_copy) << "}";
+      witness.Add(start_oss.str());
+    }
+
     uint64_t count = 0;
     Status s;
 
-    for (iter->Seek(prefix); iter->Valid(); iter->Next()) {
+    iter->Seek(prefix);
+    witness.AddIteratorState("Seek", "prefix_scan", *iter,
+                             !ro_copy.allow_unprepared_value);
+    while (iter->Valid()) {
       // If upper or prefix bounds is specified, only keys of the target
       // prefix should show up. Otherwise, we need to manual exit the loop when
       // we see the first key that is not in the target prefix show up.
       if (ro_copy.iterate_upper_bound != nullptr ||
           ro_copy.prefix_same_as_start) {
+        if (!iter->key().starts_with(prefix)) {
+          witness.Add("failure=key_outside_prefix key={" +
+                      FormatDiagnosticSlice(iter->key()) + "}");
+          witness.Flush("prefix_scan_key_outside_prefix");
+        }
         assert(iter->key().starts_with(prefix));
       } else if (!iter->key().starts_with(prefix)) {
         break;
@@ -1805,26 +2072,54 @@ class NonBatchedOpsStressTest : public StressTest {
         const ValueType value_type = ExtractValueType(iter->key());
         if (value_type != kTypeValue && value_type != kTypeBlobIndex &&
             value_type != kTypeWideColumnEntity) {
+          iter->Next();
+          witness.AddIteratorState("Next", "prefix_scan", *iter,
+                                   !ro_copy.allow_unprepared_value);
           continue;
         }
       }
 
       if (ro_copy.allow_unprepared_value) {
+        witness.AddIteratorState("PrepareValueBefore", "prefix_scan", *iter,
+                                 false);
         if (!iter->PrepareValue()) {
           s = iter->status();
+          witness.AddIteratorState("PrepareValueFailed", "prefix_scan", *iter,
+                                   false);
           break;
         }
+        witness.AddIteratorState("PrepareValue", "prefix_scan", *iter, true);
       }
 
       if (!VerifyWideColumns(iter->value(), iter->columns())) {
         s = Status::Corruption("Value and columns inconsistent",
                                DebugString(iter->value(), iter->columns()));
+        witness.Add("failure=wide_columns_inconsistent key={" +
+                    FormatDiagnosticSlice(iter->key()) +
+                    "} value_size=" + std::to_string(iter->value().size()) +
+                    " status=" + SanitizeDiagnosticValue(s.ToString()));
         break;
       }
+      iter->Next();
+      witness.AddIteratorState("Next", "prefix_scan", *iter,
+                               !ro_copy.allow_unprepared_value);
     }
 
     if (ro_copy.iter_start_ts == nullptr) {
-      assert(count <= GetPrefixKeyCount(prefix.ToString(), upper_bound));
+      if (witness.Enabled()) {
+        const uint64_t expected_count =
+            GetPrefixKeyCount(prefix.ToString(), upper_bound);
+        if (count > expected_count) {
+          std::ostringstream failure_oss;
+          failure_oss << "failure=prefix_count_exceeded count=" << count
+                      << " expected_count=" << expected_count;
+          witness.Add(failure_oss.str());
+          witness.Flush("prefix_scan_count_exceeded");
+        }
+        assert(count <= expected_count);
+      } else {
+        assert(count <= GetPrefixKeyCount(prefix.ToString(), upper_bound));
+      }
     }
 
     if (s.ok()) {
@@ -1840,6 +2135,8 @@ class NonBatchedOpsStressTest : public StressTest {
               FaultInjectionIOType::kMetadataRead));
       if (!SharedState::ignore_read_error && injected_error_count > 0 &&
           s.ok()) {
+        witness.Add("failure=expected_injected_read_error_but_status_ok");
+        witness.Flush("prefix_scan_missing_injected_error");
         // Grab mutex so multiple thread don't try to print the
         // stack trace at the same time
         MutexLock l(thread->shared->GetMutex());
@@ -1855,7 +2152,7 @@ class NonBatchedOpsStressTest : public StressTest {
 
     if (s.ok()) {
       thread->stats.AddPrefixes(1, count);
-    } else if (injected_error_count == 0 || !IsErrorInjectedAndRetryable(s)) {
+    } else if (!IsRetryableOperationError(injected_error_count, s)) {
       fprintf(stderr,
               "TestPrefixScan error: %s with ReadOptions::iterate_upper_bound: "
               "%s, prefix_same_as_start: %s \n",
@@ -1864,6 +2161,9 @@ class NonBatchedOpsStressTest : public StressTest {
                   ? ro_copy.iterate_upper_bound->ToString(true).c_str()
                   : "nullptr",
               ro_copy.prefix_same_as_start ? "true" : "false");
+      witness.Add("failure=prefix_scan_status status=" +
+                  SanitizeDiagnosticValue(s.ToString()));
+      witness.Flush("prefix_scan_status");
       thread->shared->SetVerificationFailure();
     }
 
@@ -1954,6 +2254,14 @@ class NonBatchedOpsStressTest : public StressTest {
     const uint32_t value_base = pending_expected_value.GetFinalValueBase();
     const size_t sz = GenerateValue(value_base, value, sizeof(value));
     const Slice v(value, sz);
+    // With blob direct write, about half of the writes use Put() instead of
+    // Merge(), so merge operands also land on large values that direct write
+    // stores in blob files. The merge operator of this test keeps only the
+    // newest operand, so a Put() and a Merge() of the same value give the same
+    // result. The choice is made once, so a retried write repeats it.
+    const bool use_merge =
+        FLAGS_use_merge &&
+        !(FLAGS_enable_blob_direct_write && thread->rand.OneIn(2));
 
     uint64_t wait_for_recover_start_time = 0;
     do {
@@ -1988,7 +2296,7 @@ class NonBatchedOpsStressTest : public StressTest {
         if (s.ok()) {
           s = db_->Write(write_opts, &wb);
         }
-      } else if (FLAGS_use_merge) {
+      } else if (use_merge) {
         if (!FLAGS_use_txn) {
           if (FLAGS_user_timestamp_size == 0) {
             if (FLAGS_ingest_wbwi_one_in &&
@@ -2379,6 +2687,9 @@ class NonBatchedOpsStressTest : public StressTest {
     // deletion file's compaction input optimization.
     bool test_standalone_range_deletion = thread->rand.OneInOpt(
         FLAGS_test_ingest_standalone_range_deletion_one_in);
+    bool test_atomic_replace_range =
+        !test_standalone_range_deletion &&
+        thread->rand.OneInOpt(FLAGS_ingest_external_file_atomic_replace_one_in);
     // When true, reuse the writer's metadata via IngestExternalFileArg's
     // file_infos so ingestion skips re-opening and scanning the file. Not
     // combined with the standalone range deletion mode (a range-del-only file).
@@ -2389,8 +2700,21 @@ class NonBatchedOpsStressTest : public StressTest {
     Status s;
     std::ostringstream ingest_options_oss;
 
-    int64_t key_base = rand_keys[0];
+    SharedState* shared = thread->shared;
     int column_family = rand_column_families[0];
+    int64_t key_base = rand_keys[0];
+    int64_t key_limit = std::min(shared->GetMaxKey(),
+                                 key_base + FLAGS_ingest_external_file_width);
+    if (test_atomic_replace_range) {
+      auto range = PickAtomicReplaceRange(
+          thread, db_, column_families_[column_family], shared);
+      if (range.has_value()) {
+        key_base = range->first;
+        key_limit = range->second;
+      } else {
+        test_atomic_replace_range = false;
+      }
+    }
     std::vector<std::unique_ptr<MutexLock>> range_locks;
     range_locks.reserve(FLAGS_ingest_external_file_width);
     std::vector<int64_t> keys;
@@ -2399,21 +2723,17 @@ class NonBatchedOpsStressTest : public StressTest {
     values.reserve(FLAGS_ingest_external_file_width);
     std::vector<PendingExpectedValue> pending_expected_values;
     pending_expected_values.reserve(FLAGS_ingest_external_file_width);
-    SharedState* shared = thread->shared;
 
     // Grab locks, add keys
     assert(FLAGS_nooverwritepercent < 100);
-    for (int64_t key = key_base;
-         key < shared->GetMaxKey() &&
-         key < key_base + FLAGS_ingest_external_file_width;
-         ++key) {
+    for (int64_t key = key_base; key < key_limit; ++key) {
       if (key == key_base ||
           (key & ((1 << FLAGS_log2_keys_per_lock) - 1)) == 0) {
         range_locks.emplace_back(
             new MutexLock(shared->GetMutexForKey(column_family, key)));
       }
-      if (test_standalone_range_deletion) {
-        // Testing standalone range deletion needs a continuous range of keys.
+      if (test_standalone_range_deletion || test_atomic_replace_range) {
+        // Both range modes need a continuous range of overwriteable keys.
         if (shared->AllowsOverwrite(key)) {
           if (keys.empty() || (!keys.empty() && keys.back() == key - 1)) {
             keys.push_back(key);
@@ -2441,9 +2761,14 @@ class NonBatchedOpsStressTest : public StressTest {
       return;
     }
     size_t total_keys = keys.size();
+    if (test_atomic_replace_range && total_keys < 2) {
+      return;
+    }
 
+    const size_t data_key_count =
+        test_atomic_replace_range ? (total_keys + 1) / 2 : total_keys;
     const size_t data_file_count =
-        std::min<size_t>(1 + thread->rand.Uniform(3), total_keys);
+        std::min<size_t>(1 + thread->rand.Uniform(3), data_key_count);
     std::vector<std::string> external_files;
     std::vector<std::string> data_filenames;
     data_filenames.reserve(data_file_count);
@@ -2488,14 +2813,17 @@ class NonBatchedOpsStressTest : public StressTest {
     }
 
     std::vector<ExternalSstFileInfo> file_infos(data_file_count);
-    // Embedded blobs are only supported by block-based table format_version >=
-    // 7 (the default db_stress table factory is block-based).
+    const auto* block_based_table_options =
+        options_.table_factory->GetOptions<BlockBasedTableOptions>();
+    // Embedded blobs are supported only by a block-based table whose active
+    // format version is at least 7.
     const bool use_embedded_blobs =
         FLAGS_ingest_external_file_with_embedded_blobs &&
-        FLAGS_format_version >= 7;
-    // Set the embedded-blob threshold so that only the largest values generated
-    // by GenerateValue() (size kRandomValueMaxFactor * value_size_mult) are
-    // written as same-file blob records; smaller values stay inline.
+        block_based_table_options != nullptr &&
+        block_based_table_options->format_version >= 7;
+    // This threshold is the largest value size of the default value format.
+    // Structured values have other sizes, so any of them at least this large
+    // is written as a same-file blob record.
     SstFileWriterEmbeddedBlobOptions embedded_blob_options;
     embedded_blob_options.min_blob_size =
         static_cast<uint64_t>(kRandomValueMaxFactor) * FLAGS_value_size_mult;
@@ -2520,10 +2848,20 @@ class NonBatchedOpsStressTest : public StressTest {
       return;
     }
 
-    // set pending state on expected values, create and ingest files.
+    // Set pending state on expected values and create the files. Atomic range
+    // replacement writes alternating keys and clears the holes between them.
+    size_t data_key_index = 0;
     for (size_t i = 0; s.ok() && i < total_keys; i++) {
-      auto& sst_file_writer = sst_file_writers[i % sst_file_writers.size()];
       int64_t key = keys.at(i);
+      if (test_atomic_replace_range && i % 2 == 1) {
+        pending_expected_values.push_back(
+            shared->PrepareDelete(column_family, key));
+        continue;
+      }
+
+      auto& sst_file_writer =
+          sst_file_writers[data_key_index % sst_file_writers.size()];
+      ++data_key_index;
       char value[100];
       auto key_str = Key(key);
       const Slice k(key_str);
@@ -2571,6 +2909,7 @@ class NonBatchedOpsStressTest : public StressTest {
       }
     }
     bool dropped_without_commit = false;
+    bool retryable_atomic_replace_error = false;
     if (s.ok()) {
       IngestExternalFileOptions ingest_options;
       ingest_options.move_files = thread->rand.OneInOpt(2);
@@ -2581,39 +2920,51 @@ class NonBatchedOpsStressTest : public StressTest {
       ingest_options.file_opening_threads = 1 + thread->rand.Uniform(4);
       ingest_options.prefetch_lmax_index_and_filter_blocks =
           !thread->rand.OneInOpt(4);
+      if (test_atomic_replace_range) {
+        ingest_options.snapshot_consistency = false;
+        ingest_options.allow_global_seqno = true;
+      }
       const bool use_prepare_commit = thread->rand.OneInOpt(
           FLAGS_ingest_external_file_prepare_commit_one_in);
-      const bool use_separate_prepare_calls = use_prepare_commit &&
-                                              external_files.size() > 1 &&
-                                              thread->rand.OneInOpt(2);
-      ingest_options_oss << "move_files: " << ingest_options.move_files
-                         << ", verify_checksums_before_ingest: "
-                         << ingest_options.verify_checksums_before_ingest
-                         << ", verify_checksums_readahead_size: "
-                         << ingest_options.verify_checksums_readahead_size
-                         << ", fill_cache: " << ingest_options.fill_cache
-                         << ", file_opening_threads: "
-                         << ingest_options.file_opening_threads
-                         << ", prefetch_lmax_index_and_filter_blocks: "
-                         << ingest_options.prefetch_lmax_index_and_filter_blocks
-                         << ", ingest_external_file_data_file_count: "
-                         << data_file_count
-                         << ", num_external_files: " << external_files.size()
-                         << ", test_standalone_range_deletion: "
-                         << test_standalone_range_deletion
-                         << ", use_prepare_commit: " << use_prepare_commit
-                         << ", use_separate_prepare_calls: "
-                         << use_separate_prepare_calls
-                         << ", use_file_info: " << use_file_info;
+      const bool use_separate_prepare_calls =
+          use_prepare_commit && !test_atomic_replace_range &&
+          external_files.size() > 1 && thread->rand.OneInOpt(2);
+      ingest_options_oss
+          << "move_files: " << ingest_options.move_files
+          << ", verify_checksums_before_ingest: "
+          << ingest_options.verify_checksums_before_ingest
+          << ", verify_checksums_readahead_size: "
+          << ingest_options.verify_checksums_readahead_size
+          << ", fill_cache: " << ingest_options.fill_cache
+          << ", file_opening_threads: " << ingest_options.file_opening_threads
+          << ", prefetch_lmax_index_and_filter_blocks: "
+          << ingest_options.prefetch_lmax_index_and_filter_blocks
+          << ", ingest_external_file_data_file_count: " << data_file_count
+          << ", num_external_files: " << external_files.size()
+          << ", test_standalone_range_deletion: "
+          << test_standalone_range_deletion
+          << ", test_atomic_replace_range: " << test_atomic_replace_range
+          << ", use_prepare_commit: " << use_prepare_commit
+          << ", use_separate_prepare_calls: " << use_separate_prepare_calls
+          << ", use_file_info: " << use_file_info;
       IngestExternalFileArg arg;
       arg.column_family = column_families_[column_family];
       arg.external_files = external_files;
       arg.options = ingest_options;
+      std::string atomic_replace_start;
+      std::string atomic_replace_limit;
+      if (test_atomic_replace_range) {
+        atomic_replace_start = Key(keys.front());
+        atomic_replace_limit = Key(keys.back() + 1);
+        arg.atomic_replace_range = {
+            {atomic_replace_start, atomic_replace_limit}};
+      }
       if (use_file_info) {
         for (const auto& file_info : file_infos) {
           arg.file_infos.push_back(file_info.prepared_file_info.get());
         }
       }
+      bool attempted_atomic_replace = false;
       if (use_prepare_commit) {
         std::vector<std::unique_ptr<FileIngestionHandle>> handles;
         handles.reserve(use_separate_prepare_calls ? external_files.size() : 1);
@@ -2632,6 +2983,7 @@ class NonBatchedOpsStressTest : public StressTest {
           }
         } else {
           std::unique_ptr<FileIngestionHandle> handle;
+          attempted_atomic_replace = test_atomic_replace_range;
           s = db_->PrepareFileIngestion({arg}, &handle);
           if (s.ok()) {
             handles.push_back(std::move(handle));
@@ -2657,7 +3009,13 @@ class NonBatchedOpsStressTest : public StressTest {
           }
         }
       } else {
+        attempted_atomic_replace = test_atomic_replace_range;
         s = db_->IngestExternalFiles({arg});
+      }
+      if (attempted_atomic_replace && !s.ok() &&
+          IsRetryableAtomicReplaceError(s)) {
+        dropped_without_commit = true;
+        retryable_atomic_replace_error = true;
       }
     }
     if (!s.ok() || dropped_without_commit) {
@@ -2666,7 +3024,8 @@ class NonBatchedOpsStressTest : public StressTest {
         pending_expected_value.Rollback();
       }
 
-      if (!s.ok() && !IsErrorInjectedAndRetryable(s)) {
+      if (!s.ok() && !retryable_atomic_replace_error &&
+          !IsErrorInjectedAndRetryable(s)) {
         fprintf(stderr,
                 "file ingestion error: %s under specified "
                 "IngestExternalFileOptions: %s (Empty string or "
@@ -2731,13 +3090,14 @@ class NonBatchedOpsStressTest : public StressTest {
     fprintf(stderr,
             "Iterator config: allow_unprepared_value=%d, "
             "auto_refresh_iterator_with_snapshot=%d, has_snapshot=%d, "
-            "use_multi_cf_iterator=%d, using_udi=%d, use_trie_index=%d\n",
+            "use_multi_cf_iterator=%d, use_trie_index=%d, index_mode=%d, "
+            "read_index=%d\n",
             static_cast<int>(ro.allow_unprepared_value),
             static_cast<int>(ro.auto_refresh_iterator_with_snapshot),
             static_cast<int>(ro.snapshot != nullptr),
             static_cast<int>(FLAGS_use_multi_cf_iterator),
-            static_cast<int>(ro.table_index_factory != nullptr),
-            static_cast<int>(FLAGS_use_trie_index));
+            static_cast<int>(FLAGS_use_trie_index), FLAGS_index_mode,
+            static_cast<int>(ro.read_index));
     fprintf(stderr, "Iterator value: %s\n",
             iter->value().ToString(true).c_str());
 
@@ -2793,28 +3153,30 @@ class NonBatchedOpsStressTest : public StressTest {
     };
 
     ReadOptions standard_ro = ro;
-    standard_ro.table_index_factory = nullptr;
+    standard_ro.read_index = ReadOptions::ReadIndex::kBuiltin;
+    ReadOptions trie_ro = ro;
+    trie_ro.read_index = ReadOptions::ReadIndex::kPreferCustom;
     dump_debug_iter("Debug standard direct", standard_ro,
                     /*use_multi_cf_iter=*/false,
                     /*replay_from_mid=*/false);
-    dump_debug_iter("Debug trie direct", ro, /*use_multi_cf_iter=*/false,
+    dump_debug_iter("Debug trie direct", trie_ro, /*use_multi_cf_iter=*/false,
                     /*replay_from_mid=*/false);
     dump_debug_iter("Debug standard direct", standard_ro,
                     /*use_multi_cf_iter=*/false,
                     /*replay_from_mid=*/true);
-    dump_debug_iter("Debug trie direct", ro, /*use_multi_cf_iter=*/false,
+    dump_debug_iter("Debug trie direct", trie_ro, /*use_multi_cf_iter=*/false,
                     /*replay_from_mid=*/true);
     if (FLAGS_use_multi_cf_iterator) {
       dump_debug_iter("Debug standard coalescing", standard_ro,
                       /*use_multi_cf_iter=*/true,
                       /*replay_from_mid=*/false);
-      dump_debug_iter("Debug trie coalescing", ro,
+      dump_debug_iter("Debug trie coalescing", trie_ro,
                       /*use_multi_cf_iter=*/true,
                       /*replay_from_mid=*/false);
       dump_debug_iter("Debug standard coalescing", standard_ro,
                       /*use_multi_cf_iter=*/true,
                       /*replay_from_mid=*/true);
-      dump_debug_iter("Debug trie coalescing", ro,
+      dump_debug_iter("Debug trie coalescing", trie_ro,
                       /*use_multi_cf_iter=*/true,
                       /*replay_from_mid=*/true);
     }
@@ -2878,7 +3240,8 @@ class NonBatchedOpsStressTest : public StressTest {
       // GetIntVal().
       ro.iterate_upper_bound = &max_key_slice;
     }
-    std::string ub_str, lb_str;
+    std::string ub_str;
+    std::string lb_str;
     std::function<bool(const TableProperties&)> table_filter;
     if (FLAGS_use_sqfc_for_range_queries) {
       ub_str = Key(ub);
@@ -2894,6 +3257,7 @@ class NonBatchedOpsStressTest : public StressTest {
     std::vector<ExpectedValue> pre_read_expected_values;
     std::vector<ExpectedValue> post_read_expected_values;
 
+    pre_read_expected_values.reserve(expected_values_size);
     for (int64_t i = 0; i < static_cast<int64_t>(expected_values_size); ++i) {
       pre_read_expected_values.push_back(
           shared->Get(rand_column_family, i + lb));
@@ -2921,6 +3285,7 @@ class NonBatchedOpsStressTest : public StressTest {
       iter = std::unique_ptr<Iterator>(db_->NewIterator(ro, cfh));
     }
 
+    post_read_expected_values.reserve(expected_values_size);
     for (int64_t i = 0; i < static_cast<int64_t>(expected_values_size); ++i) {
       post_read_expected_values.push_back(
           shared->Get(rand_column_family, i + lb));
@@ -3365,7 +3730,7 @@ class NonBatchedOpsStressTest : public StressTest {
 
   bool VerifyOrSyncValue(int cf, int64_t key, const ReadOptions& opts,
                          SharedState* shared, const std::string& value_from_db,
-                         std::string msg_prefix, const Status& s) const {
+                         const std::string& msg_prefix, const Status& s) const {
     if (shared->HasVerificationFailedYet()) {
       return false;
     }
@@ -3564,8 +3929,15 @@ class NonBatchedOpsStressTest : public StressTest {
         thread->shared->Get(column_family, key);
     bool may_exist = !ExpectedValueHelper::MustHaveNotExisted(expected_value,
                                                               expected_value);
-    if (!shared->AllowsOverwrite(key) && may_exist) {
-      // Just do read your write checks for keys that allow overwrites.
+    if (!shared->AllowsOverwrite(key) &&
+        (may_exist || FLAGS_txn_write_batch_flush_threshold > 0)) {
+      // Just do read your write checks for keys that allow overwrites. With a
+      // nonzero --txn_write_batch_flush_threshold, the writes of this check
+      // reach the DB (see ScopedReadYourOwnWriteTxnWrite), so skip every key
+      // that does not allow overwrites. The check could otherwise write a
+      // Delete for a key that must only be deleted with SingleDelete. It also
+      // avoids a race: "may_exist" is read before the transaction locks the
+      // key, so a concurrent first Put could make this write a second Put.
       return;
     }
 
@@ -3596,6 +3968,9 @@ class NonBatchedOpsStressTest : public StressTest {
 
       ExpectedValue new_expected_value;
 
+      // The write can write the batch of the transaction to the DB. See
+      // ScopedReadYourOwnWriteTxnWrite.
+      ScopedReadYourOwnWriteTxnWrite scoped_write(db_fault_injection_fs_.get());
       switch (op) {
         case Op::PutOrPutEntity:
         case Op::Merge: {
@@ -3610,7 +3985,18 @@ class NonBatchedOpsStressTest : public StressTest {
           const size_t sz = GenerateValue(value_base, value, sizeof(value));
           const Slice v(value, sz);
 
-          if (op == Op::PutOrPutEntity || !FLAGS_use_merge) {
+          // With a nonzero --txn_write_batch_flush_threshold, a Merge of this
+          // check can reach the DB before the transaction is rolled back. With
+          // --txn_rollback_merge_operands=false, the rollback does not undo
+          // merge operands that are in the DB, which is the documented behavior
+          // of TransactionDBOptions::rollback_merge_operands. The merge operand
+          // would then stay visible and break the expected values, so this case
+          // writes a Put instead.
+          const bool merge_may_stay_after_rollback =
+              FLAGS_txn_write_batch_flush_threshold > 0 &&
+              !FLAGS_txn_rollback_merge_operands;
+          if (op == Op::PutOrPutEntity || !FLAGS_use_merge ||
+              merge_may_stay_after_rollback) {
             if (FLAGS_use_put_entity_one_in > 0 &&
                 (value_base % FLAGS_use_put_entity_one_in) == 0) {
               s = txn->PutEntity(cfh, k, GenerateWideColumns(value_base, v));
@@ -3631,6 +4017,7 @@ class NonBatchedOpsStressTest : public StressTest {
           s = txn->Delete(cfh, k);
           break;
         }
+        case Op::NumberOfOps:
         default:
           assert(false);
       }

@@ -5,10 +5,12 @@
 
 #include "file/delete_scheduler.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <thread>
 #include <vector>
 
+#include "file/filename.h"
 #include "file/sst_file_manager_impl.h"
 #include "logging/logging.h"
 #include "port/port.h"
@@ -19,6 +21,12 @@
 #include "util/mutexlock.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+bool IsFileGone(const Status& s) {
+  return s.IsNotFound() || s.IsPathNotFound();
+}
+}  // namespace
 
 DeleteScheduler::DeleteScheduler(SystemClock* clock, FileSystem* fs,
                                  int64_t rate_bytes_per_sec, Logger* info_log,
@@ -60,6 +68,12 @@ DeleteScheduler::~DeleteScheduler() {
 Status DeleteScheduler::DeleteFile(const std::string& file_path,
                                    const std::string& dir_to_sync,
                                    const bool force_bg) {
+  if (IsTrashFile(file_path)) {
+    return DeleteExistingTrashFileImpl(file_path, dir_to_sync, force_bg,
+                                       /*bucket=*/std::nullopt,
+                                       /*account_if_not_failed=*/true);
+  }
+
   uint64_t total_size = sst_file_manager_->GetTotalSize();
   if (rate_bytes_per_sec_.load() <= 0 ||
       (!force_bg &&
@@ -105,6 +119,64 @@ Status DeleteScheduler::DeleteUnaccountedFile(const std::string& file_path,
                                 /*accounted=*/false);
 }
 
+Status DeleteScheduler::DeleteExistingTrashFile(const std::string& file_path,
+                                                const std::string& dir_to_sync,
+                                                const bool force_bg,
+                                                std::optional<int32_t> bucket) {
+  return DeleteExistingTrashFileImpl(file_path, dir_to_sync, force_bg, bucket,
+                                     /*account_if_not_failed=*/false);
+}
+
+Status DeleteScheduler::DeleteExistingTrashFileImpl(
+    const std::string& file_path, const std::string& dir_to_sync,
+    const bool force_bg, std::optional<int32_t> bucket,
+    bool account_if_not_failed) {
+  if (!IsTrashFile(file_path)) {
+    return Status::InvalidArgument("file is not marked as trash", file_path);
+  }
+  const std::string file_key = NormalizePath(file_path);
+  std::string file_path_to_delete = file_path;
+  std::optional<uint64_t> accounted_trash_size;
+  bool accounted = account_if_not_failed;
+  {
+    InstrumentedMutexLock l(&mu_);
+    auto iter = failed_accounted_trash_deletions_.find(file_key);
+    if (iter != failed_accounted_trash_deletions_.end()) {
+      file_path_to_delete = iter->second.file_path;
+      accounted_trash_size = iter->second.trash_size;
+      accounted = true;
+      failed_accounted_trash_deletions_.erase(iter);
+    }
+  }
+
+  uint64_t num_hard_links = 1;
+  fs_->NumFileLinks(file_path_to_delete, IOOptions(), &num_hard_links, nullptr)
+      .PermitUncheckedError();
+  if (rate_bytes_per_sec_.load() <= 0 ||
+      (!accounted && !force_bg && num_hard_links > 1)) {
+    Status s = DeleteFileImmediately(file_path_to_delete, accounted);
+    InstrumentedMutexLock l(&mu_);
+    if (s.ok() || IsFileGone(s)) {
+      if (accounted_trash_size.has_value()) {
+        total_trash_size_.fetch_sub(accounted_trash_size.value());
+      }
+    } else if (accounted) {
+      failed_accounted_trash_deletions_[file_key] = {
+          file_path_to_delete, accounted_trash_size.value_or(0)};
+    }
+    return s;
+  }
+
+  Status s = AddFileToDeletionQueue(file_path_to_delete, dir_to_sync, bucket,
+                                    accounted, accounted_trash_size);
+  if (!s.ok() && accounted_trash_size.has_value()) {
+    InstrumentedMutexLock l(&mu_);
+    failed_accounted_trash_deletions_[file_key] = {
+        file_path_to_delete, accounted_trash_size.value()};
+  }
+  return s;
+}
+
 Status DeleteScheduler::DeleteFileImmediately(const std::string& file_path,
                                               bool accounted) {
   TEST_SYNC_POINT("DeleteScheduler::DeleteFile");
@@ -115,14 +187,16 @@ Status DeleteScheduler::DeleteFileImmediately(const std::string& file_path,
     s = OnDeleteFile(file_path, accounted);
     InstrumentedMutexLock l(&mu_);
     RecordTick(stats_.get(), FILES_DELETED_IMMEDIATELY);
+  } else if (IsFileGone(s)) {
+    OnDeleteFile(file_path, accounted).PermitUncheckedError();
   }
   return s;
 }
 
-Status DeleteScheduler::AddFileToDeletionQueue(const std::string& file_path,
-                                               const std::string& dir_to_sync,
-                                               std::optional<int32_t> bucket,
-                                               bool accounted) {
+Status DeleteScheduler::AddFileToDeletionQueue(
+    const std::string& file_path, const std::string& dir_to_sync,
+    std::optional<int32_t> bucket, bool accounted,
+    std::optional<uint64_t> accounted_trash_size) {
   // Move file to trash
   std::string trash_file;
   Status s = MarkAsTrash(file_path, accounted, &trash_file);
@@ -142,12 +216,14 @@ Status DeleteScheduler::AddFileToDeletionQueue(const std::string& file_path,
   }
 
   // Update the total trash size
-  if (accounted) {
+  uint64_t trash_size = accounted_trash_size.value_or(0);
+  if (accounted && !accounted_trash_size.has_value()) {
     uint64_t trash_file_size = 0;
     IOStatus io_s =
         fs_->GetFileSize(trash_file, IOOptions(), &trash_file_size, nullptr);
     if (io_s.ok()) {
       total_trash_size_.fetch_add(trash_file_size);
+      trash_size = trash_file_size;
     }
     IGNORE_STATUS_IF_ERROR(s);
   }
@@ -158,8 +234,14 @@ Status DeleteScheduler::AddFileToDeletionQueue(const std::string& file_path,
   {
     InstrumentedMutexLock l(&mu_);
     RecordTick(stats_.get(), FILES_MARKED_TRASH);
-    queue_.emplace(trash_file, dir_to_sync, accounted, bucket);
+    const std::string normalized_dir_to_sync =
+        dir_to_sync.empty() ? std::string() : NormalizePath(dir_to_sync);
+    queue_.emplace(trash_file, dir_to_sync, normalized_dir_to_sync, accounted,
+                   bucket, trash_size);
     pending_files_++;
+    if (!normalized_dir_to_sync.empty()) {
+      pending_files_in_directories_[normalized_dir_to_sync]++;
+    }
     if (bucket.has_value()) {
       auto iter = pending_files_in_buckets_.find(bucket.value());
       assert(iter != pending_files_in_buckets_.end());
@@ -206,7 +288,8 @@ Status DeleteScheduler::CleanupDirectory(Env* env, SstFileManagerImpl* sfm,
     }
 
     Status file_delete;
-    std::string trash_file = path + "/" + current_file;
+    std::string trash_file = path;
+    trash_file.append("/").append(current_file);
     if (sfm) {
       // We have an SstFileManager that will schedule the file delete
       s = sfm->OnAddFile(trash_file);
@@ -221,6 +304,19 @@ Status DeleteScheduler::CleanupDirectory(Env* env, SstFileManagerImpl* sfm,
     }
   }
 
+  return s;
+}
+
+Status DeleteScheduler::CleanupWALDirectory(Env* env, const std::string& path) {
+  IOOptions io_opts;
+  io_opts.do_not_recurse = true;
+  std::vector<std::string> files;
+  Status s = env->GetFileSystem()->GetChildren(path, io_opts, &files, nullptr);
+  for (const auto& file : files) {
+    if (Slice(file).ends_with(".log.trash")) {
+      s.UpdateIfOk(env->DeleteFile(path + "/" + file));
+    }
+  }
   return s;
 }
 
@@ -252,7 +348,8 @@ Status DeleteScheduler::MarkAsTrash(const std::string& file_path,
       break;
     } else if (s.ok()) {
       // Name conflict, generate new random suffix
-      *trash_file = file_path + std::to_string(cnt) + kTrashExtension;
+      *trash_file = file_path;
+      trash_file->append(std::to_string(cnt)).append(kTrashExtension);
     } else {
       // Error during FileExists call, we cannot continue
       break;
@@ -298,25 +395,49 @@ void DeleteScheduler::BackgroundEmptyTrash() {
       const FileAndDir& fad = queue_.front();
       std::string path_in_trash = fad.fname;
       std::string dir_to_sync = fad.dir;
+      std::string dir_key = fad.dir_key;
       bool accounted = fad.accounted;
       bucket = fad.bucket;
+      uint64_t accounted_trash_size = fad.accounted_trash_size;
 
       // We don't need to hold the lock while deleting the file
       mu_.Unlock();
       uint64_t deleted_bytes = 0;
       bool is_complete = true;
+      bool trash_file_gone = false;
       // Delete file from trash and update total_penlty value
-      Status s = DeleteTrashFile(path_in_trash, dir_to_sync, accounted,
-                                 &deleted_bytes, &is_complete);
+      Status s =
+          DeleteTrashFile(path_in_trash, dir_to_sync, accounted, &deleted_bytes,
+                          &is_complete, &trash_file_gone);
       total_deleted_bytes += deleted_bytes;
       mu_.Lock();
+      // A trash file that is already gone can never be retried, so release
+      // all of its remaining accounting.
+      const uint64_t accounted_deleted_bytes =
+          trash_file_gone ? accounted_trash_size
+                          : std::min(deleted_bytes, accounted_trash_size);
+      if (accounted_deleted_bytes > 0) {
+        total_trash_size_.fetch_sub(accounted_deleted_bytes);
+      }
+      const uint64_t remaining_accounted_trash_size =
+          accounted_trash_size - accounted_deleted_bytes;
       if (is_complete) {
         RecordTick(stats_.get(), FILES_DELETED_FROM_TRASH_QUEUE);
         queue_.pop();
+      } else {
+        queue_.front().accounted_trash_size = remaining_accounted_trash_size;
       }
 
       if (!s.ok()) {
+        auto previous_error = bg_errors_.find(path_in_trash);
+        if (previous_error != bg_errors_.end()) {
+          previous_error->second.PermitUncheckedError();
+        }
         bg_errors_[path_in_trash] = s;
+        if (is_complete && accounted && !trash_file_gone) {
+          failed_accounted_trash_deletions_[NormalizePath(path_in_trash)] = {
+              path_in_trash, remaining_accounted_trash_size};
+        }
       }
 
       // Apply penalty if necessary
@@ -341,9 +462,19 @@ void DeleteScheduler::BackgroundEmptyTrash() {
       TEST_SYNC_POINT_CALLBACK("DeleteScheduler::BackgroundEmptyTrash:Wait",
                                &total_penalty);
 
+      bool directory_empty = false;
       int32_t pending_files_in_bucket = std::numeric_limits<int32_t>::max();
       if (is_complete) {
         pending_files_--;
+        if (!dir_to_sync.empty()) {
+          auto iter = pending_files_in_directories_.find(dir_key);
+          assert(iter != pending_files_in_directories_.end());
+          if (iter != pending_files_in_directories_.end() &&
+              --iter->second == 0) {
+            pending_files_in_directories_.erase(iter);
+            directory_empty = true;
+          }
+        }
         if (bucket.has_value()) {
           auto iter = pending_files_in_buckets_.find(bucket.value());
           assert(iter != pending_files_in_buckets_.end());
@@ -352,9 +483,10 @@ void DeleteScheduler::BackgroundEmptyTrash() {
           }
         }
       }
-      if (pending_files_ == 0 || pending_files_in_bucket == 0) {
+      if (pending_files_ == 0 || directory_empty ||
+          pending_files_in_bucket == 0) {
         // Unblock WaitForEmptyTrash or WaitForEmptyTrashBucket since there are
-        // no more files waiting to be deleted
+        // no more files waiting to be deleted for a waiter.
         cv_.SignalAll();
       }
     }
@@ -364,10 +496,11 @@ void DeleteScheduler::BackgroundEmptyTrash() {
 Status DeleteScheduler::DeleteTrashFile(const std::string& path_in_trash,
                                         const std::string& dir_to_sync,
                                         bool accounted, uint64_t* deleted_bytes,
-                                        bool* is_complete) {
+                                        bool* is_complete, bool* file_gone) {
   uint64_t file_size;
   Status s = fs_->GetFileSize(path_in_trash, IOOptions(), &file_size, nullptr);
   *is_complete = true;
+  *file_gone = false;
   TEST_SYNC_POINT("DeleteScheduler::DeleteTrashFile:DeleteFile");
   TEST_SYNC_POINT_CALLBACK("DeleteScheduler::DeleteTrashFile::cb",
                            const_cast<std::string*>(&path_in_trash));
@@ -420,8 +553,19 @@ Status DeleteScheduler::DeleteTrashFile(const std::string& path_in_trash,
     }
 
     if (need_full_delete) {
-      s = fs_->DeleteFile(path_in_trash, IOOptions(), nullptr);
-      if (!dir_to_sync.empty()) {
+      TEST_SYNC_POINT_CALLBACK(
+          "DeleteScheduler::DeleteTrashFile:BeforeDeleteFile", &s);
+      if (s.ok()) {
+        s = fs_->DeleteFile(path_in_trash, IOOptions(), nullptr);
+      }
+      if (s.ok()) {
+        *deleted_bytes = file_size;
+        *file_gone = true;
+        s = OnDeleteFile(path_in_trash, accounted);
+      }
+      if (s.ok() && !dir_to_sync.empty()) {
+        TEST_SYNC_POINT_CALLBACK(
+            "DeleteScheduler::DeleteTrashFile:BeforeSyncDir", &s);
         std::unique_ptr<FSDirectory> dir_obj;
         if (s.ok()) {
           s = fs_->NewDirectory(dir_to_sync, IOOptions(), &dir_obj, nullptr);
@@ -435,20 +579,18 @@ Status DeleteScheduler::DeleteTrashFile(const std::string& path_in_trash,
               static_cast<void*>(const_cast<std::string*>(&dir_to_sync)));
         }
       }
-      if (s.ok()) {
-        *deleted_bytes = file_size;
-        s = OnDeleteFile(path_in_trash, accounted);
-      }
     }
   }
   if (!s.ok()) {
-    // Error while getting file size or while deleting
+    // Error while getting file size, deleting, or syncing the directory
     ROCKS_LOG_ERROR(info_log_, "Failed to delete %s from trash -- %s",
                     path_in_trash.c_str(), s.ToString().c_str());
-    *deleted_bytes = 0;
-  } else {
-    if (accounted) {
-      total_trash_size_.fetch_sub(*deleted_bytes);
+    if (!*file_gone && IsFileGone(s)) {
+      *file_gone = true;
+      OnDeleteFile(path_in_trash, accounted).PermitUncheckedError();
+    }
+    if (!*file_gone) {
+      *deleted_bytes = 0;
     }
   }
 
@@ -469,6 +611,18 @@ void DeleteScheduler::WaitForEmptyTrash() {
   InstrumentedMutexLock l(&mu_);
   while (pending_files_ > 0 && !closing_) {
     cv_.Wait();
+  }
+}
+
+void DeleteScheduler::WaitForEmptyTrashInDirectory(
+    const std::string& dir_to_sync) {
+  const std::string normalized_dir_to_sync = NormalizePath(dir_to_sync);
+  InstrumentedMutexLock l(&mu_);
+  auto iter = pending_files_in_directories_.find(normalized_dir_to_sync);
+  while (iter != pending_files_in_directories_.end() && iter->second > 0 &&
+         !closing_) {
+    cv_.Wait();
+    iter = pending_files_in_directories_.find(normalized_dir_to_sync);
   }
 }
 
@@ -497,6 +651,7 @@ void DeleteScheduler::WaitForEmptyTrashBucket(int32_t bucket) {
 }
 
 void DeleteScheduler::MaybeCreateBackgroundThread() {
+  InstrumentedMutexLock l(&mu_);
   if (bg_thread_ == nullptr && rate_bytes_per_sec_.load() > 0) {
     bg_thread_.reset(
         new port::Thread(&DeleteScheduler::BackgroundEmptyTrash, this));

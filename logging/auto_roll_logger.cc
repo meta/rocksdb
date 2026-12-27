@@ -6,11 +6,15 @@
 #include "logging/auto_roll_logger.h"
 
 #include <algorithm>
+#include <cassert>
+#include <cstdio>
+#include <vector>
 
 #include "file/filename.h"
 #include "logging/logging.h"
 #include "rocksdb/env.h"
 #include "rocksdb/file_system.h"
+#include "rocksdb/io_status.h"
 #include "rocksdb/system_clock.h"
 #include "util/mutexlock.h"
 
@@ -130,8 +134,9 @@ void AutoRollLogger::GetExistingFiles() {
   // delete file from the front, it is the oldest file.
   std::sort(info_log_files.begin(), info_log_files.end());
 
+  const std::string dir_prefix = parent_dir + "/";
   for (const std::string& f : info_log_files) {
-    old_log_files_.push(parent_dir + "/" + f);
+    old_log_files_.push(dir_prefix + f);
   }
 }
 
