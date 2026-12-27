@@ -6703,18 +6703,20 @@ void StressTest::RecordManifestStateBeforeReopen() {
         (options_.db_write_buffer_size > 0 ||
          options_.write_buffer_manager != nullptr);
     const bool no_manifest_writes_expected =
-        FLAGS_avoid_flush_during_recovery &&  // No flush during recovery
+        FLAGS_avoid_flush_during_recovery &&  // Recovery avoids flushes
         !wbm_flush_possible_during_recovery &&
         !FLAGS_write_dbid_to_manifest &&    // No DB_ID write on open
         !options_manifest_tracking_active;  // No OPTIONS MANIFEST commit
     // Note: avoid_flush_during_shutdown is NOT required for STRICT mode.
-    // If avoid_flush_during_shutdown=true leaves data in WAL, but
-    // avoid_flush_during_recovery=true prevents flushing it, so MANIFEST
-    // still won't be written. Complete avoidance is still achieved.
+    // If avoid_flush_during_shutdown=true leaves data in the WAL,
+    // avoid_flush_during_recovery=true keeps recovery from flushing it unless
+    // a memtable fills up during WAL replay, which VerifyManifestNotRewritten()
+    // checks per reopen.
 
     if (no_manifest_writes_expected) {
-      // All conditions met for complete MANIFEST write avoidance.
-      // Any MANIFEST write is a bug - make it fatal.
+      // The flags allow STRICT mode. A MANIFEST write is a bug unless
+      // VerifyManifestNotRewritten() finds a valid reason for it in this
+      // reopen.
       manifest_verify_mode_ = MANIFEST_VERIFY_STRICT;
     } else {
       // Both options enabled but some conditions prevent complete avoidance.
@@ -6772,16 +6774,44 @@ void StressTest::VerifyManifestNotRewritten() {
     return;
   }
 
-  // STRICT mode is chosen from the flags before the reopen. Leave it for a
-  // reopen that can write the MANIFEST without a bug:
-  // - A fault injected while reopening can make DB::Open() create a fresh
-  //   MANIFEST: VersionSet::ReopenManifestForAppend() falls back to one when it
-  //   cannot reopen the current MANIFEST for append, for example when
-  //   ReopenWritableFile() or GetFileSize() fails.
-  // - DB::Open() turns off avoid_flush_during_recovery when allow_2pc is set,
-  //   as TransactionDB::Open() does. Recovery then flushes the data in the WAL
-  //   and records the new SST file in the MANIFEST.
-  // MANIFEST writes of such a reopen are reported as warnings.
+  // STRICT mode is chosen from the flags before the reopen. The first row that
+  // applies to the reopen decides how its MANIFEST writes are reported:
+  //
+  //   What happened in the reopen                 Growth   New MANIFEST or
+  //                                                        changed CURRENT
+  //   ------------------------------------------  -------  ---------------
+  //   A fault was injected while opening the DB   warning  warning
+  //   avoid_flush_during_recovery off in the DB   warning  warning
+  //   No DbStressListener (DBWithTTL open)        warning  warning
+  //   Recovery flushed, MANIFEST below the limit  allowed  fatal
+  //   Recovery flushed, MANIFEST at the limit     warning  warning
+  //   None of these                               fatal    fatal
+  //
+  // The limit is max_manifest_file_size, compared with the MANIFEST size
+  // before the reopen; "at the limit" includes above it.
+  // - Fault: VersionSet::ReopenManifestForAppend() falls back to a new
+  //   MANIFEST when it cannot reopen the current one for append, for example
+  //   when ReopenWritableFile() or GetFileSize() fails.
+  // - avoid_flush_during_recovery off: DB::Open() turns it off when allow_2pc
+  //   is set, as TransactionDB::Open() does, and recovery then flushes the
+  //   data in the WAL.
+  // - No DbStressListener: nothing counts the table files that recovery
+  //   creates, so a recovery flush cannot be ruled out.
+  // - Recovery flushed: avoid_flush_during_recovery does not stop recovery
+  //   from flushing a memtable that fills up during WAL replay
+  //   (DBImpl::MaybeWriteLevel0TableForRecovery()), for example when the WAL
+  //   holds a sealed memtable that min_write_buffer_number_to_merge=2 kept
+  //   unflushed and the data of the next memtable. Recovery then flushes the
+  //   other memtables too and appends the flush edits to the reused MANIFEST.
+  //   The DbStressListener of the open counts the table file creations that
+  //   recovery reports.
+  // - Limit: the open writes all of its recovery edits in one MANIFEST write
+  //   (DBImpl::LogAndApplyForRecovery()), and
+  //   VersionSet::ProcessManifestWrites() starts a new MANIFEST for a write
+  //   only when the MANIFEST size before the write is at least the rotation
+  //   limit, which is never below max_manifest_file_size.
+  const DBOptions db_options = db_->GetDBOptions();
+  bool recovery_flush_growth_expected = false;
   if (manifest_verify_mode_ == MANIFEST_VERIFY_STRICT) {
     if (num_open_faults_injected_ > 0) {
       fprintf(stdout,
@@ -6789,11 +6819,37 @@ void StressTest::VerifyManifestNotRewritten() {
               "fault(s) were injected while opening the DB\n",
               num_open_faults_injected_);
       manifest_verify_mode_ = MANIFEST_VERIFY_NO_WRITE;
-    } else if (!db_->GetDBOptions().avoid_flush_during_recovery) {
+    } else if (!db_options.avoid_flush_during_recovery) {
       fprintf(stdout,
               "MANIFEST verification is not strict for this reopen: the DB "
               "was opened with avoid_flush_during_recovery=false\n");
       manifest_verify_mode_ = MANIFEST_VERIFY_NO_WRITE;
+    } else if (db_stress_listener_ == nullptr) {
+      fprintf(stdout,
+              "MANIFEST verification is not strict for this reopen: no "
+              "listener counted the table files that recovery created\n");
+      manifest_verify_mode_ = MANIFEST_VERIFY_NO_WRITE;
+    } else if (db_stress_listener_->GetNumRecoveryTableFileCreations() > 0) {
+      const uint64_t num_creations =
+          db_stress_listener_->GetNumRecoveryTableFileCreations();
+      if (manifest_file_size_before_reopen_ <
+          db_options.max_manifest_file_size) {
+        fprintf(stdout,
+                "MANIFEST growth is not verified for this reopen: recovery "
+                "reported %" PRIu64 " table file creation(s)\n",
+                num_creations);
+        recovery_flush_growth_expected = true;
+      } else {
+        fprintf(stdout,
+                "MANIFEST verification is not strict for this reopen: recovery "
+                "reported %" PRIu64
+                " table file creation(s), and the MANIFEST had %" PRIu64
+                " bytes before the reopen, at least max_manifest_file_size "
+                "(%" PRIu64 ")\n",
+                num_creations, manifest_file_size_before_reopen_,
+                db_options.max_manifest_file_size);
+        manifest_verify_mode_ = MANIFEST_VERIFY_NO_WRITE;
+      }
     }
   }
 
@@ -6817,12 +6873,26 @@ void StressTest::VerifyManifestNotRewritten() {
   // Check MANIFEST reuse
   if (current_manifest_number != manifest_file_number_before_reopen_) {
     if (strict_mode) {
-      fprintf(stderr,
-              "FATAL: MANIFEST file was recreated despite "
-              "reuse_manifest_on_open=1 and all conditions for complete "
-              "avoidance being met. "
-              "Before: MANIFEST-%06" PRIu64 ", After: MANIFEST-%06" PRIu64 "\n",
-              manifest_file_number_before_reopen_, current_manifest_number);
+      if (recovery_flush_growth_expected) {
+        fprintf(stderr,
+                "FATAL: MANIFEST file was recreated after a recovery flush, "
+                "although the MANIFEST had %" PRIu64
+                " bytes before the reopen, less than max_manifest_file_size "
+                "(%" PRIu64
+                "), and reuse_manifest_on_open=1. Before: "
+                "MANIFEST-%06" PRIu64 ", After: MANIFEST-%06" PRIu64 "\n",
+                manifest_file_size_before_reopen_,
+                db_options.max_manifest_file_size,
+                manifest_file_number_before_reopen_, current_manifest_number);
+      } else {
+        fprintf(stderr,
+                "FATAL: MANIFEST file was recreated despite "
+                "reuse_manifest_on_open=1 and all conditions for complete "
+                "avoidance being met. "
+                "Before: MANIFEST-%06" PRIu64 ", After: MANIFEST-%06" PRIu64
+                "\n",
+                manifest_file_number_before_reopen_, current_manifest_number);
+      }
       fprintf(stderr, "This indicates a bug in the MANIFEST optimization.\n");
       port::ImmediateExit(1);
     } else {
@@ -6843,7 +6913,8 @@ void StressTest::VerifyManifestNotRewritten() {
       // In NO_WRITE/STRICT mode, we expect complete avoidance - zero growth.
       // This is the D103568447 guarantee: when both options are enabled
       // and no recovery is needed, MANIFEST should not be written at all.
-      if (size_growth > 0) {
+      // A recovery flush appends its edits (see above).
+      if (size_growth > 0 && !recovery_flush_growth_expected) {
         if (strict_mode) {
           fprintf(stderr,
                   "FATAL: MANIFEST file grew by %" PRIu64
@@ -6851,7 +6922,8 @@ void StressTest::VerifyManifestNotRewritten() {
                   "avoidance being met:\n"
                   "  - optimize_manifest_for_recovery=1\n"
                   "  - reuse_manifest_on_open=1\n"
-                  "  - avoid_flush_during_recovery=true\n"
+                  "  - avoid_flush_during_recovery=true, and recovery flushed "
+                  "no memtable\n"
                   "  - write_dbid_to_manifest=0\n"
                   "  - No metadata write fault injection, and no fault "
                   "injected while reopening the DB\n"
@@ -6893,11 +6965,17 @@ void StressTest::VerifyManifestNotRewritten() {
     if (s.ok()) {
       if (current_content != current_file_content_before_reopen_) {
         if (strict_mode) {
-          fprintf(
-              stderr,
-              "FATAL: CURRENT file was updated despite ALL conditions for "
-              "complete avoidance being met. MANIFEST was reused but CURRENT "
-              "was modified. This indicates a bug.\n");
+          if (recovery_flush_growth_expected) {
+            fprintf(stderr,
+                    "FATAL: CURRENT file was updated after a recovery flush, "
+                    "although the MANIFEST was reused. This indicates a "
+                    "bug.\n");
+          } else {
+            fprintf(stderr,
+                    "FATAL: CURRENT file was updated despite ALL conditions "
+                    "for complete avoidance being met. MANIFEST was reused but "
+                    "CURRENT was modified. This indicates a bug.\n");
+          }
           port::ImmediateExit(1);
         } else if (manifest_verify_mode_ == MANIFEST_VERIFY_NO_WRITE) {
           fprintf(stdout,

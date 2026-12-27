@@ -520,7 +520,8 @@ class StressTest {
   // because recovery may have to abandon a partially written MANIFEST. A
   // reopen that had a fault injected while opening the DB, or whose opened DB
   // has avoid_flush_during_recovery=false, is verified in NO_WRITE mode instead
-  // of STRICT mode (see VerifyManifestNotRewritten()).
+  // of STRICT mode, and a reopen whose recovery flushed a memtable is not
+  // checked for MANIFEST growth (see VerifyManifestNotRewritten()).
   enum ManifestVerifyMode {
     MANIFEST_VERIFY_NONE,
     // MANIFEST file should be reused (same file number), CURRENT should not
@@ -546,14 +547,20 @@ class StressTest {
     // - metadata_write_fault_one_in=0 (no fault injection)
     // - open_metadata_write_fault_one_in=0 (no fault injection)
     // - No fault injected while reopening the DB (checked per reopen)
-    // - MANIFEST not corrupted, not at size limit
+    // - MANIFEST not corrupted
+    // A reopen whose recovery flushed a memtable (checked per reopen) may grow
+    // the MANIFEST, because a memtable that fills up during WAL replay is
+    // flushed despite avoid_flush_during_recovery. It must still reuse the
+    // MANIFEST and leave CURRENT unchanged, unless the MANIFEST had reached
+    // max_manifest_file_size before the reopen (see the table in
+    // VerifyManifestNotRewritten()).
     // The check reads the MANIFEST that CURRENT names before and after the
-    // reopen. Known gap: a memtable that fills up during WAL replay is still
-    // flushed (DBImpl::MaybeWriteLevel0TableForRecovery()), and STRICT mode
-    // reports the MANIFEST write of that flush as a failure.
-    // Note: avoid_flush_during_shutdown is NOT required. If it leaves data
-    // in WAL but avoid_flush_during_recovery=true prevents flushing it,
-    // MANIFEST still won't be written.
+    // reopen.
+    // Note: avoid_flush_during_shutdown is NOT required. If
+    // avoid_flush_during_shutdown=true leaves data in the WAL,
+    // avoid_flush_during_recovery=true keeps recovery from flushing it unless
+    // a memtable fills up during WAL replay, which
+    // VerifyManifestNotRewritten() checks per reopen.
     MANIFEST_VERIFY_STRICT
   };
 

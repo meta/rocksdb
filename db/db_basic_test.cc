@@ -1022,6 +1022,105 @@ TEST_F(DBBasicTest, OptimizeManifestForRecoveryZeroGrowthOnCleanReopen) {
   ASSERT_EQ("v", Get("k"));
 }
 
+// Counts the table files that WAL recovery writes.
+class RecoveryTableFileListener : public EventListener {
+ public:
+  void OnTableFileCreated(const TableFileCreationInfo& info) override {
+    if (info.reason == TableFileCreationReason::kRecovery) {
+      num_recovery_table_files.fetch_add(1);
+    }
+  }
+
+  std::atomic<int> num_recovery_table_files{0};
+};
+
+// avoid_flush_during_recovery does not stop recovery from flushing a memtable
+// that fills up during WAL replay. Here the WAL holds a sealed memtable, which
+// min_write_buffer_number_to_merge=2 keeps unflushed, and the data of the next
+// memtable. The reopen flushes during WAL replay, reports the new table files
+// with TableFileCreationReason::kRecovery, and appends them to the reused
+// MANIFEST. A reopen whose WAL data fits in one memtable writes no table file
+// and leaves the MANIFEST unchanged. db_stress's STRICT MANIFEST verification
+// relies on both.
+TEST_F(DBBasicTest, OptimizeManifestForRecoveryRecordsFlushOfFullMemtable) {
+  auto listener = std::make_shared<RecoveryTableFileListener>();
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  options.optimize_manifest_for_recovery = true;
+  options.reuse_manifest_on_open = true;
+  options.avoid_flush_during_recovery = true;
+  options.write_dbid_to_manifest = false;
+  // Keeps background compactions from writing to the MANIFEST after a reopen.
+  options.disable_auto_compactions = true;
+  options.write_buffer_size = 64 << 10;
+  options.max_write_buffer_number = 3;
+  options.min_write_buffer_number_to_merge = 2;
+  options.listeners.push_back(listener);
+  DestroyAndReopen(options);
+
+  Random rnd(301);
+  std::vector<std::string> values;
+  uint64_t num_imm_memtables = 0;
+  while (num_imm_memtables == 0) {
+    values.push_back(rnd.RandomString(1000));
+    ASSERT_OK(Put(Key(static_cast<int>(values.size() - 1)), values.back()));
+    ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kNumImmutableMemTable,
+                                    &num_imm_memtables));
+  }
+  for (int i = 0; i < 10; ++i) {
+    values.push_back(rnd.RandomString(1000));
+    ASSERT_OK(Put(Key(static_cast<int>(values.size() - 1)), values.back()));
+  }
+  ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kNumImmutableMemTable,
+                                  &num_imm_memtables));
+  ASSERT_EQ(1U, num_imm_memtables);
+  ASSERT_EQ(0, NumTableFilesAtLevel(0));
+  Close();
+
+  auto current_manifest_number = [this]() {
+    std::string manifest_path;
+    uint64_t manifest_number = 0;
+    EXPECT_OK(GetCurrentManifestPath(dbname_, env_->GetFileSystem().get(),
+                                     /*is_retry=*/false, &manifest_path,
+                                     &manifest_number));
+    return manifest_number;
+  };
+  // Reopens the DB and returns the number of table files that its recovery
+  // wrote and by how much it grew the MANIFEST, which it must reuse.
+  auto reopen = [&](int* num_recovery_table_files, uint64_t* manifest_growth) {
+    const uint64_t manifest_number = current_manifest_number();
+    uint64_t manifest_size_before = 0;
+    ASSERT_NO_FATAL_FAILURE(
+        GetManifestFileSize(env_, dbname_, &manifest_size_before));
+    listener->num_recovery_table_files.store(0);
+    Reopen(options);
+    *num_recovery_table_files = listener->num_recovery_table_files.load();
+    ASSERT_EQ(manifest_number, current_manifest_number());
+    uint64_t manifest_size_after = 0;
+    ASSERT_NO_FATAL_FAILURE(
+        GetManifestFileSize(env_, dbname_, &manifest_size_after));
+    ASSERT_GE(manifest_size_after, manifest_size_before);
+    *manifest_growth = manifest_size_after - manifest_size_before;
+  };
+
+  int num_recovery_table_files = 0;
+  uint64_t manifest_growth = 0;
+  ASSERT_NO_FATAL_FAILURE(reopen(&num_recovery_table_files, &manifest_growth));
+  ASSERT_GT(num_recovery_table_files, 0);
+  ASSERT_EQ(num_recovery_table_files, NumTableFilesAtLevel(0));
+  ASSERT_GT(manifest_growth, 0U);
+  for (size_t i = 0; i < values.size(); ++i) {
+    ASSERT_EQ(values[i], Get(Key(static_cast<int>(i))));
+  }
+
+  ASSERT_OK(Put("k", "v"));
+  Close();
+  ASSERT_NO_FATAL_FAILURE(reopen(&num_recovery_table_files, &manifest_growth));
+  ASSERT_EQ(0, num_recovery_table_files);
+  ASSERT_EQ(0U, manifest_growth);
+  ASSERT_EQ("v", Get("k"));
+}
+
 // Regression for the close-time marker path: if a new WAL is created while an
 // otherwise-empty user CF stays empty, Close() must reserve the next file
 // number before persisting SetLogNumber(cur_wal + 1) for that CF.

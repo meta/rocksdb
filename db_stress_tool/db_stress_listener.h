@@ -344,7 +344,17 @@ class DbStressListener : public EventListener {
         VerifyTableFileUniqueId(info.table_properties, info.file_path);
       }
     }
+    if (info.reason == TableFileCreationReason::kRecovery) {
+      num_recovery_table_file_creations_.FetchAddRelaxed(1);
+    }
     --num_pending_file_creations_;
+  }
+
+  // Returns the number of table file creations that WAL recovery reported
+  // while the DB was opened with this listener, including outputs that were
+  // empty or failed. Each open attempt creates a new listener.
+  uint64_t GetNumRecoveryTableFileCreations() const {
+    return num_recovery_table_file_creations_.LoadRelaxed();
   }
 
   void OnCompactFilesCompleted(DB* db, const CompactionJobInfo& ci) override {
@@ -652,6 +662,8 @@ class DbStressListener : public EventListener {
   Atomic<bool> shutting_down_{false};
   // Root DB of the primary DB instance; null until SetPrimaryDb().
   Atomic<DB*> primary_db_{nullptr};
+  // See GetNumRecoveryTableFileCreations().
+  RelaxedAtomic<uint64_t> num_recovery_table_file_creations_{0};
   // Jobs that have passed OnCompactionPreCommit but not yet
   // OnCompactionCompleted. Maps job_id -> input file numbers.
   // Used to verify Begin -> PreCommit -> Completed ordering per job.
