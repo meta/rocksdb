@@ -217,6 +217,53 @@ TEST_P(WriteUnpreparedTransactionTest, ReadYourOwnWrite) {
   }
 }
 
+TEST_P(WriteUnpreparedTransactionTest, ReadOwnMergesAfterPrepare) {
+  const WriteOptions wo;
+  const ReadOptions ro;
+  const Slice key("k");
+  const std::string expected = "base,m1,m2";
+  // Prepare both operands together, or write m1 as an unprepared batch
+  // before adding m2 to the final batch.
+  for (int threshold : {0, 1}) {
+    SCOPED_TRACE(threshold);
+    ASSERT_OK(db->Put(wo, key, "base"));
+    TransactionOptions txn_options;
+    txn_options.write_batch_flush_threshold = threshold;
+    std::unique_ptr<Transaction> txn(db->BeginTransaction(wo, txn_options));
+    ASSERT_OK(txn->SetName("xid"));
+    ASSERT_OK(txn->Merge(key, "m1"));
+    ASSERT_OK(txn->Merge(key, "m2"));
+
+    std::string value;
+    ASSERT_OK(txn->Get(ro, key, &value));
+    ASSERT_EQ(expected, value);
+    ASSERT_OK(txn->Prepare());
+
+    ASSERT_OK(txn->Get(ro, key, &value));
+    EXPECT_EQ(expected, value);
+    PinnableSlice result;
+    Status status;
+    txn->MultiGet(ro, db->DefaultColumnFamily(), 1, &key, &result, &status);
+    ASSERT_OK(status);
+    EXPECT_EQ(expected, result.ToString());
+    EXPECT_NO_FATAL_FAILURE(VerifyTxnGetEntity(txn.get(), ro, key, expected));
+    {
+      std::unique_ptr<Iterator> iter(txn->GetIterator(ro));
+      iter->Seek(key);
+      ASSERT_OK(iter->status());
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(key, iter->key());
+      EXPECT_EQ(expected, iter->value().ToString());
+    }
+
+    ASSERT_OK(db->Get(ro, key, &value));
+    ASSERT_EQ("base", value);
+    ASSERT_OK(txn->Commit());
+    ASSERT_OK(db->Get(ro, key, &value));
+    ASSERT_EQ(expected, value);
+  }
+}
+
 TEST_P(WriteUnpreparedSnapshotTest, ReadYourOwnWrite) {
   // This test validates a transaction can read its writes and the correctness
   // of its read with regard to a mocked snapshot functionality.
@@ -405,6 +452,15 @@ TEST_P(WriteUnpreparedTransactionTest, RecoveryTest) {
 
           db->GetAllPreparedTransactions(&prepared_trans);
           ASSERT_EQ(prepared_trans.size(), a == UNPREPARED ? 0 : 1);
+          if (a != UNPREPARED) {
+            // Recovery clears the write batch. The last prepared write must
+            // still be visible through the DB.
+            const std::string last = std::to_string(num_batches - 1);
+            std::string value;
+            ASSERT_OK(
+                prepared_trans[0]->Get(ReadOptions(), "k" + last, &value));
+            ASSERT_EQ("value" + last, value);
+          }
           if (a == ROLLBACK) {
             ASSERT_OK(prepared_trans[0]->Rollback());
             delete prepared_trans[0];

@@ -414,11 +414,9 @@ Transaction* WriteUnpreparedTxnDB::BeginTransaction(
 
 // Struct to hold ownership of snapshot and read callback for iterator cleanup.
 struct WriteUnpreparedTxnDB::IteratorState {
-  IteratorState(WritePreparedTxnDB* txn_db, SequenceNumber sequence,
-                std::shared_ptr<ManagedSnapshot> s,
+  IteratorState(SequenceNumber sequence, std::shared_ptr<ManagedSnapshot> s,
                 SequenceNumber min_uncommitted, WriteUnpreparedTxn* txn)
-      : callback(txn_db, sequence, min_uncommitted, txn->unprep_seqs_,
-                 kBackedByDBSnapshot),
+      : callback(*txn, sequence, min_uncommitted, kBackedByDBSnapshot),
         snapshot(s) {}
   SequenceNumber MaxVisibleSeq() { return callback.max_visible_seq(); }
 
@@ -518,7 +516,7 @@ Iterator* WriteUnpreparedTxnDB::NewIterator(const ReadOptions& _read_options,
   auto* cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   auto* cfd = cfh->cfd();
   auto* state =
-      new IteratorState(this, snapshot_seq, own_snapshot, min_uncommitted, txn);
+      new IteratorState(snapshot_seq, own_snapshot, min_uncommitted, txn);
   SuperVersion* super_version = cfd->GetReferencedSuperVersion(db_impl_);
   auto* db_iter = db_impl_->NewIteratorImpl(
       read_options, cfh, super_version, state->MaxVisibleSeq(),

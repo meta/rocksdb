@@ -12,6 +12,18 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+WriteUnpreparedTxnReadCallback::WriteUnpreparedTxnReadCallback(
+    const WriteUnpreparedTxn& txn, SequenceNumber snapshot,
+    SequenceNumber min_uncommitted, SnapshotBackup backed_by_snapshot)
+    : WriteUnpreparedTxnReadCallback(txn.wupt_db_, snapshot, min_uncommitted,
+                                     txn.unprep_seqs_, backed_by_snapshot) {
+  // Prepare() keeps the final batch in the index. Reading it from the DB as
+  // well would apply its merge operands twice. Recovery clears the index,
+  // so a recovered transaction needs all its batches from the DB.
+  skip_last_batch_ =
+      txn.GetState() == Transaction::PREPARED && !txn.recovered_txn_;
+}
+
 bool WriteUnpreparedTxnReadCallback::IsVisibleFullCheck(SequenceNumber seq) {
   // Since unprep_seqs maps prep_seq => prepare_batch_cnt, to check if seq is
   // in unprep_seqs, we have to check if seq is equal to prep_seq or any of
@@ -21,7 +33,7 @@ bool WriteUnpreparedTxnReadCallback::IsVisibleFullCheck(SequenceNumber seq) {
   // large.
   for (const auto& it : unprep_seqs_) {
     if (it.first <= seq && seq < it.first + it.second) {
-      return true;
+      return !skip_last_batch_ || it.first != unprep_seqs_.rbegin()->first;
     }
   }
 
@@ -979,8 +991,8 @@ void WriteUnpreparedTxn::MultiGet(const ReadOptions& _read_options,
   SequenceNumber snap_seq;
   const SnapshotBackup backed_by_snapshot = wupt_db_->AssignMinMaxSeqs(
       read_options.snapshot, &min_uncommitted, &snap_seq);
-  WriteUnpreparedTxnReadCallback callback(wupt_db_, snap_seq, min_uncommitted,
-                                          unprep_seqs_, backed_by_snapshot);
+  WriteUnpreparedTxnReadCallback callback(*this, snap_seq, min_uncommitted,
+                                          backed_by_snapshot);
   write_batch_.MultiGetFromBatchAndDB(db_, read_options, column_family,
                                       num_keys, keys, values, statuses,
                                       sorted_input, &callback);
@@ -1017,8 +1029,8 @@ Status WriteUnpreparedTxn::GetImpl(const ReadOptions& options,
   SequenceNumber snap_seq;
   const SnapshotBackup backed_by_snapshot =
       wupt_db_->AssignMinMaxSeqs(options.snapshot, &min_uncommitted, &snap_seq);
-  WriteUnpreparedTxnReadCallback callback(wupt_db_, snap_seq, min_uncommitted,
-                                          unprep_seqs_, backed_by_snapshot);
+  WriteUnpreparedTxnReadCallback callback(*this, snap_seq, min_uncommitted,
+                                          backed_by_snapshot);
   auto res = write_batch_.GetFromBatchAndDB(db_, options, column_family, key,
                                             value, &callback);
   if (LIKELY(callback.valid() &&
@@ -1039,8 +1051,8 @@ Status WriteUnpreparedTxn::GetEntityImpl(const ReadOptions& options,
   SequenceNumber snap_seq;
   const SnapshotBackup backed_by_snapshot =
       wupt_db_->AssignMinMaxSeqs(options.snapshot, &min_uncommitted, &snap_seq);
-  WriteUnpreparedTxnReadCallback callback(wupt_db_, snap_seq, min_uncommitted,
-                                          unprep_seqs_, backed_by_snapshot);
+  WriteUnpreparedTxnReadCallback callback(*this, snap_seq, min_uncommitted,
+                                          backed_by_snapshot);
   Status res = write_batch_.GetEntityFromBatchAndDB(db_, options, column_family,
                                                     key, columns, &callback);
   if (LIKELY(callback.valid() &&
@@ -1063,8 +1075,8 @@ void WriteUnpreparedTxn::MultiGetEntityImpl(const ReadOptions& options,
   SequenceNumber snap_seq;
   const SnapshotBackup backed_by_snapshot =
       wupt_db_->AssignMinMaxSeqs(options.snapshot, &min_uncommitted, &snap_seq);
-  WriteUnpreparedTxnReadCallback callback(wupt_db_, snap_seq, min_uncommitted,
-                                          unprep_seqs_, backed_by_snapshot);
+  WriteUnpreparedTxnReadCallback callback(*this, snap_seq, min_uncommitted,
+                                          backed_by_snapshot);
   write_batch_.MultiGetEntityFromBatchAndDB(db_, options, column_family,
                                             num_keys, keys, results, statuses,
                                             sorted_input, &callback);

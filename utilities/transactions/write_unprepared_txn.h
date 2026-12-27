@@ -51,6 +51,13 @@ class WriteUnpreparedTxn;
 //
 class WriteUnpreparedTxnReadCallback : public ReadCallback {
  public:
+  // For reads that overlay the transaction's indexed write batch.
+  WriteUnpreparedTxnReadCallback(const WriteUnpreparedTxn& txn,
+                                 SequenceNumber snapshot,
+                                 SequenceNumber min_uncommitted,
+                                 SnapshotBackup backed_by_snapshot);
+
+  // For reads that consult only the DB, e.g. rollback to a savepoint.
   WriteUnpreparedTxnReadCallback(
       WritePreparedTxnDB* db, SequenceNumber snapshot,
       SequenceNumber min_uncommitted,
@@ -111,6 +118,7 @@ class WriteUnpreparedTxnReadCallback : public ReadCallback {
   SequenceNumber wup_snapshot_;
   // Whether max_visible_seq_ is backed by a snapshot
   const SnapshotBackup backed_by_snapshot_;
+  bool skip_last_batch_ = false;
   bool snap_released_ = false;
   // Safety check to ensure that the caller has checked invalid statuses
   bool valid_checked_ = false;
@@ -209,6 +217,7 @@ class WriteUnpreparedTxn : public WritePreparedTxn {
   friend class WriteUnpreparedTransactionTest_RecoveryTest_Test;
   friend class WriteUnpreparedTransactionTest_UnpreparedBatch_Test;
   friend class WriteUnpreparedTxnDB;
+  friend class WriteUnpreparedTxnReadCallback;
 
   const std::map<SequenceNumber, size_t>& GetUnpreparedSequenceNumbers();
   using Transaction::GetImpl;
