@@ -455,6 +455,86 @@ class StressTest {
   virtual void TestPromoteL0(ThreadState* thread,
                              ColumnFamilyHandle* column_family);
 
+  // Seals the DB at the next fence ordinal (fence_mode).
+  void TestSealAtFence(ThreadState* thread);
+
+  // Returns the next fence ordinal: above the last one used and above the
+  // DB's newest token. REQUIRES: the fence mutex held.
+  uint64_t NextFenceOrdinal(ThreadState* thread);
+
+  // Takes the write side of the stream lock for a fence step. Waits at most
+  // SharedState::kStreamWriteLockTimeoutMicros, and returns false when the
+  // time is up; the caller then skips the fence step. Sets `*wait_micros` to
+  // the time it waited. REQUIRES: the fence mutex held.
+  bool LockStreamForFenceStep(ThreadState* thread, uint64_t* wait_micros);
+
+  // A fence-step ingestion in fence mode: the seal of A, then the ingestion at
+  // B = A + 1 (see NonBatchedOpsStressTest::TestIngestExternalFile()).
+  struct FenceStep {
+    // The number of this attempt in the run (from 1).
+    uint64_t attempt = 0;
+    // The line for this attempt was printed (see LogFenceIngestionAttempt()).
+    bool logged = false;
+    // The fence ordinal A that the step seals.
+    uint64_t a = 0;
+    // The fence ordinal B = A + 1 of the ingestion's fence token.
+    uint64_t b = 0;
+    // The seal of A succeeded, so the ingestion was tried.
+    bool sealed = false;
+    // The ingestion marker was written (see FenceIngestMarker).
+    bool marker = false;
+    // The DB's last seqno right before the seal of A.
+    SequenceNumber seqno_before = 0;
+    // The time from taking the fence mutex to getting the write side of the
+    // stream lock, or to giving up, in microseconds. The per-attempt log line
+    // prints it, so that crash test logs show how long readers kept the
+    // ingestion out.
+    uint64_t lock_wait_micros = 0;
+  };
+
+  // Prints the one line of a fence-step ingestion attempt: its number, its
+  // `outcome` and its stream lock wait. Crash test logs then show the
+  // attempts, commits and skips also of runs that are killed before the end.
+  void LogFenceIngestionAttempt(FenceStep* fence,
+                                const std::string& outcome) const;
+
+  // The caller calls it right before the DB call that adds the files:
+  // CommitFileIngestionHandles() for an ingestion through prepare and commit,
+  // and IngestExternalFiles() otherwise. It writes the ingestion marker (when
+  // the expected state keeps history), then seals A. `keys` and
+  // `pending_values` are the ingested keys of `cf` and their pending expected
+  // values, in the same order. Returns the seal's status. No-op without fence
+  // mode.
+  Status FenceStepBeforeIngest(
+      ThreadState* thread, int cf, const std::vector<int64_t>& keys,
+      std::vector<PendingExpectedValue>& pending_values, size_t num_files,
+      FenceStep* fence);
+
+  // After an ingestion that failed, or that was dropped without a commit
+  // (status OK), and whose pending values were rolled back: moves the next
+  // ordinal past B when A was sealed. If the failure took seqnos, it stops the
+  // test (SetShouldStopTest()) and keeps the marker, and writes and ingestions
+  // then skip their operations. Otherwise it deletes the marker after a drop
+  // or an injected retryable error, and keeps it after any other error. No-op
+  // without fence mode.
+  void FenceStepAfterFailure(ThreadState* thread, const Status& s,
+                             FenceStep* fence);
+
+  // After a committed ingestion whose pending values were committed: moves
+  // the next ordinal past B, saves a new expected state and deletes the
+  // marker. No-op without fence mode.
+  void FenceStepAfterCommit(ThreadState* thread, FenceStep* fence);
+
+  // Whether writes and reads take the read side of
+  // SharedState::GetStreamLock(): in fence mode with fence-step ingestion (see
+  // NonBatchedOpsStressTest::TestIngestExternalFile()).
+  bool UsesStreamLock() const;
+
+  // The read side of the stream lock, or null when UsesStreamLock() is false.
+  // Writes and reads both take it (see SharedState::GetStreamLock()).
+  std::unique_ptr<StreamReadLock> MaybeStreamReadLock(
+      ThreadState* thread) const;
+
   // Calculate a hash value for all keys in range [start_key, end_key]
   // at a certain snapshot.
   uint32_t GetRangeHash(ThreadState* thread, const Snapshot* snapshot,

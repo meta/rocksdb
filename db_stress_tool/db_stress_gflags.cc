@@ -912,6 +912,15 @@ extern std::vector<std::string> rocksdb_kill_exclude_prefixes;
 
 DEFINE_bool(disable_wal, false, "If true, do not write WAL for write.");
 
+DEFINE_bool(fence_mode, false,
+            "Open the DB with DBOptions::fence_mode (see SealAtFence()). "
+            "Requires disable_wal and atomic_flush; not with read_only.");
+
+DEFINE_int32(fence_one_in, 0,
+             "If non-zero and fence_mode is set, a thread calls "
+             "DB::SealAtFence() with the next fence ordinal once for every N "
+             "operations on average.");
+
 DEFINE_uint64(recycle_log_file_num,
               ROCKSDB_NAMESPACE::Options().recycle_log_file_num,
               "Number of old WAL files to keep around for later recycling");
@@ -1022,6 +1031,13 @@ DEFINE_int32(ingest_external_file_one_in, 0,
              "If non-zero, then IngestExternalFile() will be called once for "
              "every N operations on average.  0 indicates IngestExternalFile() "
              "is disabled.");
+
+DEFINE_int32(
+    fence_ingest_kill_after_commit_one_in, 0,
+    "In fence mode with --kill_random_test > 0, kill the process with "
+    "a chance of 1 in N right after a fence-step ingestion commits and "
+    "before db_stress saves its new expected state, so that the next "
+    "run restores through the ingestion marker. 0 disables it.");
 
 DEFINE_int32(ingest_external_file_width, 100,
              "The width of the ingested external files.");

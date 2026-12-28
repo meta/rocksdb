@@ -51,6 +51,64 @@ int ReturnValidationError(const Args&... args) {
   return 1;
 }
 
+// Fence mode (--fence_mode) rejects or cannot check these flags (see
+// DBOptions::fence_mode and the fence block in tools/db_crashtest.py). A flag
+// that is on only by its default is turned off, so that a direct run with
+// --fence_mode=1 does not fail at its first column family drop or injected
+// MANIFEST write fault. A flag that the command line turns on is an error. A
+// direct run still needs --disable_wal=1 --atomic_flush=1 --reopen=0, which
+// the checks after this one require.
+int ValidateFenceModeFlags() {
+  if (!FLAGS_fence_mode) {
+    return 0;
+  }
+  auto is_default = [](const char* name) {
+    return GFLAGS_NAMESPACE::GetCommandLineFlagInfoOrDie(name).is_default;
+  };
+  if (FLAGS_clear_column_family_one_in > 0) {
+    if (!is_default("clear_column_family_one_in")) {
+      return ReturnValidationError(
+          "fence_mode does not support --clear_column_family_one_in > 0: a "
+          "column family drop after the first fence returns NotSupported");
+    }
+    FLAGS_clear_column_family_one_in = 0;
+  }
+  if (FLAGS_metadata_write_fault_one_in > 0) {
+    if (!is_default("metadata_write_fault_one_in")) {
+      return ReturnValidationError(
+          "fence_mode does not support --metadata_write_fault_one_in > 0: a "
+          "failed MANIFEST write of a fence token is unrecoverable");
+    }
+    FLAGS_metadata_write_fault_one_in = 0;
+  }
+  if (FLAGS_write_fault_one_in > 0) {
+    return ReturnValidationError(
+        "fence_mode does not support --write_fault_one_in > 0: a failed "
+        "MANIFEST write of a fence token is unrecoverable");
+  }
+  if (FLAGS_test_cf_lifecycle || FLAGS_allow_setting_blob_options_dynamically ||
+      FLAGS_use_blob_db) {
+    return ReturnValidationError(
+        "fence_mode does not support --test_cf_lifecycle, "
+        "--allow_setting_blob_options_dynamically or --use_blob_db");
+  }
+  // Fence-step ingestion (IngestExternalFileOptions::fence_token) rejects
+  // atomic_replace_range and blob files, and only the non-batched test runs
+  // it in fence mode.
+  if (FLAGS_ingest_external_file_one_in > 0 &&
+      (FLAGS_ingest_external_file_atomic_replace_one_in > 0 ||
+       FLAGS_ingest_external_file_with_embedded_blobs ||
+       FLAGS_test_batches_snapshots || FLAGS_test_cf_consistency ||
+       FLAGS_test_multi_ops_txns)) {
+    return ReturnValidationError(
+        "fence_mode with --ingest_external_file_one_in > 0 does not support "
+        "--ingest_external_file_atomic_replace_one_in > 0, "
+        "--ingest_external_file_with_embedded_blobs, --test_batches_snapshots, "
+        "--test_cf_consistency or --test_multi_ops_txns");
+  }
+  return 0;
+}
+
 int ValidateNumDbsFlags() {
   if (FLAGS_num_dbs < 1) {
     return ReturnValidationError("--num_dbs must be >= 1");
@@ -324,6 +382,14 @@ int db_stress_tool(int argc, char** argv) {
     }
   }
 
+  {
+    // Before the other checks, so that they see the flags that fence mode
+    // turns off.
+    int rc = ValidateFenceModeFlags();
+    if (rc != 0) {
+      return rc;
+    }
+  }
   {
     int rc = ValidateNumDbsFlags();
     if (rc != 0) {
@@ -621,6 +687,16 @@ int db_stress_tool(int argc, char** argv) {
   }
   if (FLAGS_test_cf_consistency && FLAGS_disable_wal) {
     FLAGS_atomic_flush = true;
+  }
+  if (FLAGS_fence_mode && (!FLAGS_disable_wal || !FLAGS_atomic_flush)) {
+    fprintf(stderr,
+            "Error: fence_mode requires disable_wal and atomic_flush\n");
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
+  }
+  // SealAtFence() returns NotSupported on a read-only DB.
+  if (FLAGS_fence_mode && FLAGS_read_only) {
+    fprintf(stderr, "Error: fence_mode does not support read_only\n");
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
   }
 
   // Trie UDI uses zero-copy pointers into block data, which is
