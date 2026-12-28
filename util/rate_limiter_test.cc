@@ -666,6 +666,48 @@ TEST_F(RateLimiterTest, RuntimeSingleBurstBytesChange) {
             mock_clock->NowMicros());
 }
 
+TEST_F(RateLimiterTest, LowRateZeroRefillTruncationDoesNotStall) {
+  auto mock_clock =
+      std::make_shared<MockSystemClock>(Env::Default()->GetSystemClock());
+
+  // rate=500 B/s, refill=1ms -> raw refill truncates to 0 (0.5 B/period).
+  // Effective refill period should widen to 2,000 us with 1 byte per refill.
+  {
+    std::unique_ptr<RateLimiter> limiter(new GenericRateLimiter(
+        500 /* rate_bytes_per_sec */, 1000 /* refill_period_us */,
+        10 /* fairness */, RateLimiter::Mode::kWritesOnly, mock_clock,
+        false /* auto_tuned */, 128 /* single_burst_bytes */));
+    limiter->Request(16, Env::IO_HIGH, nullptr /* stats */,
+                     RateLimiter::OpType::kWrite);
+    ASSERT_EQ(16, limiter->GetTotalBytesThrough());
+    ASSERT_EQ(15 * 2000u, mock_clock->NowMicros());
+  }
+
+  // Default single_burst_bytes=0 must stay >= 1 so LoopRateLimitRequestHelper
+  // makes progress and restores normal refill cadence after rate increases.
+  {
+    auto mock_clock2 =
+        std::make_shared<MockSystemClock>(Env::Default()->GetSystemClock());
+    std::unique_ptr<RateLimiter> limiter(new GenericRateLimiter(
+        500 /* rate_bytes_per_sec */, 1000 /* refill_period_us */,
+        10 /* fairness */, RateLimiter::Mode::kWritesOnly, mock_clock2,
+        false /* auto_tuned */, 0 /* single_burst_bytes */));
+    ASSERT_EQ(1, limiter->GetSingleBurstBytes());
+    LoopRateLimitRequestHelper(16, limiter.get(), Env::IO_HIGH,
+                               nullptr /* stats */,
+                               RateLimiter::OpType::kWrite);
+    ASSERT_EQ(16, limiter->GetTotalBytesThrough());
+    ASSERT_EQ(15 * 2000u, mock_clock2->NowMicros());
+
+    limiter->SetBytesPerSecond(1000000);
+    ASSERT_EQ(1000, limiter->GetSingleBurstBytes());
+    LoopRateLimitRequestHelper(2000, limiter.get(), Env::IO_HIGH,
+                               nullptr /* stats */,
+                               RateLimiter::OpType::kWrite);
+    ASSERT_EQ(16 * 2000u + 1000u, mock_clock2->NowMicros());
+  }
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

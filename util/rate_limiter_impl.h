@@ -117,6 +117,8 @@ class GenericRateLimiter : public RateLimiter {
   void RefillBytesAndGrantRequestsLocked();
   std::vector<Env::IOPriority> GeneratePriorityIterationOrderLocked();
   int64_t CalculateRefillBytesPerPeriodLocked(int64_t rate_bytes_per_sec);
+  int64_t CalculateEffectiveRefillPeriodUsLocked(
+      int64_t rate_bytes_per_sec) const;
   Status TuneLocked();
   void SetBytesPerSecondLocked(int64_t bytes_per_second);
 
@@ -131,6 +133,7 @@ class GenericRateLimiter : public RateLimiter {
 
   std::atomic<int64_t> rate_bytes_per_sec_;
   std::atomic<int64_t> refill_bytes_per_period_;
+  int64_t effective_refill_period_us_;
   // This value is validated but unsanitized (may be zero).
   std::atomic<int64_t> raw_single_burst_bytes_;
   std::shared_ptr<SystemClock> clock_;
