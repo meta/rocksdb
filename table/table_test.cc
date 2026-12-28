@@ -12455,9 +12455,9 @@ std::shared_ptr<Cache> NewStrictTableReaderCache(size_t capacity) {
 class IndexReadFailingSource : public test::StringSource {
  public:
   IndexReadFailingSource(const Slice& contents, uint64_t index_offset,
-                         bool fail_index_read)
-      : StringSource(contents, /*uniq_id=*/1, /*mmap=*/fail_index_read),
-        fail_index_read(fail_index_read),
+                         bool inject_failure)
+      : StringSource(contents, /*uniq_id=*/1, /*mmap=*/inject_failure),
+        fail_index_read(inject_failure),
         index_offset_(index_offset) {}
 
   IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
