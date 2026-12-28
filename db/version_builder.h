@@ -15,6 +15,7 @@
 #include "rocksdb/file_system.h"
 #include "rocksdb/metadata.h"
 #include "rocksdb/slice_transform.h"
+#include "util/hash_containers.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -95,6 +96,10 @@ class VersionBuilder {
 
   // Clearing all the found files in this Version.
   void ClearFoundFiles();
+
+  // Adds the numbers of the table files that the applied edits added and did
+  // not delete again (the files this builder holds) to `numbers`.
+  void AddAddedFileNumbers(UnorderedSet<uint64_t>* numbers) const;
 
   // Single-edit undo for building a Version reflecting the state *before* the
   // most recent `Apply()`. On a valid->invalid negative edge,

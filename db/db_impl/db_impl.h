@@ -8,6 +8,7 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -642,6 +643,9 @@ class DBImpl : public DB
   virtual Status FlushWAL(const WriteOptions& write_options, bool sync);
   bool WALBufferIsEmpty();
   Status SyncWAL() override;
+  Status SealAtFence(const SealAtFenceOptions& options,
+                     const FenceToken& token) override;
+  Status GetLatestFence(FenceToken* token) override;
   Status LockWAL() override;
   Status UnlockWAL() override;
 
@@ -1602,6 +1606,190 @@ class DBImpl : public DB
     return slow_mutex_logging_;
   }
 
+  // Fence groups (internal; DBOptions::fence_mode and tests use them).
+  //
+  // Background: a fence is a point in the stream of writes to the DB,
+  // identified by an ordinal that strictly grows. The seal at a fence makes
+  // the mutable memtable of each column family immutable, so that every record
+  // written before the fence and not yet flushed is in an immutable memtable,
+  // and every later record is in a newer memtable. A caller that knows that the
+  // records before a fence are stored somewhere else can then drop these
+  // memtables without a flush.
+  //
+  // A fence group records, for one fence, the newest immutable memtable of
+  // each column family right after the seal at that fence. Memtable IDs never
+  // go down within one column family, so the group covers every immutable
+  // memtable with an ID at or below the recorded one. This includes the
+  // memtables that were sealed early (memtable full) since the previous fence.
+  // MemPurge is an exception: it can move records into a later group (see the
+  // Limits part of the RetireFenceGroupsThrough() comment).
+  //
+  // To retire a fence group means to drop its memtables without a flush and to
+  // forget the group. RetireFenceGroupsThrough() does this for one group and
+  // every older group. MemTableList calls the per column family step "remove"
+  // (MemTableList::RemoveMemTablesThroughId()).
+  //
+  // Example: one column family with memtable IDs 4 to 9 (example values).
+  //
+  //   oldest                              newest
+  //   [4] [5]  |  [6] [7] [8]  |  [9] (mutable)
+  //            ^               ^
+  //         fence 10        fence 20
+  //
+  // Group 10 stores 5, and group 20 stores 8. Memtables 6 and 7 were sealed
+  // early (memtable full), so they belong to group 20. Retiring group 20 drops
+  // memtables 4 to 8 and forgets groups 10 and 20.
+  struct FenceGroup {
+    uint64_t ordinal = 0;
+    // The payload of the fence token (see FenceToken). In fence mode, the
+    // flush job that completes this group, or a token-only commit, writes the
+    // token to the MANIFEST. A newer seal that comes before that write can
+    // cause the token to be skipped (FenceTokenForCommit()).
+    std::string payload;
+    // The newest immutable memtable ID per column family: one (column family
+    // ID, memtable ID) pair per column family that existed at the seal, sorted
+    // by column family ID. The memtable ID is 0 when the column family had no
+    // immutable memtable.
+    std::vector<std::pair<uint32_t, uint64_t>> last_memtable_ids;
+
+    // Returns the newest memtable ID of the group in column family `cf_id`,
+    // or 0 when the group holds no memtable of it (no immutable memtable at
+    // the seal, or the column family did not exist then). Fence-mode loops
+    // over all column families call it for each one, so it uses a binary
+    // search to keep those loops O(N log N) in the number of column families.
+    uint64_t LastMemTableId(uint32_t cf_id) const {
+      std::vector<std::pair<uint32_t, uint64_t>>::const_iterator it =
+          std::lower_bound(last_memtable_ids.begin(), last_memtable_ids.end(),
+                           cf_id,
+                           [](const std::pair<uint32_t, uint64_t>& entry,
+                              uint32_t id) { return entry.first < id; });
+      return it != last_memtable_ids.end() && it->first == cf_id ? it->second
+                                                                 : 0;
+    }
+  };
+
+  // Seals every column family at the fence `fence_ordinal`: switches each
+  // non-empty mutable memtable to an immutable one, then records a fence
+  // group with `payload` as the payload of its fence token.
+  // RetireFenceGroupsThrough() drops the memtables of a group without a flush.
+  //
+  // A tail reader (DBImplTailReader) overrides SwitchMemtableForSeal() and
+  // never flushes, so the flush, write stall and error recovery notes below do
+  // not apply to it (see DB::OpenAsTailReader()).
+  //
+  // Errors. Returns Aborted if the calling thread holds LockWAL(), because the
+  // seal waits until every LockWAL() is released. Returns InvalidArgument if
+  // `fence_ordinal` is not larger than the ordinal of the previous successful
+  // call or than the ordinal of the token in the MANIFEST, and the background
+  // error if the DB is stopped. If a memtable switch fails, no group is
+  // recorded. The memtables that were already switched stay immutable and
+  // belong to no group until the next successful seal. Without fence mode,
+  // error recovery may flush them.
+  //
+  // In fence mode (DBOptions::fence_mode): the seal keeps only the new group
+  // and drops the older ones (see fence_groups_). Then it queues a fence flush
+  // request (ScheduleFenceFlush()). EnqueuePendingFlush() drops that request
+  // when a queued request already covers it (FenceFlushQueueCovers()). See
+  // the writer-protocol overview at FenceRulesActive().
+  //
+  // Without fence mode (tests only): the seal schedules no flush. The next
+  // three parts describe side effects in other code paths. They apply only to
+  // this case.
+  //
+  // Flushes that still run. A memtable that fills up still queues a normal
+  // flush, which also writes the sealed memtables of its column family (with
+  // atomic_flush, of every column family). With atomic_flush, a write buffer
+  // manager flush writes the sealed memtables of every column family. Without
+  // atomic_flush, a write buffer manager flush skips a column family while
+  // its sealed memtables count as a pending flush (with
+  // min_write_buffer_number_to_merge = 1, any sealed memtable is enough),
+  // until the next flush or retire of that column family.
+  //
+  // Write stall. Until the sealed memtables are retired or flushed, they count
+  // toward max_write_buffer_number of their column family, so writes to the
+  // whole DB can slow down and then stop. Once a writer waits in that stop, it
+  // holds the write queue, and every blocking call that joins the write queue
+  // waits too. Examples are the next seal and Flush() with wait = true, even
+  // with FlushOptions::allow_write_stall = true. Flush() with wait = false
+  // returns TryAgain. A call that does not join the write queue, such as a
+  // retire from another thread, can end the stop.
+  //
+  // Flush() and Close() can wait forever. Flush() with
+  // FlushOptions::allow_write_stall = false (the default) waits until a flush
+  // would not slow down or stop writes. The flush in Close() does the same when
+  // Close() flushes. This check counts the immutable memtables, plus the
+  // mutable memtable if it is not empty, so the sealed memtables count too.
+  // Nothing queues a flush of the sealed memtables. So only a retire or a flush
+  // from another thread ends the wait. Without such a thread, the call never
+  // returns. For example, with max_write_buffer_number = 2, one seal and one
+  // more write are enough. When the flush does not wait, it writes the sealed
+  // memtables to SST files.
+  //
+  // REQUIRES: mutex_ is not held.
+  Status SealAtFenceImpl(uint64_t fence_ordinal, const Slice& payload);
+
+  // Retires the fence group with ordinal `fence_ordinal` and every older fence
+  // group (see FenceGroup for what "retire" means).
+  //
+  // What it drops. In each column family that the group with ordinal
+  // `fence_ordinal` records, it drops the immutable memtables with an ID at or
+  // below the recorded ID. It does not flush them. The memtables of the older
+  // groups go too (the function body explains why). Then it removes all these
+  // groups. The mutable memtable is never dropped. It installs a new
+  // SuperVersion only for the column families that drop a memtable. If at
+  // least one column family drops a memtable, the retire wakes the writers
+  // that wait in DelayWrite(). Writers that the write buffer manager stalls
+  // continue only when the dropped memtables are freed.
+  //
+  // Errors. Returns NotFound if no fence group has exactly this ordinal, and
+  // Busy if a flush is running on a column family that has a memtable to drop
+  // (see MemTableList::IsFlushRunning()). Nothing changes on an error.
+  //
+  // Caller and memory. The caller should add one entry with a new SuperVersion
+  // per column family to `job_context->superversion_contexts` before it takes
+  // the mutex. Then the retire allocates no SuperVersion under the mutex. If
+  // there are too few entries, the retire allocates the rest. The caller must
+  // call `job_context->Clean()` after it releases the DB mutex. Clean() frees
+  // the replaced SuperVersions and, with them, the dropped memtables, unless a
+  // reader still holds a replaced SuperVersion. With
+  // max_write_buffer_size_to_maintain > 0, the dropped memtables go to the
+  // memtable history instead. The JobContext destructor frees the unused
+  // entries.
+  //
+  // What readers see. Readers that still hold an older SuperVersion keep the
+  // dropped memtables alive until they release it. A snapshot does not keep
+  // memtables, so a read at a snapshot taken before the retire finds the
+  // dropped records before the retire and does not find them after it. The
+  // dropped memtables also take their point and range tombstones with them, so
+  // an older value in an SST file can become visible again, unless a scan with
+  // min_tombstones_for_range_conversion > 0 already copied them into a newer
+  // memtable as a range tombstone. A read of several column families that
+  // does not hold the DB mutex can see one column family before the retire
+  // and another one after it.
+  //
+  // Limits:
+  // - A memtable that a queued flush request covers is dropped too. A Flush()
+  //   that waits for a dropped memtable returns OK, although the dropped
+  //   memtables were never written to an SST file.
+  // - On a DB with a WAL, the dropped data can come back on reopen while the
+  //   WAL that holds it is still live.
+  // - Fence groups and the last fence ordinal live only in memory, so a reopen
+  //   starts with none.
+  // - MemPurge gives its output memtable the ID of the newest immutable
+  //   memtable, which can belong to a later fence group. The purged records
+  //   then move to that later group. Callers must not use MemPurge together
+  //   with fence groups. This function does not check it.
+  //
+  // A tail reader passes `retired_cfds`: then the memtables are removed, and
+  // the column families that dropped memtables are appended to it instead of
+  // getting a new SuperVersion here. The caller installs one SuperVersion per
+  // column family for the whole catch-up step (see PublishTailSuperVersions()).
+  //
+  // REQUIRES: mutex_ is held.
+  Status RetireFenceGroupsThrough(uint64_t fence_ordinal,
+                                  JobContext* job_context,
+                                  autovector<ColumnFamilyData*>* retired_cfds);
+
   // Initialize a brand new DB. The DB directory is expected to be empty before
   // calling it. Push new manifest file name into `new_filenames`.
   Status NewDB(std::vector<std::string>* new_filenames);
@@ -1651,6 +1839,27 @@ class DBImpl : public DB
   }
 
   Status TEST_SwitchMemtable(ColumnFamilyData* cfd = nullptr);
+
+  // Calls RetireFenceGroupsThrough() under the DB mutex, then frees the
+  // dropped memtables (see its comment for the memtable history and the
+  // WAL).
+  Status TEST_RetireFenceGroupsThrough(uint64_t fence_ordinal);
+
+  // Runs the kPublishFence periodic task once.
+  void TEST_PublishFenceToken() { PublishFenceToken(); }
+
+  // Returns a copy of the fence groups that are not retired yet, oldest
+  // first.
+  std::vector<FenceGroup> TEST_GetFenceGroups();
+
+  // Queues a fence-mode flush request (FlushReason::kFence) for every column
+  // family, also when no work is left, so that a test can run the job build
+  // at a chosen moment. A request that is already queued covers it
+  // (FenceFlushQueueCovers()). REQUIRES: mutex not held, fence mode.
+  void TEST_ScheduleFenceFlush();
+
+  // Returns the number of requests in the flush queue.
+  size_t TEST_FlushQueueSize();
 
   size_t TEST_GetWBMFlushableMemUsage();
   bool TEST_IsWBMFlushInitiatorFlushable() const;
@@ -1771,6 +1980,9 @@ class DBImpl : public DB
 
   int TEST_BGCompactionsAllowed() const;
   int TEST_BGFlushesAllowed() const;
+
+  // Returns the number of flush jobs that are scheduled or running.
+  int TEST_BGFlushScheduled() const;
   int TEST_NumRunningBottomCompactions() const;
   size_t TEST_GetWalPreallocateBlockSize(uint64_t write_buffer_size) const;
   void TEST_WaitForPeriodicTaskRun(const std::function<void()>& callback) const;
@@ -2562,6 +2774,7 @@ class DBImpl : public DB
   friend struct SuperVersion;
   friend class CompactedDBImpl;
   friend class DBImplFollower;
+  friend class DBImplTailReader;
 #ifndef NDEBUG
   friend class DedicatedCompactionPoolTest;
   friend class DBTest_ConcurrentFlushWAL_Test;
@@ -3590,6 +3803,245 @@ class DBImpl : public DB
   void GenerateFlushRequest(const autovector<ColumnFamilyData*>& cfds,
                             FlushReason flush_reason, FlushRequest* req);
 
+  // Fence mode: the writer flush protocol (DBOptions::fence_mode).
+  //
+  // Background: the application seals the DB at each fence of its input stream
+  // (SealAtFenceImpl()). A seal switches the memtables and records a fence
+  // group (see FenceGroup). In fence mode the DB keeps only the newest group
+  // (see fence_groups_). The protocol has two goals. A flush job that writes a
+  // token holds no data written after the fence of that token (one job can
+  // cover several fences sealed before it picked its memtables). The MANIFEST
+  // holds the token of a fence before any record of the data after that fence.
+  //
+  // Terms:
+  // - Fence rules active (FenceRulesActive()): fence mode is on, and a fence
+  //   is sealed or the MANIFEST holds a fence token. Before that, flushes run
+  //   as atomic flushes and write no token.
+  // - Flush limit (FenceFlushLimitId()): for one column family, the ID of the
+  //   newest memtable that the newest fence group records, or 0 if there is
+  //   none. A job through the newest group persists memtables up to this ID.
+  // - Fence flush step: the memtables that one flush job persists. It is
+  //   either every memtable through the newest group (up to the flush
+  //   limits), or else the memtables after the newest fence, up to the newest
+  //   atomic flush cut (AssignAtomicFlushSeq()).
+  // - Token-only commit (CommitFenceTokenOnly()): a MANIFEST edit that holds
+  //   only the token of the newest group. It is needed when that group has no
+  //   memtable left and its token is not in the MANIFEST yet
+  //   (NewestFenceNeedsTokenOnlyCommit()). It is not a fence flush step.
+  //
+  // Life cycle of one fence:
+  // 1. Seal: SealAtFenceImpl() records the group, drops the older group, and
+  //    queues a flush request (ScheduleFenceFlush()).
+  // 2. Build: one flush job runs at a time (MaybeScheduleFlushOrCompaction()).
+  //    The fence branch of BackgroundFlush() builds the job from the DB
+  //    state, not from the request: first the token-only commits that are
+  //    needed, then one fence flush step.
+  // 3. Commit: FenceTokenForCommit() picks the token when the job commits,
+  //    because a seal can land while the job runs.
+  // 4. Next step: the end of the job queues the next fence flush step
+  //    (ScheduleFenceFlush()). The queue keeps at most one waiting fence
+  //    request that BackgroundFlush() accepts (FenceFlushQueueCovers()).
+  //    Requests queued before the first seal stay.
+  // Errors: when a commit with a token fails in its own MANIFEST I/O, the
+  // error is unrecoverable (SetUnrecoverableFenceManifestError()).
+  //
+  // Example timeline with fences 10 and 20, where m1 to m4 are memtables:
+  //   writes:  m1 m2 | seal 10 | m3 | seal 20 | m4 ...
+  //   job A:   persists m1 and m2 (through group 10), writes token 10
+  //   job B:   persists m3 (through group 20), writes token 20
+  //   job C:   persists m4 once it is switched (after fence 20), writes no
+  //            token, unless a seal lands while it runs
+  //            (FenceTokenForCommit())
+  //
+  // FenceRulesActive() returns whether the fence rules are active.
+  // FenceFlushLimitId() returns the flush limit of `cfd`. REQUIRES: mutex
+  // held.
+  bool FenceRulesActive() const;
+  uint64_t FenceFlushLimitId(const ColumnFamilyData* cfd) const;
+
+  // Sets `s` as an unrecoverable background error. The callers pass the
+  // failure of a commit that carries a fence token and failed in its own
+  // MANIFEST I/O (see FencedCommitCallback()): a fence flush (the error
+  // mapping at the end of AtomicFlushMemTablesToOutputFiles()) or a
+  // token-only commit (CommitFenceTokenOnly()).
+  //
+  // Why unrecoverable: the token record may already be in the MANIFEST, where
+  // a reader of the MANIFEST can see it, while this DB rolls its state back.
+  // A retry that writes the same memtables or the same token again would
+  // repeat the ordinal. Other MANIFEST writes, for example of a running
+  // compaction, can still write a new MANIFEST that restates the older token,
+  // so a MANIFEST reader that already read the failed record must reopen. The
+  // data loss flag makes the error unrecoverable: no automatic or manual
+  // resume, and only a reopen clears it.
+  //
+  // Scope: the rule covers every failed MANIFEST I/O of the commit's batch.
+  // It is wider than needed in one case. When writing a new MANIFEST fails
+  // before CURRENT is updated, RocksDB deletes that file, so no reader saw the
+  // token, but the DB still needs a reopen. One check keeps the rule simple.
+  // REQUIRES: mutex held.
+  void SetUnrecoverableFenceManifestError(const Status& s);
+
+  // Queues one atomic flush request with `flush_reason` and schedules it, if
+  // work is left: a token-only commit (NewestFenceNeedsTokenOnlyCommit()), or
+  // a fence flush step (an immutable memtable up to the newest atomic flush
+  // cut). See the overview at FenceRulesActive(). A seal and the publish task
+  // call it with FlushReason::kFence. The end of each fence-mode flush job
+  // calls it with the job's own reason. REQUIRES: mutex held,
+  // FenceRulesActive().
+  void ScheduleFenceFlush(FlushReason flush_reason);
+
+  // Returns whether the flush queue already holds a request that covers
+  // `flush_req` in fence mode. EnqueuePendingFlush() then drops `flush_req`.
+  //
+  // Why a dropped request is safe: in fence mode the content of a flush
+  // request does not matter. BackgroundFlush() builds each fence job from the
+  // DB state, and each job uses up one request. So one queued request that
+  // BackgroundFlush() will accept is enough. `bg_work_stopped` is
+  // ErrorHandler::IsBGWorkStopped(). While it is true, BackgroundFlush()
+  // drops every request that is not a recovery flush, so then only a queued
+  // recovery request is enough for a new recovery request. The end of a job
+  // keeps the recovery reason when it queues the next step (see the end of
+  // BackgroundFlush()).
+  //
+  // Why the rule exists: without it, the queue grows for as long as a steady
+  // load lasts, because two places queue a request for the same memtable: the
+  // memtable switch during a job, and the end of that job
+  // (ScheduleFenceFlush()). REQUIRES: mutex held, FenceRulesActive().
+  bool FenceFlushQueueCovers(const FlushRequest& flush_req,
+                             bool bg_work_stopped) const;
+
+  // Returns whether the newest sealed fence group has no memtable left and its
+  // token is not in the MANIFEST yet. This happens when flushes persisted all
+  // data up to the fence before the seal, for example when nothing was written
+  // in the interval and the previous flush job has finished. Its token must
+  // then be committed alone, before any flush of later data
+  // (CommitFenceTokenOnly()). Returns false when a queued MANIFEST write
+  // carries the same or a newer token (max_queued_fence_ordinal_). REQUIRES:
+  // mutex held.
+  bool NewestFenceNeedsTokenOnlyCommit() const;
+
+  // Commits a MANIFEST edit that holds only the token of the newest sealed
+  // fence group (see the overview at FenceRulesActive()). A failure in its
+  // own MANIFEST I/O is unrecoverable (SetUnrecoverableFenceManifestError()).
+  // REQUIRES: mutex held, NewestFenceNeedsTokenOnlyCommit().
+  Status CommitFenceTokenOnly();
+
+  // Returns the token that a fence-mode flush commit writes. A job (`cfds`
+  // and their memtables `mems_list`) completes a sealed group when the
+  // group's token is not in the MANIFEST yet, the job holds no memtable after
+  // the group's fence, and, in every column family, the job holds every
+  // remaining memtable through the group. The commit writes the token of the
+  // newest sealed group if the job completes it. Otherwise it writes the
+  // token of the job's own group (running_fence_job_group_) if the job
+  // completes that one. Otherwise it writes no token. A group whose token is
+  // at or below max_queued_fence_ordinal_ counts as written.
+  //
+  // Two cases need this rule, as examples with fences 10 and 20:
+  // 1. A seal at 20 lands after a job for the memtables after fence 10 (a
+  //    rule 3 job of BackgroundFlush()) picked its memtables. If no write
+  //    came between the pick and the seal, the job completes group 20 and
+  //    writes token 20. So the commit decides, not the job start.
+  // 2. A seal at 20 lands while a job through group 10 runs. Fence mode keeps
+  //    only the newest group (see fence_groups_), so group 20 replaces group
+  //    10. If a memtable was switched after the seal at 10 (for example by the
+  //    seal at 20), group 20 ends at a newer memtable that the job does not
+  //    hold. The job then completes its copy of group 10
+  //    (running_fence_job_group_) and writes token 10. Without the copy,
+  //    tokens would stop whenever each job takes longer than the time between
+  //    two seals. If no memtable was switched after the seal at 10, group 20
+  //    records the same memtable IDs as group 10. This function checks the
+  //    newest group first, so the job writes token 20.
+  // REQUIRES: mutex held.
+  std::optional<FenceToken> FenceTokenForCommit(
+      const autovector<ColumnFamilyData*>& cfds,
+      const autovector<const autovector<ReadOnlyMemTable*>*>& mems_list) const;
+
+  // Returns whether the job (`cfds` and `mems_list`) completes `group`, as
+  // FenceTokenForCommit() defines it. REQUIRES: mutex held.
+  bool FenceJobCompletesGroup(
+      const FenceGroup& group, const autovector<ColumnFamilyData*>& cfds,
+      const autovector<const autovector<ReadOnlyMemTable*>*>& mems_list) const;
+
+  // Returns the MANIFEST write callback of a commit that carries a fence
+  // token. The callback sets `*manifest_io_failed` when the commit failed in
+  // its batch's own MANIFEST I/O, so that its token may be in the MANIFEST
+  // (see VersionSet::FinishingBatchManifestIOFailed()). Only such a failure is
+  // unrecoverable in fence mode. A failure before the MANIFEST I/O, for
+  // example a table file that fails to open, keeps the base error handling.
+  std::function<void(const Status&)> FencedCommitCallback(
+      bool* manifest_io_failed);
+
+  // Seals the mutable memtable of `cfd` for SealAtFenceImpl() and
+  // PreprocessTailReaderWrite(): makes it immutable and gives the column
+  // family a new mutable memtable. The default switches the memtable like a
+  // flush does (SwitchMemtable()). A tail reader overrides it, because it has
+  // no WAL and never writes the MANIFEST.
+  //
+  // `finish_now` says when the finishing work of the seal runs:
+  // - true: this switch does its own finishing work now. The default then
+  //   refreshes the write buffer manager accounting. The tail reader override
+  //   updates only its write stop. DBImplTailReader::SwitchMemtableForSeal()
+  //   says why it skips the refresh.
+  // - false: the caller calls FinishSealSwitches() once after its loop.
+  // SealAtFenceImpl() passes false when it seals more than one column family.
+  // PreprocessTailReaderWrite() always passes false. REQUIRES: mutex held, in
+  // the write thread.
+  virtual Status SwitchMemtableForSeal(ColumnFamilyData* cfd,
+                                       WriteContext* write_context,
+                                       bool finish_now);
+
+  // The work that SwitchMemtableForSeal() skips when `finish_now` is false,
+  // done once after the switches of a seal. The default refreshes the write
+  // buffer manager accounting. A tail reader does that and also updates its
+  // write stop. REQUIRES: mutex held, in the write thread.
+  virtual void FinishSealSwitches();
+
+  // The write preprocessing of a tail reader (see tail_reader_mode_), in
+  // place of the WAL and flush steps of PreprocessWrite(): a column family
+  // whose memtable is full is sealed through SwitchMemtableForSeal(), and a
+  // write waits like a normal write stop while the write stop of
+  // UpdateWriteStop() is held (the memtable budget or the immutable memtable
+  // cap). REQUIRES: mutex not held.
+  Status PreprocessTailReaderWrite(const WriteOptions& write_options,
+                                   WriteContext* write_context);
+
+  // Tail reader only (see tail_pub_mu_). PrepareTailSuperVersion() builds the
+  // new SuperVersion of `cfd` from a SuperVersion that `sv_context` holds and
+  // queues it. PublishTailSuperVersions() makes every queued SuperVersion
+  // current in one publish window, then releases the replaced ones into
+  // `finish_context` (freed when the caller cleans it after the DB mutex).
+  // REQUIRES: mutex_ held.
+  void PrepareTailSuperVersion(ColumnFamilyData* cfd,
+                               SuperVersionContext* sv_context);
+  void PublishTailSuperVersions(SuperVersionContext* finish_context);
+
+  // Tail reader only: hands the SuperVersion whose last reference a read
+  // dropped to a background thread, which cleans it up under the DB mutex.
+  // Returns false when nothing took it; the caller then cleans it up itself.
+  // DBImplSecondary implements it. REQUIRES: mutex_ not held.
+  virtual bool DeferSuperVersionCleanup(SuperVersion* /*sv*/) { return false; }
+
+  // Queues a fence-mode flush request (ScheduleFenceFlush()) when the newest
+  // fence group needs a token-only commit (NewestFenceNeedsTokenOnlyCommit())
+  // and no flush request waits to be scheduled. The flush thread then writes
+  // the token, so that only the flush thread and a fence-step ingestion write
+  // tokens. It does nothing while a background error stops background work. The
+  // periodic task kPublishFence calls it (see
+  // DBOptions::fence_publish_interval_sec). REQUIRES: mutex not held.
+  void PublishFenceToken();
+
+  // Returns the largest of last_fence_ordinal_, the MANIFEST's token and
+  // max_queued_fence_ordinal_, or empty if none is set. A new fence must have
+  // a larger ordinal. REQUIRES: mutex held.
+  std::optional<uint64_t> NewestFenceOrdinal() const;
+
+  // Fence mode: checks a fence-step ingestion
+  // (IngestExternalFileOptions::fence_token) before it runs, under the DB mutex
+  // and the write thread. See the option comment, and "Fence step" in
+  // include/rocksdb/fence.h. The five steps of the fence-step commit are in
+  // the overview in CommitFileIngestionHandles(). REQUIRES: mutex held.
+  Status CheckFenceStepIngestion(const FenceToken& token) const;
+
   // Below functions are for executing flush, compaction in the background. A
   // dequeue is the communication channel between threads that asks for the work
   // to be done and the available threads in the thread pool that pick it up to
@@ -3932,6 +4384,30 @@ class DBImpl : public DB
 
   // Validate self-consistency of DB options
   static Status ValidateOptions(const DBOptions& db_options);
+
+  // Checks the option rules of fence mode (DBOptions::fence_mode).
+  static Status ValidateFenceModeOptions(
+      const DBOptions& db_options,
+      const std::vector<ColumnFamilyDescriptor>& column_families);
+
+  // The column family part of ValidateFenceModeOptions(), also checked when
+  // a column family is created in fence mode.
+  static Status ValidateFenceModeCfOptions(
+      const ColumnFamilyOptions& cf_options);
+
+  // Returns NotSupported if fence mode keeps the column family set fixed now
+  // (after the first fence). `what` names the operation. REQUIRES: mutex not
+  // held.
+  Status CheckFenceModeColumnFamilyChange(const char* what);
+
+  // The check of CheckFenceModeColumnFamilyChange() for a caller that holds
+  // the DB mutex. That early check releases the mutex, so a first
+  // SealAtFence() can run before the column family set changes. The create
+  // and drop steps that write the MANIFEST call this again while they hold
+  // the write thread. A seal also holds the write thread, so no seal can run
+  // between this check and that MANIFEST write. REQUIRES: mutex_ held.
+  Status FenceModeColumnFamilyChangeStatus(const char* what) const;
+
   // Validate self-consistency of DB options and its consistency with cf options
   static Status ValidateOptions(
       const DBOptions& db_options,
@@ -4814,6 +5290,120 @@ class DBImpl : public DB
   // owning thread must call UnlockWAL() the same number of times before writes
   // can resume.
   std::unordered_map<uint64_t, uint32_t> lock_wal_owner_thread_id_counts_;
+
+  // Newest-fence state. In fence mode, five values describe the newest fence:
+  // four fields below and the MANIFEST's token in VersionSet. This list says
+  // which events set each value and what reads it. The four fields are
+  // protected by mutex_.
+  // - fence_groups_.back(): set by a seal only. Read as the flush limit
+  //   (FenceFlushLimitId()) and for the token of the next flush.
+  // - last_fence_ordinal_: set by a seal, and by a fence-step ingestion that
+  //   succeeds. Read by NewestFenceOrdinal().
+  // - max_queued_fence_ordinal_: set by a token-only commit and by a
+  //   fence-step ingestion, before they queue their MANIFEST write. Read by
+  //   the checks that skip older tokens (FenceTokenForCommit(),
+  //   NewestFenceNeedsTokenOnlyCommit()) and by NewestFenceOrdinal().
+  // - versions_->latest_fence_token(): set by MANIFEST recovery and by
+  //   LogAndApply(). Read by NewestFenceOrdinal(), FenceRulesActive(),
+  //   GetLatestFence() and the checks that skip older tokens.
+  // - newest_fence_step_sequence_: set by an open that is a fence step, by a
+  //   seal, and by a fence-step ingestion, also one that fails before its
+  //   MANIFEST I/O. Read by CheckFenceStepIngestion().
+  // A new seal or fence-step ingestion needs an ordinal above
+  // NewestFenceOrdinal().
+  //
+  // Fence groups that are not retired yet, oldest first, and the ordinal of
+  // the newest successful SealAtFenceImpl() call or fence-step ingestion
+  // (empty before the first one). See FenceGroup. Protected by mutex_. Each
+  // successful seal adds one group. RetireFenceGroupsThrough() removes groups.
+  // In fence mode, only the newest group is kept, because only it is read: its
+  // memtable IDs are the flush limits, and it gives the token of the next
+  // flush (see FenceRulesActive()). Without fence mode, a DB that seals but
+  // never retires keeps every group. A group uses about 64 bytes plus 16 bytes
+  // per column family, plus the payload (estimate from the struct layout).
+  //
+  // A fence-step ingestion adds no group. After an ingestion with token B that
+  // follows the seal of fence A, the newest group is still A, while
+  // last_fence_ordinal_ is B. This is safe for two reasons. First, the
+  // ingestion flushed every memtable through A, and the MANIFEST token and
+  // max_queued_fence_ordinal_ are at B, so no flush or token-only commit
+  // writes the token of A again. Second, data written after B is also after
+  // A, so A still works as the flush limit.
+  std::deque<FenceGroup> fence_groups_;
+  std::optional<uint64_t> last_fence_ordinal_;
+
+  // A copy of the newest sealed fence group, taken when the running fence-mode
+  // flush job was built to persist every memtable through that group (rule 2 of
+  // the fence job build in BackgroundFlush()). It is empty for any other job,
+  // and is cleared when the job ends. A newer seal can drop the group from
+  // fence_groups_ while the job runs; the copy lets the job still write the
+  // group's token (FenceTokenForCommit()). Fence mode runs at most one flush
+  // job at a time. Protected by mutex_.
+  std::optional<FenceGroup> running_fence_job_group_;
+
+  // The largest fence ordinal of a token-only commit (CommitFenceTokenOnly())
+  // or a fence-step ingestion that is queued or written. MANIFEST writes run
+  // in queue order, so FenceTokenForCommit() and
+  // NewestFenceNeedsTokenOnlyCommit() skip a token when a queued write
+  // carries the same or a newer one, which would otherwise lower the ordinal
+  // in the MANIFEST. A flush commit does not set it: fence mode runs one
+  // flush job at a time, and the memtables of a commit stay listed until its
+  // install, so no other commit can skip its token. An ingestion that fails
+  // before its MANIFEST I/O gives its ordinal back (sets the value it had
+  // before), so a retry can use the same ordinal. A token-only commit that
+  // fails before its MANIFEST I/O keeps the ordinal. Protected by mutex_.
+  std::optional<uint64_t> max_queued_fence_ordinal_;
+
+  // In fence mode, the last sequence number at the newest fence step (see
+  // "Fence step" in include/rocksdb/fence.h). A fence-step ingestion requires
+  // that the DB has written nothing since (CheckFenceStepIngestion()). Empty
+  // until the first fence step. Protected by mutex_.
+  std::optional<SequenceNumber> newest_fence_step_sequence_;
+
+  // True for a tail reader (DB::OpenAsTailReader()): a follower that the
+  // application writes to, with memtables only. Set before the open recovers
+  // the DB, and never changed afterwards.
+  bool tail_reader_mode_ = false;
+
+  // Tail reader only. Background: a tail reader's catch-up holds the DB mutex
+  // while it reads the writer's MANIFEST and opens table files, so a read that
+  // waits for the DB mutex can wait for that I/O. So the reads of a tail
+  // reader never take the DB mutex. Instead, every SuperVersion store holds
+  // this mutex too (ColumnFamilyData::SetTailPublishMutex()). A read of
+  // several column families takes it in the locked try of MultiCFSnapshot()
+  // (its last try, and every kPersistedTier read) and in NewIteratorsImpl().
+  // The lock-free tries of MultiCFSnapshot() stay consistent through the
+  // earliest sequence number check of the mutable memtable (see
+  // DBImplTailReader::SwitchMemtableForSeal()). A read of one column family
+  // takes this mutex only to refill its thread-local SuperVersion slot, and
+  // loads the last sequence number without it.
+  //
+  // A step that changes several column families (a seal, or a catch-up
+  // install) builds their SuperVersions under the DB mutex first, then
+  // stores them all in one publish window (PublishTailSuperVersions()). A read
+  // that holds this mutex sees every column family either before or after
+  // the step. The window does no I/O and no logging, and it drops no last
+  // reference. It clears the thread-local SuperVersion slots, which takes the
+  // process-wide thread-local storage mutex and visits every thread, so a read
+  // can also wait for that scan.
+  //
+  // Lock order: mutex_, then tail_pub_mu_, then the thread-local storage
+  // mutex. No thread takes mutex_ while it holds tail_pub_mu_.
+  port::Mutex tail_pub_mu_;
+  // SuperVersions that PrepareTailSuperVersion() built and the next
+  // PublishTailSuperVersions() stores. Protected by mutex_.
+  autovector<std::pair<ColumnFamilyData*, SuperVersion*>> pending_tail_svs_;
+#ifndef NDEBUG
+  // True inside a publish window. Protected by mutex_.
+  bool tail_window_open_ = false;
+#endif  // NDEBUG
+
+  // A tail reader holds this write stop while its memtables use
+  // tail_reader_memtable_budget_bytes or more, or a column family has
+  // tail_reader_max_immutable_memtables immutable memtables. One token covers
+  // both limits (see "Write stops" in DB::OpenAsTailReader()). Protected by
+  // mutex_.
+  std::unique_ptr<WriteControllerToken> tail_reader_write_stop_token_;
 };
 
 class GetWithTimestampReadCallback : public ReadCallback {

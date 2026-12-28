@@ -19,6 +19,7 @@
 
 #include "rocksdb/attribute_groups.h"
 #include "rocksdb/block_cache_trace_writer.h"
+#include "rocksdb/fence.h"
 #include "rocksdb/iterator.h"
 #include "rocksdb/listener.h"
 #include "rocksdb/metadata.h"
@@ -455,6 +456,208 @@ class DB {
   static Status OpenAsFollower(
       const DBOptions& db_options, const std::string& name,
       const std::string& leader_path,
+      const std::vector<ColumnFamilyDescriptor>& column_families,
+      std::vector<ColumnFamilyHandle*>* handles, std::unique_ptr<DB>* dbptr);
+
+  // EXPERIMENTAL: opens a tail reader of the fence-mode writer DB at
+  // `writer_path` (see DBOptions::fence_mode and FenceToken). A tail reader is
+  // a follower (see OpenAsFollower()) that the application also writes to: it
+  // applies the same input stream as the writer, but keeps it only in
+  // memtables, and serves reads from its memtables together with the writer's
+  // SST files. `name` is the reader's own directory.
+  //
+  // Open. The open takes the writer's state at its newest fence token, and
+  // GetLatestFence() returns that token. The application resumes the stream at
+  // that fence, and calls SealAtFence() at each fence as on the writer. As in a
+  // follower open, the open deletes leftover *.trash files in the reader's
+  // cf_paths and wal_dir.
+  //
+  // Catch-up. A background catch-up takes newer writer state. When the writer
+  // has published the token of a fence that the reader has also sealed, the
+  // catch-up installs the writer's files for that fence and drops the reader's
+  // memtables for it in one step. When the writer is ahead, the reader holds
+  // the writer's newer state until it has sealed the same fence itself. Reads
+  // see one point of the stream across column families, except for the effect
+  // of a writer compaction filter: records that the filter drops on the writer
+  // disappear from the reader when the reader installs the compacted files. A
+  // writer compaction installs in each column family on its own, so a read of
+  // several column families can see the filter applied in one column family and
+  // not yet in another. To recover, or when the reader falls too far behind,
+  // close the reader and open it again. The open drops all reader memtables,
+  // installs the writer's state at its newest token, and GetLatestFence()
+  // returns that token.
+  //
+  // Requirements:
+  // - `column_families` must be exactly the column families of the writer
+  //   (InvalidArgument otherwise). If the writer's set changes during the open,
+  //   the open returns TryAgain or InvalidArgument, and a retry returns
+  //   InvalidArgument while `column_families` does not match.
+  // - The writer must have published its first fence token: until then the open
+  //   returns TryAgain. The open ends at the newest token and holds the later
+  //   writer flushes, so it does not wait for them; the catch-up applies them
+  //   at the next token. It can also return TryAgain when a file of that state
+  //   is gone, for example when the writer compacted it away after a writer
+  //   flush without a token that the open holds, and when the writer's state
+  //   holds data after its newest token that it can read only from the full
+  //   state that starts the writer's newest MANIFEST (see
+  //   DBOptions::fence_mode); retry it. It can also return TryAgain when the
+  //   writer starts a new MANIFEST during the open. After a writer reopen that
+  //   starts a new MANIFEST, or after the writer starts a new MANIFEST, the
+  //   open succeeds only after the writer writes its next token.
+  // - Bound the retries: a writer that never runs in fence mode, or a writer
+  //   file that is lost or corrupt, keeps returning TryAgain.
+  // - The writer's sequence numbers must be below DBOptions::reader_seqno_base
+  //   (InvalidArgument otherwise).
+  //
+  // Writes and seals. A reader write never goes to a WAL or an SST file. Reader
+  // writes get sequence numbers from DBOptions::reader_seqno_base on. Writes
+  // ignore WriteOptions::disableWAL, sync and low_pri, and
+  // rate_limiter_priority = Env::IO_USER: there is no WAL, that priority limits
+  // only WAL writes, and the reader runs no compaction to give way to. As on
+  // every DB, a rate_limiter_priority other than Env::IO_TOTAL and Env::IO_USER
+  // fails with InvalidArgument. A full memtable, and SealAtFence(), make the
+  // mutable memtable immutable without a flush. On close, the reader's
+  // memtables are dropped, and the next open starts again from the writer's
+  // newest token.
+  //
+  // Write stops. At each seal (a full memtable or SealAtFence()) and at the end
+  // of each catch-up pass, the reader checks two limits. Writes stop when the
+  // memtables of all column families use tail_reader_memtable_budget_bytes or
+  // more, or when a column family has exactly
+  // tail_reader_max_immutable_memtables immutable memtables. A stopped write
+  // waits like a normal write stop: "rocksdb.is-write-stopped" is 1, and a
+  // no_slowdown write gets Incomplete. A catch-up pass ends the stop once the
+  // memtables are below both limits. A dropped memtable counts until the last
+  // read that uses it releases it, so the stop can end only at a later pass.
+  // When no SealAtFence() runs (a seal waits behind a stopped write), that is
+  // the next periodic pass, up to follower_refresh_catchup_period_ms later. To
+  // close the reader while a write waits:
+  // 1. Call CancelAllBackgroundWork(db, /*wait=*/false) from
+  //    rocksdb/convenience.h. A blocked write then returns ShutdownInProgress.
+  // 2. Wait until the other threads that use the reader return. Do not call
+  //    Close() while other threads still use the reader.
+  // 3. Call Close().
+  //
+  // These limits never stop SealAtFence() itself, and it never waits for a
+  // flush, but it waits in the write queue behind a write that the stop holds.
+  // Reader writes never stall on a write buffer manager. Reader memtables stay
+  // in the write buffer manager until they are freed, so do not share a write
+  // buffer manager between a tail reader and other DBs: the other DBs flush
+  // early, and with allow_stall their writes can stall.
+  //
+  // Waits for a catch-up pass. SealAtFence() waits in the write queue like a
+  // write, so it waits behind a write that is stopped, and it waits while a
+  // catch-up pass holds the DB mutex; that hold includes MANIFEST and table
+  // file I/O. A write that seals a full memtable and GetLatestFence() also wait
+  // for a running pass. Data reads (Get(), GetEntity(), MultiGet(),
+  // MultiGetEntity(), GetMergeOperands(), iterators and NewIterators()) never
+  // wait for a pass: a seal or an install makes its new state visible to reads
+  // in one short step that does no I/O, and a read waits at most for that step.
+  // Property calls (also "rocksdb.is-write-stopped"), metadata calls and
+  // GetLatestFence() take the DB mutex, so they wait for a running pass. A pass
+  // runs at each SealAtFence(), at each follower_refresh_catchup_period_ms, and
+  // up to follower_catchup_retry_count times while passes fail.
+  //
+  // Sizing guidance (RocksDB does not check it; outside it, writes can stop for
+  // good, and the application fixes the configuration and reopens the reader):
+  // tail_reader_memtable_budget_bytes must hold the records between two fences,
+  // plus the records that the reader applies in one catch-up period
+  // (follower_refresh_catchup_period_ms), plus one write_buffer_size per column
+  // family, plus the memory that long-lived iterators pin. The reader frees
+  // memory only at the tokens that the writer publishes. Writer flushes without
+  // a token (DBOptions::fence_mode) free writer memory, not reader memory: the
+  // reader holds them until the next token. tail_reader_max_immutable_memtables
+  // needs the same margin.
+  //
+  // Holds. In these cases the catch-up stops at its last installed state and
+  // keeps serving it until the application closes and opens the reader again:
+  // - The writer starts a new MANIFEST (at a writer restart, or when its
+  //   MANIFEST reaches max_manifest_file_size). The catch-up logs the reason.
+  //   If the writer already deleted its old MANIFEST, the logged reason is a
+  //   read error of that file. If the old writer MANIFEST ends with writer
+  //   flushes without a token (for example, the shutdown flush of a writer that
+  //   wrote after its last seal), the passes return OK and the hold is not
+  //   logged.
+  // - The writer ingests files (bulk load), or adds or drops a column family.
+  //   The catch-up logs the reason.
+  // - The application skipped a seal that the writer made. Once the reader
+  //   seals a later fence, the catch-up holds with Corruption at that writer
+  //   token.
+  // - Applying a MANIFEST record fails, or a table file fails to open with an
+  //   error other than a missing or corrupt file (for example, an I/O error).
+  //   As on a plain follower, these errors stop the catch-up.
+  // - The catch-up holds on a missing file while writes are stopped. The reader
+  //   cannot reach the fence that would heal the hold.
+  // While it holds, the reader keeps the writer's MANIFEST records that it
+  // reads in memory, up to the end of the current writer MANIFEST.
+  // tail_reader_memtable_budget_bytes does not count them. GetLatestFence()
+  // stops moving, and writes stop once memory fills. The application has no
+  // status that says a reopen is needed: an application that sees
+  // GetLatestFence() stay behind the writer's newest token for longer than it
+  // expects, or sees "rocksdb.is-write-stopped" stay 1, reopens the reader.
+  //
+  // Not supported:
+  // - Options (InvalidArgument or NotSupported): fence_mode, unordered_write,
+  //   two_write_queues, enable_pipelined_write, manual_wal_flush,
+  //   enable_blob_direct_write, user-defined timestamps, inplace_update_support
+  //   and max_successive_merges > 0.
+  // - Calls (NotSupported): IngestExternalFile(s), IngestWriteBatchWithIndex(),
+  //   Flush(), WaitForCompact() with a flush and TryCatchUpWithPrimary().
+  // - Snapshots: GetSnapshot() returns nullptr, and ReadOptions::snapshot must
+  //   be nullptr.
+  // - Checkpoints and backups (Checkpoint, BackupEngine, GetLiveFiles(),
+  //   GetLiveFilesStorageInfo(), GetLiveFilesChecksumInfo()) return
+  //   NotSupported: the reader's own data is only in memtables, so take
+  //   checkpoints and backups on the writer.
+  //
+  // Known limits:
+  // - The reader hard-links the writer SST files of each catch-up record when
+  //   it reads the record, also while it holds it (except after a hold with an
+  //   error). It deletes a link once no installed Version, no read and no held
+  //   record uses the file, so a writer compaction frees disk space only after
+  //   the reader installs it. Links left from an earlier session or from a
+  //   failed open are deleted by the first full-scan purge, which runs
+  //   delete_obsolete_files_period_micros after the open. To free that space at
+  //   once, delete the reader directory before the next open. Also delete the
+  //   reader directory before the next open if the writer DB at `writer_path`
+  //   was created again or restored: old links can have the same names as the
+  //   new writer files.
+  // - The reader links the writer's table files from `writer_path` into its own
+  //   directory. Open the reader with the default db_paths and cf_paths, not
+  //   the writer's: a table file outside the reader directory is opened in
+  //   place without a link, and after the writer deletes it, a Get of a key in
+  //   it can return NotFound when the file must be opened again (a limited
+  //   max_open_files). A writer that keeps table files in other db_paths or
+  //   cf_paths cannot be followed: the open keeps returning TryAgain.
+  // - Do not share wal_dir with the writer. The reader purges obsolete files in
+  //   its own wal_dir, as a base follower does, so it can delete the writer's
+  //   archived WAL files there.
+  // - With verify_sst_unique_id_in_manifest = false, the open checks only the
+  //   size of each writer table file. A file with the right size that fails to
+  //   open is not reported, and the open can keep an older state of that column
+  //   family. Keep the default (true).
+  // - Each successful SealAtFence() call keeps a fence group of about 64 bytes
+  //   plus 16 bytes per column family plus the token payload until the
+  //   catch-up installs the writer state of that fence; the budget does not
+  //   count it. During a hold, the number of these groups has no bound: each
+  //   successful seal adds one. The groups stay until the catch-up installs
+  //   again, or, for a hold that only a reopen ends, until the reader is
+  //   reopened.
+  // - ReadOptions::read_tier = kPersistedTier in Get() and MultiGet() still
+  //   reads the reader's memtables, which are never persisted.
+  // - GetLatestFence() returns the token of the installed writer state, which
+  //   the catch-up moves forward; reader seals do not change it. Resume the
+  //   stream from it only right after an open.
+  // - The writer's reader_seqno_base guard does not check ingested files (see
+  //   DBOptions::reader_seqno_base).
+  // - A bulk load in the stream (IngestExternalFileOptions::fence_token) cannot
+  //   be applied to a tail reader. Close the reader and open it again after the
+  //   writer has committed the bulk load.
+  // - Reader seals send no EventListener::OnMemTableSealed() event. The seal of
+  //   a secondary's catch-up sends none either.
+  static Status OpenAsTailReader(
+      const DBOptions& db_options, const std::string& name,
+      const std::string& writer_path,
       const std::vector<ColumnFamilyDescriptor>& column_families,
       std::vector<ColumnFamilyHandle*>* handles, std::unique_ptr<DB>* dbptr);
   // End EXPERIMENTAL
@@ -2407,8 +2610,9 @@ class DB {
   virtual DBOptions GetDBOptions() const = 0;
 
   // Flush all memtable data.
-  // Flush a single column family, even when atomic flush is enabled. To flush
-  // multiple column families, use Flush(options, column_families).
+  // Flush a single column family, even when atomic flush is enabled (in fence
+  // mode, every column family; see DBOptions::fence_mode). To flush multiple
+  // column families, use Flush(options, column_families).
   virtual Status Flush(const FlushOptions& options,
                        ColumnFamilyHandle* column_family) = 0;
   virtual Status Flush(const FlushOptions& options) {
@@ -2420,11 +2624,82 @@ class DB {
   // If atomic flush is enabled, Flush(options, column_families) will flush all
   // column families specified in 'column_families' up to the latest sequence
   // number at the time when flush is requested.
+  // In fence mode, every column family is flushed.
   // Note that RocksDB 5.15 and earlier may not be able to open later versions
   // with atomic flush enabled.
   virtual Status Flush(
       const FlushOptions& options,
       const std::vector<ColumnFamilyHandle*>& column_families) = 0;
+
+  // Seals the DB at the fence `token` (EXPERIMENTAL; see FenceToken). It makes
+  // the mutable memtable of every non-empty column family immutable, remembers
+  // that these memtables hold the records before this fence, and queues a flush
+  // (FlushReason::kFence) of every memtable through this fence. The flush job
+  // that persists the last memtable through this fence writes the token with
+  // its SST files. If no memtable through this fence is left at the seal
+  // (earlier flushes persisted all data up to it), the next flush job writes
+  // the token alone. A newer seal, or a fence-step ingestion
+  // (IngestExternalFileOptions::fence_token) with a newer token, that comes
+  // before the token is written can replace it: then only the newer token is
+  // written. An error recovery that retries flushes, a fence-step ingestion
+  // with a newer token that fails before its MANIFEST write, or a Close(),
+  // before that next job runs can skip the token of a fence with no memtable
+  // through it left; GetLatestFence() then returns an older token until this
+  // token or a later one is written. While the DB stays open, the next flush
+  // job writes the skipped token, and when no flush job runs, the publish task
+  // (DBOptions::fence_publish_interval_sec, unless it is 0) queues one. If no
+  // column family has data to flush, Flush() returns at once and does not wait
+  // for that next job. GetLatestFence() shows when the token is in the
+  // MANIFEST. The application calls this after it writes the last record
+  // before the fence and before it writes the first record after it.
+  //
+  // If a background error stops background work when a fence with data is
+  // sealed, the flush request of the seal is dropped. If Resume() then clears
+  // the error without a flush (a soft error on a DB with more than one data
+  // path, where automatic recovery is off), the memtables of this fence and
+  // its token wait for the next flush: the next seal, a full memtable,
+  // Flush(), the write buffer manager or Close(). The publish task does not
+  // queue that flush, because memtables through the fence are left. Without
+  // fence mode, pending immutable memtables wait in the same way after such a
+  // Resume().
+  //
+  // Requires DBOptions::fence_mode, except on a tail reader. A tail reader
+  // (OpenAsTailReader()) does not use fence mode. On a tail reader, this call
+  // seals the same way but schedules no flush.
+  //
+  // Returns:
+  // - InvalidArgument if fence mode is off (except on a tail reader), if
+  //   `options.wait_for_install` is true in fence mode, if `token.ordinal` is
+  //   not larger than the ordinal of the previous fence (including the latest
+  //   token in the MANIFEST at open), or if `token.payload` is 4 GiB or larger
+  //   in fence mode. The MANIFEST record stores the payload size in 32 bits.
+  // - NotSupported on a read-only or secondary DB in fence mode, and on a tail
+  //   reader when `options.wait_for_install` is true.
+  // - Aborted if the calling thread holds LockWAL().
+  // - The background error if the DB is stopped.
+  virtual Status SealAtFence(const SealAtFenceOptions& /*options*/,
+                             const FenceToken& /*token*/) {
+    return Status::NotSupported("SealAtFence not implemented");
+  }
+
+  // Returns in `*token` the newest fence token in the MANIFEST (EXPERIMENTAL;
+  // see FenceToken). All records before that fence are in SST files. Records
+  // after it can be in SST files too, from flushes without a token (see
+  // DBOptions::fence_mode). Returns NotFound if the MANIFEST has no token yet.
+  // The first token comes from a fence flush after a seal (which can write the
+  // token alone), or from a fence-step ingestion
+  // (IngestExternalFileOptions::fence_token). Before a token exists, a flush
+  // persists data without a token, so NotFound does not mean that nothing is
+  // persisted. So that no record written after the open is persisted while the
+  // MANIFEST holds no token, call SealAtFence() before the first write after
+  // each open, until GetLatestFence() returns a token. On a secondary instance,
+  // and on a read-only open with best_efforts_recovery, the token can be ahead
+  // of the state that the instance shows. On a tail reader
+  // (OpenAsTailReader()), it returns the token of the installed writer state,
+  // which can be behind the writer's MANIFEST.
+  virtual Status GetLatestFence(FenceToken* /*token*/) {
+    return Status::NotSupported("GetLatestFence not implemented");
+  }
 
   // When using the manual_wal_flush option, flushes RocksDB internal buffers
   // of WAL data to the file, so that the data can survive process crash or be
@@ -2729,7 +3004,11 @@ class DB {
   // record the result atomically to the MANIFEST.
   // If this function returns OK, all column families' ingestion must succeed.
   // If this function returns NOK, or the process crashes, then non-of the
-  // files will be ingested into the database after recovery.
+  // files will be ingested into the database after recovery. Exception: in
+  // fence mode (DBOptions::fence_mode), a fence-step ingestion whose commit
+  // fails in its own MANIFEST I/O can still be in the database after the DB is
+  // reopened, because its record may already be in the MANIFEST (see
+  // IngestExternalFileOptions::fence_token).
   // Note that it is possible for application to observe a mixed state during
   // the execution of this function. If the user performs range scan over the
   // column families with iterators, iterator on one column family may return
@@ -2783,7 +3062,9 @@ class DB {
   // passed to a single IngestExternalFiles() call, in the order the handles
   // appear in `handles` (so for overlapping keys a later handle's data wins).
   // Handles that target the same column family must have been prepared with the
-  // same IngestExternalFileOptions. On failure all handles are rolled back.
+  // same IngestExternalFileOptions. On failure all handles are rolled back,
+  // except after a fence-mode commit that fails in its own MANIFEST I/O, which
+  // keeps the files (see IngestExternalFileOptions::fence_token).
   virtual Status CommitFileIngestionHandles(
       std::vector<std::unique_ptr<FileIngestionHandle>> handles) = 0;
 
