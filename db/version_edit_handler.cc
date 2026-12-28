@@ -599,6 +599,9 @@ Status VersionEditHandler::ExtractInfoFromVersionEdit(ColumnFamilyData* cfd,
     version_set_->db_id_ = edit.GetDbId();
     version_edit_params_.SetDBId(edit.GetDbId());
   }
+  if (edit.HasWalReplayCutoffs()) {
+    version_set_->AddWalReplayCutoffs(edit.GetWalReplayCutoffs());
+  }
   if (cfd != nullptr) {
     if (edit.HasLogNumber()) {
       if (cfd->GetLogNumber() > edit.GetLogNumber()) {

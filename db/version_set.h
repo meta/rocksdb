@@ -2046,6 +2046,33 @@ class VersionSet {
   // The returned WalSet needs to be accessed with DB mutex held.
   const WalSet& GetWalSet() const { return wals_; }
 
+  // Records WAL replay cutoffs from the MANIFEST or from LogAndApply() (see
+  // WalReplayCutoff). A later cutoff for the same WAL replaces the earlier one.
+  // REQUIRES: DB mutex held, or single-threaded recovery.
+  void AddWalReplayCutoffs(const std::vector<WalReplayCutoff>& cutoffs) {
+    for (const WalReplayCutoff& cutoff : cutoffs) {
+      wal_replay_cutoffs_[cutoff.wal_number] = cutoff;
+    }
+  }
+
+  // Number of recorded cutoffs. MarkMinLogNumberToKeep() removes those of
+  // obsolete WALs.
+  size_t TEST_NumWalReplayCutoffs() const { return wal_replay_cutoffs_.size(); }
+
+  // Returns the cutoffs that still apply: those whose WAL is not below
+  // min_log_number_to_keep(). A cutoff of an obsolete WAL is never used again.
+  // REQUIRES: DB mutex held, or single-threaded recovery.
+  std::vector<WalReplayCutoff> GetLiveWalReplayCutoffs() const {
+    std::vector<WalReplayCutoff> live;
+    const uint64_t min_log = min_log_number_to_keep();
+    for (const auto& [wal_number, cutoff] : wal_replay_cutoffs_) {
+      if (wal_number >= min_log) {
+        live.push_back(cutoff);
+      }
+    }
+    return live;
+  }
+
   void TEST_CreateAndAppendVersion(ColumnFamilyData* cfd) {
     assert(cfd);
 
@@ -2140,7 +2167,7 @@ class VersionSet {
   Status WriteCurrentStateToManifest(
       const WriteOptions& write_options,
       const std::unordered_map<uint32_t, MutableCFState>& curr_state,
-      const VersionEdit& wal_additions,
+      const VersionEdit& wal_additions, const VersionEdit& wal_replay_cutoffs,
       const OptionsFileManifestState& options_file_manifest_state,
       log::Writer* log, IOStatus& io_s);
 
@@ -2198,6 +2225,10 @@ class VersionSet {
 
   // Protected by DB mutex.
   WalSet wals_;
+
+  // WAL replay cutoffs by WAL number (see WalReplayCutoff). Protected by DB
+  // mutex.
+  std::map<uint64_t, WalReplayCutoff> wal_replay_cutoffs_;
 
   std::unique_ptr<ColumnFamilySet> column_family_set_;
   Cache* table_cache_;

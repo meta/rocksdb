@@ -614,6 +614,14 @@ Status DBImpl::MaybeTransformBatchForBlobDirectWrite(
       (*batch)->HasMerge()) {
     return Status::OK();
   }
+  // The part of a batch after its WAL termination point goes only to the
+  // memtable. A 2PC commit batch uses this for its prepared writes, which the
+  // prepare already wrote to the WAL. The transform copies the whole batch
+  // without the termination point, so that part would reach the WAL. Keep such
+  // a batch raw. The flush moves its large values to blob files.
+  if (!(*batch)->GetWalTerminationPoint().is_cleared()) {
+    return Status::OK();
+  }
 
   // Quick check: skip the (potentially expensive) batch iteration when no
   // column family has blob direct write enabled. This also avoids Iterate()
@@ -646,6 +654,29 @@ Status DBImpl::MaybeTransformBatchForBlobDirectWrite(
     return s;
   }
   if (transformed) {
+    // The transformed batch gets new per-key checksums (see below), so verify
+    // the original checksums here, so that per-key protection covers a value
+    // from the Put() to the blob file. A batch that is not transformed keeps
+    // its checksums, which the WAL write and the memtable insert verify. On a
+    // mismatch, the caller marks the blob records of this batch as garbage
+    // (rollback_infos above), as for any failed transformed write.
+    Status verify_s = (*batch)->VerifyChecksum();
+    if (!verify_s.ok()) {
+      return verify_s;
+    }
+    // A write group merges batches for the WAL, which requires all of them to
+    // agree on the per-key checksum setting (protection info). If the
+    // original batch has per-key checksums, compute new checksums for the
+    // entries of the transformed batch, with the same bytes per key.
+    const size_t protection_bytes_per_key =
+        (*batch)->GetProtectionBytesPerKey();
+    if (protection_bytes_per_key > 0) {
+      s = WriteBatchInternal::UpdateProtectionInfo(transformed_storage,
+                                                   protection_bytes_per_key);
+      if (!s.ok()) {
+        return s;
+      }
+    }
     *batch = transformed_storage;
     blob_direct_write_ctx->touched_managers.insert(batch_managers.begin(),
                                                    batch_managers.end());
@@ -864,28 +895,56 @@ Status DBImpl::WritePreprocessedPutEntityBatch(
   return s;
 }
 
-Status DBImpl::SyncBlobDirectWriteManagers(
-    const WriteOptions& write_options,
-    const BlobDirectWriteContext& blob_direct_write_ctx) {
-  for (auto* mgr : blob_direct_write_ctx.touched_managers) {
-    Status blob_s = write_options.sync ? mgr->SyncAllOpenFiles(write_options)
-                                       : mgr->FlushAllOpenFiles(write_options);
-    if (!blob_s.ok()) {
-      return blob_s;
+Status DBImpl::SyncBlobDirectWriteFiles(const WriteOptions& write_options,
+                                        bool* dir_sync_failed) {
+  if (!HasAnyBlobDirectWriteColumnFamily()) {
+    return Status::OK();
+  }
+  // Hold a reference on each column family while its blob files are synced
+  // without the DB mutex. A column family can be dropped and its handle
+  // destroyed during the sync. The reference keeps the ColumnFamilyData, and
+  // with it the manager and the BlobFileCache that the manager uses, alive
+  // until UnrefAndTryDelete() below.
+  std::vector<ColumnFamilyData*> cfds;
+  // Reserve outside the DB mutex. The count can change before the lock, so it
+  // is only a capacity hint.
+  cfds.reserve(blob_direct_write_cf_count_.load(std::memory_order_relaxed));
+  {
+    InstrumentedMutexLock l(&mutex_);
+    // Walk only the blob direct write column families, so the DB mutex is
+    // held for a short time also in a DB with many column families.
+    for (auto* cfd : blob_direct_write_cfds_) {
+      // Skip dropped column families. IsDropped() becomes true only after the
+      // drop is written to the MANIFEST. WAL recovery ignores the records of a
+      // dropped column family. So its blob files do not need to be durable.
+      if (cfd->IsDropped()) {
+        continue;
+      }
+      assert(cfd->blob_partition_manager() != nullptr);
+      // Skip a manager with nothing to sync, without a reference or its
+      // locks (see BlobFilePartitionManager::HasUnsyncedData()).
+      if (!cfd->blob_partition_manager()->HasUnsyncedData()) {
+        continue;
+      }
+      cfd->Ref();
+      cfds.push_back(cfd);
     }
   }
-
-  if (!blob_direct_write_ctx.touched_managers.empty()) {
-    // Tests can inject a post-transform failure after blob bytes are durable
-    // enough to require manifest-time garbage accounting.
-    Status blob_s;
-    TEST_SYNC_POINT_CALLBACK("DBImpl::WriteImpl:AfterBlobDirectWrite", &blob_s);
-    if (!blob_s.ok()) {
-      return blob_s;
+  Status s;
+  for (ColumnFamilyData* cfd : cfds) {
+    s = cfd->blob_partition_manager()->SyncAllOpenFiles(write_options,
+                                                        dir_sync_failed);
+    if (!s.ok()) {
+      break;
     }
   }
-
-  return Status::OK();
+  if (!cfds.empty()) {
+    InstrumentedMutexLock l(&mutex_);
+    for (ColumnFamilyData* cfd : cfds) {
+      cfd->UnrefAndTryDelete();
+    }
+  }
+  return s;
 }
 
 Status DBImpl::WriteImpl(
@@ -1058,6 +1117,17 @@ Status DBImpl::WriteImpl(
     blob_write_rollback_guard.emplace(&blob_direct_write_ctx->rollback_infos,
                                       immutable_db_options_.info_log.get());
   }
+  // Runs after the blob values of a write are appended. Tests use the sync
+  // point to fail the write after its blob bytes are written, which needs
+  // garbage accounting at the next flush.
+  auto after_blob_direct_write = [&]() {
+    Status blob_s;
+    if (!blob_direct_write_ctx->touched_managers.empty()) {
+      TEST_SYNC_POINT_CALLBACK("DBImpl::WriteImpl:AfterBlobDirectWrite",
+                               &blob_s);
+    }
+    return blob_s;
+  };
   auto finish_write = [&](Status s) {
     if (s.ok() && blob_write_rollback_guard.has_value()) {
       blob_write_rollback_guard->Dismiss();
@@ -1075,8 +1145,7 @@ Status DBImpl::WriteImpl(
     if (!blob_s.ok()) {
       return blob_s;
     }
-    blob_s = SyncBlobDirectWriteManagers(write_options,
-                                         blob_direct_write_ctx.value());
+    blob_s = after_blob_direct_write();
     if (!blob_s.ok()) {
       return blob_s;
     }
@@ -1250,8 +1319,7 @@ Status DBImpl::WriteImpl(
             my_batch, write_options.protection_bytes_per_key);
       }
       if (status.ok() && blob_direct_write_ctx.has_value()) {
-        status = SyncBlobDirectWriteManagers(write_options,
-                                             blob_direct_write_ctx.value());
+        status = after_blob_direct_write();
       }
     }
 
@@ -1280,8 +1348,7 @@ Status DBImpl::WriteImpl(
         }
       }
       if (status.ok()) {
-        status = SyncBlobDirectWriteManagers(write_options,
-                                             blob_direct_write_ctx.value());
+        status = after_blob_direct_write();
       }
     }
   }
@@ -1393,7 +1460,24 @@ Status DBImpl::WriteImpl(
 
     PERF_TIMER_STOP(write_pre_and_post_process_time);
 
+    bool blob_sync_failed = false;
+    // Set when the blob sync failed at the fsync of a blob directory.
+    bool blob_dir_sync_failed = false;
     if (!two_write_queues_) {
+      if (status.ok() && !write_options.disableWAL &&
+          wal_context.need_wal_sync) {
+        // Sync the blob files before the WAL record is appended (see
+        // SyncBlobDirectWriteFiles()). The blobs of this write group are
+        // already appended, and this thread leads the group and owns the
+        // write queue, so no other write can append a blob or a WAL record
+        // before the WAL fsync. If the blob sync fails, the group leaves no
+        // WAL record and the last sequence number does not move. A later
+        // write (writes go on with paranoid_checks=false) then reuses those
+        // sequence numbers without leaving duplicate sequence numbers in the
+        // WAL.
+        status = SyncBlobDirectWriteFiles(write_options, &blob_dir_sync_failed);
+        blob_sync_failed = !status.ok();
+      }
       if (status.ok() && !write_options.disableWAL) {
         assert(wal_context.wal_file_number_size);
         wal_write_number = wal_context.wal_file_number_size->number;
@@ -1421,7 +1505,9 @@ Status DBImpl::WriteImpl(
         last_sequence = versions_->FetchAddLastAllocatedSequence(seq_inc);
       }
     }
-    status = io_s;
+    if (!blob_sync_failed) {
+      status = io_s;
+    }
     assert(last_sequence != kMaxSequenceNumber);
     const SequenceNumber current_sequence = last_sequence + 1;
     last_sequence += seq_inc;
@@ -1437,6 +1523,12 @@ Status DBImpl::WriteImpl(
         MarkLogsNotSynced(cur_wal_number_);
       }
       wal_write_mutex_.Unlock();
+      if (blob_sync_failed) {
+        // Report the error only after the WALs are no longer marked as being
+        // synced. This calls the OnBackgroundError listeners on this thread,
+        // and SyncWAL() in a listener waits for such marks.
+        BlobSyncStatusCheck(status, blob_dir_sync_failed);
+      }
       if (status.ok() && synced_wals.IsWalAddition()) {
         InstrumentedMutexLock l(&mutex_);
         // TODO: plumb Env::IOActivity, Env::IOPriority
@@ -1493,12 +1585,14 @@ Status DBImpl::WriteImpl(
       }
     }
 
-    if (!two_write_queues_ && !write_options.disableWAL && io_s.ok() &&
-        !status.ok()) {
+    if (!two_write_queues_ && !write_options.disableWAL && !blob_sync_failed &&
+        io_s.ok() && !status.ok()) {
       // The WAL write succeeded, but a later step failed, for example the
       // MANIFEST commit of the synced WAL sizes in
       // ApplyWALToManifestAfterWALWrite(). The group skips the memtable
-      // insert, but its record stays in the WAL.
+      // insert, but its record stays in the WAL. After a failed blob sync,
+      // the group wrote no WAL record (see above), so its sequence numbers are
+      // not published.
       wal_written_without_memtable_insert = true;
     }
 
@@ -2211,6 +2305,22 @@ void DBImpl::WALIOStatusCheck(const IOStatus& io_status,
   } else {
     // Force writable file to be continue writable.
     logs_.back().writer->file()->reset_seen_error();
+  }
+}
+
+void DBImpl::BlobSyncStatusCheck(const Status& status, bool dir_sync_failed) {
+  if (status.ok()) {
+    return;
+  }
+  if (dir_sync_failed) {
+    if (WALErrorBecomesBGError(status_to_io_status(Status(status)))) {
+      InstrumentedMutexLock l(&mutex_);
+      error_handler_.SetBGError(status, BackgroundErrorReason::kWriteCallback);
+    }
+  } else if (immutable_db_options_.paranoid_checks || status.IsIOFenced()) {
+    InstrumentedMutexLock l(&mutex_);
+    error_handler_.SetBGErrorAtLeastFatal(
+        status, BackgroundErrorReason::kWriteCallback);
   }
 }
 

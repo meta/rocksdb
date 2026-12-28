@@ -61,6 +61,9 @@ enum Tag : uint32_t {
 
   kBlobFileAddition = 400,
   kBlobFileGarbage,
+  // A WAL replay cutoff (WalReplayCutoff). It is not ignorable: a release
+  // that does not know it would replay the WAL records after the cutoff.
+  kWalReplayCutoff,
 
   // Mask for an unidentified tag from the future which can be safely ignored.
   kTagSafeIgnoreMask = 1 << 13,
@@ -780,6 +783,38 @@ class SubcompactionProgressBuilder {
 // Type alias for backward compatibility - vector of subcompaction progress
 using CompactionProgress = std::vector<SubcompactionProgress>;
 
+// Where WAL replay must end, recorded in the MANIFEST (tag kWalReplayCutoff).
+//
+// Background: with blob direct write, recovery can drop a complete WAL record
+// whose blob value cannot be read (see BlobDirectWriteRecoveryResolver). The
+// open then flushes all recovered data, so that the WAL becomes obsolete. With
+// allow_2pc, a prepared transaction can still keep that WAL live. A later
+// open would replay it again, and would decide differently about the dropped
+// record, because the decision depends on state outside the WAL (the blob
+// file, and the log numbers of the column families). So the open records the
+// decision here, in the same MANIFEST write as its other recovery changes.
+//
+// Rule for a later open: replay WAL `wal_number` up to, but not including,
+// the record that starts at byte `offset`; skip the WALs after it up to
+// `max_wal_number` (the highest WAL of the recovery that wrote the cutoff);
+// replay later WALs normally. The cutoff applies while `wal_number` is not
+// below VersionSet::min_log_number_to_keep(), which with allow_2pc includes
+// the WALs of prepared transactions; after that the WAL is obsolete, and a new
+// MANIFEST does not write the cutoff again.
+struct WalReplayCutoff {
+  uint64_t wal_number = 0;
+  uint64_t offset = 0;
+  uint64_t max_wal_number = 0;
+
+  void EncodeTo(std::string* dst) const;
+  Status DecodeFrom(Slice* src);
+  std::string DebugString() const;
+  bool operator==(const WalReplayCutoff& other) const {
+    return wal_number == other.wal_number && offset == other.offset &&
+           max_wal_number == other.max_wal_number;
+  }
+};
+
 // The state of a DB at any given time is referred to as a Version.
 // Any modification to the Version is considered a Version Edit. A Version is
 // constructed by joining a sequence of Version Edits. Version Edits are written
@@ -1020,6 +1055,16 @@ class VersionEdit {
   }
   bool HasDroppedBlobFiles() const { return !dropped_blob_files_.empty(); }
 
+  // Adds a WAL replay cutoff (see WalReplayCutoff). It is a DB-wide record:
+  // NumEntries() does not count it.
+  void AddWalReplayCutoff(const WalReplayCutoff& cutoff) {
+    wal_replay_cutoffs_.push_back(cutoff);
+  }
+  const std::vector<WalReplayCutoff>& GetWalReplayCutoffs() const {
+    return wal_replay_cutoffs_;
+  }
+  bool HasWalReplayCutoffs() const { return !wal_replay_cutoffs_.empty(); }
+
   // Add a WAL (either just created or closed).
   // AddWal and DeleteWalsBefore cannot be called on the same VersionEdit.
   void AddWal(WalNumber number, WalMetadata metadata = WalMetadata()) {
@@ -1256,6 +1301,7 @@ class VersionEdit {
   BlobFileAdditions blob_file_additions_;
   BlobFileGarbages blob_file_garbages_;
   std::vector<uint64_t> dropped_blob_files_;
+  std::vector<WalReplayCutoff> wal_replay_cutoffs_;
   WalAdditions wal_additions_;
 
   std::string db_id_;

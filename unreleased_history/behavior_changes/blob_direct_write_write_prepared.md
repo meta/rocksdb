@@ -1,0 +1,1 @@
+Blob direct write is not supported with the WritePrepared or WriteUnprepared TransactionDB write policies: opening such a TransactionDB, or creating a column family, with blob direct write returns NotSupported, and WAL recovery returns NotSupported for a WAL record that has such a prepare marker and a value to read from a blob file that is not in the MANIFEST.

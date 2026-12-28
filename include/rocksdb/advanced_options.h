@@ -1248,17 +1248,125 @@ struct AdvancedColumnFamilyOptions {
   //  - only supports the ordered single-memtable-writer path; unordered,
   //    pipelined, two_write_queues, and allow_concurrent_memtable_write are
   //    not supported.
-  //  - crash recovery only supports blob files that were already made
-  //    manifest-visible by flush/SST creation; WAL replay of active
-  //    direct-write blob files is not currently supported.
-  //  - checkpoint/backup/live-files enumeration must flush pending
-  //    direct-write state first; APIs that intentionally skip the flush, or
-  //    run while WAL is locked, can return NotSupported.
+  //  - crash recovery replays the WAL:
+  //    - WAL replay: a WAL record that points into a blob file that is not in
+  //      the MANIFEST yet (its memtable was not flushed) is read back from
+  //      that file and inserted as a raw value.
+  //    - Unreadable value (a missing blob file, a torn record, a checksum or
+  //      key mismatch, or a value that cannot be decoded or decompressed): the
+  //      record is handled like a corrupted WAL record. (An I/O error while
+  //      reading a value fails the open in every mode.) With
+  //      paranoid_checks=true (the default), kPointInTimeRecovery stops replay
+  //      there: recovery drops this record and every later record, also in
+  //      later WALs (unlike a torn WAL tail, which ends only its own WAL).
+  //      kTolerateCorruptedTailRecords stops replay in the same way only for an
+  //      unwritten tail, which a power loss before the blob file was synced can
+  //      cause: the blob file is missing and is in no column family's Version,
+  //      so only the WAL refers to it; or the blob file exists, is not sealed,
+  //      and the value ends past the end of the file or every byte from the
+  //      start of its record to the end of the file is zero. Every WAL sync
+  //      first syncs the blob files and the directory entries of new blob
+  //      files, so no later write was promised to be durable either. With
+  //      track_and_verify_wals_in_manifest, if the MANIFEST records a synced
+  //      size of the record's WAL that covers the record, the record was
+  //      synced, and this mode fails the open. The MANIFEST records a synced
+  //      size only for a WAL that was closed when it was synced, so this check
+  //      does not cover the WAL that was current at its last sync. It also
+  //      fails the open for every other unreadable value (a checksum or key
+  //      mismatch, a value that cannot be decoded or decompressed, or a value
+  //      in a sealed blob file), as it does for a checksum mismatch in a
+  //      complete WAL record. This mode cannot detect the following cases, and
+  //      drops the record and every later record without an error: a blob file
+  //      that a user deleted, or that external damage removed, while only the
+  //      WAL referred to it; a blob file that an earlier open with
+  //      best_efforts_recovery deleted while the WALs stayed live (a general
+  //      issue of best-efforts recovery with live WALs); the blob files that a
+  //      checkpoint or backup made without a flush after a reopen with blob
+  //      direct write off did not copy (see the checkpoint item below); and the
+  //      blob files missing from a copy made with GetLiveFiles() and
+  //      GetSortedWalFiles() without a flush. kSkipAnyCorruptedRecords skips
+  //      the record, and kAbsoluteConsistency fails the open. With
+  //      paranoid_checks=false, the record is skipped in every mode, as for
+  //      other corrupted WAL records. A read-write open that dropped such a
+  //      record flushes all recovered data, also with
+  //      avoid_flush_during_recovery, so that its WALs are not replayed again.
+  //      With allow_2pc, a prepared transaction can keep such a WAL live after
+  //      that flush. The open then records a WAL replay cutoff in the MANIFEST,
+  //      so later opens replay that WAL only up to the dropped record and skip
+  //      the later WALs of that recovery. Downgrade limit: the cutoff is a
+  //      MANIFEST record that older releases cannot read. While it applies
+  //      (until the transaction is committed or rolled back and its WAL is
+  //      obsolete), and until a new MANIFEST is written after that (with
+  //      reuse_manifest_on_open, until the MANIFEST is next rotated), a release
+  //      without this support cannot open the DB. In this allow_2pc case,
+  //      kSkipAnyCorruptedRecords and paranoid_checks=false fail the open with
+  //      NotSupported. Exception: an open checks the WAL records only if a live
+  //      column family uses blob direct write or blob files (enable_blob_files
+  //      on, or blob files in its Version), or the open finds a blob file
+  //      outside the MANIFEST. In a column family with blob files off, a
+  //      BlobIndex to a blob file that recovery did not find is kept unchanged
+  //      (it can belong to the stackable BlobDB), and the missing file is not
+  //      reported.
+  //    - Cost: replay turns BlobIndex entries back into raw values, so replay
+  //      memory and the recovery flush work grow with the blob data that
+  //      unflushed memtables refer to, not with write_buffer_size. A read-only
+  //      open never flushes, so it keeps all resolved values in memory. A
+  //      read-write open writes about (resolved bytes / write_buffer_size) L0
+  //      files during recovery.
+  //  - checkpoint, backup and GetLiveFilesStorageInfo(): when any live column
+  //    family uses blob direct write, the call always flushes all column
+  //    families at one point (an atomic flush), also with atomic_flush=false,
+  //    log_size_for_flush=UINT64_MAX or flush_before_backup=false. So such a
+  //    call waits for a flush even when it asked for none, also while
+  //    background work is paused (PauseBackgroundWork()), as a checkpoint with
+  //    a flush does. It copies the files and the MANIFEST as they are right
+  //    after that flush, and, without allow_2pc, no WAL. So the copy has every
+  //    write made before the call and no write made after the flush, and a
+  //    later flush does not change the copy. With allow_2pc (every
+  //    TransactionDB sets it), the call also copies the WALs from before the
+  //    flush, so prepared transactions survive in the copy (not for a read-only
+  //    DB or a secondary instance, whose copy gets no WAL). The call returns
+  //    NotSupported with track_and_verify_wals or
+  //    track_and_verify_wals_in_manifest (support is a planned follow-up),
+  //    while the WAL is locked (LockWAL()), and on a read-only DB or a
+  //    secondary instance that has data from its WALs in memtables (it cannot
+  //    flush), and Busy if other flushes keep taking the memtables of its
+  //    flush. On a DB that a background error stopped, the call returns that
+  //    error if there is unflushed data, also when it asked for no flush. Known
+  //    limitation: when no live column family uses blob direct write (for
+  //    example after a reopen with the option off), the call works as without
+  //    blob direct write. After such a reopen with avoid_flush_during_recovery,
+  //    the WALs can refer to blob files that are not in the MANIFEST and are
+  //    not copied, so a checkpoint or backup without a flush can make a copy
+  //    that does not open ("Column family inconsistency"). To avoid or fix it,
+  //    create the checkpoint or backup again from the original read-write DB
+  //    with a flush (log_size_for_flush=0, or flush_before_backup=true).
+  //    Removing the copy's WAL files may let it open, but only as an unverified
+  //    last resort, on a separate copy, with no consistency or durability
+  //    guarantees. DB::GetLiveFiles() with flush_memtable=false does not check
+  //    for active blob direct write files, so its list can miss blob files that
+  //    are not in the MANIFEST yet.
   //  - not compatible with MemPurge or user-defined timestamps.
+  //  - a failed sync or seal of a blob direct write file sets at least a fatal
+  //    background error: in a flush, also for a retryable error and with
+  //    paranoid_checks=false; in a WAL sync or a write with sync=true, with
+  //    paranoid_checks=true or for an IOFenced error. There is no automatic
+  //    recovery, and the DB must be reopened. The blob file holds the only copy
+  //    of its values; WAL recovery at the reopen reads them back and checks
+  //    them. A failed fsync of the blob directory gets the normal error mapping
+  //    with paranoid_checks=true.
   //  - DB::IngestWriteBatchWithIndex() is not supported while any live column
   //    family enables this option.
-  //  - read-only and secondary opens can read flushed/manifest-visible blob
-  //    files, but do not resolve still-active direct-write blob files.
+  //  - read-only opens replay the WAL in the same way. Secondary opens can
+  //    read flushed blob files, but do not resolve direct-write blob files
+  //    that were not flushed yet.
+  //  - TransactionDB with the WritePrepared or WriteUnprepared write policy
+  //    is not supported.
+  //  - the values of a WriteCommitted transaction that uses Prepare() (2PC) do
+  //    not use blob direct write: the prepare writes them to the WAL as they
+  //    are, and the commit inserts them into the memtable raw. The flush moves
+  //    the large values to blob files, so they use WAL and memtable space as
+  //    without this option.
   //
   // An SstFileManager max allowed space is a soft limit for direct-write blob
   // files. Their bytes are already on disk when a file is sealed, so the seal
@@ -1269,6 +1377,34 @@ struct AdvancedColumnFamilyOptions {
   // to about blob_file_size * blob_direct_write_partitions for each memtable
   // not flushed yet (up to max_write_buffer_number). Blob files written by
   // flush or compaction instead fail that job and are deleted.
+  //
+  // WAL sync: every WAL sync (a write with sync=true, SyncWAL(),
+  // FlushWAL(true), and the sync of closed WALs before a flush) first syncs the
+  // blob direct write files and the directory entries of new blob files, and
+  // then fsyncs the WALs. So when a WAL sync returns OK, the blob values of all
+  // WAL records written before the sync started are durable. A sync write also
+  // covers its own records. SyncWAL() and FlushWAL(true) do not keep writers
+  // out. After a power loss, a write made while they run can leave a WAL record
+  // that survives while its blob value cannot be read; replay applies the
+  // corrupted-record rules (see wal_recovery_mode): with paranoid_checks=true,
+  // kPointInTimeRecovery and kTolerateCorruptedTailRecords stop replay there,
+  // kSkipAnyCorruptedRecords skips the record, and kAbsoluteConsistency fails
+  // the open; with paranoid_checks=false, the record is skipped in every mode.
+  // With manual_wal_flush, FlushWAL(true) first writes the WAL buffer. It
+  // returns any error of that write, or calls SyncWAL() if the write succeeds.
+  //
+  // IMPORTANT: some callbacks run while their thread holds a lock of the blob
+  // direct write files of this DB: OnBlobFileCreationStarted and
+  // OnBlobFileCreated for blob direct write files (not for blob files that a
+  // flush or compaction builds), and file I/O listener callbacks for blob
+  // direct write files (see EventListener::ShouldBeNotifiedOnFileIO()). From
+  // these callbacks, do not write to the same DB, and do not call SyncWAL() or
+  // FlushWAL(true) on it: such a call can hang. In a callback on a flush thread
+  // (a flush seal), a write with sync=true or a WAL sync hangs, because it
+  // syncs the blob files first. In a callback on a write thread, any write to
+  // the same DB hangs, as it does without blob direct write. A file I/O
+  // callback that runs during the blob sync of a WAL sync also hangs in a WAL
+  // sync of the same DB. RocksDB does not detect these calls.
   //
   // Default: false
   //

@@ -342,6 +342,46 @@ TEST_F(VersionEditTest, AtomicGroupTest) {
   TestEncodeDecode(edit);
 }
 
+// A WAL replay cutoff round-trips through the encoding. Its tag must not be
+// ignorable: an older release that does not know the tag must fail to read
+// the MANIFEST instead of replaying the WAL records after the cutoff. The tag
+// value 402 was unused before, so an older release reads it as an unknown tag
+// without kTagSafeIgnoreMask and fails, as checked last.
+TEST_F(VersionEditTest, WalReplayCutoff) {
+  VersionEdit edit;
+  edit.SetLogNumber(9);
+  WalReplayCutoff first;
+  first.wal_number = 12;
+  first.offset = 4096;
+  first.max_wal_number = 15;
+  WalReplayCutoff second;
+  second.wal_number = 20;
+  second.offset = 7;
+  second.max_wal_number = 20;
+  edit.AddWalReplayCutoff(first);
+  edit.AddWalReplayCutoff(second);
+  TestEncodeDecode(edit);
+
+  std::string encoded;
+  ASSERT_TRUE(edit.EncodeTo(&encoded));
+  VersionEdit decoded;
+  ASSERT_OK(decoded.DecodeFrom(encoded));
+  const std::vector<WalReplayCutoff> expected = {first, second};
+  ASSERT_EQ(decoded.GetWalReplayCutoffs(), expected);
+  ASSERT_EQ(decoded.NumEntries(), 0U);
+
+  ASSERT_EQ(static_cast<uint32_t>(kWalReplayCutoff), 402U);
+  ASSERT_EQ(kWalReplayCutoff & kTagSafeIgnoreMask, 0U);
+  // How an older release reads the tag: an unknown tag without
+  // kTagSafeIgnoreMask fails the decode.
+  std::string unknown;
+  PutVarint32Varint64(&unknown, 2 /* kLogNumber */, 9);
+  PutVarint32(&unknown, 403 /* unknown, kTagSafeIgnoreMask unset */);
+  first.EncodeTo(&unknown);
+  VersionEdit old_reader;
+  ASSERT_NOK(old_reader.DecodeFrom(unknown));
+}
+
 TEST_F(VersionEditTest, IgnorableField) {
   VersionEdit ve;
   std::string encoded;

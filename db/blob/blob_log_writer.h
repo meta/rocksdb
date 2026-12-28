@@ -77,6 +77,11 @@ class BlobLogWriter {
 
   Status Sync(const WriteOptions& write_options);
 
+  // Syncs the data that was already flushed to the file, without flushing.
+  // Another thread can append at the same time only if
+  // file()->writable_file()->IsSyncThreadSafe() returns true.
+  Status SyncWithoutFlush(const WriteOptions& write_options);
+
  private:
   std::unique_ptr<WritableFileWriter> dest_;
   SystemClock* clock_;
