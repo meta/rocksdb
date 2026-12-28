@@ -1,0 +1,1 @@
+Fixed a bug where, with `atomic_flush=true` and the WAL disabled, a crash could lose older writes in one column family and keep newer writes in another one. It could happen when two atomic flushes ran at the same time. Also fixed atomic flushes that could hang after a flush error with `paranoid_checks=false`.

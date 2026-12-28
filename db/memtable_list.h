@@ -301,9 +301,9 @@ class MemTableList {
         num_flush_not_started_(0),
         commit_in_progress_(false),
         flush_requested_(false),
+        current_has_history_(false),
         current_memory_usage_(0),
         current_memory_allocted_bytes_excluding_last_(0),
-        current_has_history_(false),
         last_memtable_list_version_id_(0) {
     current_->Ref();
   }
@@ -366,6 +366,20 @@ class MemTableList {
   void PickMemtablesToFlush(uint64_t max_memtable_id,
                             autovector<ReadOnlyMemTable*>* mems,
                             uint64_t* max_next_log_number = nullptr);
+
+  // Returns the number of the newest pick by PickMemtablesToFlush().
+  uint64_t LastFlushPick() const { return last_flush_pick_; }
+
+  // Returns whether every memtable in the list with an ID below
+  // `end_memtable_id` was picked at or before `last_flush_pick`, and that flush
+  // was not rolled back. If it was rolled back, this returns false even when a
+  // newer flush has picked the memtable again.
+  bool FlushPicksHeld(uint64_t end_memtable_id, uint64_t last_flush_pick) const;
+
+  // Returns whether a memtable with an ID up to `max_memtable_id` (inclusive)
+  // is picked by a flush, but an older memtable is not. This happens when the
+  // flush of the older one was rolled back.
+  bool HasRolledBackFlushBeforeRunningFlush(uint64_t max_memtable_id) const;
 
   // Reset status of the given memtable list back to pending state so that
   // they can get picked up again on the next round of flush.
@@ -611,18 +625,21 @@ class MemTableList {
   // a subset of memtables be flushed.
   bool flush_requested_;
 
+  // Cached value of current_->HasHistory().
+  std::atomic<bool> current_has_history_;
+
   // The current memory usage.
   size_t current_memory_usage_;
 
   // Cached value of current_->MemoryAllocatedBytesExcludingLast().
   std::atomic<size_t> current_memory_allocted_bytes_excluding_last_;
 
-  // Cached value of current_->HasHistory().
-  std::atomic<bool> current_has_history_;
-
   // Last memtabe list version id, increase by 1 each time a new
   // MemtableListVersion is installed.
   uint64_t last_memtable_list_version_id_;
+
+  // See LastFlushPick(). Guarded by the DB mutex.
+  uint64_t last_flush_pick_ = 0;
 
   // Number of committed flush results for this column family whose
   // EventListener::OnFlushCompleted callbacks have not finished running yet.

@@ -518,18 +518,22 @@ Status DBImpl::FlushMemTableToOutputFile(
 }
 
 Status DBImpl::FlushMemTablesToOutputFiles(
-    const autovector<BGFlushArg>& bg_flush_args, bool* made_progress,
-    JobContext* job_context, LogBuffer* log_buffer, Env::Priority thread_pri) {
+    const autovector<BGFlushArg>& bg_flush_args,
+    const autovector<AtomicFlushOlderMemTables>& older_memtables,
+    bool* made_progress, JobContext* job_context, LogBuffer* log_buffer,
+    Env::Priority thread_pri) {
 #ifndef NDEBUG
   for (const auto& bg_flush_arg : bg_flush_args) {
     assert(bg_flush_arg.atomic_flush_ == bg_flush_args[0].atomic_flush_);
   }
 #endif /* !NDEBUG */
   if (bg_flush_args[0].atomic_flush_) {
-    return AtomicFlushMemTablesToOutputFiles(
-        bg_flush_args, made_progress, job_context, log_buffer, thread_pri);
+    return AtomicFlushMemTablesToOutputFiles(bg_flush_args, older_memtables,
+                                             made_progress, job_context,
+                                             log_buffer, thread_pri);
   }
   assert(bg_flush_args.size() == 1);
+  assert(older_memtables.empty());
   InitSnapshotContext(job_context);
 
   const auto& bg_flush_arg = bg_flush_args[0];
@@ -554,10 +558,19 @@ Status DBImpl::FlushMemTablesToOutputFiles(
  * families finish flush will this function commit to MANIFEST. If any of the
  * column families are not flushed successfully, this function does not have
  * any side-effect on the state of the database.
+ *
+ * With DBOptions::atomic_flush and writes that skip the WAL, the memtables that
+ * the request covers but older flushes hold must be committed first. Otherwise
+ * a crash could lose them and keep newer writes. So this function waits for
+ * those flushes. If one of them is rolled back, this function has no
+ * side-effect either, and a new flush runs for the request unless background
+ * work is stopped.
  */
 Status DBImpl::AtomicFlushMemTablesToOutputFiles(
-    const autovector<BGFlushArg>& bg_flush_args, bool* made_progress,
-    JobContext* job_context, LogBuffer* log_buffer, Env::Priority thread_pri) {
+    const autovector<BGFlushArg>& bg_flush_args,
+    const autovector<AtomicFlushOlderMemTables>& older_memtables,
+    bool* made_progress, JobContext* job_context, LogBuffer* log_buffer,
+    Env::Priority thread_pri) {
   mutex_.AssertHeld();
   const ReadOptions read_options(Env::IOActivity::kFlush);
   const WriteOptions write_options(Env::IOActivity::kFlush);
@@ -680,6 +693,30 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
       bg_flush_args[0].flush_reason_ == FlushReason::kErrorRecoveryRetryFlush;
   bool skip_set_bg_error = false;
 
+  // If an older flush was rolled back, a newer flush can still hold newer
+  // memtables of the same column family. This flush would pick only the older
+  // ones, and could then commit newer data of other column families before the
+  // memtables of the newer flush. So wait until the newer flush rolls back too.
+  // It does, because it waits for the older memtables.
+  const auto must_wait_to_pick = [&]() {
+    for (const auto& arg : bg_flush_args) {
+      if (!arg.cfd_->IsDropped() &&
+          arg.cfd_->imm()->HasRolledBackFlushBeforeRunningFlush(
+              arg.max_memtable_id_)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  while (s.ok() && immutable_db_options_.atomic_flush &&
+         !error_handler_.IsBGWorkStopped() &&
+         !shutting_down_.load(std::memory_order_acquire) &&
+         must_wait_to_pick()) {
+    TEST_SYNC_POINT(
+        "DBImpl::AtomicFlushMemTablesToOutputFiles:WaitToPickMemTables");
+    atomic_flush_install_cv_.Wait();
+  }
+
   if (s.ok() && !error_handler_.GetBGError().ok() &&
       error_handler_.IsBGWorkStopped() && !flush_for_recovery) {
     s = error_handler_.GetBGError();
@@ -690,10 +727,20 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
                      job_context->job_id, s.ToString().c_str());
   }
 
+  // All memtables that must be committed before this flush.
+  autovector<AtomicFlushOlderMemTables> wait_for_memtables = older_memtables;
   if (s.ok()) {
     for (int i = 0; i != num_cfs; ++i) {
       jobs[i]->PickMemTable();
       pick_status[i] = true;
+      // If the job picked nothing, other flushes hold all memtables up to
+      // max_memtable_id_ (inclusive).
+      const auto& mems = jobs[i]->GetMemTables();
+      const uint64_t end_memtable_id =
+          mems.empty() ? bg_flush_args[i].max_memtable_id_ + 1
+                       : mems[0]->GetID();
+      wait_for_memtables.push_back(
+          {cfds[i], end_memtable_id, cfds[i]->imm()->LastFlushPick()});
     }
   }
 
@@ -827,42 +874,45 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
     const auto wait_to_install_func =
         [&]() -> std::pair<Status, bool /*continue to wait*/> {
       bool ready = true;
-      for (size_t i = 0; i != cfds.size(); ++i) {
-        const auto& mems = jobs[i]->GetMemTables();
-        if (cfds[i]->IsDropped()) {
-          // If the column family is dropped, then do not wait.
-          continue;
-        } else if (!mems.empty() &&
-                   cfds[i]->imm()->GetEarliestMemTableID() < mems[0]->GetID()) {
-          // If a flush job needs to install the flush result for mems and
-          // mems[0] is not the earliest memtable, it means another thread must
-          // be installing flush results for the same column family, then the
-          // current thread needs to wait.
-          ready = false;
-          break;
-        } else if (mems.empty() && cfds[i]->imm()->GetEarliestMemTableID() <=
-                                       bg_flush_args[i].max_memtable_id_) {
-          // If a flush job does not need to install flush results, then it has
-          // to wait until all memtables up to max_memtable_id_ (inclusive) are
-          // installed.
+      for (const auto& wait_for : wait_for_memtables) {
+        // If the column family is dropped, then do not wait.
+        if (!wait_for.cfd->IsDropped() &&
+            wait_for.cfd->imm()->GetEarliestMemTableID() <
+                wait_for.end_memtable_id) {
           ready = false;
           break;
         }
       }
       if (!versions_->io_status().ok() &&
-          (!ready || error_handler_.IsDBStopped())) {
+          (error_handler_.IsDBStopped() ||
+           (!ready && !immutable_db_options_.atomic_flush))) {
         // A MANIFEST write failed and no new MANIFEST has been installed
-        // since. If this flush waits, the flush it waits for may be the one
-        // that failed and may never install, so stop waiting. If the DB is
-        // stopped, return the error too: after the wait only the recovery
-        // error is checked. Otherwise go on: the error may be from an older
-        // call that set no background error, and installing this flush writes
-        // the new MANIFEST that clears it.
+        // since. If the DB is stopped, return the error: after the wait only
+        // the recovery error is checked. Otherwise go on: the error may be from
+        // another call that set no background error, such as
+        // DropColumnFamily(), and the next install writes the new MANIFEST that
+        // clears it. If the flush that this one waits for failed,
+        // older_flushes_running() ends the wait.
+        //
+        // Without DBOptions::atomic_flush, older_flushes_running() can stay
+        // true, because a non-atomic flush can end before its result is
+        // installed. So stop waiting then.
         return std::make_pair(versions_->io_status(), false);
       } else if (shutting_down_.load(std::memory_order_acquire)) {
         return std::make_pair(Status::ShutdownInProgress(), false);
       }
       return std::make_pair(Status::OK(), !ready);
+    };
+
+    const auto older_flushes_running = [&]() {
+      for (const auto& wait_for : wait_for_memtables) {
+        if (!wait_for.cfd->IsDropped() &&
+            !wait_for.cfd->imm()->FlushPicksHeld(wait_for.end_memtable_id,
+                                                 wait_for.last_flush_pick)) {
+          return false;
+        }
+      }
+      return true;
     };
 
     bool resuming_from_bg_err =
@@ -895,6 +945,31 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
         assert(!s.ok());
         break;
       }
+      if (!older_flushes_running()) {
+        // An older flush was rolled back, but background work is not stopped.
+        // This can happen with paranoid_checks=false, for example. Do not wait
+        // for another flush to commit the older memtables. There may be none,
+        // or it may itself wait for this flush. Roll back and queue the request
+        // again, so that a new flush picks the memtables of both.
+        FlushRequest flush_req{
+            bg_flush_args[0].flush_reason_, true /* atomic_flush */, {}};
+        for (const auto& arg : bg_flush_args) {
+          flush_req.cfd_to_max_mem_id_to_persist.emplace(arg.cfd_,
+                                                         arg.max_memtable_id_);
+        }
+        for (const auto& older : older_memtables) {
+          flush_req.cfd_to_max_mem_id_to_persist.emplace(
+              older.cfd, older.end_memtable_id - 1);
+        }
+        for (const auto& item : flush_req.cfd_to_max_mem_id_to_persist) {
+          item.first->imm()->FlushRequested();
+        }
+        EnqueuePendingFlush(flush_req);
+        s = Status::Aborted("An older flush was rolled back");
+        // The error of the older flush was already handled.
+        skip_set_bg_error = true;
+        break;
+      }
       atomic_flush_install_cv_.Wait();
 
       resuming_from_bg_err = error_handler_.IsDBStopped() || flush_for_recovery;
@@ -918,7 +993,11 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
     if (!s.ok()) {
       for (int i = 0; i != num_cfs; ++i) {
         assert(exec_status[i].first);
-        assert(exec_status[i].second.ok());
+        if (!exec_status[i].second.ok()) {
+          // The column family was dropped, and the job rolled back already.
+          assert(exec_status[i].second.IsColumnFamilyDropped());
+          continue;
+        }
         auto& mems = jobs[i]->GetMemTables();
         cfds[i]->imm()->RollbackMemtableFlush(
             mems, /*rollback_succeeding_memtables=*/false);
@@ -948,6 +1027,11 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
         &logs_with_prep_tracker_, &mutex_, tmp_file_meta,
         committed_flush_jobs_info, &job_context->memtables_to_free,
         directories_.GetDbDir(), log_buffer);
+    if (s.ok()) {
+      // Newer flushes can install now. They do not have to wait for the
+      // OnFlushCompleted() callbacks below.
+      atomic_flush_install_cv_.SignalAll();
+    }
   }
 
   // Reserve a pending flush-completion notification for every CF that the
@@ -994,7 +1078,7 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
     // FindObsoleteFiles full-scan backstop is disabled by
     // metadata_read_fault_one_in.
     for (int i = 0; i != num_cfs; ++i) {
-      if (exec_status[i].first && exec_status[i].second.ok() &&
+      if (exec_status[i].second.ok() && exec_status[i].first &&
           !switched_to_mempurge[i] && file_meta[i].fd.GetFileSize() > 0) {
         TableCache::ReleaseObsolete(
             cfds[i]->table_cache()->get_cache().get(),
@@ -4992,6 +5076,7 @@ Status DBImpl::BackgroundFlush(bool* made_progress, JobContext* job_context,
   std::vector<SuperVersionContext>& superversion_contexts =
       job_context->superversion_contexts;
   autovector<ColumnFamilyData*> column_families_not_to_flush;
+  autovector<AtomicFlushOlderMemTables> older_memtables;
   while (!flush_queue_.empty()) {
     // This cfd is already referenced
     FlushRequest flush_req = PopFirstFromFlushQueue();
@@ -5056,6 +5141,16 @@ Status DBImpl::BackgroundFlush(bool* made_progress, JobContext* job_context,
       if (cfd->IsDropped() || !cfd->imm()->IsFlushPending()) {
         // can't flush this CF, try next one
         column_families_not_to_flush.push_back(cfd);
+        if (immutable_db_options_.atomic_flush && !cfd->IsDropped() &&
+            has_unpersisted_data_.load(std::memory_order_relaxed)) {
+          // Older flushes can still hold its memtables. This flush must not
+          // commit before them, because a crash could then lose their writes
+          // that skipped the WAL. This order is needed only if all flushes are
+          // atomic. Other flushes commit each column family on its own.
+          assert(flush_req.atomic_flush);
+          older_memtables.push_back(
+              {cfd, max_memtable_id + 1, cfd->imm()->LastFlushPick()});
+        }
         continue;
       }
       superversion_contexts.emplace_back(true);
@@ -5088,8 +5183,9 @@ Status DBImpl::BackgroundFlush(bool* made_progress, JobContext* job_context,
           bg_job_limits.max_compactions, bg_flush_scheduled_,
           bg_compaction_scheduled_);
     }
-    status = FlushMemTablesToOutputFiles(bg_flush_args, made_progress,
-                                         job_context, log_buffer, thread_pri);
+    status = FlushMemTablesToOutputFiles(bg_flush_args, older_memtables,
+                                         made_progress, job_context, log_buffer,
+                                         thread_pri);
     TEST_SYNC_POINT("DBImpl::BackgroundFlush:BeforeFlush");
 // All the CFD/bg_flush_arg in the FlushReq must have the same flush reason, so
 // just grab the first one
@@ -5156,6 +5252,8 @@ void DBImpl::BackgroundCallFlush(Env::Priority thread_pri) {
       uint64_t error_cnt =
           default_cf_internal_stats_->BumpAndGetBackgroundErrorCount();
       bg_cv_.SignalAll();  // In case a waiter can proceed despite the error
+      // Flushes that wait for this one must roll back.
+      atomic_flush_install_cv_.SignalAll();
       mutex_.Unlock();
       ROCKS_LOG_ERROR(immutable_db_options_.info_log,
                       "[JOB %d] Waiting after background flush error: %s, "

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -70,6 +71,7 @@
 #include "rocksdb/utilities/transaction.h"
 #include "rocksdb/utilities/transaction_db.h"
 #include "rocksdb/write_batch.h"
+#include "rocksdb/write_buffer_manager.h"
 #include "table/block_based/block_based_table_builder.h"
 #include "table/format.h"
 #include "table/table_builder.h"
@@ -3751,6 +3753,589 @@ TEST_F(DBFlushTest, AtomicFlushRollsBackOnDirSyncError) {
     ASSERT_EQ(Get(0, "a"), "v1");
     ASSERT_EQ(Get(1, "b"), "v2");
   }
+}
+
+// Runs two atomic flushes at the same time, by default with the WAL off. The
+// first flush has an older write, in column family "one". It is held before it
+// installs its result. The second flush has a newer write, in column family
+// "two". Its request covers "one" too, because the memtable of "one" is not
+// flushed yet.
+class DBConcurrentAtomicFlushTest : public DBFlushTest {
+ public:
+  DBConcurrentAtomicFlushTest()
+      : fault_fs_(
+            std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem())),
+        fault_env_(NewCompositeEnv(fault_fs_)),
+        installed_flushes_(std::make_shared<InstalledFlushes>()) {}
+
+  ~DBConcurrentAtomicFlushTest() override {
+    // An assertion can end the test while a flush is held. Close() would then
+    // wait for it.
+    ReleaseFirstFlush();
+    ReleaseSecondFlush();
+    Close();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  }
+
+ protected:
+  enum Trigger { kManualFlush, kMemtableFull, kWriteBufferManager };
+
+  // Records the flushes that installed results.
+  class InstalledFlushes : public EventListener {
+   public:
+    void OnFlushCompleted(DB* /*db*/, const FlushJobInfo& info) override {
+      std::lock_guard<std::mutex> lock(mutex_);
+      installed_.emplace_back(info.cf_name, info.job_id);
+    }
+
+    // The default implementation leaves its Status copy unchecked, which fails
+    // the ASSERT_STATUS_CHECKED build.
+    void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/, Status bg_error,
+                              bool* /*auto_recovery*/) override {
+      bg_error.PermitUncheckedError();
+    }
+
+    // Pairs of column family name and job ID, in the order of the installs
+    std::vector<std::pair<std::string, int>> Get() {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return installed_;
+    }
+
+   private:
+    std::mutex mutex_;
+    std::vector<std::pair<std::string, int>> installed_;
+  };
+
+  Options GetOptions() {
+    Options options = CurrentOptions();
+    options.env = fault_env_.get();
+    options.create_if_missing = true;
+    options.atomic_flush = true;
+    options.disable_auto_compactions = true;
+    // Two flushes can run at the same time.
+    options.max_background_flushes = 2;
+    options.max_write_buffer_number = 16;
+    // Close() then drops unflushed memtables, like a crash.
+    options.avoid_flush_during_shutdown = true;
+    options.listeners.push_back(installed_flushes_);
+    return options;
+  }
+
+  void OpenDB(const Options& options) {
+    options_ = options;
+    CreateAndReopenWithCF({"one", "two"}, options_);
+  }
+
+  // Starts both flushes. Returns when the first one is held after it wrote its
+  // SST file, and the second one either ended or waits for the first one.
+  void StartFlushes(Trigger trigger) {
+    SyncPoint::GetInstance()->SetCallBack(
+        "FlushJob::WriteLevel0Table:s", [this](void* arg) {
+          if (fail_job_before_hold_.exchange(false)) {
+            *static_cast<Status*>(arg) = first_error_;
+          } else if (!first_held_.exchange(true)) {
+            first_thread_ = std::this_thread::get_id();
+            first_reached_.set_value();
+            first_release_.get_future().wait();
+            if (!first_error_.ok()) {
+              *static_cast<Status*>(arg) = first_error_;
+            }
+          } else if (in_second_flush_job_ && !second_reached_.exchange(true)) {
+            in_second_flush_job_();
+          }
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::AtomicFlushMemTablesToOutputFiles:WaitCV", [this](void*) {
+          second_waited_ = true;
+          SetSecondStopped();
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::AtomicFlushMemTablesToOutputFiles:WaitToCommit",
+        [this](void* arg) {
+          const auto* res = static_cast<std::pair<Status, bool>*>(arg);
+          if (res->first.ok() && !res->second) {
+            first_flush_installs_.push_back(std::this_thread::get_id() ==
+                                            first_thread_);
+          }
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "VersionSet::ProcessManifestWrites:AfterSyncManifest",
+        [this](void* arg) {
+          if (fail_manifest_write_.exchange(false)) {
+            IOStatus error = IOStatus::IOError("injected MANIFEST error");
+            error.SetRetryable(manifest_error_retryable_);
+            *static_cast<IOStatus*>(arg) = error;
+          }
+        });
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImpl::AtomicFlushMemTablesToOutputFiles:WaitToPickMemTables",
+        [this](void*) { AddStoppedFlush(); });
+    SyncPoint::GetInstance()->SetCallBack("DBImpl::BackgroundFlush:BeforeFlush",
+                                          [this](void*) {
+                                            SetSecondStopped();
+                                            AddStoppedFlush();
+                                          });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    WriteBatch batch;
+    for (int cf : first_flush_cfs_) {
+      ASSERT_OK(batch.Put(handles_[cf], "a", "v1"));
+    }
+    ASSERT_OK(db_->Write(write_options_, &batch));
+    if (trigger == kManualFlush) {
+      ASSERT_OK(dbfull()->Flush(first_flush_options_, handles_));
+    } else {
+      // Each write first starts a flush of the writes before it.
+      ASSERT_OK(Put(2, "b", "v2", write_options_));
+    }
+    first_reached_.get_future().wait();
+
+    if (trigger == kManualFlush) {
+      for (int cf : second_flush_cfs_) {
+        ASSERT_OK(Put(cf, "b", "v2", write_options_));
+      }
+      ASSERT_OK(dbfull()->Flush(NoWait(), handles_));
+    } else {
+      ASSERT_OK(Put(2, "c", "v3", write_options_));
+    }
+    second_stopped_.get_future().wait();
+  }
+
+  void ReleaseFirstFlush() {
+    if (!first_released_.exchange(true)) {
+      first_release_.set_value();
+    }
+  }
+
+  // For in_second_flush_job_
+  void HoldSecondFlush() {
+    SetSecondStopped();
+    second_release_.get_future().wait();
+  }
+
+  void ReleaseSecondFlush() {
+    if (!second_released_.exchange(true)) {
+      second_release_.set_value();
+    }
+  }
+
+  // Waits until `num_flushes` flushes ended, with or without an error, or wait
+  // before they pick memtables.
+  void WaitForStoppedFlushes(int num_flushes) {
+    std::unique_lock<std::mutex> lock(num_stopped_mutex_);
+    num_stopped_cv_.wait(lock, [&]() { return num_stopped_ >= num_flushes; });
+  }
+
+  // Loses everything that is not durable, and opens the DB again.
+  void CrashAndReopen() {
+    fault_fs_->SetFilesystemActive(false);
+    ReleaseFirstFlush();
+    ReleaseSecondFlush();
+    Close();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    ASSERT_OK(fault_fs_->DropUnsyncedFileData());
+    fault_fs_->SetFilesystemActive(true);
+    ASSERT_OK(
+        fault_fs_->DeleteFilesCreatedAfterLastDirSync(IOOptions(), nullptr));
+    ReopenWithColumnFamilies({kDefaultColumnFamilyName, "one", "two"},
+                             options_);
+  }
+
+  static WriteOptions NoWAL() {
+    WriteOptions write_options;
+    write_options.disableWAL = true;
+    return write_options;
+  }
+
+  static FlushOptions NoWait() {
+    FlushOptions flush_options;
+    flush_options.wait = false;
+    flush_options.allow_write_stall = true;
+    return flush_options;
+  }
+
+  std::shared_ptr<FaultInjectionTestFS> fault_fs_;
+  std::unique_ptr<Env> fault_env_;
+  std::shared_ptr<InstalledFlushes> installed_flushes_;
+
+  // Set these before the flushes start.
+  WriteOptions write_options_ = NoWAL();
+  // The first flush fails with this error when it is released.
+  Status first_error_;
+  // The first job of the first flush fails with `first_error_`, and the flush
+  // is held in the next job.
+  std::atomic<bool> fail_job_before_hold_{false};
+  FlushOptions first_flush_options_ = NoWait();
+  // The column families of the older write batch
+  std::vector<int> first_flush_cfs_ = {1};
+  // The column families of the newer writes, with Trigger::kManualFlush
+  std::vector<int> second_flush_cfs_ = {2};
+  // Called in the second flush, after it wrote its SST file
+  std::function<void()> in_second_flush_job_;
+
+  // The next MANIFEST write fails.
+  std::atomic<bool> fail_manifest_write_{false};
+  bool manifest_error_retryable_ = false;
+
+  // Whether the second flush waited for the first one
+  std::atomic<bool> second_waited_{false};
+  // One entry for each flush that starts to install its result, in that order:
+  // whether it is the first flush. Guarded by the DB mutex.
+  std::vector<bool> first_flush_installs_;
+
+ private:
+  void AddStoppedFlush() {
+    std::lock_guard<std::mutex> lock(num_stopped_mutex_);
+    ++num_stopped_;
+    num_stopped_cv_.notify_all();
+  }
+
+  void SetSecondStopped() {
+    if (!second_stopped_set_.exchange(true)) {
+      second_stopped_.set_value();
+    }
+  }
+
+  Options options_;
+  // Set before `first_reached_`
+  std::thread::id first_thread_;
+  std::atomic<bool> first_held_{false};
+  std::atomic<bool> first_released_{false};
+  std::atomic<bool> second_reached_{false};
+  std::atomic<bool> second_stopped_set_{false};
+  std::atomic<bool> second_released_{false};
+  std::promise<void> first_reached_;
+  std::promise<void> first_release_;
+  std::promise<void> second_stopped_;
+  std::promise<void> second_release_;
+  std::mutex num_stopped_mutex_;
+  std::condition_variable num_stopped_cv_;
+  int num_stopped_ = 0;
+};
+
+class DBConcurrentAtomicFlushCrashTest
+    : public DBConcurrentAtomicFlushTest,
+      public ::testing::WithParamInterface<int> {
+ protected:
+  Trigger GetTrigger() const { return static_cast<Trigger>(GetParam()); }
+};
+
+// A crash while the first flush is held must not lose the older write and keep
+// the newer one.
+TEST_P(DBConcurrentAtomicFlushCrashTest, NewerWriteDoesNotOutliveOlderWrite) {
+  Options options = GetOptions();
+  if (GetTrigger() == kMemtableFull) {
+    options.memtable_factory.reset(test::NewSpecialSkipListFactory(1));
+  } else if (GetTrigger() == kWriteBufferManager) {
+    options.write_buffer_manager = std::make_shared<WriteBufferManager>(1);
+  }
+  OpenDB(options);
+  ASSERT_NO_FATAL_FAILURE(StartFlushes(GetTrigger()));
+  ASSERT_NO_FATAL_FAILURE(CrashAndReopen());
+  if (Get(2, "b") != "NOT_FOUND") {
+    ASSERT_EQ(Get(1, "a"), "v1");
+  }
+  ASSERT_TRUE(second_waited_);
+}
+
+INSTANTIATE_TEST_CASE_P(DBConcurrentAtomicFlushCrashTest,
+                        DBConcurrentAtomicFlushCrashTest,
+                        ::testing::Values(0, 1, 2));
+
+// The second flush installs its result right after the first one. It does not
+// wait for the end of the OnFlushCompleted() callback of the first flush.
+TEST_F(DBConcurrentAtomicFlushTest, SecondFlushInstallsAfterFirstFlush) {
+  class WaitForSecondFlush : public EventListener {
+   public:
+    void OnFlushCompleted(DB* /*db*/, const FlushJobInfo& info) override {
+      if (info.cf_name == "one") {
+        EXPECT_EQ(
+            second_installed_.get_future().wait_for(std::chrono::minutes(5)),
+            std::future_status::ready);
+      } else {
+        second_installed_.set_value();
+      }
+    }
+
+   private:
+    std::promise<void> second_installed_;
+  };
+  Options options = GetOptions();
+  options.listeners.push_back(std::make_shared<WaitForSecondFlush>());
+  OpenDB(options);
+  ASSERT_NO_FATAL_FAILURE(StartFlushes(kManualFlush));
+  ASSERT_TRUE(second_waited_);
+  ReleaseFirstFlush();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  ASSERT_EQ(first_flush_installs_, std::vector<bool>({true, false}));
+  ASSERT_EQ(installed_flushes_->Get().size(), 2U);
+  ASSERT_NO_FATAL_FAILURE(CrashAndReopen());
+  ASSERT_EQ(Get(1, "a"), "v1");
+  ASSERT_EQ(Get(2, "b"), "v2");
+}
+
+// Without writes that skip the WAL, the second flush does not wait. A crash
+// loses nothing, because DB::Open() replays the older write.
+TEST_F(DBConcurrentAtomicFlushTest, SecondFlushDoesNotWaitWithWAL) {
+  write_options_ = WriteOptions();
+  OpenDB(GetOptions());
+  ASSERT_NO_FATAL_FAILURE(StartFlushes(kManualFlush));
+  ASSERT_FALSE(second_waited_);
+  const auto installed = installed_flushes_->Get();
+  ASSERT_EQ(installed.size(), 1U);
+  ASSERT_EQ(installed[0].first, "two");
+  ASSERT_NO_FATAL_FAILURE(CrashAndReopen());
+  ASSERT_EQ(Get(1, "a"), "v1");
+  ASSERT_EQ(Get(2, "b"), "v2");
+}
+
+// A failed DropColumnFamily() sets no background error, but its MANIFEST error
+// is still recorded when the second flush waits. The second flush must not fail
+// because of it.
+TEST_F(DBConcurrentAtomicFlushTest, WaitWithOldManifestError) {
+  const Options options = GetOptions();
+  OpenDB(options);
+  CreateColumnFamilies({"three"}, options);
+  Status drop_status;
+  in_second_flush_job_ = [&]() {
+    fail_manifest_write_ = true;
+    drop_status = db_->DropColumnFamily(handles_[3]);
+  };
+  ASSERT_NO_FATAL_FAILURE(StartFlushes(kManualFlush));
+  in_second_flush_job_ = nullptr;
+  ASSERT_EQ(drop_status.code(), Status::Code::kIOError);
+  ASSERT_TRUE(second_waited_);
+  ASSERT_TRUE(installed_flushes_->Get().empty());
+  ReleaseFirstFlush();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+  ASSERT_EQ(first_flush_installs_, std::vector<bool>({true, false}));
+  ASSERT_EQ(installed_flushes_->Get().size(), 2U);
+}
+
+// The MANIFEST write of the first flush fails while the second flush waits. The
+// second flush must not wait forever, and must not install its result alone.
+class DBConcurrentAtomicFlushManifestErrorTest
+    : public DBConcurrentAtomicFlushTest,
+      public ::testing::WithParamInterface<int> {
+ protected:
+  enum ErrorType { kFatal, kResumable, kClearedByListener };
+};
+
+TEST_P(DBConcurrentAtomicFlushManifestErrorTest, FirstFlushFails) {
+  class ClearBackgroundError : public EventListener {
+   public:
+    void OnBackgroundError(BackgroundErrorReason /*reason*/,
+                           Status* bg_error) override {
+      *bg_error = Status::OK();
+    }
+  };
+  const int error_type = GetParam();
+  Options options = GetOptions();
+  options.max_bgerror_resume_count = 0;
+  if (error_type == kClearedByListener) {
+    options.listeners.push_back(std::make_shared<ClearBackgroundError>());
+  }
+  OpenDB(options);
+  manifest_error_retryable_ = error_type == kResumable;
+  ASSERT_NO_FATAL_FAILURE(StartFlushes(kManualFlush));
+  ASSERT_TRUE(second_waited_);
+  fail_manifest_write_ = true;
+  ReleaseFirstFlush();
+  const Status s = dbfull()->TEST_WaitForBackgroundWork();
+  if (error_type == kClearedByListener) {
+    // The request of the second flush ran again and flushed both writes.
+    ASSERT_OK(s);
+    const auto installed = installed_flushes_->Get();
+    ASSERT_EQ(installed.size(), 2U);
+    ASSERT_EQ(installed[0].second, installed[1].second);
+  } else {
+    ASSERT_EQ(s.code(), Status::Code::kIOError);
+    ASSERT_TRUE(installed_flushes_->Get().empty());
+  }
+  if (error_type == kResumable) {
+    ASSERT_OK(dbfull()->Resume());
+  }
+
+  ASSERT_NO_FATAL_FAILURE(CrashAndReopen());
+  // The error comes after the MANIFEST sync, so the first flush is durable.
+  ASSERT_EQ(Get(1, "a"), "v1");
+  ASSERT_EQ(Get(2, "b"), error_type == kFatal ? "NOT_FOUND" : "v2");
+}
+
+INSTANTIATE_TEST_CASE_P(DBConcurrentAtomicFlushManifestErrorTest,
+                        DBConcurrentAtomicFlushManifestErrorTest,
+                        ::testing::Values(0, 1, 2));
+
+// The first flush fails while the second one waits, and the error stops
+// background work. The second flush must not install its result. DB::Resume()
+// flushes both writes.
+TEST_F(DBConcurrentAtomicFlushTest, FirstFlushFails) {
+  Options options = GetOptions();
+  options.max_bgerror_resume_count = 0;
+  OpenDB(options);
+  IOStatus error = IOStatus::IOError("injected flush error");
+  error.SetRetryable(true);
+  first_error_ = error;
+  ASSERT_NO_FATAL_FAILURE(StartFlushes(kManualFlush));
+  ASSERT_TRUE(second_waited_);
+  ReleaseFirstFlush();
+  ASSERT_EQ(dbfull()->TEST_WaitForBackgroundWork().code(),
+            Status::Code::kIOError);
+  ASSERT_TRUE(installed_flushes_->Get().empty());
+
+  ASSERT_OK(dbfull()->Resume());
+  ASSERT_NO_FATAL_FAILURE(CrashAndReopen());
+  ASSERT_EQ(Get(1, "a"), "v1");
+  ASSERT_EQ(Get(2, "b"), "v2");
+}
+
+// The first flush has a write batch over two column families. The job of one of
+// them fails, and its memtable is flushable again while the other job still
+// runs. The second flush picks that memtable. It must not install it alone.
+TEST_F(DBConcurrentAtomicFlushTest, OneJobOfFirstFlushFails) {
+  OpenDB(GetOptions());
+  first_error_ = Status::IOError("injected flush error");
+  fail_job_before_hold_ = true;
+  first_flush_cfs_ = {1, 2};
+  second_flush_cfs_ = {};
+  ASSERT_NO_FATAL_FAILURE(StartFlushes(kManualFlush));
+  ASSERT_NO_FATAL_FAILURE(CrashAndReopen());
+  ASSERT_EQ(Get(1, "a"), Get(2, "a"));
+  ASSERT_TRUE(second_waited_);
+}
+
+// The first flush fails while the second one waits, but the error does not stop
+// background work. So no error recovery flushes the older write. The second
+// flush must not install its result alone, and must not wait forever. Its
+// request runs again and flushes both writes together.
+TEST_F(DBConcurrentAtomicFlushTest, FirstFlushFailsWithoutBackgroundError) {
+  Options options = GetOptions();
+  options.paranoid_checks = false;
+  OpenDB(options);
+  first_error_ = Status::IOError("injected flush error");
+  ASSERT_NO_FATAL_FAILURE(StartFlushes(kManualFlush));
+  ASSERT_TRUE(second_waited_);
+  ReleaseFirstFlush();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  const auto installed = installed_flushes_->Get();
+  ASSERT_EQ(installed.size(), 2U);
+  ASSERT_EQ(installed[0].second, installed[1].second);
+  ASSERT_NO_FATAL_FAILURE(CrashAndReopen());
+  ASSERT_EQ(Get(1, "a"), "v1");
+  ASSERT_EQ(Get(2, "b"), "v2");
+}
+
+// Like FirstFlushFailsWithoutBackgroundError, but the second flush also has a
+// memtable of column family "one", and a third flush starts after the first one
+// failed. The third flush must not pick only the memtable of the first flush.
+// The second flush would wait for the third one, because its memtable of "one"
+// is newer. The third flush would wait for the second one, because of "two".
+TEST_F(DBConcurrentAtomicFlushTest, ThirdFlushDoesNotDeadlock) {
+  Options options = GetOptions();
+  options.paranoid_checks = false;
+  options.max_background_flushes = 3;
+  OpenDB(options);
+  first_error_ = Status::IOError("injected flush error");
+  second_flush_cfs_ = {1, 2};
+  ASSERT_NO_FATAL_FAILURE(StartFlushes(kManualFlush));
+  ASSERT_TRUE(second_waited_);
+  ReleaseFirstFlush();
+  WaitForStoppedFlushes(1);
+  ASSERT_OK(Put(2, "c", "v3", NoWAL()));
+  ASSERT_OK(dbfull()->Flush(NoWait(), handles_));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  ASSERT_NO_FATAL_FAILURE(CrashAndReopen());
+  ASSERT_EQ(Get(1, "a"), "v1");
+  ASSERT_EQ(Get(1, "b"), "v2");
+  ASSERT_EQ(Get(2, "b"), "v2");
+  ASSERT_EQ(Get(2, "c"), "v3");
+}
+
+// The first flush fails without a background error while the second one still
+// writes its SST file, for a newer memtable of column family "one". A third
+// flush has a newer write in "two". It must not install that write, and the
+// memtable of the first flush, before the memtable of the second flush.
+TEST_F(DBConcurrentAtomicFlushTest, ThirdFlushDoesNotSkipSecondFlush) {
+  Options options = GetOptions();
+  options.paranoid_checks = false;
+  options.max_background_flushes = 3;
+  OpenDB(options);
+  first_error_ = Status::IOError("injected flush error");
+  second_flush_cfs_ = {1};
+  in_second_flush_job_ = [this]() { HoldSecondFlush(); };
+  ASSERT_NO_FATAL_FAILURE(StartFlushes(kManualFlush));
+  ReleaseFirstFlush();
+  WaitForStoppedFlushes(1);
+  ASSERT_OK(Put(2, "c", "v3", NoWAL()));
+  ASSERT_OK(dbfull()->Flush(NoWait(), handles_));
+  WaitForStoppedFlushes(2);
+  ASSERT_TRUE(installed_flushes_->Get().empty());
+
+  ReleaseSecondFlush();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_NO_FATAL_FAILURE(CrashAndReopen());
+  ASSERT_EQ(Get(1, "a"), "v1");
+  ASSERT_EQ(Get(1, "b"), "v2");
+  ASSERT_EQ(Get(2, "c"), "v3");
+}
+
+// Without DBOptions::atomic_flush, a non-atomic flush can end before the flush
+// of an older memtable, and leave its result for a later flush to install. An
+// atomic flush with FlushOptions::force_atomic_flush must not wait for that.
+TEST_F(DBConcurrentAtomicFlushTest, ForceAtomicFlushAfterNonAtomicFlush) {
+  Options options = GetOptions();
+  options.atomic_flush = false;
+  OpenDB(options);
+  first_flush_options_.force_atomic_flush = true;
+  second_flush_cfs_ = {1};
+  ASSERT_NO_FATAL_FAILURE(StartFlushes(kManualFlush));
+  ReleaseFirstFlush();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  ASSERT_OK(Put(2, "c", "v3", NoWAL()));
+  ASSERT_OK(dbfull()->Flush(first_flush_options_, handles_));
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+  ASSERT_EQ(NumTableFilesAtLevel(0, 2), 1);
+}
+
+// The column family that the second flush waits for is dropped.
+TEST_F(DBConcurrentAtomicFlushTest, DropColumnFamilyOfFirstFlush) {
+  OpenDB(GetOptions());
+  ASSERT_NO_FATAL_FAILURE(StartFlushes(kManualFlush));
+  ASSERT_TRUE(second_waited_);
+  ASSERT_OK(db_->DropColumnFamily(handles_[1]));
+  ReleaseFirstFlush();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  const auto installed = installed_flushes_->Get();
+  ASSERT_EQ(installed.size(), 1U);
+  ASSERT_EQ(installed[0].first, "two");
+}
+
+// The column family that the second flush writes is dropped during its flush
+// job, and then the first flush fails.
+TEST_F(DBConcurrentAtomicFlushTest, DropColumnFamilyOfSecondFlush) {
+  Options options = GetOptions();
+  options.paranoid_checks = false;
+  OpenDB(options);
+  first_error_ = Status::IOError("injected flush error");
+  in_second_flush_job_ = [this]() {
+    ASSERT_OK(db_->DropColumnFamily(handles_[2]));
+  };
+  ASSERT_NO_FATAL_FAILURE(StartFlushes(kManualFlush));
+  ASSERT_TRUE(second_waited_);
+  ReleaseFirstFlush();
+  ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+  const auto installed = installed_flushes_->Get();
+  ASSERT_EQ(installed.size(), 1U);
+  ASSERT_EQ(installed[0].first, "one");
 }
 
 INSTANTIATE_TEST_CASE_P(DBFlushDirectIOTest, DBFlushDirectIOTest,
