@@ -33,8 +33,9 @@ namespace ribbon {
 // Most of the complexity here is trying to optimize speed and
 // compiled code size, using templates to minimize table look-ups and
 // the compiled size of all linked look-up tables. Look-up tables are
-// required because we don't have good formulas, and the data comes
-// from running FindOccupancy in ribbon_test.
+// used because the data for small filters comes from running
+// FindOccupancy in ribbon_test, and the Markov chain model used for
+// large filters is too expensive to evaluate at run time.
 
 // Represents a chosen chance of successful Ribbon construction for a single
 // seed. Allowing higher chance of failed construction can reduce space
