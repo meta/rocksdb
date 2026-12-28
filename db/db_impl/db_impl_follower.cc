@@ -9,6 +9,7 @@
 #include <cinttypes>
 
 #include "db/arena_wrapped_db_iter.h"
+#include "db/db_impl/db_impl_tail_reader.h"
 #include "db/merge_context.h"
 #include "env/composite_env_wrapper.h"
 #include "env/fs_on_demand.h"
@@ -77,11 +78,17 @@ Status DBImplFollower::Recover(
         versions_->GetColumnFamilySet()->GetDefault(), this, &mutex_);
     default_cf_internal_stats_ = default_cf_handle_->cfd()->internal_stats();
 
-    // Start the periodic catch-up thread
+    // Start the periodic catch-up thread. A tail reader starts no catch-up
+    // thread. The catch-up would seal the reader's mutable memtable outside
+    // the write thread, and RemoveOldMemTables() would drop every memtable
+    // that the reader sealed, because their next log number is 0.
     // TODO: See if it makes sense to have a threadpool, rather than a thread
     // per follower DB instance
-    catch_up_thread_.reset(
-        new port::Thread(&DBImplFollower::PeriodicRefresh, this));
+    if (!tail_reader_mode_) {
+      TEST_SYNC_POINT("DBImplFollower::Recover:StartCatchUpThread");
+      catch_up_thread_.reset(
+          new port::Thread(&DBImplFollower::PeriodicRefresh, this));
+    }
   }
 
   return s;
@@ -265,6 +272,16 @@ Status DB::OpenAsFollower(
     const std::string& src_path,
     const std::vector<ColumnFamilyDescriptor>& column_families,
     std::vector<ColumnFamilyHandle*>* handles, std::unique_ptr<DB>* dbptr) {
+  return DBImplFollower::OpenImpl(db_options, dbname, src_path, column_families,
+                                  handles, dbptr, false /* tail_reader */);
+}
+
+Status DBImplFollower::OpenImpl(
+    const DBOptions& db_options, const std::string& dbname,
+    const std::string& src_path,
+    const std::vector<ColumnFamilyDescriptor>& column_families,
+    std::vector<ColumnFamilyHandle*>* handles, std::unique_ptr<DB>* dbptr,
+    bool tail_reader) {
   dbptr->reset();
 
   FileSystem* fs = db_options.env->GetFileSystem().get();
@@ -296,7 +313,9 @@ Status DB::OpenAsFollower(
 
   handles->clear();
   DBImplFollower* impl =
-      new DBImplFollower(tmp_opts, std::move(new_env), dbname, src_path);
+      tail_reader
+          ? new DBImplTailReader(tmp_opts, std::move(new_env), dbname, src_path)
+          : new DBImplFollower(tmp_opts, std::move(new_env), dbname, src_path);
   impl->versions_.reset(new ReactiveVersionSet(
       dbname, &impl->immutable_db_options_, impl->mutable_db_options_,
       impl->file_options_, impl->table_cache_.get(),
@@ -321,6 +340,9 @@ Status DB::OpenAsFollower(
       }
       handles->push_back(new ColumnFamilyHandleImpl(cfd, impl, &impl->mutex_));
     }
+  }
+  if (s.ok() && tail_reader) {
+    s = static_cast_with_check<DBImplTailReader>(impl)->FinishOpen();
   }
   SuperVersionContext sv_context(false /* create_superversion */);
   if (s.ok()) {

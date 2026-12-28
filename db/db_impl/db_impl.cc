@@ -318,6 +318,8 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
   periodic_task_functions_.emplace(
       PeriodicTaskType::kTriggerCompaction,
       [this]() { this->TriggerPeriodicCompaction(); });
+  periodic_task_functions_.emplace(PeriodicTaskType::kPublishFence,
+                                   [this]() { this->PublishFenceToken(); });
 
   versions_.reset(new VersionSet(
       dbname_, &immutable_db_options_, mutable_db_options_, file_options_,
@@ -1705,7 +1707,18 @@ Status DBImpl::StartPeriodicTaskScheduler() {
       PeriodicTaskType::kTriggerCompaction,
       periodic_task_functions_.at(PeriodicTaskType::kTriggerCompaction),
       ComputeTriggerCompactionPeriod(), /*run_immediately=*/false);
+  if (!s.ok()) {
+    return s;
+  }
 
+  if (immutable_db_options_.fence_mode && !read_only_ &&
+      immutable_db_options_.fence_publish_interval_sec > 0) {
+    s = periodic_task_scheduler_.Register(
+        PeriodicTaskType::kPublishFence,
+        periodic_task_functions_.at(PeriodicTaskType::kPublishFence),
+        immutable_db_options_.fence_publish_interval_sec,
+        /*run_immediately=*/false);
+  }
   return s;
 }
 
@@ -5557,6 +5570,27 @@ Status DBImpl::CreateColumnFamilyImpl(const ReadOptions& read_options,
   return s;
 }
 
+Status DBImpl::CheckFenceModeColumnFamilyChange(const char* what) {
+  // Fence mode keeps the set of column families fixed after the first fence,
+  // so that every fence group covers the same column families.
+  if (!immutable_db_options_.fence_mode) {
+    return Status::OK();
+  }
+  InstrumentedMutexLock l(&mutex_);
+  return FenceModeColumnFamilyChangeStatus(what);
+}
+
+Status DBImpl::FenceModeColumnFamilyChangeStatus(const char* what) const {
+  mutex_.AssertHeld();
+  if (immutable_db_options_.fence_mode && FenceRulesActive()) {
+    return Status::NotSupported(std::string(what) +
+                                " is not supported in fence_mode after the "
+                                "first fence: every fence group must cover "
+                                "the same column families");
+  }
+  return Status::OK();
+}
+
 Status DBImpl::CreateColumnFamiliesImpl(
     const ReadOptions& read_options, const WriteOptions& write_options,
     const std::vector<ColumnFamilyDescriptor>& column_families,
@@ -5564,6 +5598,17 @@ Status DBImpl::CreateColumnFamiliesImpl(
   options_mutex_.AssertHeld();
   assert(handles != nullptr);
   handles->clear();
+  {
+    Status s = CheckFenceModeColumnFamilyChange("Creating a column family");
+    for (size_t i = 0; s.ok() && immutable_db_options_.fence_mode &&
+                       i < column_families.size();
+         ++i) {
+      s = ValidateFenceModeCfOptions(column_families[i].options);
+    }
+    if (!s.ok()) {
+      return s;
+    }
+  }
 
   std::unordered_set<std::string> unavailable_names;
   {
@@ -5721,9 +5766,14 @@ Status DBImpl::CreateColumnFamilyWithPreparedOptions(
     {  // write thread
       WriteThread::Writer w;
       write_thread_.EnterUnbatched(&w, &mutex_);
-      s = versions_->LogAndApplyColumnFamilyAddWithSanitizedOptions(
-          read_options, write_options, &edit, &mutex_, directories_.GetDbDir(),
-          sanitized_cf_options);
+      // A first seal can run after the early fence check (see
+      // FenceModeColumnFamilyChangeStatus()).
+      s = FenceModeColumnFamilyChangeStatus("Creating a column family");
+      if (s.ok()) {
+        s = versions_->LogAndApplyColumnFamilyAddWithSanitizedOptions(
+            read_options, write_options, &edit, &mutex_,
+            directories_.GetDbDir(), sanitized_cf_options);
+      }
       write_thread_.ExitUnbatched(&w);
     }
     if (s.ok() && options_file_number != 0) {
@@ -5797,7 +5847,10 @@ Status DBImpl::DropColumnFamilies(
   DeferredInstrumentedMutexLock ol(
       &options_mutex_,
       stats_ != nullptr && immutable_db_options_.info_log != nullptr);
-  Status s;
+  Status s = CheckFenceModeColumnFamilyChange("Dropping a column family");
+  if (!s.ok()) {
+    return s;
+  }
   bool success_once = false;
   std::vector<ColumnFamilyHandle*> validated_column_families;
   std::vector<uint32_t> excluded_cf_ids;
@@ -5881,6 +5934,12 @@ Status DBImpl::DropColumnFamilies(
 
 Status DBImpl::DropColumnFamilyImpl(ColumnFamilyHandle* column_family) {
   options_mutex_.AssertHeld();
+  {
+    Status s = CheckFenceModeColumnFamilyChange("Dropping a column family");
+    if (!s.ok()) {
+      return s;
+    }
+  }
 
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   auto cfd = cfh->cfd();
@@ -5936,6 +5995,7 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
   // Save re-aquiring lock for RegisterRecordSeqnoTimeWorker when not
   // applicable
   MinAndMaxPreserveSeconds preserve_info;
+  TEST_SYNC_POINT("DBImpl::DropColumnFamilyWithOptionsFile:BeforeLock");
   {
     InstrumentedMutexLock l(&mutex_);
     if (cfd->IsDropped()) {
@@ -5946,6 +6006,9 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
       WriteThread::Writer w;
       write_thread_.EnterUnbatched(&w, &mutex_);
       WaitForPendingWrites();
+      // A first seal can run after the early fence check (see
+      // FenceModeColumnFamilyChangeStatus()).
+      s = FenceModeColumnFamilyChangeStatus("Dropping a column family");
       // Once the drop is applied, min_log_number_to_keep can reach the current
       // WAL without the flush that would have synced the WAL directory (see
       // SyncClosedWals()), and older WALs can be purged. With
@@ -5955,7 +6018,7 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
       // data. The current WAL cannot change while this thread holds the write
       // thread.
       bool sync_wal_dir = false;
-      if (immutable_db_options_.track_and_verify_wals) {
+      if (s.ok() && immutable_db_options_.track_and_verify_wals) {
         InstrumentedMutexLock wl(&wal_write_mutex_);
         sync_wal_dir = !wal_dir_synced_;
       }
@@ -7691,6 +7754,13 @@ void DBImpl::RaiseVersionBarrierAfterFileDrop(ColumnFamilyData* cfd) {
 Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
                                    const RangeOpt* ranges, size_t n,
                                    bool include_end) {
+  // Fence mode does not support operations that remove data without a fence
+  // token (DBOptions::fence_mode).
+  if (immutable_db_options_.fence_mode) {
+    return Status::NotSupported(
+        "DeleteFilesInRange is not supported in fence_mode: it removes data "
+        "without a fence token");
+  }
   // TODO: plumb Env::IOActivity, Env::IOPriority
   const ReadOptions read_options;
   const WriteOptions write_options;
@@ -9151,6 +9221,53 @@ Status DBImpl::PrepareFileIngestionImpl(
       unique_cfhs.insert(arg.column_family);
     }
   }
+  if (immutable_db_options_.fence_mode) {
+    // In fence mode an ingestion is a fence step and writes its fence token to
+    // the MANIFEST in the same write as the files (see
+    // IngestExternalFileOptions::fence_token).
+    for (const auto& arg : args) {
+      if (!arg.options.fence_token.has_value()) {
+        return Status::InvalidArgument(
+            "fence_mode requires IngestExternalFileOptions::fence_token");
+      }
+      // The MANIFEST record stores the payload size in 32 bits, as
+      // SealAtFence() checks.
+      if (arg.options.fence_token->payload.size() >
+          std::numeric_limits<uint32_t>::max()) {
+        return Status::InvalidArgument("FenceToken::payload is too large");
+      }
+      if (arg.options.fence_token != args[0].options.fence_token) {
+        return Status::InvalidArgument(
+            "All ingestion args must have the same fence_token");
+      }
+      // ingest_behind loads data below existing data, out of stream order.
+      // allow_db_generated_files keeps the files' own sequence numbers, which
+      // can be below data already in the DB, out of stream order.
+      if (arg.options.ingest_behind || arg.options.allow_db_generated_files) {
+        return Status::NotSupported(
+            "fence_mode does not support ingest_behind (out of stream order) "
+            "or allow_db_generated_files (files keep their own sequence "
+            "numbers)");
+      }
+      // Its record deletes files. In fence mode only compactions delete files,
+      // so a process that follows this DB's MANIFEST sees flush and ingestion
+      // records add files only.
+      if (arg.atomic_replace_range.has_value()) {
+        return Status::NotSupported(
+            "fence_mode does not support atomic_replace_range: in fence mode "
+            "only compactions delete files");
+      }
+    }
+  } else {
+    // Without fence mode a token would be dropped silently, for example after
+    // a wrong options file. Reject it, as SealAtFence() does.
+    for (const auto& arg : args) {
+      if (arg.options.fence_token.has_value()) {
+        return Status::InvalidArgument(
+            "IngestExternalFileOptions::fence_token requires fence_mode");
+      }
+    }
+  }
   // Ingest multiple external SST files atomically.
   const size_t num_cfs = args.size();
   for (size_t i = 0; i != num_cfs; ++i) {
@@ -9339,6 +9456,22 @@ Status DBImpl::CommitFileIngestionHandles(
         status = Status::InvalidArgument(
             "fill cache arg must be consistent across all handles");
       }
+      // One commit writes one fence token (DBOptions::fence_mode).
+      // PrepareFileIngestion() checks that the jobs of one handle share one
+      // token, so the first job of each handle is enough. It also creates one
+      // job per argument and rejects an empty argument list, so every handle
+      // has a job. The jobs_.empty() tests are only defensive.
+      if (status.ok() && immutable_db_options_.fence_mode) {
+        const auto* first =
+            static_cast<FileIngestionHandleImpl*>(handles[0].get());
+        if (!first->jobs_.empty() && !h->jobs_.empty() &&
+            h->jobs_.front()->GetIngestionOptions().fence_token !=
+                first->jobs_.front()->GetIngestionOptions().fence_token) {
+          status = Status::InvalidArgument(
+              "All file ingestion handles committed together must have the "
+              "same fence_token");
+        }
+      }
       if (!status.ok()) {
         return status;
       }
@@ -9421,6 +9554,10 @@ Status DBImpl::CommitFileIngestionHandles(
           std::make_unique<ReadLock>(&cfd->GetIngestSstLock()));
     }
   }
+  // Set when a fence-step ingestion fails in its own MANIFEST I/O (step 5 of
+  // the fence-step commit overview below; see FencedCommitCallback() and
+  // IngestExternalFileOptions::fence_token).
+  bool fence_write_failed = false;
   {
     InstrumentedMutexLock l(&mutex_);
     TEST_SYNC_POINT("DBImpl::AddFile:MutexLock");
@@ -9446,12 +9583,45 @@ Status DBImpl::CommitFileIngestionHandles(
     TEST_SYNC_POINT("DBImpl::IngestExternalFile:AfterIncIngestFileCounter");
     TEST_SYNC_POINT("DBImpl::IngestExternalFile:AfterIncIngestFileCounter:2");
 
+    // Fence-step commit. In fence mode the ingestion is a fence step (see
+    // "Fence step" in include/rocksdb/fence.h). Its code in this function runs
+    // in five steps, and each later block names its step:
+    // 1. Check: a stopped DB returns its background error, and
+    //    CheckFenceStepIngestion() checks the fence step and the ordinal. The
+    //    check runs before the overlap flush below, so that a rejected
+    //    ingestion flushes nothing.
+    // 2. Flush: flush every immutable memtable, then check that none is left.
+    // 3. Token: add the token to the edit of each column family.
+    // 4. Write: raise max_queued_fence_ordinal_, then call LogAndApply() with
+    //    FencedCommitCallback(), which tells if the commit failed in its own
+    //    MANIFEST I/O. Its pre_cb checks again that the DB is not stopped.
+    // 5. Result of LogAndApply(): on success, the token's fence is the newest
+    //    fence. When the commit's own MANIFEST I/O failed, the error is
+    //    unrecoverable and the staged files are kept. When LogAndApply()
+    //    failed before its MANIFEST I/O, the ordinal is given back. In the
+    //    two cases without a MANIFEST I/O failure (success, failure before
+    //    the MANIFEST I/O), the fence-step sequence number moves to
+    //    LastSequence().
+    //
+    // Step 1.
+    std::optional<FenceToken> fence_token;
+    if (status.ok() && immutable_db_options_.fence_mode) {
+      fence_token = ingestion_jobs[0]->GetIngestionOptions().fence_token;
+      assert(fence_token.has_value());
+      // A stopped DB takes no fence step, the same as SealAtFence(). A handle
+      // prepared before an unrecoverable error would otherwise write its
+      // token over a failed bulk load whose files the MANIFEST does not hold.
+      status = error_handler_.IsDBStopped()
+                   ? error_handler_.GetBGError()
+                   : CheckFenceStepIngestion(*fence_token);
+    }
+
     bool at_least_one_cf_need_flush = false;
     std::vector<bool> need_flush(num_jobs, false);
     // Set by the MANIFEST write callback below. While it is true,
     // ingestion_state_counter_ is odd.
     bool installing = false;
-    for (size_t i = 0; i != num_jobs; ++i) {
+    for (size_t i = 0; status.ok() && i != num_jobs; ++i) {
       auto* cfd = ingestion_jobs[i]->GetColumnFamilyData();
       if (cfd->IsDropped()) {
         // TODO (yanqin) investigate whether we should abort ingestion or
@@ -9499,6 +9669,41 @@ Status DBImpl::CommitFileIngestionHandles(
         for (size_t i = 0; i != num_jobs; ++i) {
           if (immutable_db_options_.atomic_flush || need_flush[i]) {
             ingestion_jobs[i]->SetFlushedBeforeRun();
+          }
+        }
+      }
+    }
+    // Step 2. Flush every immutable memtable first, because the
+    // ingestion's token claims that every record before it is in SST files.
+    // Nothing was written since the newest fence step (checked in step 1), so
+    // these memtables hold only records before that fence step.
+    if (status.ok() && fence_token.has_value()) {
+      bool has_imm = false;
+      for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+        has_imm = has_imm || (!cfd->IsDropped() && cfd->initialized() &&
+                              cfd->imm()->NumNotFlushed() > 0);
+      }
+      if (status.ok() && has_imm) {
+        FlushOptions flush_opts;
+        flush_opts.allow_write_stall = true;
+        mutex_.Unlock();
+        status = AtomicFlushMemTables(
+            flush_opts, FlushReason::kExternalFileIngestion,
+            {} /* provided_candidate_cfds */, true /* entered_write_thread */);
+        mutex_.Lock();
+      }
+      if (status.ok()) {
+        // The write thread is held, so nothing new was written, and the flush
+        // removed every immutable memtable. This check is defensive: it
+        // cannot fail in supported use, and it keeps a token from claiming
+        // records that are still only in memtables.
+        for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+          if (!cfd->IsDropped() && cfd->initialized() &&
+              cfd->imm()->NumNotFlushed() > 0) {
+            status = Status::Incomplete(
+                "A fence-step ingestion could not flush the memtables before "
+                "its fence");
+            break;
           }
         }
       }
@@ -9583,6 +9788,10 @@ Status DBImpl::CommitFileIngestionHandles(
           // at the same time.
           edit->MarkLeadsManifestWrite();
         }
+        // Fence-step commit, step 3.
+        if (fence_token.has_value()) {
+          edit->SetFenceToken(fence_token->ordinal, fence_token->payload);
+        }
         edit_list.push_back(edit);
         edit_lists.push_back(edit_list);
         ++num_entries;
@@ -9601,8 +9810,20 @@ Status DBImpl::CommitFileIngestionHandles(
       // makes ingestion_state_counter_ odd, before any thread can install a
       // SuperVersion with the ingested files (see ingestion_state_counter_).
       std::vector<std::function<void(const Status&)>> manifest_wcbs(num_jobs);
-      manifest_wcbs.back() = [this, &hs, &installing](const Status& s) {
+      // Fence-step commit, step 4: a fence-step ingestion learns from this
+      // callback whether its commit failed in its own MANIFEST I/O (see
+      // FencedCommitCallback()).
+      bool fence_manifest_io_failed = false;
+      const std::function<void(const Status&)> fence_cb =
+          fence_token.has_value()
+              ? FencedCommitCallback(&fence_manifest_io_failed)
+              : std::function<void(const Status&)>();
+      manifest_wcbs.back() = [this, &hs, &installing,
+                              &fence_cb](const Status& s) {
         mutex_.AssertHeld();
+        if (fence_cb) {
+          fence_cb(s);
+        }
         if (s.ok()) {
           for (auto* h : hs) {
             pending_ingestion_outputs_.erase(h->first_file_number_);
@@ -9646,6 +9867,29 @@ Status DBImpl::CommitFileIngestionHandles(
           RecountReplacedVersions();
         }
       }
+      // Fence-step commit, step 4: raise max_queued_fence_ordinal_ before
+      // LogAndApply() queues the write, so that the flush thread does not
+      // queue an older token behind it. Step 5 may give the ordinal back.
+      std::optional<uint64_t> previous_max_queued_fence_ordinal =
+          max_queued_fence_ordinal_;
+      if (fence_token.has_value()) {
+        max_queued_fence_ordinal_ = fence_token->ordinal;
+      }
+      // The write can wait in the MANIFEST queue behind another write, for
+      // example a token-only commit, or a compaction install, whose MANIFEST
+      // I/O fails and stops the DB. A stopped DB takes no fence step (step 1),
+      // so the pre_cb checks it again when this write reaches the head of the
+      // queue. The check does not run when an earlier writer takes this edit
+      // into its own batch; such a commit can still succeed after the stop, as
+      // a base ingestion does.
+      std::function<Status()> fence_pre_cb;
+      if (fence_token.has_value()) {
+        fence_pre_cb = [this]() {
+          mutex_.AssertHeld();
+          return error_handler_.IsDBStopped() ? error_handler_.GetBGError()
+                                              : Status::OK();
+        };
+      }
       TEST_SYNC_POINT("DBImpl::IngestExternalFiles:BeforeLogAndApply");
       // LogAndApply releases mutex_ while writing the MANIFEST. GetSnapshot()
       // can acquire it then even though snapshot creation remains blocked from
@@ -9653,7 +9897,7 @@ Status DBImpl::CommitFileIngestionHandles(
       status = versions_->LogAndApply(
           cfds_to_commit, read_options, write_options, edit_lists, &mutex_,
           directories_.GetDbDir(), false /* new_descriptor_log */,
-          nullptr /* new_cf_options */, manifest_wcbs, {} /* pre_cb */,
+          nullptr /* new_cf_options */, manifest_wcbs, fence_pre_cb,
           max_file_opening_threads);
       // Record the ingestion's Version in the column family before the
       // sequence numbers below are published. A read uses it to tell if its
@@ -9675,6 +9919,21 @@ Status DBImpl::CommitFileIngestionHandles(
                 job->ReplaceCutoff());
             RecountReplacedVersions();
           }
+        }
+      }
+      // Fence-step commit, step 5.
+      if (fence_token.has_value()) {
+        if (status.ok()) {
+          last_fence_ordinal_ = fence_token->ordinal;
+        } else if (fence_manifest_io_failed) {
+          // This ingestion's own MANIFEST write of the fence token failed.
+          SetUnrecoverableFenceManifestError(status);
+          fence_write_failed = true;
+        } else if (max_queued_fence_ordinal_ == fence_token->ordinal) {
+          // The commit failed before its MANIFEST I/O, so the ordinal stays
+          // free for a retry. The ingestion holds the write thread, so no seal
+          // or other ingestion queued a newer ordinal meanwhile.
+          max_queued_fence_ordinal_ = previous_max_queued_fence_ordinal;
         }
       }
       // It is safe to update VersionSet last seqno here after LogAndApply since
@@ -9703,6 +9962,19 @@ Status DBImpl::CommitFileIngestionHandles(
           versions_->SetLastPublishedSequence(max_assigned_seqno);
           versions_->SetLastSequence(max_assigned_seqno);
         }
+      }
+      if (fence_token.has_value() && !fence_write_failed) {
+        // Fence-step commit, step 5. This runs after LogAndApply() returns, on
+        // success and on a LogAndApply() failure before the MANIFEST I/O.
+        // - On success, the ingestion is the new fence step, so a next
+        //   fence-step ingestion may follow it with no seal between them.
+        // - On a failure before the MANIFEST I/O, the DB stays at the old
+        //   fence step, but the code above may have raised LastSequence() to
+        //   the file's global sequence number. The ingestion holds the write
+        //   thread, so only its own unused sequence numbers moved
+        //   LastSequence(). Moving the fence-step sequence number with it lets
+        //   a retry with the same token pass CheckFenceStepIngestion().
+        newest_fence_step_sequence_ = versions_->LastSequence();
       }
       // An iterator whose Version predates the ingestion cannot see the
       // ingested files, whatever sequence number it reads at: files can get
@@ -9765,7 +10037,10 @@ Status DBImpl::CommitFileIngestionHandles(
     if (snapshots_blocked) {
       snapshots_.UnblockNew();
     }
-    if (!status.ok() && versions_->io_status().IsIOError()) {
+    // Fence-step commit, step 5: a failed fence-step write already set its
+    // unrecoverable error.
+    if (!status.ok() && !fence_write_failed &&
+        versions_->io_status().IsIOError()) {
       // Error while writing to MANIFEST.
       // In fact, versions_->io_status() can also be the result of renaming
       // CURRENT file. With current code, it's just difficult to tell. So just
@@ -9826,6 +10101,21 @@ Status DBImpl::CommitFileIngestionHandles(
   for (auto& sv_ctx : sv_ctxs) {
     sv_ctx.Clean();
   }
+  if (!status.ok() && fence_write_failed) {
+    // Fence-step commit, step 5. The record may be in the MANIFEST, and the
+    // next open would then need the staged files. Fence mode has no repair
+    // path, so keep the files: consume the handles without deleting them.
+    // When the failed write had queued its record, the quarantine of that
+    // write keeps the files for the rest of this session. The next open
+    // either uses them or deletes them as obsolete.
+    InstrumentedMutexLock l(&mutex_);
+    for (auto* h : hs) {
+      pending_ingestion_outputs_.erase(h->first_file_number_);
+      h->consumed_ = true;
+      num_outstanding_prepared_ingestions_.fetch_sub(1);
+    }
+    return status;
+  }
   if (!status.ok()) {
     // The atomic commit failed; nothing was made visible. The handles are NOT
     // consumed, so each one's destructor rolls it back
@@ -9876,6 +10166,11 @@ Status DBImpl::CreateColumnFamilyWithImport(
     const ImportColumnFamilyOptions& import_options,
     const std::vector<const ExportImportFilesMetaData*>& metadatas,
     ColumnFamilyHandle** handle) {
+  if (immutable_db_options_.fence_mode) {
+    return Status::NotSupported(
+        "CreateColumnFamilyWithImport is not supported in fence_mode: it "
+        "adds SST files without a fence token");
+  }
   assert(handle != nullptr);
   assert(*handle == nullptr);
   // TODO: plumb Env::IOActivity, Env::IOPriority
@@ -10068,6 +10363,11 @@ Status DBImpl::CreateColumnFamilyWithImport(
 
 Status DBImpl::ClipColumnFamily(ColumnFamilyHandle* column_family,
                                 const Slice& begin_key, const Slice& end_key) {
+  if (immutable_db_options_.fence_mode) {
+    return Status::NotSupported(
+        "ClipColumnFamily is not supported in fence_mode: it removes data "
+        "without a fence token");
+  }
   assert(column_family);
   Status status;
   // Flush memtable

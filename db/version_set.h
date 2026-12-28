@@ -55,6 +55,7 @@
 #include "options/offpeak_time_info.h"
 #include "port/port.h"
 #include "rocksdb/env.h"
+#include "rocksdb/fence.h"
 #include "rocksdb/file_checksum.h"
 #include "table/get_context.h"
 #include "table/multiget_context.h"
@@ -1698,6 +1699,91 @@ class VersionSet {
   virtual void ApplyCommittedOptionsFileNumber(uint64_t number);
   void ApplyLegacyOptionsFileNumber(uint64_t number);
 
+  // The newest fence token in the MANIFEST (DBOptions::fence_mode), or empty
+  // if the MANIFEST has none. Recovery sets it from the edits it reads, and
+  // LogAndApply() from the edits it writes. REQUIRES: DB mutex held.
+  const std::optional<FenceToken>& latest_fence_token() const {
+    return latest_fence_token_;
+  }
+
+  // Records the token of `edit` as the newest token, and updates L(T) (see
+  // latest_fence_token_last_sequence()). `restates_token` is true for the
+  // tokened edits of the full state that starts a MANIFEST file.
+  void ApplyFenceToken(const VersionEdit& edit, bool restates_token) {
+    assert(edit.HasFenceToken());
+    const bool same_token =
+        latest_fence_token_.has_value() &&
+        latest_fence_token_->ordinal == edit.GetFenceOrdinal();
+    if (!latest_fence_token_.has_value()) {
+      latest_fence_token_.emplace();
+    }
+    latest_fence_token_->ordinal = edit.GetFenceOrdinal();
+    latest_fence_token_->payload = edit.GetFencePayload();
+    if (restates_token) {
+      latest_fence_token_last_sequence_.reset();
+    } else if (edit.HasLastSequence()) {
+      latest_fence_token_last_sequence_ =
+          same_token && latest_fence_token_last_sequence_.has_value()
+              ? std::max(*latest_fence_token_last_sequence_,
+                         edit.GetLastSequence())
+              : edit.GetLastSequence();
+    }
+  }
+
+  // L(T): the largest last sequence number of the edits that carry the newest
+  // token T (DBOptions::fence_mode). DBImpl::Open() compares it with
+  // LastSequence() to tell if the DB has data after T: a fence-mode writer can
+  // persist such data without a token, and that flush raises the last sequence
+  // number above L(T). The open is a fence step only when L(T) is set and
+  // equals LastSequence() (see "Fence step" in include/rocksdb/fence.h). An
+  // edit's last sequence number is the largest sequence number in the MANIFEST
+  // so far, which an added file raises to its largest sequence number
+  // (VersionEdit::AddFile()); writes still in memtables do not count.
+  //
+  // Example: one MANIFEST file in fence mode. The ordinals and sequence
+  // numbers are an example.
+  //
+  //   Record                             Last seq  Effect
+  //   WAL deletion record, CF info       none      may be the full state
+  //   records
+  //   Atomic group of file records, one  500       restates token 10, so
+  //   per CF, each with token 10                   L(10) is empty
+  //   (last record of that group)                  the full state ends
+  //   Flush edits of fence 20, each      530       L(20) = 530
+  //   with token 20
+  //   Flush edit without a token         600       L(20) stays 530
+  //
+  // An open of this file reads LastSequence() = 600, which is above L(20), so
+  // the DB has data after token 20, and the open is not a fence step. If the
+  // file ended after the full state, the newest token would be 10 with L(10)
+  // empty. The full state restates the token together with any later data, so
+  // the open cannot tell where token 10 ends, and it is not a fence step
+  // either.
+  //
+  // VersionEditHandler finds the part of a file that can be the full state
+  // (may_be_full_state_). That part ends at the last record of the first
+  // atomic group, or at the first edit outside a group that has a last
+  // sequence number (an untokened full state has such file records, and
+  // LogAndApply() sets one on every edit). A new MANIFEST that this process
+  // writes does not reset L(T), so the open's own first MANIFEST write keeps
+  // the value read from the old file. REQUIRES: DB mutex held.
+  const std::optional<SequenceNumber>& latest_fence_token_last_sequence()
+      const {
+    return latest_fence_token_last_sequence_;
+  }
+
+  // Whether the batch that LogAndApply() is finishing failed in its own
+  // MANIFEST I/O: opening a new MANIFEST, appending or syncing its records, or
+  // updating CURRENT. An error before that I/O, for example a table file that
+  // fails to open, does not count. A fence-mode commit uses it to tell if its
+  // token may be in the MANIFEST. Valid only inside a manifest write callback
+  // of LogAndApply() or LogAndApplyFlushResults() (fence flushes commit
+  // through the latter), which runs under the DB mutex while the batch
+  // finishes.
+  bool FinishingBatchManifestIOFailed() const {
+    return finishing_batch_manifest_io_failed_;
+  }
+
   uint64_t pending_manifest_file_number() const {
     return pending_manifest_file_number_;
   }
@@ -2142,7 +2228,8 @@ class VersionSet {
       const std::unordered_map<uint32_t, MutableCFState>& curr_state,
       const VersionEdit& wal_additions,
       const OptionsFileManifestState& options_file_manifest_state,
-      log::Writer* log, IOStatus& io_s);
+      const std::optional<FenceToken>& fence_token, log::Writer* log,
+      IOStatus& io_s);
 
   // Reopen the existing MANIFEST file for append at the end of Recover()
   // when reuse_manifest_on_open is set, so the next LogAndApply appends
@@ -2222,6 +2309,12 @@ class VersionSet {
   uint64_t options_file_number_;
   uint64_t options_file_size_;
   bool has_committed_options_file_number_;
+  // See latest_fence_token().
+  std::optional<FenceToken> latest_fence_token_;
+  // See latest_fence_token_last_sequence().
+  std::optional<SequenceNumber> latest_fence_token_last_sequence_;
+  // See FinishingBatchManifestIOFailed(). Protected by the DB mutex.
+  bool finishing_batch_manifest_io_failed_ = false;
   uint64_t pending_manifest_file_number_;
   // The last seq visible to reads. It normally indicates the last sequence in
   // the memtable but when using two write queues it could also indicate the

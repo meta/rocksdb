@@ -70,6 +70,30 @@ static void TestOptionsFileNumberField(const char* field_name,
 
 class VersionEditTest : public testing::Test {};
 
+TEST_F(VersionEditTest, FenceToken) {
+  VersionEdit edit;
+  edit.SetColumnFamily(1);
+  // The payload is opaque bytes, including NUL.
+  edit.SetFenceToken(1ull << 50, std::string("pay\0load", 8));
+  TestEncodeDecode(edit);
+
+  std::string encoded;
+  ASSERT_TRUE(edit.EncodeTo(&encoded, 0 /* ts_sz */));
+  VersionEdit decoded;
+  ASSERT_OK(decoded.DecodeFrom(encoded));
+  ASSERT_TRUE(decoded.HasFenceToken());
+  ASSERT_EQ(1ull << 50, decoded.GetFenceOrdinal());
+  ASSERT_EQ(std::string("pay\0load", 8), decoded.GetFencePayload());
+  ASSERT_NE(std::string::npos, decoded.DebugString().find("FenceOrdinal"));
+  ASSERT_NE(std::string::npos, decoded.DebugJSON(0).find("FenceOrdinal"));
+
+  // An older binary must fail on the record instead of skipping it.
+  ASSERT_EQ(0u, static_cast<uint32_t>(kFenceToken) & kTagSafeIgnoreMask);
+
+  // A truncated record is a corruption.
+  ASSERT_NOK(decoded.DecodeFrom(Slice(encoded.data(), encoded.size() - 1)));
+}
+
 TEST_F(VersionEditTest, EncodeDecode) {
   static const uint64_t kBig = 1ull << 50;
   static const uint32_t kBig32Bit = 1ull << 30;

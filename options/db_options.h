@@ -124,6 +124,11 @@ struct ImmutableDBOptions {
   uint64_t follower_refresh_catchup_period_ms;
   uint64_t follower_catchup_retry_count;
   uint64_t follower_catchup_retry_wait_ms;
+  bool fence_mode;
+  uint64_t fence_publish_interval_sec;
+  uint64_t reader_seqno_base;
+  uint64_t tail_reader_memtable_budget_bytes;
+  int tail_reader_max_immutable_memtables;
   Temperature metadata_write_temperature;
   Temperature wal_write_temperature;
   CompactionStyleSet calculate_sst_write_lifetime_hint_set;

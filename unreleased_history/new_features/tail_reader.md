@@ -1,0 +1,1 @@
+Added an EXPERIMENTAL tail reader, `DB::OpenAsTailReader()`: a follower of a fence-mode writer that keeps the application's own writes in memtables only and serves reads from them together with the writer's SST files. It reads the writer's state only at open. Its writes stop once `tail_reader_memtable_budget_bytes` or `tail_reader_max_immutable_memtables` is reached.

@@ -534,6 +534,14 @@ class StackableDB : public DB {
 
   Status SyncWAL() override { return db_->SyncWAL(); }
 
+  Status SealAtFence(const SealAtFenceOptions& options,
+                     const FenceToken& token) override {
+    return db_->SealAtFence(options, token);
+  }
+  Status GetLatestFence(FenceToken* token) override {
+    return db_->GetLatestFence(token);
+  }
+
   using DB::FlushWAL;
   Status FlushWAL(bool sync) override { return db_->FlushWAL(sync); }
   Status FlushWAL(const FlushWALOptions& options) override {

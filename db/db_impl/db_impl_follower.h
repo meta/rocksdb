@@ -23,6 +23,15 @@ class DBImplFollower : public DBImplSecondary {
 
   Status Close() override;
 
+  // Opens a follower, or a tail reader when `tail_reader` is true (see
+  // DB::OpenAsFollower() and DB::OpenAsTailReader()).
+  static Status OpenImpl(
+      const DBOptions& db_options, const std::string& dbname,
+      const std::string& src_path,
+      const std::vector<ColumnFamilyDescriptor>& column_families,
+      std::vector<ColumnFamilyHandle*>* handles, std::unique_ptr<DB>* dbptr,
+      bool tail_reader);
+
  protected:
   bool OwnTablesAndLogs() const override {
     // TODO: Change this to true once we've properly implemented file

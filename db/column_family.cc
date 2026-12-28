@@ -1694,6 +1694,16 @@ Status ColumnFamilyData::ValidateOptions(
     s = Status::InvalidArgument(
         "max_successive_merges > 0 is incompatible with unordered_write");
   }
+  // Fence mode does not support blob files: a process that follows this DB's
+  // MANIFEST and links only its table files would not keep a blob file alive
+  // when a writer purge deletes it (a follower does not protect blob files
+  // either). Checked here so that SetOptions() and CreateColumnFamily()
+  // cannot turn them on later.
+  if (s.ok() && db_options.fence_mode && cf_options.enable_blob_files) {
+    s = Status::NotSupported(
+        "fence_mode is incompatible with enable_blob_files: a process that "
+        "follows this DB's MANIFEST would not keep blob files alive");
+  }
   if (s.ok()) {
     s = CheckCFPathsSupported(db_options, cf_options);
   }
