@@ -24,6 +24,7 @@
 #include "cache/cache_key.h"
 #include "db/blob/blob_gen2_format.h"
 #include "db/blob/blob_index.h"
+#include "db/blob/blob_reference_metadata.h"
 #include "db/blob/blob_source.h"
 #include "db/compaction/compaction_picker.h"
 #include "db/dbformat.h"
@@ -863,6 +864,14 @@ Status BlockBasedTable::Open(
   // such as index_type.
   s = new_table->ReadPropertiesBlock(ro, prefetch_buffer.get(),
                                      metaindex_iter.get(), largest_seqno);
+  if (!s.ok()) {
+    return s;
+  }
+  // Most SSTs have no blob reference metadata, so the entry is optional here.
+  // The readers of the metadata check that the entry and the descriptor
+  // property are both present.
+  s = FindOptionalMetaBlock(metaindex_iter.get(), kBlobReferenceIndexBlockName,
+                            &rep->blob_reference_index_handle);
   if (!s.ok()) {
     return s;
   }
@@ -2092,6 +2101,297 @@ std::shared_ptr<const TableProperties> BlockBasedTable::GetTableProperties()
   return rep_->table_properties;
 }
 
+namespace {
+
+// Readahead for walks over every reference data block (verify). It starts at
+// 256 KB and grows to 1 MB (estimates): large enough that one read covers
+// many 16 KB reference blocks, and small enough for a walk that runs rarely.
+constexpr size_t kBlobReferenceWalkInitialReadahead = 256 * 1024;
+constexpr size_t kBlobReferenceWalkMaxReadahead = 1024 * 1024;
+
+// Reads one metadata block with checksum verification, without filling the
+// block cache and without the persistent cache. Data blocks may be
+// compressed; the index is not.
+// Blob reference metadata blocks have no block type of their own. They use
+// BlockType::kUserDefinedIndex, the type that GetBlockTypeForMetaBlockByName()
+// gives the reference index block (kBlobReferenceIndexBlockName).
+Status ReadBlobReferenceMetadataBlock(const BlockBasedTable::Rep& rep,
+                                      const ReadOptions& caller_read_options,
+                                      const BlockHandle& handle,
+                                      bool maybe_compressed,
+                                      FilePrefetchBuffer* prefetch_buffer,
+                                      BlockContents* contents) {
+  // No persistent cache, also for a reader from the table cache, so metadata
+  // reads never fill it (as fill_cache=false does for the block cache).
+  const PersistentCacheOptions no_persistent_cache;
+  ReadOptions read_options(caller_read_options);
+  read_options.fill_cache = false;
+  read_options.verify_checksums = true;
+  IOStatus io_status =
+      BlockFetcher(rep.file.get(), prefetch_buffer, rep.footer, read_options,
+                   handle, contents, rep.ioptions,
+                   maybe_compressed /* do_uncompress */, maybe_compressed,
+                   BlockType::kUserDefinedIndex,
+                   maybe_compressed ? rep.decompressor.get() : nullptr,
+                   no_persistent_cache)
+          .ReadBlockContents();
+  return io_status;
+}
+
+// Checks the descriptor property against `expected_descriptor` and the index
+// handle from the meta-index, then reads and decodes the reference index. An
+// SST with only one of the two (the property and the meta-index entry) is
+// Corruption.
+Status ReadBlobReferenceIndex(const BlockBasedTable::Rep& rep,
+                              const ReadOptions& read_options,
+                              const Slice& expected_descriptor,
+                              BlobReferenceMetadataDescriptor* descriptor,
+                              BlobReferenceIndex* index) {
+  if (rep.table_properties == nullptr) {
+    return Status::Corruption("Missing table properties");
+  }
+  const std::string& property = rep.table_properties->blob_reference_descriptor;
+  if (property.empty()) {
+    return Status::Corruption("Missing required blob reference descriptor");
+  }
+  if (Slice(property) != expected_descriptor) {
+    return Status::Corruption("Blob reference descriptor mismatch");
+  }
+  Status status = BlobReferenceMetadataDescriptor::DecodeFrom(
+      expected_descriptor, descriptor);
+  if (!status.ok()) {
+    return status;
+  }
+  if (rep.blob_reference_index_handle.IsNull()) {
+    return Status::Corruption("Missing blob reference index block");
+  }
+  status = CheckBlobReferenceIndexHandle(
+      rep.blob_reference_index_handle, rep.table_properties->tail_start_offset);
+  if (!status.ok()) {
+    return status;
+  }
+  BlockContents index_contents;
+  status = ReadBlobReferenceMetadataBlock(
+      rep, read_options, rep.blob_reference_index_handle,
+      /*maybe_compressed=*/false, /*prefetch_buffer=*/nullptr, &index_contents);
+  if (!status.ok()) {
+    return status;
+  }
+  return DecodeBlobReferenceIndex(
+      index_contents.data, rep.blob_reference_index_handle, *descriptor, index);
+}
+
+// A block reader over the data blocks of `index`. `*holder` keeps the last
+// block alive until the next read.
+BlobReferenceBlockReader DataBlockReader(const BlockBasedTable::Rep& rep,
+                                         const ReadOptions& read_options,
+                                         const BlobReferenceIndex& index,
+                                         FilePrefetchBuffer* prefetch_buffer,
+                                         BlockContents* holder) {
+  return [&rep, &read_options, &index, prefetch_buffer, holder](
+             size_t block, Slice* contents) {
+    *holder = BlockContents();
+    Status status = ReadBlobReferenceMetadataBlock(
+        rep, read_options, index.blocks[block], /*maybe_compressed=*/true,
+        prefetch_buffer, holder);
+    *contents = holder->data;
+    return status;
+  };
+}
+
+// Reads every reference of the metadata in index order, with readahead, and
+// calls `visit` for each one. The walk checks the key order across runs and
+// blocks, and every group total.
+Status WalkBlobReferenceMetadata(
+    const BlockBasedTable::Rep& rep, const ReadOptions& read_options,
+    const BlobReferenceIndex& index,
+    const std::function<Status(const BlobReference&)>& visit) {
+  ReadaheadParams readahead;
+  readahead.initial_readahead_size = kBlobReferenceWalkInitialReadahead;
+  readahead.max_readahead_size = kBlobReferenceWalkMaxReadahead;
+  std::unique_ptr<FilePrefetchBuffer> prefetch_buffer;
+  rep.CreateFilePrefetchBuffer(readahead, &prefetch_buffer,
+                               /*readaheadsize_cb=*/nullptr,
+                               FilePrefetchBufferUsage::kUnknown);
+  BlockContents holder;
+  return ForEachBlobReference(
+      index,
+      DataBlockReader(rep, read_options, index, prefetch_buffer.get(), &holder),
+      visit);
+}
+
+// The order of the reference metadata: (encoding class, generation, origin,
+// original offset).
+bool BlobReferenceMetadataOrder(const BlobReference& lhs,
+                                const BlobReference& rhs) {
+  return std::tie(lhs.encoding_class, lhs.generation_file_number,
+                  lhs.origin_file_number, lhs.original_value_offset) <
+         std::tie(rhs.encoding_class, rhs.generation_file_number,
+                  rhs.origin_file_number, rhs.original_value_offset);
+}
+
+bool SameBlobReference(const BlobReference& lhs, const BlobReference& rhs) {
+  return lhs.encoding_class == rhs.encoding_class &&
+         lhs.generation_file_number == rhs.generation_file_number &&
+         lhs.origin_file_number == rhs.origin_file_number &&
+         lhs.original_value_offset == rhs.original_value_offset &&
+         lhs.stored_value_size == rhs.stored_value_size &&
+         lhs.compression == rhs.compression &&
+         lhs.record_bytes == rhs.record_bytes;
+}
+
+std::string DescribeBlobReference(const BlobReference& reference) {
+  return "class " + std::to_string(static_cast<int>(reference.encoding_class)) +
+         ", generation " + std::to_string(reference.generation_file_number) +
+         ", origin " + std::to_string(reference.origin_file_number) +
+         ", offset " + std::to_string(reference.original_value_offset) +
+         ", size " + std::to_string(reference.stored_value_size) +
+         ", compression " +
+         std::to_string(static_cast<int>(reference.compression)) +
+         ", record bytes " + std::to_string(reference.record_bytes);
+}
+
+// Appends `reference` to `*references`, with the memory limit of a decoded
+// reference vector (kMaxDecodedBlobReferenceBytes).
+Status AppendBlobReference(const BlobReference& reference,
+                           std::vector<BlobReference>* references) {
+  if ((references->size() + 1) * sizeof(BlobReference) >
+      kMaxDecodedBlobReferenceBytes) {
+    return Status::MemoryLimit("Too many blob references to compare");
+  }
+  references->push_back(reference);
+  return Status::OK();
+}
+
+}  // namespace
+
+Status BlockBasedTable::VerifyBlobReferenceMetadata(
+    const ReadOptions& read_options, const Slice& expected_descriptor) const {
+  if (rep_ == nullptr) {
+    return Status::Corruption("Missing block-based table reader state");
+  }
+  BlobReferenceMetadataDescriptor descriptor;
+  BlobReferenceIndex index;
+  Status status = ReadBlobReferenceIndex(
+      *rep_, read_options, expected_descriptor, &descriptor, &index);
+  if (!status.ok()) {
+    return status;
+  }
+  // Every block is read in file order. The index decoder already checked the
+  // descriptor totals.
+  return WalkBlobReferenceMetadata(
+      *rep_, read_options, index,
+      [](const BlobReference& /*reference*/) { return Status::OK(); });
+}
+
+Status BlockBasedTable::ForEachBlobReferenceInEntries(
+    const ReadOptions& read_options,
+    const std::function<Status(const BlobReference&)>& visit) const {
+  if (rep_ == nullptr) {
+    return Status::Corruption("Missing block-based table reader state");
+  }
+  // A BlockBasedTableIterator without the embedded-blob wrapper of
+  // NewIterator(), so same-file BlobIndex values stay unresolved and no blob
+  // record is read.
+  BlockCacheLookupContext lookup_context{
+      TableReaderCaller::kUserVerifyChecksum};
+  std::unique_ptr<InternalIteratorBase<IndexValue>> index_iter(NewIndexIterator(
+      read_options, /*disable_prefix_seek=*/false, /*input_iter=*/nullptr,
+      /*get_context=*/nullptr, &lookup_context));
+  std::unique_ptr<InternalIterator> iter(new BlockBasedTableIterator(
+      this, read_options, rep_->internal_comparator, std::move(index_iter),
+      /*check_filter=*/false, /*need_upper_bound_check=*/false,
+      /*prefix_extractor=*/nullptr, TableReaderCaller::kUserVerifyChecksum,
+      BlockBasedTableIterator::FirstSeekPrefixCheck::kNotRun,
+      /*compaction_readahead_size=*/0, /*allow_unprepared_value=*/false));
+  Status status;
+  for (iter->SeekToFirst(); iter->Valid() && status.ok(); iter->Next()) {
+    ParsedInternalKey parsed_key;
+    status = ParseInternalKey(iter->key(), &parsed_key,
+                              /*log_err_key=*/false);
+    if (!status.ok()) {
+      break;
+    }
+    const uint64_t user_key_size = parsed_key.user_key.size();
+    const auto visit_blob_index = [&](const BlobIndex& blob_index) {
+      BlobReference reference;
+      bool included = false;
+      Status visit_status = BlobReference::FromTableEntry(
+          blob_index, user_key_size, &reference, &included);
+      if (visit_status.ok() && included) {
+        visit_status = visit(reference);
+      }
+      return visit_status;
+    };
+    if (parsed_key.type == kTypeBlobIndex) {
+      BlobIndex blob_index;
+      status = blob_index.DecodeFrom(iter->value());
+      if (status.ok()) {
+        status = visit_blob_index(blob_index);
+      }
+    } else if (parsed_key.type == kTypeWideColumnEntity) {
+      status = WideColumnSerialization::ForEachBlobIndex(iter->value(),
+                                                         visit_blob_index);
+    }
+  }
+  return status.ok() ? iter->status() : status;
+}
+
+Status BlockBasedTable::VerifyBlobReferencesMatchEntries(
+    const ReadOptions& read_options, const Slice& expected_descriptor) const {
+  if (rep_ == nullptr) {
+    return Status::Corruption("Missing block-based table reader state");
+  }
+  BlobReferenceMetadataDescriptor descriptor;
+  BlobReferenceIndex index;
+  Status status = ReadBlobReferenceIndex(
+      *rep_, read_options, expected_descriptor, &descriptor, &index);
+  if (!status.ok()) {
+    return status;
+  }
+  // The metadata walk gives the references in metadata order. The entries are
+  // in key order, so they are sorted into the same order before the compare.
+  std::vector<BlobReference> from_metadata;
+  status = WalkBlobReferenceMetadata(
+      *rep_, read_options, index, [&](const BlobReference& reference) {
+        return AppendBlobReference(reference, &from_metadata);
+      });
+  std::vector<BlobReference> from_entries;
+  if (status.ok()) {
+    status = ForEachBlobReferenceInEntries(
+        read_options, [&](const BlobReference& reference) {
+          return AppendBlobReference(reference, &from_entries);
+        });
+  }
+  if (!status.ok()) {
+    return status;
+  }
+  std::sort(from_entries.begin(), from_entries.end(),
+            BlobReferenceMetadataOrder);
+  const std::string sst =
+      "SST #" + std::to_string(descriptor.sst_file_number) + ": ";
+  const size_t common = std::min(from_metadata.size(), from_entries.size());
+  for (size_t i = 0; i < common; ++i) {
+    if (!SameBlobReference(from_metadata[i], from_entries[i])) {
+      return Status::Corruption(
+          sst + "blob reference metadata differs from the entries",
+          "metadata: " + DescribeBlobReference(from_metadata[i]) +
+              "; entries: " + DescribeBlobReference(from_entries[i]));
+    }
+  }
+  if (from_metadata.size() > common) {
+    return Status::Corruption(
+        sst + "blob reference metadata has a reference that no entry has",
+        DescribeBlobReference(from_metadata[common]));
+  }
+  if (from_entries.size() > common) {
+    return Status::Corruption(
+        sst + "blob reference metadata misses a reference of an entry",
+        DescribeBlobReference(from_entries[common]));
+  }
+  return Status::OK();
+}
+
 const SeqnoToTimeMapping& BlockBasedTable::GetSeqnoToTimeMapping() const {
   return rep_->seqno_to_time_mapping;
 }
@@ -3194,6 +3494,28 @@ Status BlockBasedTable::VerifyChecksum(const ReadOptions& read_options,
   } else {
     return s;
   }
+  // The meta index names only the index block of the exact blob reference
+  // metadata, not its data blocks. So for an SST that has this metadata, also
+  // read and check every reference data block. This read is in proportion to
+  // the size of the reference metadata, and SSTs without this metadata do not
+  // pay it. It runs also with meta_blocks_only, because the reference blocks
+  // are metadata that a scan of the table's entries does not read. An SST
+  // with only one of the descriptor property and the meta-index entry is
+  // Corruption.
+  if (rep_->table_properties != nullptr) {
+    const std::string& descriptor =
+        rep_->table_properties->blob_reference_descriptor;
+    if (descriptor.empty() != rep_->blob_reference_index_handle.IsNull()) {
+      return Status::Corruption(
+          "Blob reference descriptor and index block do not match");
+    }
+    if (!descriptor.empty()) {
+      s = VerifyBlobReferenceMetadata(read_options, descriptor);
+      if (!s.ok()) {
+        return s;
+      }
+    }
+  }
   if (meta_blocks_only) {
     return s;
   }
@@ -3296,6 +3618,15 @@ BlockType BlockBasedTable::GetBlockTypeForMetaBlockByName(
   }
 
   if (meta_block_name.starts_with(kIndexFactoryMetaPrefix)) {
+    return BlockType::kUserDefinedIndex;
+  }
+
+  // The blob reference index block has no BlockType of its own.
+  // VerifyChecksumInMetaBlocks() reads every block in the meta-index and needs
+  // a type for each (an unknown name fails the assert below).
+  // kUserDefinedIndex blocks are kept as plain bytes (Block_kUserDefinedIndex
+  // in block_cache.h is a BlockContents), so no code parses them as a Block.
+  if (meta_block_name == kBlobReferenceIndexBlockName) {
     return BlockType::kUserDefinedIndex;
   }
 

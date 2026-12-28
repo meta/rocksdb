@@ -30,6 +30,7 @@
 #include "db/blob/blob_index.h"
 #include "db/blob/blob_log_format.h"
 #include "db/blob/blob_log_sequential_reader.h"
+#include "db/blob/blob_reference_metadata.h"
 #include "db/column_family.h"
 #include "db/db_test_util.h"
 #include "db/db_with_timestamp_test_util.h"
@@ -38,6 +39,7 @@
 #include "db/write_batch_internal.h"
 #include "env/composite_env_wrapper.h"
 #include "file/filename.h"
+#include "file/random_access_file_reader.h"
 #include "port/stack_trace.h"
 #include "rocksdb/advanced_cache.h"
 #include "rocksdb/advanced_options.h"
@@ -66,7 +68,13 @@
 #include "rocksdb/utilities/options_util.h"
 #include "rocksdb/wide_columns.h"
 #include "rocksdb/write_batch.h"
+#include "table/format.h"
+#include "table/meta_blocks.h"
 #include "table/multiget_context.h"
+#include "table/sst_file_dumper.h"
+#include "table/table_builder.h"
+#include "table/table_properties_internal.h"
+#include "table/table_reader.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
@@ -279,6 +287,55 @@ class BlobFileChecksumCapturingFS : public FileSystemWrapper {
   int capture_count_ = 0;
 };
 
+TEST_F(DBBlobBasicTest, FifoRejectsFeatureButPreservesLegacyBlobDb) {
+  Options options = GetDefaultOptions();
+  options.create_if_missing = true;
+  options.max_open_files = -1;
+  options.compaction_style = kCompactionStyleFIFO;
+  options.num_levels = 1;
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("legacy", "legacy_value"));
+  ASSERT_OK(Flush());
+  ASSERT_EQ(Get("legacy"), "legacy_value");
+  ASSERT_TRUE(db_->SetOptions(db_->DefaultColumnFamily(),
+                              {{"enable_blob_indirection", "true"}})
+                  .IsNotSupported());
+  ColumnFamilyOptions feature(options);
+  feature.enable_blob_indirection = true;
+  ColumnFamilyHandle* handle = nullptr;
+  ASSERT_TRUE(db_->CreateColumnFamily(feature, "unsupported", &handle)
+                  .IsNotSupported());
+  ASSERT_EQ(handle, nullptr);
+  Close();
+  options.enable_blob_indirection = true;
+  ASSERT_TRUE(TryReopen(options).IsNotSupported());
+  std::unique_ptr<DB> readonly;
+  ASSERT_TRUE(
+      DB::OpenForReadOnly(options, dbname_, &readonly).IsNotSupported());
+  ASSERT_EQ(readonly, nullptr);
+  // The multi-CF read-only open and the secondary open check each CF too.
+  std::vector<ColumnFamilyHandle*> handles;
+  ASSERT_TRUE(DB::OpenForReadOnly(
+                  DBOptions(options), dbname_,
+                  {ColumnFamilyDescriptor(kDefaultColumnFamilyName,
+                                          ColumnFamilyOptions(options))},
+                  &handles, &readonly)
+                  .IsNotSupported());
+  ASSERT_EQ(readonly, nullptr);
+  ASSERT_TRUE(handles.empty());
+  std::unique_ptr<DB> secondary;
+  ASSERT_TRUE(DB::OpenAsSecondary(options, dbname_,
+                                  test::PerThreadDBPath(env_, "fifo_secondary"),
+                                  &secondary)
+                  .IsNotSupported());
+  ASSERT_EQ(secondary, nullptr);
+  options.enable_blob_indirection = false;
+  Reopen(options);
+  ASSERT_EQ(Get("legacy"), "legacy_value");
+}
+
 TEST_F(DBBlobBasicTest, GetBlob) {
   Options options = GetDefaultOptions();
   options.enable_blob_files = true;
@@ -304,6 +361,650 @@ TEST_F(DBBlobBasicTest, GetBlob) {
   PinnableSlice result;
   ASSERT_TRUE(db_->Get(read_options, db_->DefaultColumnFamily(), key, &result)
                   .IsIncomplete());
+}
+
+TEST_F(DBBlobBasicTest, BlobIndirectionWritesExactSstMetadata) {
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = true;
+  options.min_blob_size = 0;
+
+  Reopen(options);
+  ASSERT_OK(Put("key1", "blob_value_1"));
+  ASSERT_OK(Put("key2", "blob_value_2"));
+  ASSERT_OK(Flush());
+
+  // The flush writes unflattened references (generation == origin), so the
+  // normal blob read path finds each value in its origin blob file.
+  ASSERT_EQ(Get("key1"), "blob_value_1");
+  ASSERT_EQ(Get("key2"), "blob_value_2");
+
+  TablePropertiesCollection properties;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
+  ASSERT_EQ(properties.size(), 1);
+  const std::string& encoded_descriptor =
+      properties.begin()->second->blob_reference_descriptor;
+  ASSERT_FALSE(encoded_descriptor.empty());
+
+  BlobReferenceMetadataDescriptor descriptor;
+  ASSERT_OK(BlobReferenceMetadataDescriptor::DecodeFrom(encoded_descriptor,
+                                                        &descriptor));
+  EXPECT_FALSE(descriptor.IsEmpty());
+  EXPECT_EQ(descriptor.reference_count, 2);
+  EXPECT_EQ(descriptor.stored_value_bytes,
+            strlen("blob_value_1") + strlen("blob_value_2"));
+}
+
+TEST_F(DBBlobBasicTest, BlobIndirectionWritesCompleteEmptySstMetadata) {
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = true;
+  options.min_blob_size = 1024;
+
+  Reopen(options);
+  ASSERT_OK(Put("key", "inline"));
+  ASSERT_OK(Flush());
+
+  TablePropertiesCollection properties;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
+  ASSERT_EQ(properties.size(), 1);
+  const std::string& encoded_descriptor =
+      properties.begin()->second->blob_reference_descriptor;
+  ASSERT_FALSE(encoded_descriptor.empty());
+
+  BlobReferenceMetadataDescriptor descriptor;
+  ASSERT_OK(BlobReferenceMetadataDescriptor::DecodeFrom(encoded_descriptor,
+                                                        &descriptor));
+  EXPECT_TRUE(descriptor.IsEmpty());
+}
+
+namespace {
+
+// A table reader of one SST file, opened with the table factory of the given
+// options. The reader keeps a reference to the ImmutableOptions, so this
+// object owns both.
+class SstReaderForTest {
+ public:
+  Status Open(const Options& options, const std::string& path) {
+    ioptions_.emplace(options);
+    const MutableCFOptions moptions(options);
+    const std::shared_ptr<FileSystem>& fs = options.env->GetFileSystem();
+    uint64_t file_size = 0;
+    Status s = fs->GetFileSize(path, IOOptions(), &file_size, /*dbg=*/nullptr);
+    std::unique_ptr<FSRandomAccessFile> file;
+    if (s.ok()) {
+      s = fs->NewRandomAccessFile(path, FileOptions(), &file, /*dbg=*/nullptr);
+    }
+    if (!s.ok()) {
+      return s;
+    }
+    return options.table_factory->NewTableReader(
+        TableReaderOptions(*ioptions_, moptions.prefix_extractor,
+                           moptions.compression_manager.get(), env_options_,
+                           ioptions_->internal_comparator,
+                           moptions.block_protection_bytes_per_key),
+        std::make_unique<RandomAccessFileReader>(std::move(file), path),
+        file_size, &reader_);
+  }
+  TableReader* operator->() const { return reader_.get(); }
+
+ private:
+  // The table reader keeps references to both options objects.
+  const EnvOptions env_options_;
+  std::optional<ImmutableOptions> ioptions_;
+  std::unique_ptr<TableReader> reader_;
+};
+
+// The path of the only live SST of the DB.
+std::string OnlyLiveSstPathForTest(DB* db) {
+  std::vector<LiveFileMetaData> files;
+  db->GetLiveFilesMetaData(&files);
+  EXPECT_EQ(files.size(), 1);
+  return files.empty() ? std::string()
+                       : files[0].directory + "/" + files[0].relative_filename;
+}
+
+// Adds fixed user properties to every SST it collects.
+class FixedPropertiesCollectorForTest : public TablePropertiesCollector {
+ public:
+  explicit FixedPropertiesCollectorForTest(UserCollectedProperties properties)
+      : properties_(std::move(properties)) {}
+  Status AddUserKey(const Slice& /*key*/, const Slice& /*value*/,
+                    EntryType /*type*/, SequenceNumber /*seq*/,
+                    uint64_t /*file_size*/) override {
+    return Status::OK();
+  }
+  Status Finish(UserCollectedProperties* properties) override {
+    properties->insert(properties_.begin(), properties_.end());
+    return Status::OK();
+  }
+  UserCollectedProperties GetReadableProperties() const override { return {}; }
+  const char* Name() const override {
+    return "FixedPropertiesCollectorForTest";
+  }
+
+ private:
+  const UserCollectedProperties properties_;
+};
+
+class FixedPropertiesCollectorFactoryForTest
+    : public TablePropertiesCollectorFactory {
+ public:
+  explicit FixedPropertiesCollectorFactoryForTest(
+      UserCollectedProperties properties)
+      : properties_(std::move(properties)) {}
+  TablePropertiesCollector* CreateTablePropertiesCollector(
+      TablePropertiesCollectorFactory::Context /*context*/) override {
+    return new FixedPropertiesCollectorForTest(properties_);
+  }
+  const char* Name() const override {
+    return "FixedPropertiesCollectorFactoryForTest";
+  }
+
+ private:
+  const UserCollectedProperties properties_;
+};
+
+// Reads the blob reference index of the SST at `path`, without a table
+// reader. A test uses it to find the file offsets of the reference data
+// blocks. `encoded_descriptor` is the descriptor property of the SST.
+Status ReadBlobReferenceIndexFromFileForTest(
+    const Options& options, const std::string& path,
+    const std::string& encoded_descriptor, BlobReferenceIndex* index) {
+  const ImmutableOptions ioptions(options);
+  const std::shared_ptr<FileSystem>& fs = options.env->GetFileSystem();
+  uint64_t file_size = 0;
+  Status s = fs->GetFileSize(path, IOOptions(), &file_size, /*dbg=*/nullptr);
+  std::unique_ptr<FSRandomAccessFile> file;
+  if (s.ok()) {
+    s = fs->NewRandomAccessFile(path, FileOptions(), &file, /*dbg=*/nullptr);
+  }
+  if (!s.ok()) {
+    return s;
+  }
+  RandomAccessFileReader reader(std::move(file), path);
+  BlockHandle index_handle;
+  s = FindMetaBlockInFile(&reader, file_size, kBlockBasedTableMagicNumber,
+                          ioptions, ReadOptions(), kBlobReferenceIndexBlockName,
+                          &index_handle);
+  // The writer never compresses the index block, so ReadMetaBlock(), which
+  // does not uncompress, can read it.
+  BlockContents contents;
+  if (s.ok()) {
+    s = ReadMetaBlock(&reader, /*prefetch_buffer=*/nullptr, file_size,
+                      kBlockBasedTableMagicNumber, ioptions, ReadOptions(),
+                      kBlobReferenceIndexBlockName,
+                      BlockType::kUserDefinedIndex, &contents);
+  }
+  BlobReferenceMetadataDescriptor descriptor;
+  if (s.ok()) {
+    s = BlobReferenceMetadataDescriptor::DecodeFrom(encoded_descriptor,
+                                                    &descriptor);
+  }
+  if (s.ok()) {
+    s = DecodeBlobReferenceIndex(contents.data, index_handle, descriptor,
+                                 index);
+  }
+  return s;
+}
+
+}  // namespace
+
+TEST_F(DBBlobBasicTest, BlobReferenceDescriptorIsATableProperty) {
+  // The descriptor is a recognized table property: it is read into
+  // TableProperties::blob_reference_descriptor, not into the user collected
+  // properties, and it survives the TableProperties serialization, including
+  // the one of PreparedFileInfo, which ingestion trusts without opening the
+  // file.
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = true;
+  options.min_blob_size = 0;
+  Reopen(options);
+  ASSERT_OK(Put("key", "blob_value"));
+  ASSERT_OK(Flush());
+
+  TablePropertiesCollection properties;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
+  ASSERT_EQ(properties.size(), 1);
+  const TableProperties& table_properties = *properties.begin()->second;
+  ASSERT_EQ(table_properties.blob_reference_descriptor.size(),
+            BlobReferenceMetadataDescriptor::kEncodedSize);
+  EXPECT_EQ(table_properties.user_collected_properties.count(
+                TablePropertiesNames::kBlobReferenceDescriptorProperty),
+            0);
+  EXPECT_NE(table_properties.ToString().find("blob reference descriptor"),
+            std::string::npos);
+
+  const ConfigOptions config_options;
+  std::string serialized;
+  ASSERT_OK(table_properties.Serialize(config_options, &serialized));
+  TableProperties parsed;
+  ASSERT_OK(TableProperties::Parse(config_options, serialized, &parsed));
+  EXPECT_EQ(parsed.blob_reference_descriptor,
+            table_properties.blob_reference_descriptor);
+
+  // The serializer appends to its output, so start from an empty string.
+  serialized.clear();
+  ASSERT_OK(SerializeTablePropertiesForPreparedFileInfo(
+      config_options, table_properties, &serialized));
+  TableProperties prepared;
+  ASSERT_OK(TableProperties::Parse(config_options, serialized, &prepared));
+  EXPECT_EQ(prepared.blob_reference_descriptor,
+            table_properties.blob_reference_descriptor);
+
+  // Without a descriptor, the PreparedFileInfo string has no key for it. Some
+  // readers reject a string with a key that they do not know, so a DB that does
+  // not use enable_blob_indirection must not write one.
+  EXPECT_NE(serialized.find("blob_reference_descriptor"), std::string::npos);
+  serialized.clear();
+  ASSERT_OK(SerializeTablePropertiesForPreparedFileInfo(
+      config_options, TableProperties(), &serialized));
+  EXPECT_NE(serialized.find("num_entries"), std::string::npos);
+  EXPECT_EQ(serialized.find("blob_reference"), std::string::npos);
+}
+
+TEST_F(DBBlobBasicTest, BlobReferenceMetadataMatchesTableEntries) {
+  // The metadata of a flushed SST lists exactly the references of its entries:
+  // plain blob values, an older version kept by a snapshot, and the blob
+  // columns of a wide-column entity.
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = true;
+  options.min_blob_size = 4;
+  Reopen(options);
+  ASSERT_OK(Put("a", "blob_value_a"));
+  ASSERT_OK(Put("b", "blob_value_b_old"));
+  const Snapshot* snapshot = db_->GetSnapshot();
+  ASSERT_OK(Put("b", "blob_value_b_new"));
+  ASSERT_OK(Put("c", "x"));
+  ASSERT_OK(db_->PutEntity(WriteOptions(), db_->DefaultColumnFamily(), "d",
+                           {{kDefaultWideColumnName, "default_blob"},
+                            {"inline", "y"},
+                            {"secondary", "secondary_blob"}}));
+  ASSERT_OK(Flush());
+  db_->ReleaseSnapshot(snapshot);
+
+  SstReaderForTest reader;
+  ASSERT_OK(reader.Open(options, OnlyLiveSstPathForTest(db_.get())));
+  const std::string descriptor =
+      reader->GetTableProperties()->blob_reference_descriptor;
+  ASSERT_FALSE(descriptor.empty());
+
+  // Five blob values: a, both versions of b, and two columns of d.
+  uint64_t references = 0;
+  ASSERT_OK(reader->ForEachBlobReferenceInEntries(
+      ReadOptions(), [&](const BlobReference& reference) {
+        EXPECT_EQ(reference.encoding_class,
+                  BlobReferenceEncodingClass::kIndirectUnflattened);
+        ++references;
+        return Status::OK();
+      }));
+  EXPECT_EQ(references, 5);
+  ASSERT_OK(
+      reader->VerifyBlobReferencesMatchEntries(ReadOptions(), descriptor));
+  ASSERT_OK(reader->VerifyBlobReferenceMetadata(ReadOptions(), descriptor));
+  ASSERT_OK(reader->VerifyChecksum(ReadOptions(),
+                                   TableReaderCaller::kUserVerifyChecksum));
+
+  // The expected descriptor must match the property byte for byte.
+  std::string other = descriptor;
+  other[other.size() - 1] ^= 1;
+  const Status s =
+      reader->VerifyBlobReferencesMatchEntries(ReadOptions(), other);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  EXPECT_NE(s.ToString().find("descriptor mismatch"), std::string::npos);
+}
+
+TEST_F(DBBlobBasicTest, BlobReferenceMetadataCompareFindsDamagedEntry) {
+  // A sync point damages the stored size of one reference before the
+  // collector encodes it. The metadata stays well formed, so only the compare
+  // with the entries finds the damage.
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = true;
+  options.min_blob_size = 0;
+  Reopen(options);
+  ASSERT_OK(Put("a", "blob_value_a"));
+  ASSERT_OK(Put("b", "blob_value_b"));
+  int seen = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlobReferenceMetadataCollector::Add:Reference", [&](void* arg) {
+        if (seen++ == 1) {
+          // Keep the record bytes, so the entry still encodes a valid user key
+          // size.
+          static_cast<BlobReference*>(arg)->stored_value_size += 1;
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Flush());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(seen, 2);
+
+  SstReaderForTest reader;
+  ASSERT_OK(reader.Open(options, OnlyLiveSstPathForTest(db_.get())));
+  const std::string descriptor =
+      reader->GetTableProperties()->blob_reference_descriptor;
+  ASSERT_OK(reader->VerifyBlobReferenceMetadata(ReadOptions(), descriptor));
+  const Status s =
+      reader->VerifyBlobReferencesMatchEntries(ReadOptions(), descriptor);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  EXPECT_NE(s.ToString().find("differs from the entries"), std::string::npos);
+}
+
+TEST_F(DBBlobBasicTest, VerifyChecksumRejectsDescriptorWithoutIndexBlock) {
+  // A user collector that writes the reserved descriptor name makes an SST
+  // with the descriptor property but no reference index block. The reader
+  // keeps the value, and VerifyChecksum() reports Corruption.
+  BlobReferenceMetadataDescriptor descriptor;
+  descriptor.column_family_id = 0;
+  descriptor.sst_file_number = 12;
+  std::string encoded_descriptor;
+  descriptor.EncodeTo(&encoded_descriptor);
+
+  Options options = GetDefaultOptions();
+  options.table_properties_collector_factories.emplace_back(
+      std::make_shared<FixedPropertiesCollectorFactoryForTest>(
+          UserCollectedProperties{
+              {TablePropertiesNames::kBlobReferenceDescriptorProperty,
+               encoded_descriptor}}));
+  const std::string path = dbname_ + "/descriptor_without_index.sst";
+  SstFileWriter writer(EnvOptions(), options);
+  ASSERT_OK(writer.Open(path));
+  ASSERT_OK(writer.Put("key", "value"));
+  ASSERT_OK(writer.Finish());
+
+  SstReaderForTest reader;
+  ASSERT_OK(reader.Open(options, path));
+  EXPECT_EQ(reader->GetTableProperties()->blob_reference_descriptor,
+            encoded_descriptor);
+  const Status s = reader->VerifyChecksum(
+      ReadOptions(), TableReaderCaller::kUserVerifyChecksum);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  EXPECT_NE(s.ToString().find("do not match"), std::string::npos);
+  // A metadata read finds no index block.
+  const Status read =
+      reader->VerifyBlobReferenceMetadata(ReadOptions(), encoded_descriptor);
+  ASSERT_TRUE(read.IsCorruption()) << read.ToString();
+  EXPECT_NE(read.ToString().find("Missing blob reference index block"),
+            std::string::npos);
+}
+
+TEST_F(DBBlobBasicTest, VerifyChecksumRejectsIndexBlockWithoutDescriptor) {
+  // A sync point makes the table builder write the reference index block and
+  // its meta-index entry, but not the descriptor. VerifyChecksum() and a
+  // metadata read return Corruption.
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = true;
+  options.min_blob_size = 0;
+  Reopen(options);
+  ASSERT_OK(Put("key", "blob_value"));
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlockBasedTableBuilder::WriteBlobReferenceMetadata:SkipDescriptor",
+      [](void* arg) { *static_cast<bool*>(arg) = true; });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Flush());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  SstReaderForTest reader;
+  ASSERT_OK(reader.Open(options, OnlyLiveSstPathForTest(db_.get())));
+  ASSERT_TRUE(reader->GetTableProperties()->blob_reference_descriptor.empty());
+  const Status s = reader->VerifyChecksum(
+      ReadOptions(), TableReaderCaller::kUserVerifyChecksum);
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+  EXPECT_NE(s.ToString().find("do not match"), std::string::npos);
+  const Status read = reader->VerifyBlobReferenceMetadata(ReadOptions(), "");
+  ASSERT_TRUE(read.IsCorruption()) << read.ToString();
+  EXPECT_NE(read.ToString().find("Missing required blob reference descriptor"),
+            std::string::npos);
+}
+
+TEST_F(DBBlobBasicTest, VerifyChecksumFindsCorruptBlobReferenceDataBlock) {
+  // The meta index of an SST names only the index block of the exact blob
+  // reference metadata, not the reference data blocks. So the table check
+  // must read the data blocks on its own. This test flips one byte in a
+  // reference data block. DB::VerifyChecksum() must then return Corruption,
+  // and so must the table check that `sst_dump --command=verify` runs
+  // (SstFileDumper).
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = true;
+  options.min_blob_size = 0;
+  // A blob file is closed once it reaches blob_file_size, so a size of 1 byte
+  // puts each blob in its own blob file. Each blob file is a separate group
+  // of the metadata, so the flushed SST has one group per key.
+  options.blob_file_size = 1;
+  Reopen(options);
+  ASSERT_OK(Put("key1", "blob_value_1"));
+  ASSERT_OK(Put("key2", "blob_value_2"));
+  ASSERT_OK(Flush());
+
+  const std::string file_name = OnlyLiveSstPathForTest(db_.get());
+  TablePropertiesCollection properties;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
+  ASSERT_EQ(properties.size(), 1);
+  BlobReferenceIndex index;
+  ASSERT_OK(ReadBlobReferenceIndexFromFileForTest(
+      options, file_name, properties.begin()->second->blob_reference_descriptor,
+      &index));
+  ASSERT_GE(index.groups.size(), 2U);
+
+  // The dumper uses 2 MB of readahead, the default of sst_dump.
+  constexpr size_t kReadaheadSize = 2 << 20;
+  ASSERT_OK(db_->VerifyChecksum());
+  {
+    SstFileDumper dumper(options, file_name, Temperature::kUnknown,
+                         kReadaheadSize, /*verify_checksum=*/true,
+                         /*output_hex=*/false, /*decode_blob_index=*/false);
+    ASSERT_OK(dumper.getStatus());
+    ASSERT_OK(dumper.VerifyChecksum());
+  }
+
+  // Damage the data block where the second group starts. With few references
+  // this is often the first data block. The byte at offset 1 of the block is
+  // in the block contents, so only the block checksum can find the damage.
+  const BlobReferenceIndexEntry& entry = index.groups[1];
+  ASSERT_LT(entry.start_block, index.blocks.size());
+  ASSERT_OK(test::CorruptFile(
+      env_, file_name,
+      static_cast<int>(index.blocks[entry.start_block].offset() + 1),
+      /*bytes_to_corrupt=*/1, /*verify_checksum=*/false));
+
+  ASSERT_EQ(db_->VerifyChecksum().code(), Status::Code::kCorruption);
+  SstFileDumper dumper(options, file_name, Temperature::kUnknown,
+                       kReadaheadSize, /*verify_checksum=*/true,
+                       /*output_hex=*/false, /*decode_blob_index=*/false);
+  ASSERT_OK(dumper.getStatus());
+  ASSERT_EQ(dumper.VerifyChecksum().code(), Status::Code::kCorruption);
+}
+
+TEST_F(DBBlobBasicTest, BlobIndirectionIsDisabledByDefault) {
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+
+  Reopen(options);
+  ASSERT_OK(Put("key", "blob_value"));
+  ASSERT_OK(Flush());
+  ASSERT_EQ(Get("key"), "blob_value");
+
+  TablePropertiesCollection properties;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
+  ASSERT_EQ(properties.size(), 1);
+  EXPECT_TRUE(properties.begin()->second->blob_reference_descriptor.empty());
+}
+
+TEST_F(DBBlobBasicTest, BlobIndirectionCanBeEnabledDynamically) {
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+
+  Reopen(options);
+  ASSERT_OK(db_->SetOptions(db_->DefaultColumnFamily(),
+                            {{"enable_blob_indirection", "true"}}));
+  ASSERT_OK(Put("key", "blob_value"));
+  ASSERT_OK(Flush());
+
+  TablePropertiesCollection properties;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
+  ASSERT_EQ(properties.size(), 1);
+  EXPECT_FALSE(properties.begin()->second->blob_reference_descriptor.empty());
+}
+
+TEST_F(DBBlobBasicTest, BlobIndirectionTracksAllWideColumnBlobReferences) {
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = true;
+  options.min_blob_size = 4;
+
+  Reopen(options);
+  const WideColumns columns{{kDefaultWideColumnName, "default_blob"},
+                            {"inline", "x"},
+                            {"secondary", "secondary_blob"}};
+  ASSERT_OK(db_->PutEntity(WriteOptions(), db_->DefaultColumnFamily(), "key",
+                           columns));
+  ASSERT_OK(Flush());
+
+  PinnableWideColumns result;
+  ASSERT_OK(db_->GetEntity(ReadOptions(), db_->DefaultColumnFamily(), "key",
+                           &result));
+  ASSERT_EQ(result.columns(), columns);
+
+  TablePropertiesCollection properties;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
+  ASSERT_EQ(properties.size(), 1);
+  const std::string& encoded_descriptor =
+      properties.begin()->second->blob_reference_descriptor;
+  ASSERT_FALSE(encoded_descriptor.empty());
+  BlobReferenceMetadataDescriptor descriptor;
+  ASSERT_OK(BlobReferenceMetadataDescriptor::DecodeFrom(encoded_descriptor,
+                                                        &descriptor));
+  EXPECT_EQ(descriptor.reference_count, 2);
+  EXPECT_EQ(descriptor.stored_value_bytes,
+            strlen("default_blob") + strlen("secondary_blob"));
+}
+
+TEST_F(DBBlobBasicTest, WideColumnReferencedBlobBytesWithAndWithoutCollector) {
+  // With the option on, the table builder walks an entity once for both the
+  // referenced_blob_bytes property and the reference collector. The property
+  // must be the same as with the option off, where only the property walk
+  // runs.
+  const std::string key = "key";
+  const std::string default_blob = "default_blob";
+  const std::string secondary_blob = "secondary_blob";
+  const WideColumns columns{{kDefaultWideColumnName, default_blob},
+                            {"inline", "x"},
+                            {"secondary", secondary_blob}};
+  const uint64_t expected =
+      default_blob.size() + secondary_blob.size() +
+      2 * BlobLogRecord::CalculateAdjustmentForRecordHeader(key.size());
+  for (bool indirection : {false, true}) {
+    SCOPED_TRACE(indirection);
+    Options options = GetDefaultOptions();
+    options.create_if_missing = true;
+    options.enable_blob_files = true;
+    options.enable_blob_indirection = indirection;
+    options.min_blob_size = 4;
+    DestroyAndReopen(options);
+    ASSERT_OK(db_->PutEntity(WriteOptions(), db_->DefaultColumnFamily(), key,
+                             columns));
+    ASSERT_OK(Flush());
+
+    TablePropertiesCollection properties;
+    ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
+    ASSERT_EQ(properties.size(), 1);
+    const auto& table_properties = *properties.begin()->second;
+    ASSERT_EQ(!table_properties.blob_reference_descriptor.empty(), indirection);
+    ASSERT_EQ(table_properties.referenced_blob_bytes, expected);
+  }
+}
+
+TEST_F(DBBlobBasicTest, BlobIndirectionRejectsUnsupportedOptionCombinations) {
+  Options options = GetDefaultOptions();
+  options.enable_blob_indirection = true;
+  ASSERT_TRUE(TryReopen(options).IsInvalidArgument());
+
+  options.enable_blob_files = true;
+  options.enable_blob_direct_write = true;
+  options.allow_concurrent_memtable_write = false;
+  ASSERT_TRUE(TryReopen(options).IsNotSupported());
+
+  options.enable_blob_direct_write = false;
+  options.table_factory.reset(NewPlainTableFactory());
+  ASSERT_TRUE(TryReopen(options).IsNotSupported());
+}
+
+TEST_F(DBBlobBasicTest,
+       BlobIndirectionRejectsDynamicEnableForUnsupportedTableFactory) {
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.table_factory.reset(NewPlainTableFactory());
+  options.prefix_extractor.reset(NewNoopTransform());
+  Reopen(options);
+
+  ASSERT_TRUE(db_->SetOptions(db_->DefaultColumnFamily(),
+                              {{"enable_blob_indirection", "true"}})
+                  .IsNotSupported());
+}
+
+TEST_F(DBBlobBasicTest, BlobIndirectionFlushesWhenMetadataCannotBeCharged) {
+  // A block cache of capacity 1 with strict_capacity_limit rejects every
+  // charge of the blob reference buffers. The flush still succeeds, with the
+  // buffers uncharged, and sets no background error, so later writes and
+  // flushes work.
+  LRUCacheOptions cache_options;
+  cache_options.capacity = 1;
+  cache_options.num_shard_bits = 0;
+  cache_options.strict_capacity_limit = true;
+  BlockBasedTableOptions table_options;
+  table_options.block_cache = NewLRUCache(cache_options);
+
+  Options options = GetDefaultOptions();
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  options.enable_blob_files = true;
+  options.enable_blob_indirection = true;
+  options.min_blob_size = 0;
+
+  Reopen(options);
+  std::atomic<int> failed_charges{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "BlobReferenceMetadataCollector::CountUnchargedCharge",
+      [&](void*) { failed_charges.fetch_add(1, std::memory_order_relaxed); });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(Put("key", "blob_value"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+  ASSERT_OK(Put("key2", "blob_value2"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  // The collector ran and its charges failed, and each SST still has the
+  // exact reference metadata.
+  ASSERT_GT(failed_charges.load(std::memory_order_relaxed), 0);
+  TablePropertiesCollection properties;
+  ASSERT_OK(db_->GetPropertiesOfAllTables(&properties));
+  ASSERT_EQ(properties.size(), 2);
+  for (const auto& [file_name, table_properties] : properties) {
+    SCOPED_TRACE(file_name);
+    ASSERT_FALSE(table_properties->blob_reference_descriptor.empty());
+    BlobReferenceMetadataDescriptor descriptor;
+    ASSERT_OK(BlobReferenceMetadataDescriptor::DecodeFrom(
+        table_properties->blob_reference_descriptor, &descriptor));
+    EXPECT_EQ(descriptor.reference_count, 1);
+  }
+  // A read that tries to add a block to this full cache fails, so read
+  // without filling the cache.
+  ReadOptions read_options;
+  read_options.fill_cache = false;
+  std::string value;
+  ASSERT_OK(db_->Get(read_options, "key", &value));
+  ASSERT_EQ(value, "blob_value");
+  ASSERT_OK(db_->Get(read_options, "key2", &value));
+  ASSERT_EQ(value, "blob_value2");
 }
 
 TEST_F(DBBlobBasicTest, BlobFileChecksumInFileOptions) {
