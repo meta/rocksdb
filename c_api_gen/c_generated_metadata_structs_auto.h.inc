@@ -203,6 +203,14 @@ extern ROCKSDB_LIBRARY_API const char*
 rocksdb_table_properties_seqno_to_time_mapping(
     const rocksdb_table_properties_t* props, size_t* size);
 
+extern ROCKSDB_LIBRARY_API const char*
+rocksdb_table_properties_blob_reference_descriptor(
+    const rocksdb_table_properties_t* props, size_t* size);
+
+extern ROCKSDB_LIBRARY_API const char*
+rocksdb_table_properties_blob_reference_classification(
+    const rocksdb_table_properties_t* props, size_t* size);
+
 /* CompactionJobStats */
 
 extern ROCKSDB_LIBRARY_API uint64_t rocksdb_compaction_job_stats_elapsed_micros(
