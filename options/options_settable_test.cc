@@ -287,6 +287,8 @@ TEST_F(OptionsSettableTest, TablePropertiesAllFieldsSettable) {
        sizeof(std::string)},
       {offsetof(struct TableProperties, seqno_to_time_mapping),
        sizeof(std::string)},
+      {offsetof(struct TableProperties, blob_reference_descriptor),
+       sizeof(std::string)},
       {offsetof(struct TableProperties, user_collected_properties),
        sizeof(UserCollectedProperties)},
       {offsetof(struct TableProperties, readable_properties),
@@ -328,9 +330,10 @@ TEST_F(OptionsSettableTest, TablePropertiesAllFieldsSettable) {
       "merge_operator_name=;index_partitions=0;file_"
       "creation_time=0;raw_value_size=0;index_size=200;user_collected_"
       "properties={757365725F6B6579=757365725F76616C7565;};tail_start_offset=0;"
-      "seqno_to_time_mapping=;raw_key_size=0;slow_compression_estimated_data_"
-      "size=0;filter_size=0;orig_file_number=3;num_deletions=0;num_range_"
-      "deletions=0;format_version=0;comparator_name="
+      "seqno_to_time_mapping=;blob_reference_descriptor=;raw_key_size=0;"
+      "slow_compression_estimated_data_size=0;filter_size=0;"
+      "orig_file_number=3;num_deletions=0;num_range_deletions=0;"
+      "format_version=0;comparator_name="
       "636F6D70617261746F725F6E616D65;num_filter_entries=0;db_id="
       "64625F686F73745F6964;"
       "column_family_id=2147483647;fixed_key_len=0;fast_"
@@ -762,6 +765,8 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
       "read_triggered_compaction_threshold=0.5;"
       "sample_for_compression=0;"
       "enable_blob_files=true;"
+      "enable_blob_indirection=true;"
+      "pin_blob_relocation_location_blocks=true;"
       "enable_blob_direct_write=true;"
       "min_blob_size=256;"
       "blob_file_size=1000000;"
