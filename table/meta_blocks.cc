@@ -277,6 +277,10 @@ void PropertyBlockBuilder::AddTableProperty(const TableProperties& props) {
     Add(TablePropertiesNames::kSequenceNumberTimeMapping,
         props.seqno_to_time_mapping);
   }
+  if (!props.blob_reference_descriptor.empty()) {
+    Add(TablePropertiesNames::kBlobReferenceDescriptorProperty,
+        props.blob_reference_descriptor);
+  }
   if (props.key_largest_seqno != UINT64_MAX) {
     Add(TablePropertiesNames::kKeyLargestSeqno, props.key_largest_seqno);
   }
@@ -552,6 +556,8 @@ Status ParsePropertiesBlock(
       new_table_properties->compression_options = raw_val.ToString();
     } else if (key == TablePropertiesNames::kSequenceNumberTimeMapping) {
       new_table_properties->seqno_to_time_mapping = raw_val.ToString();
+    } else if (key == TablePropertiesNames::kBlobReferenceDescriptorProperty) {
+      new_table_properties->blob_reference_descriptor = raw_val.ToString();
     } else {
       // handle user-collected properties
       new_table_properties->user_collected_properties.insert(
