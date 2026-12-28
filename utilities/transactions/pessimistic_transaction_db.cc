@@ -250,6 +250,13 @@ Status TransactionDB::Open(
     const std::string& dbname,
     const std::vector<ColumnFamilyDescriptor>& column_families,
     std::vector<ColumnFamilyHandle*>* handles, TransactionDB** dbptr) {
+  if (db_options.fence_mode) {
+    // A transaction writes prepared or uncommitted data through the WAL and
+    // the memtables, which fence mode does not support (WAL off, and flushes
+    // follow the fences).
+    return Status::NotSupported(
+        "TransactionDB is incompatible with fence_mode");
+  }
   Status s;
   std::unique_ptr<DB> db;
   if (txn_db_options.write_policy == WRITE_COMMITTED &&
@@ -328,6 +335,7 @@ Status WrapAnotherDBInternal(
   assert(db != nullptr);
   assert(dbptr != nullptr);
   *dbptr = nullptr;
+  const bool fence_mode = db->GetDBOptions().fence_mode;
   std::unique_ptr<PessimisticTransactionDB> txn_db;
   // txn_db owns object pointed to by the raw db pointer.
   switch (txn_db_options.write_policy) {
@@ -343,6 +351,15 @@ Status WrapAnotherDBInternal(
     default:
       txn_db.reset(new WriteCommittedTxnDB(
           db, PessimisticTransactionDB::ValidateTxnDBOptions(txn_db_options)));
+  }
+  // See TransactionDB::Open(). Like an Initialize() failure below, txn_db
+  // deletes db when it goes out of scope.
+  if (fence_mode) {
+    for (auto* h : handles) {
+      delete h;
+    }
+    return Status::NotSupported(
+        "TransactionDB is incompatible with fence_mode");
   }
   txn_db->UpdateCFComparatorMap(handles);
   Status s = txn_db->Initialize(compaction_enabled_cf_indices, handles);

@@ -59,6 +59,7 @@
 //   Store per-table metadata (smallest, largest, largest-seq#, ...)
 //   in the table's meta section to speed up ScanTable.
 
+#include <algorithm>
 #include <cinttypes>
 
 #include "db/builder.h"
@@ -81,6 +82,7 @@
 #include "rocksdb/options.h"
 #include "rocksdb/write_buffer_manager.h"
 #include "table/unique_id_impl.h"
+#include "test_util/sync_point.h"
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -206,6 +208,9 @@ class Repairer {
       return status;
     }
     status = FindFiles();
+    if (status.ok()) {
+      status = CheckNoFenceToken();
+    }
     DBImpl* db_impl = nullptr;
     if (status.ok()) {
       // Discard older manifests and start a fresh one
@@ -340,6 +345,100 @@ class Repairer {
     }
     if (!found_file) {
       return Status::Corruption(dbname_, "repair found no files");
+    }
+    return Status::OK();
+  }
+
+  // Returns NotSupported if a MANIFEST holds a fence token
+  // (DBOptions::fence_mode). Repair writes a new MANIFEST without the token,
+  // which would silently end fence mode, and it can add data from WAL files
+  // outside any fence.
+  //
+  // I/O errors: with fence_mode set, a MANIFEST that cannot be opened or read
+  // returns that error, because the scan cannot tell whether the unread part
+  // holds a token. The error can be transient, so the user can retry. Without
+  // fence_mode, the scan skips such a MANIFEST, and repair goes on as it does
+  // for a DB that never used fence mode.
+  //
+  // FindFiles() searches only db_paths (and wal_dir), which may not include
+  // the DB directory, so the scan also lists the DB directory, where every
+  // MANIFEST is written. A listing error is handled like an open error. The
+  // archive step in Run() uses only manifests_.
+  Status CheckNoFenceToken() {
+    struct ManifestReporter : public log::Reader::Reporter {
+      std::shared_ptr<Logger> info_log;
+      std::string manifest;
+      bool keep_io_error = false;
+      // The first I/O error of the scan, kept only when keep_io_error is set.
+      Status io_error;
+      // The scan only looks for a token, so it logs the corrupt region and
+      // goes on. A token inside that region is not found. Repair handles a
+      // corrupt MANIFEST by archiving it. A read error (not Corruption) also
+      // ends the scan of this MANIFEST.
+      void Corruption(size_t bytes, const Status& s,
+                      uint64_t /*log_number*/ = kMaxSequenceNumber) override {
+        ROCKS_LOG_WARN(info_log,
+                       "Fence token scan of %s: skipping %" ROCKSDB_PRIszt
+                       " bytes; %s",
+                       manifest.c_str(), bytes, s.ToString().c_str());
+        if (keep_io_error && !s.IsCorruption() && io_error.ok()) {
+          io_error = s;
+        }
+      }
+    };
+    const bool fail_on_io_error = db_options_.fence_mode;
+    std::vector<std::string> to_scan = manifests_;
+    std::vector<std::string> db_dir_files;
+    Status list_status = env_->GetChildren(dbname_, &db_dir_files);
+    if (!list_status.ok()) {
+      if (fail_on_io_error) {
+        return list_status;
+      }
+      db_dir_files.clear();
+    }
+    for (const std::string& file : db_dir_files) {
+      uint64_t number = 0;
+      FileType type;
+      if (ParseFileName(file, &number, &type) && type == kDescriptorFile &&
+          std::find(to_scan.begin(), to_scan.end(), file) == to_scan.end()) {
+        to_scan.push_back(file);
+      }
+    }
+    const auto& fs = env_->GetFileSystem();
+    for (const std::string& manifest : to_scan) {
+      std::unique_ptr<SequentialFileReader> file_reader;
+      Status s = SequentialFileReader::Create(
+          fs, dbname_ + "/" + manifest,
+          fs->OptimizeForManifestRead(file_options_), &file_reader,
+          nullptr /* dbg */, nullptr /* rate limiter */);
+      TEST_SYNC_POINT_CALLBACK("Repairer::CheckNoFenceToken:AfterOpen", &s);
+      if (!s.ok()) {
+        if (fail_on_io_error) {
+          return s;
+        }
+        continue;
+      }
+      ManifestReporter reporter;
+      reporter.info_log = db_options_.info_log;
+      reporter.manifest = manifest;
+      reporter.keep_io_error = fail_on_io_error;
+      log::Reader reader(db_options_.info_log, std::move(file_reader),
+                         &reporter, true /* checksum */, 0 /* log_number */);
+      std::string scratch;
+      Slice record;
+      while (reader.ReadRecord(&record, &scratch)) {
+        VersionEdit edit;
+        if (edit.DecodeFrom(record).ok() && edit.HasFenceToken()) {
+          // io_error is still OK here, because a read error ends the scan.
+          reporter.io_error.PermitUncheckedError();
+          return Status::NotSupported(
+              "RepairDB does not support a DB whose MANIFEST holds a fence "
+              "token");
+        }
+      }
+      if (!reporter.io_error.ok()) {
+        return reporter.io_error;
+      }
     }
     return Status::OK();
   }

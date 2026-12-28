@@ -946,6 +946,52 @@ uint64_t rocksdb_options_get_follower_catchup_retry_wait_ms(
   return opt->rep.follower_catchup_retry_wait_ms;
 }
 
+void rocksdb_options_set_fence_mode(rocksdb_options_t* opt, unsigned char v) {
+  opt->rep.fence_mode = v;
+}
+
+unsigned char rocksdb_options_get_fence_mode(rocksdb_options_t* opt) {
+  return opt->rep.fence_mode;
+}
+
+void rocksdb_options_set_fence_publish_interval_sec(rocksdb_options_t* opt,
+                                                    uint64_t v) {
+  opt->rep.fence_publish_interval_sec = v;
+}
+
+uint64_t rocksdb_options_get_fence_publish_interval_sec(
+    rocksdb_options_t* opt) {
+  return opt->rep.fence_publish_interval_sec;
+}
+
+void rocksdb_options_set_reader_seqno_base(rocksdb_options_t* opt, uint64_t v) {
+  opt->rep.reader_seqno_base = v;
+}
+
+uint64_t rocksdb_options_get_reader_seqno_base(rocksdb_options_t* opt) {
+  return opt->rep.reader_seqno_base;
+}
+
+void rocksdb_options_set_tail_reader_memtable_budget_bytes(
+    rocksdb_options_t* opt, uint64_t v) {
+  opt->rep.tail_reader_memtable_budget_bytes = v;
+}
+
+uint64_t rocksdb_options_get_tail_reader_memtable_budget_bytes(
+    rocksdb_options_t* opt) {
+  return opt->rep.tail_reader_memtable_budget_bytes;
+}
+
+void rocksdb_options_set_tail_reader_max_immutable_memtables(
+    rocksdb_options_t* opt, int v) {
+  opt->rep.tail_reader_max_immutable_memtables = v;
+}
+
+int rocksdb_options_get_tail_reader_max_immutable_memtables(
+    rocksdb_options_t* opt) {
+  return opt->rep.tail_reader_max_immutable_memtables;
+}
+
 void rocksdb_options_set_metadata_write_temperature(rocksdb_options_t* opt,
                                                     int v) {
   opt->rep.metadata_write_temperature =
