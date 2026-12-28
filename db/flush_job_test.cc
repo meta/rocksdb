@@ -558,7 +558,8 @@ TEST_F(FlushJobTest, FlushMemtablesMultipleColumnFamilies) {
       nullptr /* imm_lists */, all_cfds, mems_list, versions_.get(),
       nullptr /* prep_tracker */, &mutex_, file_meta_ptrs,
       committed_flush_jobs_info, &job_context.memtables_to_free,
-      nullptr /* db_directory */, nullptr /* log_buffer */);
+      nullptr /* db_directory */, nullptr /* log_buffer */,
+      /*manifest_write_callback=*/{});
   ASSERT_OK(s);
 
   mutex_.Unlock();
