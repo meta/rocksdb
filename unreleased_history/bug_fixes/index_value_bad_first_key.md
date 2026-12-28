@@ -1,0 +1,1 @@
+Fixed out-of-bounds reads and writes when reading a corrupted SST file whose index entries carry a first key (`index_type = kBinarySearchWithFirstKey`) that is too short or does not decode. Such an entry is now reported as corruption, or ignored where index values are decoded lazily.

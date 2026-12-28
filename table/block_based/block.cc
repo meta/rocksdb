@@ -811,7 +811,7 @@ bool IndexBlockIter::ParseNextIndexKey() {
   if (ok) {
     if (value_delta_encoded_ || global_seqno_state_ != nullptr ||
         pad_min_timestamp_) {
-      DecodeCurrentValue(is_shared);
+      ok = DecodeCurrentValue(is_shared);
     }
   }
   return ok;
@@ -828,15 +828,23 @@ bool IndexBlockIter::ParseNextIndexKey() {
 // is_shared is false, which included the first entry in each restart point.
 // Otherwise, the format is delta-size = the size of current block - the size o
 // last block.
-void IndexBlockIter::DecodeCurrentValue(bool is_shared) {
+bool IndexBlockIter::DecodeCurrentValue(bool is_shared) {
   Slice v(value_.data(), data_ + restarts_ - value_.data());
   // Delta encoding is used if `shared` != 0.
   assert(!value_delta_encoded_ || value_.size() == 0);
-  Status decode_s __attribute__((__unused__)) = decoded_value_.DecodeFrom(
+  Status decode_s = decoded_value_.DecodeFrom(
       &v, have_first_key_,
       (value_delta_encoded_ && is_shared) ? &decoded_value_.handle : nullptr,
       value_delta_escape_);
-  assert(decode_s.ok());
+  // A persisted timestamp must fit in the first key too; DecodeFrom() cannot
+  // check that.
+  if (UNLIKELY(!decode_s.ok() ||
+               (have_first_key_ &&
+                decoded_value_.first_internal_key.size() <
+                    kNumInternalBytes + (pad_min_timestamp_ ? 0 : ts_sz_)))) {
+    CorruptionError();
+    return false;
+  }
   value_ = Slice(value_.data(), v.data() - value_.data());
   if (!values_section_ && value_delta_encoded_) {
     assert(entry_.data() + entry_.size() == value_.data());
@@ -871,6 +879,7 @@ void IndexBlockIter::DecodeCurrentValue(bool is_shared) {
                                    decoded_value_.first_internal_key, ts_sz_);
     decoded_value_.first_internal_key = first_internal_key_with_ts_;
   }
+  return true;
 }
 
 template <class TValue>

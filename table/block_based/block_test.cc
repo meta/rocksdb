@@ -2410,6 +2410,89 @@ TEST_P(BlockEntryCorruptionTest, InvalidRestartOffsets) {
   }
 }
 
+// An index value whose first key is too short for an internal key (or for
+// its persisted timestamp), or that does not decode, is corruption wherever
+// values are decoded eagerly: with a global sequence number, delta-encoded
+// values, or padded timestamps.
+TEST(BlockEntryCorruptionStandaloneTest, IndexValueWithBadFirstKey) {
+  struct Case {
+    std::string first_key;
+    bool truncated;
+    bool value_is_full;
+    SequenceNumber global_seqno;
+    bool with_ts;
+    bool ts_persisted;
+  };
+  const std::string ts(8, '\0');
+  const std::string footer_only = test::KeyStr("k1", 0, kTypeValue);
+  const Case cases[] = {
+      {"ab", false, true, 0, false, true},
+      {"", true, true, 0, false, true},
+      {"ab", false, false, kDisableGlobalSequenceNumber, false, true},
+      {"", true, false, kDisableGlobalSequenceNumber, false, true},
+      {"ab", false, true, kDisableGlobalSequenceNumber, true, false},
+      // Holds the footer but not the persisted timestamp.
+      {footer_only, false, true, 0, true, true},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE("first_key_size=" + std::to_string(c.first_key.size()) +
+                 " truncated=" + std::to_string(c.truncated) +
+                 " value_is_full=" + std::to_string(c.value_is_full) +
+                 " global_seqno=" + std::to_string(c.global_seqno) +
+                 " with_ts=" + std::to_string(c.with_ts) +
+                 " ts_persisted=" + std::to_string(c.ts_persisted));
+    std::string value = "\x80";
+    if (!c.truncated) {
+      value.clear();
+      IndexValue(BlockHandle(0, 100), c.first_key)
+          .EncodeTo(&value, true /* have_first_key */,
+                    nullptr /* previous_handle */);
+    }
+    BlockBuilder builder(
+        1 /* restart_interval */, true /* use_delta_encoding */,
+        !c.value_is_full /* use_value_delta_encoding */,
+        BlockBasedTableOptions::kDataBlockBinarySearch,
+        0 /* data_block_hash_table_util_ratio */, 0 /* ts_sz */,
+        false /* persist_udt */, false /* is_user_key */,
+        false /* use_separated_kv_storage */, nullptr /* statistics */,
+        -1.0 /* uniform_cv_threshold */, false /* use_common_prefix */);
+    builder.Add(test::KeyStr(c.with_ts && c.ts_persisted ? "key1" + ts : "key1",
+                             0, kTypeValue),
+                value);
+    Slice raw = builder.Finish();
+    BlockContents contents;
+    contents.data = raw;
+    Block block(std::move(contents), 0, nullptr, 1 /* restart_interval */);
+    std::unique_ptr<IndexBlockIter> iter(block.NewIndexIterator(
+        c.with_ts ? test::BytewiseComparatorWithU64TsWrapper()
+                  : BytewiseComparator(),
+        c.global_seqno, nullptr, nullptr, true /* total_order_seek */,
+        true /* have_first_key */, true /* key_includes_seq */, c.value_is_full,
+        true /* block_contents_pinned */, c.ts_persisted,
+        nullptr /* prefix_index */, BlockBasedTableOptions::kBinary,
+        false /* value_delta_escape */));
+    iter->SeekToFirst();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_EQ(iter->status().code(), Status::kCorruption);
+  }
+
+  // Full values without a global sequence number are decoded lazily, by
+  // value(), which cannot report a status; the decode itself must fail.
+  for (const std::string& value : {std::string("\x80"), std::string()}) {
+    std::string encoded = value;
+    if (encoded.empty()) {
+      IndexValue(BlockHandle(0, 100), Slice("ab"))
+          .EncodeTo(&encoded, true /* have_first_key */,
+                    nullptr /* previous_handle */);
+    }
+    IndexValue decoded;
+    Slice v = encoded;
+    ASSERT_EQ(decoded.DecodeFrom(&v, true /* have_first_key */, nullptr).code(),
+              Status::kCorruption);
+    ASSERT_TRUE(decoded.first_internal_key.empty());
+  }
+}
+
 TEST(BlockEntryCorruptionStandaloneTest, TruncatedEntryHeader) {
   for (size_t entry_size : {1U, 2U}) {
     SCOPED_TRACE("entry_size=" + std::to_string(entry_size));
