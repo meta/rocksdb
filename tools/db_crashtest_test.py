@@ -158,6 +158,9 @@ class DBCrashTestTest(unittest.TestCase):
         params = dict(base_params)
         params["db"] = self.test_tmpdir
         params["wbm_flush_policy"] = 0
+        # Fence mode is drawn once per series and turns off many flags; the
+        # tests that need it set it themselves.
+        params["fence_mode"] = 0
         if overrides:
             params.update(overrides)
         return params
@@ -909,6 +912,9 @@ class DBCrashTestTest(unittest.TestCase):
         )
         # In-place updates would disable the snapshots asserted below.
         db_crashtest.default_params["inplace_update_support"] = 0
+        # Fence mode turns off the batched test (test_batches_snapshots),
+        # which the assertion below compares with its drawn value.
+        db_crashtest.default_params["fence_mode"] = 0
 
         # Choose the blob overlay whenever it is consulted. The full external
         # table profile must bypass that random overlay.
@@ -1522,6 +1528,339 @@ class DBCrashTestTest(unittest.TestCase):
                 self.assertEqual(0, params["inplace_update_support"])
                 _, finalized = db_crashtest.gen_cmd(dict(params), [])
                 self.assertEqual(0, finalized["inplace_update_support"])
+
+    def test_fence_mode_stays_on_across_runs(self):
+        # The series draw is a value, not a lambda that each run draws again.
+        self.assertFalse(callable(self.load_db_crashtest().default_params["fence_mode"]))
+        for test_type in ("blackbox", "whitebox"):
+            with self.subTest(test_type=test_type):
+                db_crashtest = self.load_db_crashtest()
+                db_crashtest.default_params["fence_mode"] = 1
+                db_crashtest.default_params["inplace_update_support"] = 0
+                args = self.build_mode_args(test_type=test_type)
+                params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+                self.assertEqual(1, params["fence_mode"])
+                # Flags drawn per run that fence mode cannot use are turned off
+                # in every run, and the rules for runs without the WAL see the
+                # WAL off. test_batches_snapshots = 1 would turn some of them
+                # off on its own, so keep it off.
+                params.update(
+                    {
+                        "disable_wal": 0,
+                        "file_scope_wal_write_faults": 1,
+                        "metadata_write_fault_one_in": 128,
+                        "write_fault_one_in": 128,
+                        "enable_compaction_filter": 1,
+                        "use_txn": 1,
+                        "test_batches_snapshots": 0,
+                        "min_write_buffer_number_to_merge": 2,
+                        "compaction_style": 2,
+                    }
+                )
+                for _ in range(10):
+                    _, finalized = db_crashtest.gen_cmd(dict(params), [])
+                    self.assertEqual(1, finalized["fence_mode"])
+                    # Every fence run seals.
+                    self.assertIn(finalized["fence_one_in"], (10000, 100000))
+                    self.assertEqual(1, finalized["disable_wal"])
+                    self.assertEqual(1, finalized["atomic_flush"])
+                    self.assertEqual(0, finalized["file_scope_wal_write_faults"])
+                    self.assertEqual(0, finalized["metadata_write_fault_one_in"])
+                    self.assertEqual(0, finalized["write_fault_one_in"])
+                    self.assertEqual(0, finalized["enable_compaction_filter"])
+                    self.assertEqual(0, finalized["use_txn"])
+                    self.assertEqual(1, finalized["min_write_buffer_number_to_merge"])
+                    self.assertEqual(0, finalized["compaction_style"])
+
+    def test_fence_series_turns_off_batched_test(self):
+        # A drawn test_batches_snapshots = 1 would turn off the read faults of
+        # every fence run; the series rule turns it off first.
+        db_crashtest = self.load_db_crashtest()
+        db_crashtest.default_params["fence_mode"] = 1
+        db_crashtest.default_params["inplace_update_support"] = 0
+        db_crashtest.default_params["test_batches_snapshots"] = 1
+        args = self.build_mode_args(test_type="blackbox")
+        params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+        self.assertEqual(1, params["fence_mode"])
+        self.assertEqual(0, params["test_batches_snapshots"])
+        params.update({"read_fault_one_in": 1000, "use_multiscan": 0})
+        # A release build (DEBUG_LEVEL=0) turns read faults off on its own.
+        with mock.patch.object(db_crashtest, "is_release_mode", return_value=False):
+            _, finalized = db_crashtest.gen_cmd(dict(params), [])
+        self.assertEqual(1000, finalized["read_fault_one_in"])
+
+    def test_fence_series_keeps_rare_fence_step_ingestion(self):
+        # Fence runs keep ingestion (as fence-step ingestion) although the WAL
+        # is off, but rarely, with a small expected state and without atomic
+        # replace or blob files. Runs without fence mode and the WAL still turn
+        # it off.
+        for fence_mode in (1, 0):
+            with self.subTest(fence_mode=fence_mode):
+                db_crashtest = self.load_db_crashtest()
+                db_crashtest.default_params["fence_mode"] = fence_mode
+                db_crashtest.default_params["inplace_update_support"] = 0
+                args = self.build_mode_args(test_type="blackbox")
+                params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+                params.update(
+                    {
+                        "disable_wal": 1,
+                        "ingest_external_file_one_in": 1000,
+                        "ingest_external_file_atomic_replace_one_in": 10,
+                        "ingest_external_file_with_embedded_blobs": 1,
+                        "max_key": 25000000,
+                        "test_batches_snapshots": 0,
+                        "test_cf_consistency": 0,
+                        # Later rules also turn these flags off with multiscan
+                        # or with format_version < 7; pin both, so that the
+                        # checks below see only the fence rule.
+                        "use_multiscan": 0,
+                        "format_version": 7,
+                    }
+                )
+                if fence_mode == 1:
+                    # A later rule keeps atomic replace only with universal
+                    # compaction; the fence rule must turn it off there too.
+                    params["compaction_style"] = 1
+                _, finalized = db_crashtest.gen_cmd(dict(params), [])
+                if fence_mode == 1:
+                    self.assertEqual(
+                        100000, finalized["ingest_external_file_one_in"]
+                    )
+                    self.assertEqual(100000, finalized["max_key"])
+                    self.assertEqual(
+                        0, finalized["ingest_external_file_atomic_replace_one_in"]
+                    )
+                    self.assertEqual(
+                        0, finalized["ingest_external_file_with_embedded_blobs"]
+                    )
+                elif (
+                    finalized.get("disable_wal") == 1
+                    or finalized.get("sync_fault_injection") == 1
+                    or finalized.get("manual_wal_flush_one_in", 0) > 0
+                ):
+                    # The rule applies only to runs that can lose unsynced
+                    # data; with disable_wal = 1 above, every run here is one.
+                    self.assertEqual(0, finalized["ingest_external_file_one_in"])
+
+    def test_fence_series_avoids_single_level_universal_marked_files(self):
+        # Base bug: with universal compaction and num_levels = 1, a marked
+        # file that holds only a range tombstone blocks compaction. Fence runs
+        # turn off what marks such files there, and keep it otherwise.
+        for num_levels in (1, 7):
+            with self.subTest(num_levels=num_levels):
+                db_crashtest = self.load_db_crashtest()
+                db_crashtest.default_params["fence_mode"] = 1
+                db_crashtest.default_params["inplace_update_support"] = 0
+                args = self.build_mode_args(test_type="blackbox")
+                params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+                params.update(
+                    {
+                        "compaction_style": 1,
+                        "num_levels": num_levels,
+                        "mark_for_compaction_one_file_in": 10,
+                        "test_ingest_standalone_range_deletion_one_in": 10,
+                        # A later rule turns the range deletion flag off with
+                        # multiscan; turn multiscan off, so that the check
+                        # below sees only the fence rule.
+                        "use_multiscan": 0,
+                    }
+                )
+                _, finalized = db_crashtest.gen_cmd(dict(params), [])
+                for flag in (
+                    "mark_for_compaction_one_file_in",
+                    "test_ingest_standalone_range_deletion_one_in",
+                ):
+                    self.assertEqual(
+                        0 if num_levels == 1 else 10, finalized[flag], flag
+                    )
+
+    def test_unparsed_args_turn_drawn_fence_mode_off(self):
+        # For example, crash jobs that run on a remote file system pass
+        # --env_uri, which db_crashtest.py does not parse.
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                db_crashtest = self.load_db_crashtest()
+                db_crashtest.default_params["fence_mode"] = 1
+                db_crashtest.default_params["inplace_update_support"] = 0
+                overrides = {"fence_mode": 1} if explicit else {}
+                args = self.build_mode_args(test_type="blackbox", **overrides)
+                params = self.gen_inplace_update_cmd_params(
+                    db_crashtest, args, ["--env_uri=x"]
+                )
+                self.assertEqual(1 if explicit else 0, params["fence_mode"])
+
+    def test_drawn_inplace_update_support_turns_drawn_fence_mode_off(self):
+        db_crashtest = self.load_db_crashtest()
+        db_crashtest.default_params["fence_mode"] = 1
+        db_crashtest.default_params["inplace_update_support"] = 1
+        args = self.build_mode_args(test_type="blackbox")
+        params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+        self.assertEqual(0, params["fence_mode"])
+        self.assertEqual(1, params["inplace_update_support"])
+
+    def test_tail_reader_raises_manifest_space_amp_for_small_manifests(self):
+        # With a small MANIFEST and amp 0, almost every writer MANIFEST write
+        # would start a new MANIFEST, and the reader could miss most tokens.
+        cases = ((2048, 0, 100), (2048, 1000, 1000), (1 << 30, 0, 0))
+        for size, amp, want in cases:
+            with self.subTest(size=size, amp=amp):
+                db_crashtest = self.load_db_crashtest()
+                db_crashtest.default_params["fence_mode"] = 1
+                db_crashtest.default_params["inplace_update_support"] = 0
+                args = self.build_mode_args(test_type="blackbox")
+                params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+                params.update(
+                    {
+                        "tail_reader": 1,
+                        "max_manifest_file_size": size,
+                        "max_manifest_space_amp_pct": amp,
+                    }
+                )
+                _, finalized = db_crashtest.gen_cmd(dict(params), [])
+                self.assertEqual(1, finalized["tail_reader"])
+                self.assertEqual(want, finalized["max_manifest_space_amp_pct"])
+
+    def test_tail_reader_stays_on_with_explicit_batched_test(self):
+        # A fence series runs the batched test only with an explicit
+        # --test_batches_snapshots=1. Every fence run has the WAL off, which
+        # turns the batched test off, so such a series still runs the tail
+        # reader.
+        db_crashtest = self.load_db_crashtest()
+        db_crashtest.default_params["fence_mode"] = 1
+        db_crashtest.default_params["inplace_update_support"] = 0
+        args = self.build_mode_args(
+            test_type="blackbox", test_batches_snapshots=1, tail_reader=1
+        )
+        params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+        _, finalized = db_crashtest.gen_cmd(dict(params), [])
+        self.assertEqual(1, finalized["fence_mode"])
+        self.assertEqual(0, finalized["test_batches_snapshots"])
+        self.assertEqual(1, finalized["tail_reader"])
+
+    def test_tail_reader_turns_off_with_fence_one_in_zero(self):
+        # db_stress refuses the tail reader when fence_one_in is 0 (the writer
+        # then seals only at fence-step ingestions), so a fence series with
+        # an explicit --fence_one_in=0 runs without it.
+        for fence_one_in, want in ((0, 0), (10000, 1)):
+            with self.subTest(fence_one_in=fence_one_in):
+                db_crashtest = self.load_db_crashtest()
+                db_crashtest.default_params["fence_mode"] = 1
+                db_crashtest.default_params["inplace_update_support"] = 0
+                args = self.build_mode_args(
+                    test_type="blackbox", fence_one_in=fence_one_in, tail_reader=1
+                )
+                params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+                _, finalized = db_crashtest.gen_cmd(dict(params), [])
+                self.assertEqual(1, finalized["fence_mode"])
+                self.assertEqual(fence_one_in, finalized["fence_one_in"])
+                self.assertEqual(want, finalized["tail_reader"])
+
+    def test_dedicated_profiles_turn_fence_mode_off(self):
+        # Without build_params(), which pins fence_mode = 0.
+        cases = (
+            ("blackbox", {"cf_lifecycle": True}, "clear_column_family_one_in"),
+            ("blackbox", {"test_best_efforts_recovery": True}, "best_efforts_recovery"),
+            ("blackbox", {"enable_ts": True}, "user_timestamp_size"),
+            ("whitebox", {"enable_ts": True}, "user_timestamp_size"),
+        )
+        for test_type, overrides, kept_flag in cases:
+            with self.subTest(test_type=test_type, overrides=overrides):
+                db_crashtest = self.load_db_crashtest()
+                db_crashtest.default_params["fence_mode"] = 1
+                db_crashtest.default_params["inplace_update_support"] = 0
+                args = self.build_mode_args(test_type=test_type, **overrides)
+                params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+                self.assertEqual(0, params["fence_mode"])
+                _, finalized = db_crashtest.gen_cmd(dict(params), [])
+                self.assertEqual(0, finalized["fence_mode"])
+                self.assertNotEqual(0, finalized[kept_flag])
+
+    # The 10% blob overlay draws from BLOB_DRAW, and the 5% file-scope draw
+    # from FILE_SCOPE_DRAW.
+    BLOB_DRAW = [0] * 9 + [1]
+    FILE_SCOPE_DRAW = [0] * 19 + [1]
+
+    @staticmethod
+    def fire_draws(*draws):
+        """Returns a random.choice() replacement under which only the named
+        draws fire."""
+
+        def choose(values):
+            return 1 if values in draws else values[0]
+
+        return choose
+
+    def gen_params_with_draws(self, test_type, draws, **overrides):
+        db_crashtest = self.load_db_crashtest()
+        db_crashtest.default_params["inplace_update_support"] = 0
+        # test_batches_snapshots = 1 skips the file-scope draw.
+        db_crashtest.default_params["test_batches_snapshots"] = 0
+        if "fence_mode" not in overrides:
+            db_crashtest.default_params["fence_mode"] = 1
+        args = self.build_mode_args(test_type=test_type, **overrides)
+        with mock.patch.object(
+            db_crashtest.random, "choice", side_effect=self.fire_draws(*draws)
+        ):
+            return db_crashtest.gen_cmd_params(args)
+
+    def test_random_blob_draw_turns_fence_mode_off(self):
+        for test_type in ("blackbox", "whitebox"):
+            with self.subTest(test_type=test_type):
+                params = self.gen_params_with_draws(test_type, [self.BLOB_DRAW])
+                self.assertEqual(0, params["fence_mode"])
+                # The blob overlay was applied (its values are lambdas).
+                self.assertIn("enable_blob_files", params)
+
+    def test_random_file_scope_draw_turns_fence_mode_off(self):
+        for test_type in ("blackbox", "whitebox"):
+            with self.subTest(test_type=test_type):
+                params = self.gen_params_with_draws(
+                    test_type, [self.FILE_SCOPE_DRAW]
+                )
+                self.assertEqual(0, params["fence_mode"])
+                self.assertEqual(1, params["file_scope_wal_write_faults"])
+
+    def test_explicit_fence_mode_wins_over_random_draws(self):
+        for draw in (self.BLOB_DRAW, self.FILE_SCOPE_DRAW):
+            with self.subTest(draw=len(draw)):
+                params = self.gen_params_with_draws(
+                    "blackbox", [draw], fence_mode=1
+                )
+                self.assertEqual(1, params["fence_mode"])
+                self.assertNotIn("enable_blob_files", params)
+                self.assertEqual(0, params.get("file_scope_wal_write_faults", 0))
+
+    def test_explicit_fence_mode_wins_over_drawn_inplace_update_support(self):
+        db_crashtest = self.load_db_crashtest()
+        db_crashtest.default_params["inplace_update_support"] = 1
+        args = self.build_mode_args(test_type="whitebox", fence_mode=1)
+        params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+        self.assertEqual(1, params["fence_mode"])
+        self.assertEqual(0, params["inplace_update_support"])
+
+    def test_explicit_fence_mode_with_conflicting_profile_fails(self):
+        for overrides in ({"cf_lifecycle": True}, {"use_txn": 1}):
+            with self.subTest(overrides=overrides):
+                db_crashtest = self.load_db_crashtest()
+                db_crashtest.default_params["inplace_update_support"] = 0
+                args = self.build_mode_args(
+                    test_type="blackbox", fence_mode=1, **overrides
+                )
+                with self.assertRaises(SystemExit):
+                    self.gen_inplace_update_cmd_params(db_crashtest, args)
+
+    def test_explicit_incompatible_flag_disables_fence_mode(self):
+        for overrides in ({"use_txn": 1}, {"disable_wal": 0}, {"txn": True}):
+            with self.subTest(overrides=overrides):
+                db_crashtest = self.load_db_crashtest()
+                db_crashtest.default_params["fence_mode"] = 1
+                db_crashtest.default_params["inplace_update_support"] = 0
+                args = self.build_mode_args(test_type="blackbox", **overrides)
+                params = self.gen_inplace_update_cmd_params(db_crashtest, args)
+                self.assertEqual(0, params["fence_mode"])
+                _, finalized = db_crashtest.gen_cmd(dict(params), [])
+                self.assertEqual(0, finalized["fence_mode"])
+                self.assertEqual(0, finalized["fence_one_in"])
 
     def test_explicit_compatible_flag_keeps_inplace_update_support(self):
         db_crashtest = self.load_db_crashtest()
@@ -2541,7 +2880,7 @@ class DBCrashTestTest(unittest.TestCase):
         db_crashtest.execute_cmd = fake_execute_cmd
         db_crashtest.print_fault_injection_log = lambda pid: None
         db_crashtest.cleanup_after_success = (
-            lambda finalized_params, unknown_args: cleanups.append(
+            lambda finalized_params, unknown_args, tail_reader=0: cleanups.append(
                 finalized_params["db"]
             )
         )
@@ -2586,7 +2925,9 @@ class DBCrashTestTest(unittest.TestCase):
 
         db_crashtest.execute_cmd = fake_execute_cmd
         db_crashtest.print_fault_injection_log = lambda pid: None
-        db_crashtest.cleanup_after_success = lambda finalized_params, unknown_args: None
+        db_crashtest.cleanup_after_success = (
+            lambda finalized_params, unknown_args, tail_reader=0: None
+        )
 
         db_crashtest.liveness_main(self.build_mode_args(duration=17), [])
 
@@ -2706,8 +3047,15 @@ class DBCrashTestTest(unittest.TestCase):
             "--remote_env_tenant=tenant1",
             "--logtostderr=false",
         ]
+        # --tail_reader=0 keeps the drawn tail reader out of the cleanup command
+        # (cleanup_after_success() adds --tail_reader=1 when it can be drawn).
         db_crashtest = self.load_db_crashtest(
-            ["liveness", "--duration=17", "--stress_cmd=/bin/db_stress"]
+            [
+                "liveness",
+                "--duration=17",
+                "--stress_cmd=/bin/db_stress",
+                "--tail_reader=0",
+            ]
             + stress_args
         )
         self.register_expected_values_dir_cleanup(db_crashtest)
@@ -2835,6 +3183,27 @@ class DBCrashTestTest(unittest.TestCase):
 
         printed = output.getvalue().split("Running DB cleanup command - ", 1)[1]
         self.assertEqual(cleanup_call.call_args.args[0], shlex.split(printed))
+
+    def test_cleanup_passes_tail_reader_only_when_on(self):
+        # db_stress deletes <db>_tail_reader only with --tail_reader, so the
+        # cleanup of a run with the reader must pass the flag, and the cleanup
+        # of any other run must not.
+        db_crashtest = self.load_db_crashtest()
+        db_crashtest.stress_cmd = "/bin/db_stress"
+        for tail_reader, expected in ((0, False), (1, True)):
+            with self.subTest(tail_reader=tail_reader):
+                with mock.patch.object(
+                    db_crashtest.subprocess,
+                    "call",
+                    return_value=0,
+                ) as cleanup_call:
+                    db_crashtest.cleanup_after_success(
+                        {"db": "/db"}, [], tail_reader=tail_reader
+                    )
+                self.assertEqual(
+                    expected,
+                    "--tail_reader=1" in cleanup_call.call_args.args[0],
+                )
 
     def test_liveness_can_target_transaction_lock_manager(self):
         db_crashtest = self.load_db_crashtest()

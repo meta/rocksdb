@@ -31,6 +31,7 @@
 #include "db_stress_tool/db_stress_stat.h"
 #include "monitoring/thread_status_util.h"
 #include "rocksdb/utilities/transaction_db.h"
+#include "util/defer.h"
 #include "utilities/fault_injection_fs.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -2187,6 +2188,14 @@ class NonBatchedOpsStressTest : public StressTest {
     int rand_column_family = rand_column_families[0];
     std::string write_ts;
 
+    // The stream lock comes before the key lock (see
+    // SharedState::GetStreamLock()); with a tail reader, the same write goes
+    // to the reader afterwards under it. After a failed fence step that took
+    // sequence numbers, no write may take one (see FenceStepAfterFailure()).
+    std::unique_ptr<StreamReadLock> stream_lock = MaybeStreamReadLock(thread);
+    if (stream_lock != nullptr && thread->shared->ShouldStopTest()) {
+      return Status::OK();
+    }
     std::unique_ptr<MutexLock> lock(
         new MutexLock(shared->GetMutexForKey(rand_column_family, rand_key)));
     while (!shared->AllowsOverwrite(rand_key) &&
@@ -2264,6 +2273,9 @@ class NonBatchedOpsStressTest : public StressTest {
         !(FLAGS_enable_blob_direct_write && thread->rand.OneIn(2));
 
     uint64_t wait_for_recover_start_time = 0;
+    // The same write for the tail reader (MirrorToTailReader()). It is built
+    // only with the reader, so that runs without it build no closure.
+    std::function<Status(DB*, ColumnFamilyHandle*)> mirror;
     do {
       // In order to commit the expected state for the initial write failed with
       // injected retryable error and successful WAL write, retry the write
@@ -2281,6 +2293,12 @@ class NonBatchedOpsStressTest : public StressTest {
           } else {
             s = db_->PutEntity(write_opts, cfh, k,
                                GenerateWideColumns(value_base, v));
+            if (tail_reader_) {
+              mirror = [&](DB* r, ColumnFamilyHandle* rcfh) {
+                return r->PutEntity(write_opts, rcfh, k,
+                                    GenerateWideColumns(value_base, v));
+              };
+            }
           }
         } else {
           s = ExecuteTransaction(write_opts, thread, [&](Transaction& txn) {
@@ -2309,6 +2327,11 @@ class NonBatchedOpsStressTest : public StressTest {
               }
             } else {
               s = db_->Merge(write_opts, cfh, k, v);
+              if (tail_reader_) {
+                mirror = [&](DB* r, ColumnFamilyHandle* rcfh) {
+                  return r->Merge(write_opts, rcfh, k, v);
+                };
+              }
             }
           } else {
             s = db_->Merge(write_opts, cfh, k, write_ts, v);
@@ -2331,6 +2354,11 @@ class NonBatchedOpsStressTest : public StressTest {
               }
             } else {
               s = db_->Put(write_opts, cfh, k, v);
+              if (tail_reader_) {
+                mirror = [&](DB* r, ColumnFamilyHandle* rcfh) {
+                  return r->Put(write_opts, rcfh, k, v);
+                };
+              }
             }
           } else {
             s = db_->Put(write_opts, cfh, k, write_ts, v);
@@ -2348,6 +2376,9 @@ class NonBatchedOpsStressTest : public StressTest {
 
     } while (!s.ok() && IsErrorInjectedAndRetryable(s) &&
              initial_wal_write_may_succeed);
+    if (s.ok() && tail_reader_) {
+      MirrorToTailReader(thread, mirror, rand_column_family, rand_key);
+    }
 
     if (IsExpectedTxnError(s)) {
       pending_expected_value.Rollback();
@@ -2395,6 +2426,12 @@ class NonBatchedOpsStressTest : public StressTest {
                     const std::vector<int64_t>& rand_keys) override {
     int64_t rand_key = rand_keys[0];
     int rand_column_family = rand_column_families[0];
+    std::function<Status(DB*, ColumnFamilyHandle*)> mirror;
+    // The stream lock comes first, as in TestPut().
+    std::unique_ptr<StreamReadLock> stream_lock = MaybeStreamReadLock(thread);
+    if (stream_lock != nullptr && thread->shared->ShouldStopTest()) {
+      return Status::OK();
+    }
     auto shared = thread->shared;
 
     std::unique_ptr<MutexLock> lock(
@@ -2445,6 +2482,11 @@ class NonBatchedOpsStressTest : public StressTest {
               }
             } else {
               s = db_->Delete(write_opts, cfh, key);
+              if (tail_reader_) {
+                mirror = [&](DB* r, ColumnFamilyHandle* rcfh) {
+                  return r->Delete(write_opts, rcfh, key);
+                };
+              }
             }
           } else {
             s = db_->Delete(write_opts, cfh, key, write_ts);
@@ -2460,6 +2502,9 @@ class NonBatchedOpsStressTest : public StressTest {
             &wait_for_recover_start_time, commit_bypass_memtable);
       } while (!s.ok() && IsErrorInjectedAndRetryable(s) &&
                initial_wal_write_may_succeed);
+      if (s.ok() && tail_reader_) {
+        MirrorToTailReader(thread, mirror, rand_column_family, rand_key);
+      }
 
       if (IsExpectedTxnError(s)) {
         pending_expected_value.Rollback();
@@ -2521,6 +2566,11 @@ class NonBatchedOpsStressTest : public StressTest {
               }
             } else {
               s = db_->SingleDelete(write_opts, cfh, key);
+              if (tail_reader_) {
+                mirror = [&](DB* r, ColumnFamilyHandle* rcfh) {
+                  return r->SingleDelete(write_opts, rcfh, key);
+                };
+              }
             }
           } else {
             s = db_->SingleDelete(write_opts, cfh, key, write_ts);
@@ -2536,6 +2586,9 @@ class NonBatchedOpsStressTest : public StressTest {
             &wait_for_recover_start_time, commit_bypass_memtable);
       } while (!s.ok() && IsErrorInjectedAndRetryable(s) &&
                initial_wal_write_may_succeed);
+      if (s.ok() && tail_reader_) {
+        MirrorToTailReader(thread, mirror, rand_column_family, rand_key);
+      }
 
       if (IsExpectedTxnError(s)) {
         pending_expected_value.Rollback();
@@ -2586,6 +2639,12 @@ class NonBatchedOpsStressTest : public StressTest {
     // overwrites.
     int64_t rand_key = rand_keys[0];
     int rand_column_family = rand_column_families[0];
+    std::function<Status(DB*, ColumnFamilyHandle*)> mirror;
+    // The stream lock comes first, as in TestPut().
+    std::unique_ptr<StreamReadLock> stream_lock = MaybeStreamReadLock(thread);
+    if (stream_lock != nullptr && thread->shared->ShouldStopTest()) {
+      return Status::OK();
+    }
     auto shared = thread->shared;
     int64_t max_key = shared->GetMaxKey();
     if (rand_key > max_key - FLAGS_range_deletion_width) {
@@ -2630,12 +2689,21 @@ class NonBatchedOpsStressTest : public StressTest {
         s = db_->DeleteRange(write_opts, cfh, key, end_key, write_ts);
       } else {
         s = db_->DeleteRange(write_opts, cfh, key, end_key);
+        if (tail_reader_) {
+          mirror = [&](DB* r, ColumnFamilyHandle* rcfh) {
+            return r->DeleteRange(write_opts, rcfh, key, end_key);
+          };
+        }
       }
       UpdateIfInitialWriteFails(raw_env, s, &initial_write_s,
                                 &initial_wal_write_may_succeed,
                                 &wait_for_recover_start_time);
     } while (!s.ok() && IsErrorInjectedAndRetryable(s) &&
              initial_wal_write_may_succeed);
+    if (s.ok() && tail_reader_) {
+      // A range delete changes no single key to read back.
+      MirrorToTailReader(thread, mirror, rand_column_family, /*key=*/-1);
+    }
 
     if (!s.ok()) {
       for (PendingExpectedValue& pending_expected_value :
@@ -2697,10 +2765,52 @@ class NonBatchedOpsStressTest : public StressTest {
         !test_standalone_range_deletion &&
         thread->rand.OneInOpt(FLAGS_ingest_external_file_use_file_info_one_in);
 
+    SharedState* shared = thread->shared;
+    // Fence mode: the ingestion is a fence step at B right after a seal of A
+    // (IngestExternalFileOptions::fence_token). The fence mutex orders it with
+    // other seals. The write side of the stream lock keeps every write and read
+    // of the worker threads out from the start of the ingestion (file creation,
+    // preparation, the seal of A and its flush, the commit) until this function
+    // returns: the new expected state is saved and, with a tail reader, the
+    // bulk install is checked (FenceStepAfterCommit()).
+    // SharedState::GetStreamLock() describes the lock, its wait limit and the
+    // lock order. The marker protocol is described at FenceIngestMarker.
+    std::unique_ptr<MutexLock> fence_lock;
+    std::unique_ptr<StreamWriteLock> stream_lock;
+    FenceStep fence;
+    std::optional<Defer> log_attempt;
+    if (FLAGS_fence_mode) {
+      fence_lock.reset(new MutexLock(shared->GetFenceMutex()));
+      fence.attempt = shared->FenceIngestionAttempts()->fetch_add(
+                          1, std::memory_order_relaxed) +
+                      1;
+      if (!LockStreamForFenceStep(thread, &fence.lock_wait_micros)) {
+        // Nothing has changed yet: this thread took no fence ordinal, wrote no
+        // marker, took no key lock, changed no expected value and made no DB
+        // call. So the write trace, the DB and the expected state are as
+        // before, and the next seal or ingestion takes the same ordinal.
+        shared->FenceIngestionSkips()->fetch_add(1, std::memory_order_relaxed);
+        LogFenceIngestionAttempt(&fence,
+                                 "skipped, the stream lock wait timed out");
+        return;
+      }
+      stream_lock.reset(new StreamWriteLock(shared->GetStreamLock()));
+      // Every other end of the attempt prints its own line.
+      log_attempt.emplace([this, &fence]() {
+        if (!fence.logged) {
+          LogFenceIngestionAttempt(&fence, "ended before its seal");
+        }
+      });
+      // After a failed fence step that took sequence numbers, no write may
+      // take one (see FenceStepAfterFailure()).
+      if (shared->ShouldStopTest()) {
+        return;
+      }
+      fence.a = NextFenceOrdinal(thread);
+      fence.b = fence.a + 1;
+    }
     Status s;
     std::ostringstream ingest_options_oss;
-
-    SharedState* shared = thread->shared;
     int column_family = rand_column_families[0];
     int64_t key_base = rand_keys[0];
     int64_t key_limit = std::min(shared->GetMaxKey(),
@@ -2924,6 +3034,10 @@ class NonBatchedOpsStressTest : public StressTest {
         ingest_options.snapshot_consistency = false;
         ingest_options.allow_global_seqno = true;
       }
+      if (FLAGS_fence_mode) {
+        ingest_options.fence_token =
+            FenceToken{fence.b, "i" + std::to_string(fence.b)};
+      }
       const bool use_prepare_commit = thread->rand.OneInOpt(
           FLAGS_ingest_external_file_prepare_commit_one_in);
       const bool use_separate_prepare_calls =
@@ -2965,6 +3079,15 @@ class NonBatchedOpsStressTest : public StressTest {
         }
       }
       bool attempted_atomic_replace = false;
+      // Fence mode: no injected read error on this thread from the
+      // preparation through the commit. A read error there (for example, when
+      // LogAndApply() opens the new tables) fails the ingestion after it took
+      // sequence numbers that only the memory holds, so the expected state
+      // could not be saved at them (see FenceStepAfterFailure()).
+      std::optional<ScopedReadErrorInjectionOff> fence_no_read_faults;
+      if (FLAGS_fence_mode) {
+        fence_no_read_faults.emplace(db_fault_injection_fs_.get());
+      }
       if (use_prepare_commit) {
         std::vector<std::unique_ptr<FileIngestionHandle>> handles;
         handles.reserve(use_separate_prepare_calls ? external_files.size() : 1);
@@ -3005,12 +3128,22 @@ class NonBatchedOpsStressTest : public StressTest {
             }
             dropped_without_commit = true;
           } else {
-            s = db_->CommitFileIngestionHandles(std::move(handles));
+            s = FenceStepBeforeIngest(thread, column_family, keys,
+                                      pending_expected_values,
+                                      external_files.size(), &fence);
+            if (s.ok()) {
+              s = db_->CommitFileIngestionHandles(std::move(handles));
+            }
           }
         }
       } else {
         attempted_atomic_replace = test_atomic_replace_range;
-        s = db_->IngestExternalFiles({arg});
+        s = FenceStepBeforeIngest(thread, column_family, keys,
+                                  pending_expected_values,
+                                  external_files.size(), &fence);
+        if (s.ok()) {
+          s = db_->IngestExternalFiles({arg});
+        }
       }
       if (attempted_atomic_replace && !s.ok() &&
           IsRetryableAtomicReplaceError(s)) {
@@ -3023,6 +3156,7 @@ class NonBatchedOpsStressTest : public StressTest {
            pending_expected_values) {
         pending_expected_value.Rollback();
       }
+      FenceStepAfterFailure(thread, s, &fence);
 
       if (!s.ok() && !retryable_atomic_replace_error &&
           !IsErrorInjectedAndRetryable(s)) {
@@ -3038,6 +3172,7 @@ class NonBatchedOpsStressTest : public StressTest {
            pending_expected_values) {
         pending_expected_value.Commit();
       }
+      FenceStepAfterCommit(thread, &fence);
     }
   }
 

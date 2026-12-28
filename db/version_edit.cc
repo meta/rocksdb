@@ -223,7 +223,7 @@ bool VersionEdit::ShouldEmitPerColumnFamilyRecoveryEdit(
          IsColumnFamilyManipulation() || IsInAtomicGroup() ||
          HasFullHistoryTsLow() || HasPersistUserDefinedTimestamps() ||
          HasSubcompactionProgress() || HasCommittedOptionsFileNumber() ||
-         HasDroppedBlobFiles();
+         HasDroppedBlobFiles() || HasFenceToken();
 }
 
 bool VersionEdit::EncodeTo(std::string* dst,
@@ -358,6 +358,12 @@ bool VersionEdit::EncodeTo(std::string* dst,
     std::string encoded;
     PutVarint64(&encoded, committed_options_file_number_);
     PutLengthPrefixedSlice(dst, encoded);
+  }
+
+  if (has_fence_token_) {
+    PutVarint32(dst, kFenceToken);
+    PutVarint64(dst, fence_ordinal_);
+    PutLengthPrefixedSlice(dst, fence_payload_);
   }
 
   for (const uint64_t blob_file_number : dropped_blob_files_) {
@@ -1050,6 +1056,17 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
         break;
       }
 
+      case kFenceToken: {
+        if (GetVarint64(&input, &fence_ordinal_) &&
+            GetLengthPrefixedSlice(&input, &str)) {
+          has_fence_token_ = true;
+          fence_payload_ = str.ToString();
+        } else {
+          msg = "fence token";
+        }
+        break;
+      }
+
       case kCommittedOptionsFileNumber: {
         Slice encoded;
         if (GetLengthPrefixedSlice(&input, &encoded) &&
@@ -1265,6 +1282,12 @@ std::string VersionEdit::DebugString(bool hex_key) const {
     r.append("\n  CommittedOptionsFileNumber: ");
     AppendNumberTo(&r, committed_options_file_number_);
   }
+  if (has_fence_token_) {
+    r.append("\n  FenceOrdinal: ");
+    AppendNumberTo(&r, fence_ordinal_);
+    r.append("\n  FencePayload: ");
+    r.append(Slice(fence_payload_).ToString(true /* hex */));
+  }
   for (const uint64_t blob_file_number : dropped_blob_files_) {
     r.append("\n  DroppedBlobFile: ");
     AppendNumberTo(&r, blob_file_number);
@@ -1439,6 +1462,11 @@ std::string VersionEdit::DebugJSON(int edit_num, bool hex_key) const {
 
   if (has_committed_options_file_number_) {
     jw << "CommittedOptionsFileNumber" << committed_options_file_number_;
+  }
+
+  if (has_fence_token_) {
+    jw << "FenceOrdinal" << fence_ordinal_;
+    jw << "FencePayload" << Slice(fence_payload_).ToString(true /* hex */);
   }
 
   if (!dropped_blob_files_.empty()) {

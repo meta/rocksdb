@@ -332,6 +332,38 @@ rocksdb_options_set_follower_catchup_retry_wait_ms(rocksdb_options_t* opt,
 extern ROCKSDB_LIBRARY_API uint64_t
 rocksdb_options_get_follower_catchup_retry_wait_ms(rocksdb_options_t* opt);
 
+extern ROCKSDB_LIBRARY_API void rocksdb_options_set_fence_mode(
+    rocksdb_options_t* opt, unsigned char v);
+
+extern ROCKSDB_LIBRARY_API unsigned char rocksdb_options_get_fence_mode(
+    rocksdb_options_t* opt);
+
+extern ROCKSDB_LIBRARY_API void rocksdb_options_set_fence_publish_interval_sec(
+    rocksdb_options_t* opt, uint64_t v);
+
+extern ROCKSDB_LIBRARY_API uint64_t
+rocksdb_options_get_fence_publish_interval_sec(rocksdb_options_t* opt);
+
+extern ROCKSDB_LIBRARY_API void rocksdb_options_set_reader_seqno_base(
+    rocksdb_options_t* opt, uint64_t v);
+
+extern ROCKSDB_LIBRARY_API uint64_t
+rocksdb_options_get_reader_seqno_base(rocksdb_options_t* opt);
+
+extern ROCKSDB_LIBRARY_API void
+rocksdb_options_set_tail_reader_memtable_budget_bytes(rocksdb_options_t* opt,
+                                                      uint64_t v);
+
+extern ROCKSDB_LIBRARY_API uint64_t
+rocksdb_options_get_tail_reader_memtable_budget_bytes(rocksdb_options_t* opt);
+
+extern ROCKSDB_LIBRARY_API void
+rocksdb_options_set_tail_reader_max_immutable_memtables(rocksdb_options_t* opt,
+                                                        int v);
+
+extern ROCKSDB_LIBRARY_API int
+rocksdb_options_get_tail_reader_max_immutable_memtables(rocksdb_options_t* opt);
+
 extern ROCKSDB_LIBRARY_API void rocksdb_options_set_metadata_write_temperature(
     rocksdb_options_t* opt, int v);
 

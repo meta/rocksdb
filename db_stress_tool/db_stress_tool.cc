@@ -51,6 +51,64 @@ int ReturnValidationError(const Args&... args) {
   return 1;
 }
 
+// Fence mode (--fence_mode) rejects or cannot check these flags (see
+// DBOptions::fence_mode and the fence block in tools/db_crashtest.py). A flag
+// that is on only by its default is turned off, so that a direct run with
+// --fence_mode=1 does not fail at its first column family drop or injected
+// MANIFEST write fault. A flag that the command line turns on is an error. A
+// direct run still needs --disable_wal=1 --atomic_flush=1 --reopen=0, which
+// the checks after this one require.
+int ValidateFenceModeFlags() {
+  if (!FLAGS_fence_mode) {
+    return 0;
+  }
+  auto is_default = [](const char* name) {
+    return GFLAGS_NAMESPACE::GetCommandLineFlagInfoOrDie(name).is_default;
+  };
+  if (FLAGS_clear_column_family_one_in > 0) {
+    if (!is_default("clear_column_family_one_in")) {
+      return ReturnValidationError(
+          "fence_mode does not support --clear_column_family_one_in > 0: a "
+          "column family drop after the first fence returns NotSupported");
+    }
+    FLAGS_clear_column_family_one_in = 0;
+  }
+  if (FLAGS_metadata_write_fault_one_in > 0) {
+    if (!is_default("metadata_write_fault_one_in")) {
+      return ReturnValidationError(
+          "fence_mode does not support --metadata_write_fault_one_in > 0: a "
+          "failed MANIFEST write of a fence token is unrecoverable");
+    }
+    FLAGS_metadata_write_fault_one_in = 0;
+  }
+  if (FLAGS_write_fault_one_in > 0) {
+    return ReturnValidationError(
+        "fence_mode does not support --write_fault_one_in > 0: a failed "
+        "MANIFEST write of a fence token is unrecoverable");
+  }
+  if (FLAGS_test_cf_lifecycle || FLAGS_allow_setting_blob_options_dynamically ||
+      FLAGS_use_blob_db) {
+    return ReturnValidationError(
+        "fence_mode does not support --test_cf_lifecycle, "
+        "--allow_setting_blob_options_dynamically or --use_blob_db");
+  }
+  // Fence-step ingestion (IngestExternalFileOptions::fence_token) rejects
+  // atomic_replace_range and blob files, and only the non-batched test runs
+  // it in fence mode.
+  if (FLAGS_ingest_external_file_one_in > 0 &&
+      (FLAGS_ingest_external_file_atomic_replace_one_in > 0 ||
+       FLAGS_ingest_external_file_with_embedded_blobs ||
+       FLAGS_test_batches_snapshots || FLAGS_test_cf_consistency ||
+       FLAGS_test_multi_ops_txns)) {
+    return ReturnValidationError(
+        "fence_mode with --ingest_external_file_one_in > 0 does not support "
+        "--ingest_external_file_atomic_replace_one_in > 0, "
+        "--ingest_external_file_with_embedded_blobs, --test_batches_snapshots, "
+        "--test_cf_consistency or --test_multi_ops_txns");
+  }
+  return 0;
+}
+
 int ValidateNumDbsFlags() {
   if (FLAGS_num_dbs < 1) {
     return ReturnValidationError("--num_dbs must be >= 1");
@@ -216,6 +274,14 @@ int DestroyAllDbs() {
   };
   if (num_dbs == 1) {
     destroy_one(FLAGS_db);
+    // A tail reader (--tail_reader) keeps its directory next to the DB (see
+    // the flag). Without the flag, a directory with that name does not belong
+    // to db_stress, so it is left alone. With several DBs the directory is
+    // inside FLAGS_db, which DestroyDir() removes below.
+    const std::string reader_path = FLAGS_db + "_tail_reader";
+    if (FLAGS_tail_reader && raw_env->FileExists(reader_path).ok()) {
+      destroy_one(reader_path);
+    }
   } else {
     for (int i = 0; i < num_dbs; i++) {
       destroy_one(FLAGS_db + "/db_" + std::to_string(i));
@@ -324,6 +390,14 @@ int db_stress_tool(int argc, char** argv) {
     }
   }
 
+  {
+    // Before the other checks, so that they see the flags that fence mode
+    // turns off.
+    int rc = ValidateFenceModeFlags();
+    if (rc != 0) {
+      return rc;
+    }
+  }
   {
     int rc = ValidateNumDbsFlags();
     if (rc != 0) {
@@ -621,6 +695,56 @@ int db_stress_tool(int argc, char** argv) {
   }
   if (FLAGS_test_cf_consistency && FLAGS_disable_wal) {
     FLAGS_atomic_flush = true;
+  }
+  if (FLAGS_fence_mode && (!FLAGS_disable_wal || !FLAGS_atomic_flush)) {
+    fprintf(stderr,
+            "Error: fence_mode requires disable_wal and atomic_flush\n");
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
+  }
+  // SealAtFence() returns NotSupported on a read-only DB.
+  if (FLAGS_fence_mode && FLAGS_read_only) {
+    fprintf(stderr, "Error: fence_mode does not support read_only\n");
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
+  }
+  // Without seals the reader would keep every write in its memtables until the
+  // end of the run.
+  if (FLAGS_tail_reader && FLAGS_fence_one_in <= 0) {
+    fprintf(stderr, "Error: tail_reader requires fence_one_in > 0\n");
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
+  }
+  if (FLAGS_tail_reader_kill_before_restore && !FLAGS_tail_reader) {
+    fprintf(stderr,
+            "Error: tail_reader_kill_before_restore requires tail_reader\n");
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
+  }
+  // The reader open rejects inplace_update_support and manual_wal_flush, and
+  // the reader links the writer's files, so it needs the local file system.
+  if (FLAGS_tail_reader &&
+      (FLAGS_inplace_update_support || FLAGS_manual_wal_flush_one_in > 0 ||
+       !FLAGS_env_uri.empty() || !FLAGS_fs_uri.empty())) {
+    fprintf(stderr,
+            "Error: tail_reader does not support inplace_update_support, "
+            "manual_wal_flush_one_in, env_uri and fs_uri\n");
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
+  }
+  // The reasons for each condition:
+  // - fence_mode: the reader follows the fence tokens of a fence-mode writer.
+  // - The batched, cf consistency and multi-ops tests and transactions: the
+  //   reader copies only the plain writes of the non-batched test.
+  // - sync_fault_injection: after a failed read of the writer's MANIFEST, the
+  //   reader reopens it and skips to the end of the last record it applied.
+  //   The sequential file of the fault-injection file system does not track
+  //   Skip(), so the unsynced bytes would come from the wrong offset.
+  // - ttl: a writer opened with a TTL adds a timestamp to each value, and the
+  //   reader gets the plain write, so their reads would differ.
+  if (FLAGS_tail_reader &&
+      (!FLAGS_fence_mode || FLAGS_test_batches_snapshots ||
+       FLAGS_test_cf_consistency || FLAGS_test_multi_ops_txns ||
+       FLAGS_use_txn || FLAGS_sync_fault_injection || FLAGS_ttl != -1)) {
+    fprintf(stderr,
+            "Error: tail_reader requires fence_mode and the non-batched test "
+            "without transactions, sync_fault_injection and ttl\n");
+    exit(1);  // NOLINT(concurrency-mt-unsafe)
   }
 
   // Trie UDI uses zero-copy pointers into block data, which is

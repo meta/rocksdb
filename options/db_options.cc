@@ -677,6 +677,27 @@ static std::unordered_map<std::string, OptionTypeInfo>
          {offsetof(struct ImmutableDBOptions, follower_catchup_retry_wait_ms),
           OptionType::kUInt64T, OptionVerificationType::kNormal,
           OptionTypeFlags::kNone}},
+        {"fence_mode",
+         {offsetof(struct ImmutableDBOptions, fence_mode), OptionType::kBoolean,
+          OptionVerificationType::kNormal, OptionTypeFlags::kNone}},
+        {"fence_publish_interval_sec",
+         {offsetof(struct ImmutableDBOptions, fence_publish_interval_sec),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"reader_seqno_base",
+         {offsetof(struct ImmutableDBOptions, reader_seqno_base),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"tail_reader_memtable_budget_bytes",
+         {offsetof(struct ImmutableDBOptions,
+                   tail_reader_memtable_budget_bytes),
+          OptionType::kUInt64T, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
+        {"tail_reader_max_immutable_memtables",
+         {offsetof(struct ImmutableDBOptions,
+                   tail_reader_max_immutable_memtables),
+          OptionType::kInt, OptionVerificationType::kNormal,
+          OptionTypeFlags::kNone}},
         {"metadata_write_temperature",
          {offsetof(struct ImmutableDBOptions, metadata_write_temperature),
           OptionType::kTemperature, OptionVerificationType::kNormal,
@@ -898,6 +919,13 @@ ImmutableDBOptions::ImmutableDBOptions(const DBOptions& options)
           options.follower_refresh_catchup_period_ms),
       follower_catchup_retry_count(options.follower_catchup_retry_count),
       follower_catchup_retry_wait_ms(options.follower_catchup_retry_wait_ms),
+      fence_mode(options.fence_mode),
+      fence_publish_interval_sec(options.fence_publish_interval_sec),
+      reader_seqno_base(options.reader_seqno_base),
+      tail_reader_memtable_budget_bytes(
+          options.tail_reader_memtable_budget_bytes),
+      tail_reader_max_immutable_memtables(
+          options.tail_reader_max_immutable_memtables),
       metadata_write_temperature(options.metadata_write_temperature),
       wal_write_temperature(options.wal_write_temperature),
       calculate_sst_write_lifetime_hint_set(
@@ -1097,6 +1125,19 @@ void ImmutableDBOptions::Dump(Logger* log) const {
       use_session_tmp_dir_for_remote_compaction ? "true" : "false");
   ROCKS_LOG_HEADER(log, "            Options.enforce_single_del_contracts: %s",
                    enforce_single_del_contracts ? "true" : "false");
+  ROCKS_LOG_HEADER(log, "                              Options.fence_mode: %s",
+                   fence_mode ? "true" : "false");
+  ROCKS_LOG_HEADER(log,
+                   "              Options.fence_publish_interval_sec: %" PRIu64,
+                   fence_publish_interval_sec);
+  ROCKS_LOG_HEADER(log,
+                   "                       Options.reader_seqno_base: %" PRIu64,
+                   reader_seqno_base);
+  ROCKS_LOG_HEADER(log,
+                   "       Options.tail_reader_memtable_budget_bytes: %" PRIu64,
+                   tail_reader_memtable_budget_bytes);
+  ROCKS_LOG_HEADER(log, "     Options.tail_reader_max_immutable_memtables: %d",
+                   tail_reader_max_immutable_memtables);
   ROCKS_LOG_HEADER(log, "            Options.metadata_write_temperature: %s",
                    temperature_to_string[metadata_write_temperature].c_str());
   ROCKS_LOG_HEADER(log, "            Options.wal_write_temperature: %s",
