@@ -438,7 +438,8 @@ void DBImpl::TEST_VerifyNoObsoleteFilesCached(
     return;
   }
 
-  // Live and "quarantined" files are allowed to be open in table cache
+  // Live and "quarantined" files are allowed to be open in table cache. So are
+  // files of completed flushes that are not installed.
   UnorderedSet<uint64_t> live_and_quar_files;
   for (auto cfd : *versions_->GetColumnFamilySet()) {
     if (cfd->IsDropped()) {
@@ -448,6 +449,11 @@ void DBImpl::TEST_VerifyNoObsoleteFilesCached(
       mgr->GetActiveBlobFileNumbers(&live_and_quar_files);
       mgr->GetProtectedBlobFileNumbers(&live_and_quar_files);
     }
+    std::vector<uint64_t> uninstalled_files;
+    cfd->imm()->AddUninstalledFlushOutputFiles(&uninstalled_files,
+                                               &uninstalled_files);
+    live_and_quar_files.insert(uninstalled_files.begin(),
+                               uninstalled_files.end());
     // Iterate over live versions
     Version* current = cfd->current();
     Version* ver = current;
