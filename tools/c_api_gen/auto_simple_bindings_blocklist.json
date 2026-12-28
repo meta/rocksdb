@@ -625,6 +625,16 @@
           "reason": "std::optional uses separate value and presence accessors; nullopt maps to has=false and value=0."
         }
       ]
+    },
+    {
+      "name": "IngestExternalFileOptions",
+      "entries": [
+        {
+          "field": "fence_token",
+          "policy": "deferred",
+          "reason": "std::optional<FenceToken> (EXPERIMENTAL fence mode) holds a struct with a string payload, which needs a hand-written C binding; it is not added yet."
+        }
+      ]
     }
   ]
 }
