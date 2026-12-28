@@ -33,6 +33,7 @@
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_builder.h"
 #include "table/block_based/block_cache.h"
+#include "table/block_based/block_prefix_index.h"
 #include "table/block_based/data_block_footer.h"
 #include "table/format.h"
 #include "table/internal_iterator.h"
@@ -42,6 +43,45 @@
 #include "util/random.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+TEST(BlockPrefixIndexValidationTest, BoundsUsePrimaryIndexRestartCount) {
+  const std::unique_ptr<const SliceTransform> extractor(
+      NewFixedPrefixTransform(1));
+  std::string metadata;
+  PutVarint32(&metadata, 1, 0, 2);
+  BlockPrefixIndex* index = nullptr;
+  ASSERT_EQ(BlockPrefixIndex::Create(extractor.get(), "a", metadata, 1, &index)
+                .code(),
+            Status::kCorruption);
+  ASSERT_EQ(index, nullptr);
+  ASSERT_OK(
+      BlockPrefixIndex::Create(extractor.get(), "a", metadata, 2, &index));
+  const std::unique_ptr<BlockPrefixIndex> owned_index(index);
+  std::string key("a");
+  AppendInternalKeyFooter(&key, 0, kTypeValue);
+  uint32_t* blocks = nullptr;
+  ASSERT_EQ(owned_index->GetBlocks(key, &blocks), 2U);
+  EXPECT_EQ((std::vector<uint32_t>{blocks, blocks + 2}),
+            (std::vector<uint32_t>{0, 1}));
+}
+
+TEST(IndexValueValidationTest, RequiresInternalKeyFooter) {
+  IndexValue expected(BlockHandle(1, 2), Slice());
+  std::string key;
+  AppendInternalKeyFooter(&key, 0, kTypeValue);
+  expected.first_internal_key = key;
+  std::string encoded;
+  expected.EncodeTo(&encoded, /*have_first_key=*/true, nullptr);
+  Slice input(encoded);
+  IndexValue actual;
+  ASSERT_OK(actual.DecodeFrom(&input, /*have_first_key=*/true, nullptr));
+  EXPECT_EQ(actual.first_internal_key, Slice(key));
+
+  encoded.pop_back();
+  input = encoded;
+  ASSERT_EQ(actual.DecodeFrom(&input, /*have_first_key=*/true, nullptr).code(),
+            Status::kCorruption);
+}
 
 std::string GenerateInternalKey(int primary_key, int secondary_key,
                                 int padding_size, Random* rnd,

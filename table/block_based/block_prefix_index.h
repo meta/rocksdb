@@ -31,7 +31,8 @@ class BlockPrefixIndex {
 
   size_t ApproximateMemoryUsage() const {
     return sizeof(BlockPrefixIndex) +
-           (num_block_array_buffer_entries_ + num_buckets_) * sizeof(uint32_t);
+           (size_t{num_block_array_buffer_entries_} + num_buckets_) *
+               sizeof(uint32_t);
   }
 
   // Create hash index by reading from the metadata blocks.
@@ -39,9 +40,10 @@ class BlockPrefixIndex {
   // underlying prefix extractor
   // @params prefixes: a sequence of prefixes.
   // @params prefix_meta: contains the "metadata" to of the prefixes.
+  // @params num_restarts: number of restart points in the primary index.
   static Status Create(const SliceTransform* hash_key_extractor,
                        const Slice& prefixes, const Slice& prefix_meta,
-                       BlockPrefixIndex** prefix_index);
+                       uint32_t num_restarts, BlockPrefixIndex** prefix_index);
 
   // No copying allowed
   BlockPrefixIndex(const BlockPrefixIndex&) = delete;

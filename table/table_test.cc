@@ -12239,6 +12239,110 @@ std::shared_ptr<Cache> NewStrictTableReaderCache(size_t capacity) {
   return cache_options.MakeSharedCache();
 }
 
+class IndexReadFailingSource : public test::StringSource {
+ public:
+  IndexReadFailingSource(const Slice& contents, uint64_t index_offset,
+                         bool fail_index_read)
+      : StringSource(contents, /*uniq_id=*/1, /*mmap=*/fail_index_read),
+        fail_index_read(fail_index_read),
+        index_offset_(index_offset) {}
+
+  IOStatus Read(uint64_t offset, size_t n, const IOOptions& options,
+                Slice* result, char* scratch,
+                IODebugContext* dbg) const override {
+    if (offset == index_offset_) {
+      ++index_reads;
+      if (fail_index_read) {
+        return IOStatus::IOError("injected primary index read failure");
+      }
+    }
+    return StringSource::Read(offset, n, options, result, scratch, dbg);
+  }
+
+  bool fail_index_read;
+  mutable int index_reads = 0;
+
+ private:
+  const uint64_t index_offset_;
+};
+
+TEST(HashIndexValidationTest, LazyOpenDoesNotRequireIndexCacheAdmission) {
+  BlockBasedTableOptions table_options;
+  table_options.index_type = BlockBasedTableOptions::kHashSearch;
+  table_options.block_size = 128;
+  Options options;
+  options.prefix_extractor.reset(NewFixedPrefixTransform(1));
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  const InternalKeyComparator ikc(options.comparator);
+  const ImmutableOptions build_ioptions(options);
+  const MutableCFOptions build_moptions(options);
+  TableConstructor table(options.comparator, /*convert_to_internal_key=*/true);
+  table.Add("a1", std::string(128, 'a'));
+  table.Add("a2", std::string(128, 'b'));
+  std::vector<std::string> keys;
+  stl_wrappers::KVMap kvmap;
+  table.Finish(options, build_ioptions, build_moptions, table_options, ikc,
+               &keys, &kvmap);
+  const auto* built_table =
+      static_cast<BlockBasedTable*>(table.GetTableReader());
+  const uint64_t index_offset = built_table->get_rep()->index_handle.offset();
+  const Slice contents(table.TEST_GetSink()->contents());
+
+  options.statistics = CreateDBStatistics();
+  table_options.cache_index_and_filter_blocks = true;
+  table_options.block_cache = NewStrictTableReaderCache(0);
+  options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+  for (bool inject_failure : {false, true}) {
+    SCOPED_TRACE(inject_failure);
+    // Disable tail prefetch for the injected error so the index is read
+    // separately. Use normal buffered I/O to exercise cache admission.
+    options.allow_mmap_reads = inject_failure;
+    const ImmutableOptions ioptions(options);
+    const MutableCFOptions moptions(options);
+    const EnvOptions env_options(options);
+    TableReaderOptions reader_options(
+        ioptions, moptions.prefix_extractor, moptions.compression_manager.get(),
+        env_options, ikc, /*block_protection_bytes_per_key=*/0,
+        /*skip_filters=*/false, /*immortal=*/false,
+        /*force_direct_prefetch=*/false, /*level=*/1);
+    auto source = std::make_unique<IndexReadFailingSource>(
+        contents, index_offset, inject_failure);
+    auto* source_ptr = source.get();
+    auto file = std::make_unique<RandomAccessFileReader>(std::move(source),
+                                                         "hash_index_test");
+    std::unique_ptr<TableReader> reader;
+    ASSERT_OK(options.table_factory->NewTableReader(
+        reader_options, std::move(file), contents.size(), &reader,
+        /*prefetch_index_and_filter_in_cache=*/false));
+    if (inject_failure) {
+      EXPECT_GT(source_ptr->index_reads, 0);
+    }
+    EXPECT_EQ(0U, options.statistics->getTickerCount(BLOCK_CACHE_INDEX_ADD));
+    EXPECT_EQ(0U, options.statistics->getTickerCount(BLOCK_CACHE_ADD_FAILURES));
+
+    ReadOptions read_options;
+    read_options.fill_cache = false;
+    if (inject_failure) {
+      std::unique_ptr<InternalIterator> iter(reader->NewIterator(
+          read_options, options.prefix_extractor.get(), /*arena=*/nullptr,
+          /*skip_filters=*/false, TableReaderCaller::kUncategorized));
+      iter->SeekToFirst();
+      EXPECT_FALSE(iter->Valid());
+      EXPECT_EQ(Status::kIOError, iter->status().code());
+    }
+    source_ptr->fail_index_read = false;
+    std::unique_ptr<InternalIterator> iter(reader->NewIterator(
+        read_options, options.prefix_extractor.get(), /*arena=*/nullptr,
+        /*skip_filters=*/false, TableReaderCaller::kUncategorized));
+    const InternalKey target("a2", kMaxSequenceNumber, kValueTypeForSeek);
+    iter->Seek(target.Encode());
+    ASSERT_OK(iter->status());
+    ASSERT_TRUE(iter->Valid());
+    EXPECT_EQ(Slice("a2"), ExtractUserKey(iter->key()));
+    EXPECT_EQ(Slice(kvmap.at("a2")), iter->value());
+  }
+}
+
 // Builds one SST with a trie custom index, then reopens it under modified
 // table_options to compare memory estimates.
 class CustomIndexMemoryTable {

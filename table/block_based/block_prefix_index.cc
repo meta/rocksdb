@@ -6,6 +6,7 @@
 #include "table/block_based/block_prefix_index.h"
 
 #include <cassert>
+#include <limits>
 #include <vector>
 
 #include "memory/arena.h"
@@ -80,6 +81,9 @@ class BlockPrefixIndex::Builder {
   }
 
   BlockPrefixIndex* Finish(const SliceTransform* prefix_extractor) {
+    if (prefixes_.size() >= kBlockArrayMask) {
+      return nullptr;
+    }
     // For now, use roughly 1:1 prefix to bucket ratio.
     uint32_t num_buckets = static_cast<uint32_t>(prefixes_.size()) + 1;
 
@@ -108,13 +112,21 @@ class BlockPrefixIndex::Builder {
     }
 
     // Calculate the block array buffer size
-    uint32_t total_block_array_entries = 0;
-    for (uint32_t i = 0; i < num_buckets; i++) {
-      uint32_t num_blocks = num_blocks_per_bucket[i];
+    uint64_t total_entries = 0;
+    for (uint32_t num_blocks : num_blocks_per_bucket) {
       if (num_blocks > 1) {
-        total_block_array_entries += (num_blocks + 1);
+        total_entries += uint64_t{num_blocks} + 1;
       }
     }
+    constexpr size_t kMaxEntries =
+        (std::numeric_limits<size_t>::max() - sizeof(BlockPrefixIndex)) /
+        sizeof(uint32_t);
+    if (total_entries > kBlockArrayMask ||
+        total_entries + num_buckets > kMaxEntries) {
+      return nullptr;
+    }
+    const uint32_t total_block_array_entries =
+        static_cast<uint32_t>(total_entries);
 
     // Populate the final prefix block index
     uint32_t* block_array_buffer = new uint32_t[total_block_array_entries];
@@ -162,8 +174,10 @@ class BlockPrefixIndex::Builder {
 
 Status BlockPrefixIndex::Create(const SliceTransform* prefix_extractor,
                                 const Slice& prefixes, const Slice& prefix_meta,
+                                uint32_t num_restarts,
                                 BlockPrefixIndex** prefix_index) {
   uint64_t pos = 0;
+  uint64_t previous_end = 0;
   auto meta_pos = prefix_meta;
   Status s;
   Builder builder;
@@ -184,6 +198,15 @@ Status BlockPrefixIndex::Create(const SliceTransform* prefix_extractor,
           "Corrupted prefix meta block: size inconsistency.");
       break;
     }
+    const uint64_t end = uint64_t{entry_index} + num_blocks;
+    // Adjacent prefixes may share a block, but cannot overlap any earlier
+    // block. Block IDs must also fit below the reserved empty-bucket value.
+    if (num_blocks == 0 || end > num_restarts || end > kNoneBlock ||
+        (previous_end != 0 && entry_index < previous_end - 1)) {
+      s = Status::Corruption("Invalid hash index prefix block range");
+      break;
+    }
+    previous_end = end;
     Slice prefix(prefixes.data() + pos, prefix_size);
     builder.Add(prefix, entry_index, num_blocks);
 
@@ -196,6 +219,9 @@ Status BlockPrefixIndex::Create(const SliceTransform* prefix_extractor,
 
   if (s.ok()) {
     *prefix_index = builder.Finish(prefix_extractor);
+    if (*prefix_index == nullptr) {
+      return Status::Corruption("Hash index prefix metadata is too large");
+    }
   }
 
   return s;
