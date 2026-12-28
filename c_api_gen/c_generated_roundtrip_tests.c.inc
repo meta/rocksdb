@@ -775,6 +775,10 @@ static void rocksdb_roundtrip_test_rocksdb_options(void) {
   CheckCondition(rocksdb_options_get_fast_sst_open(obj) == 1);
   rocksdb_options_set_fast_sst_open(obj, 0);
   CheckCondition(rocksdb_options_get_fast_sst_open(obj) == 0);
+  rocksdb_options_set_fence_mode(obj, 1);
+  CheckCondition(rocksdb_options_get_fence_mode(obj) == 1);
+  rocksdb_options_set_fence_mode(obj, 0);
+  CheckCondition(rocksdb_options_get_fence_mode(obj) == 0);
   rocksdb_options_set_flush_verify_memtable_count(obj, 1);
   CheckCondition(rocksdb_options_get_flush_verify_memtable_count(obj) == 1);
   rocksdb_options_set_flush_verify_memtable_count(obj, 0);

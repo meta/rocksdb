@@ -62,6 +62,13 @@ enum Tag : uint32_t {
   kBlobFileAddition = 400,
   kBlobFileGarbage,
 
+  // A fence token (DBOptions::fence_mode): varint64 ordinal, then the
+  // length-prefixed payload. It is not safely ignorable on purpose: a binary
+  // without fence mode must fail to open a fence-mode DB, because it would
+  // flush without fences. 500 starts the next free block of hundreds (each
+  // feature above has its own block), below kTagSafeIgnoreMask.
+  kFenceToken = 500,
+
   // Mask for an unidentified tag from the future which can be safely ignored.
   kTagSafeIgnoreMask = 1 << 13,
 
@@ -1184,6 +1191,27 @@ class VersionEdit {
     return committed_options_file_number_;
   }
 
+  // The fence token (see FenceToken in include/rocksdb/fence.h) of the DB state
+  // after this edit. In fence mode, every column family edit of a flush job
+  // that completes a fence group carries the same token, chosen at the commit
+  // (DBImpl::FenceTokenForCommit()). A token-only edit carries only a token,
+  // and every file record of the full state at the start of a MANIFEST
+  // restates the newest token.
+  void SetFenceToken(uint64_t ordinal, const Slice& payload) {
+    has_fence_token_ = true;
+    fence_ordinal_ = ordinal;
+    fence_payload_.assign(payload.data(), payload.size());
+  }
+  bool HasFenceToken() const { return has_fence_token_; }
+  uint64_t GetFenceOrdinal() const {
+    assert(has_fence_token_);
+    return fence_ordinal_;
+  }
+  const std::string& GetFencePayload() const {
+    assert(has_fence_token_);
+    return fence_payload_;
+  }
+
   // Marks a live OPTIONS-only MANIFEST write as DB-wide metadata that does not
   // change an LSM Version. This is intentionally not encoded; recovery applies
   // the persisted fields through VersionEditHandler instead.
@@ -1249,6 +1277,8 @@ class VersionEdit {
   WalDeletion wal_deletion_;
   uint64_t last_compacted_manifest_file_size_ = 0;
   uint64_t committed_options_file_number_ = 0;
+  uint64_t fence_ordinal_ = 0;
+  std::string fence_payload_;
 
   // Compaction cursors for round-robin compaction policy
   CompactCursors compact_cursors_;
@@ -1305,6 +1335,7 @@ class VersionEdit {
   bool has_subcompaction_progress_ = false;
   bool has_last_compacted_manifest_file_size_ = false;
   bool has_committed_options_file_number_ = false;
+  bool has_fence_token_ = false;
 
   // Non-persisted marker for the live MANIFEST writer fast path.
   bool is_options_file_manipulation_ = false;

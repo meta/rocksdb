@@ -195,6 +195,18 @@ enum class FlushReason : int {
   // SwitchMemtable will not be called for this flush reason.
   kCatchUpAfterErrorRecovery = 0xe,
   kMemtableMaxRangeDeletions = 0xf,
+  // A fence-mode flush that DB::SealAtFence() schedules (see
+  // DBOptions::fence_mode). In fence mode a flush job covers the next step (the
+  // memtables that hold the records before the newest fence, or the data after
+  // it) whatever its request lists, and each job queues the next step with its
+  // own reason. So a flush that writes a fence token can report the reason of
+  // an earlier request, for example kWriteBufferFull, and a kFence flush can
+  // persist data after the fence with no token. The FLUSH_REASON_* and
+  // ATOMIC_FLUSH_REQUEST_REASON_* statistics count these chained steps under
+  // the first request's reason. In fence mode, a flush request that comes
+  // while an earlier flush request still waits in the queue for a flush job is
+  // dropped and not counted.
+  kFence = 0x10,
 
   // When adding flush reason, make sure to also add it to FlushReason in Java.
 };

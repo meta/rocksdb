@@ -5557,6 +5557,27 @@ Status DBImpl::CreateColumnFamilyImpl(const ReadOptions& read_options,
   return s;
 }
 
+Status DBImpl::CheckFenceModeColumnFamilyChange(const char* what) {
+  // Fence mode keeps the set of column families fixed after the first fence,
+  // so that every fence group covers the same column families.
+  if (!immutable_db_options_.fence_mode) {
+    return Status::OK();
+  }
+  InstrumentedMutexLock l(&mutex_);
+  return FenceModeColumnFamilyChangeStatus(what);
+}
+
+Status DBImpl::FenceModeColumnFamilyChangeStatus(const char* what) const {
+  mutex_.AssertHeld();
+  if (immutable_db_options_.fence_mode && FenceRulesActive()) {
+    return Status::NotSupported(std::string(what) +
+                                " is not supported in fence_mode after the "
+                                "first fence: every fence group must cover "
+                                "the same column families");
+  }
+  return Status::OK();
+}
+
 Status DBImpl::CreateColumnFamiliesImpl(
     const ReadOptions& read_options, const WriteOptions& write_options,
     const std::vector<ColumnFamilyDescriptor>& column_families,
@@ -5564,6 +5585,17 @@ Status DBImpl::CreateColumnFamiliesImpl(
   options_mutex_.AssertHeld();
   assert(handles != nullptr);
   handles->clear();
+  {
+    Status s = CheckFenceModeColumnFamilyChange("Creating a column family");
+    for (size_t i = 0; s.ok() && immutable_db_options_.fence_mode &&
+                       i < column_families.size();
+         ++i) {
+      s = ValidateFenceModeCfOptions(column_families[i].options);
+    }
+    if (!s.ok()) {
+      return s;
+    }
+  }
 
   std::unordered_set<std::string> unavailable_names;
   {
@@ -5721,9 +5753,14 @@ Status DBImpl::CreateColumnFamilyWithPreparedOptions(
     {  // write thread
       WriteThread::Writer w;
       write_thread_.EnterUnbatched(&w, &mutex_);
-      s = versions_->LogAndApplyColumnFamilyAddWithSanitizedOptions(
-          read_options, write_options, &edit, &mutex_, directories_.GetDbDir(),
-          sanitized_cf_options);
+      // A first seal can run after the early fence check (see
+      // FenceModeColumnFamilyChangeStatus()).
+      s = FenceModeColumnFamilyChangeStatus("Creating a column family");
+      if (s.ok()) {
+        s = versions_->LogAndApplyColumnFamilyAddWithSanitizedOptions(
+            read_options, write_options, &edit, &mutex_,
+            directories_.GetDbDir(), sanitized_cf_options);
+      }
       write_thread_.ExitUnbatched(&w);
     }
     if (s.ok() && options_file_number != 0) {
@@ -5797,7 +5834,10 @@ Status DBImpl::DropColumnFamilies(
   DeferredInstrumentedMutexLock ol(
       &options_mutex_,
       stats_ != nullptr && immutable_db_options_.info_log != nullptr);
-  Status s;
+  Status s = CheckFenceModeColumnFamilyChange("Dropping a column family");
+  if (!s.ok()) {
+    return s;
+  }
   bool success_once = false;
   std::vector<ColumnFamilyHandle*> validated_column_families;
   std::vector<uint32_t> excluded_cf_ids;
@@ -5881,6 +5921,12 @@ Status DBImpl::DropColumnFamilies(
 
 Status DBImpl::DropColumnFamilyImpl(ColumnFamilyHandle* column_family) {
   options_mutex_.AssertHeld();
+  {
+    Status s = CheckFenceModeColumnFamilyChange("Dropping a column family");
+    if (!s.ok()) {
+      return s;
+    }
+  }
 
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(column_family);
   auto cfd = cfh->cfd();
@@ -5936,6 +5982,7 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
   // Save re-aquiring lock for RegisterRecordSeqnoTimeWorker when not
   // applicable
   MinAndMaxPreserveSeconds preserve_info;
+  TEST_SYNC_POINT("DBImpl::DropColumnFamilyWithOptionsFile:BeforeLock");
   {
     InstrumentedMutexLock l(&mutex_);
     if (cfd->IsDropped()) {
@@ -5946,6 +5993,9 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
       WriteThread::Writer w;
       write_thread_.EnterUnbatched(&w, &mutex_);
       WaitForPendingWrites();
+      // A first seal can run after the early fence check (see
+      // FenceModeColumnFamilyChangeStatus()).
+      s = FenceModeColumnFamilyChangeStatus("Dropping a column family");
       // Once the drop is applied, min_log_number_to_keep can reach the current
       // WAL without the flush that would have synced the WAL directory (see
       // SyncClosedWals()), and older WALs can be purged. With
@@ -5955,7 +6005,7 @@ Status DBImpl::DropColumnFamilyWithOptionsFile(
       // data. The current WAL cannot change while this thread holds the write
       // thread.
       bool sync_wal_dir = false;
-      if (immutable_db_options_.track_and_verify_wals) {
+      if (s.ok() && immutable_db_options_.track_and_verify_wals) {
         InstrumentedMutexLock wl(&wal_write_mutex_);
         sync_wal_dir = !wal_dir_synced_;
       }
@@ -7691,6 +7741,13 @@ void DBImpl::RaiseVersionBarrierAfterFileDrop(ColumnFamilyData* cfd) {
 Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
                                    const RangeOpt* ranges, size_t n,
                                    bool include_end) {
+  // Fence mode does not support operations that remove data without a fence
+  // token (DBOptions::fence_mode).
+  if (immutable_db_options_.fence_mode) {
+    return Status::NotSupported(
+        "DeleteFilesInRange is not supported in fence_mode: it removes data "
+        "without a fence token");
+  }
   // TODO: plumb Env::IOActivity, Env::IOPriority
   const ReadOptions read_options;
   const WriteOptions write_options;
@@ -9129,6 +9186,12 @@ Status DBImpl::PrepareFileIngestionImpl(
     return Status::InvalidArgument("file ingestion handle output is null");
   }
   handle->reset();
+  // An ingestion adds SST files without a fence token (DBOptions::fence_mode).
+  if (immutable_db_options_.fence_mode) {
+    return Status::NotSupported(
+        "Ingesting external files is not supported in fence_mode: an "
+        "ingestion adds SST files without a fence token");
+  }
   // Recorded as INGEST_EXTERNAL_FILE_PREPARE_TIME on success below.
   const bool record_ingest_micros =
       stats_ != nullptr &&
@@ -9876,6 +9939,11 @@ Status DBImpl::CreateColumnFamilyWithImport(
     const ImportColumnFamilyOptions& import_options,
     const std::vector<const ExportImportFilesMetaData*>& metadatas,
     ColumnFamilyHandle** handle) {
+  if (immutable_db_options_.fence_mode) {
+    return Status::NotSupported(
+        "CreateColumnFamilyWithImport is not supported in fence_mode: it "
+        "adds SST files without a fence token");
+  }
   assert(handle != nullptr);
   assert(*handle == nullptr);
   // TODO: plumb Env::IOActivity, Env::IOPriority
@@ -10068,6 +10136,11 @@ Status DBImpl::CreateColumnFamilyWithImport(
 
 Status DBImpl::ClipColumnFamily(ColumnFamilyHandle* column_family,
                                 const Slice& begin_key, const Slice& end_key) {
+  if (immutable_db_options_.fence_mode) {
+    return Status::NotSupported(
+        "ClipColumnFamily is not supported in fence_mode: it removes data "
+        "without a fence token");
+  }
   assert(column_family);
   Status status;
   // Flush memtable

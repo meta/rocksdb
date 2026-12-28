@@ -55,6 +55,7 @@
 #include "options/offpeak_time_info.h"
 #include "port/port.h"
 #include "rocksdb/env.h"
+#include "rocksdb/fence.h"
 #include "rocksdb/file_checksum.h"
 #include "table/get_context.h"
 #include "table/multiget_context.h"
@@ -1698,6 +1699,33 @@ class VersionSet {
   virtual void ApplyCommittedOptionsFileNumber(uint64_t number);
   void ApplyLegacyOptionsFileNumber(uint64_t number);
 
+  // The newest fence token in the MANIFEST (DBOptions::fence_mode), or empty
+  // if the MANIFEST has none. Recovery sets it from the edits it reads, and
+  // LogAndApply() from the edits it writes. REQUIRES: DB mutex held.
+  const std::optional<FenceToken>& latest_fence_token() const {
+    return latest_fence_token_;
+  }
+  void ApplyFenceToken(const VersionEdit& edit) {
+    assert(edit.HasFenceToken());
+    if (!latest_fence_token_.has_value()) {
+      latest_fence_token_.emplace();
+    }
+    latest_fence_token_->ordinal = edit.GetFenceOrdinal();
+    latest_fence_token_->payload = edit.GetFencePayload();
+  }
+
+  // Whether the batch that LogAndApply() is finishing failed in its own
+  // MANIFEST I/O: opening a new MANIFEST, appending or syncing its records, or
+  // updating CURRENT. An error before that I/O, for example a table file that
+  // fails to open, does not count. A fence-mode commit uses it to tell if its
+  // token may be in the MANIFEST. Valid only inside a manifest write callback
+  // of LogAndApply() or LogAndApplyFlushResults() (fence flushes commit
+  // through the latter), which runs under the DB mutex while the batch
+  // finishes.
+  bool FinishingBatchManifestIOFailed() const {
+    return finishing_batch_manifest_io_failed_;
+  }
+
   uint64_t pending_manifest_file_number() const {
     return pending_manifest_file_number_;
   }
@@ -2142,7 +2170,8 @@ class VersionSet {
       const std::unordered_map<uint32_t, MutableCFState>& curr_state,
       const VersionEdit& wal_additions,
       const OptionsFileManifestState& options_file_manifest_state,
-      log::Writer* log, IOStatus& io_s);
+      const std::optional<FenceToken>& fence_token, log::Writer* log,
+      IOStatus& io_s);
 
   // Reopen the existing MANIFEST file for append at the end of Recover()
   // when reuse_manifest_on_open is set, so the next LogAndApply appends
@@ -2222,6 +2251,10 @@ class VersionSet {
   uint64_t options_file_number_;
   uint64_t options_file_size_;
   bool has_committed_options_file_number_;
+  // See latest_fence_token().
+  std::optional<FenceToken> latest_fence_token_;
+  // See FinishingBatchManifestIOFailed(). Protected by the DB mutex.
+  bool finishing_batch_manifest_io_failed_ = false;
   uint64_t pending_manifest_file_number_;
   // The last seq visible to reads. It normally indicates the last sequence in
   // the memtable but when using two write queues it could also indicate the
