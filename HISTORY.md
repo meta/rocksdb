@@ -1,6 +1,10 @@
 # Rocksdb Change Log
 > NOTE: Entries for next release do not go here. Follow instructions in `unreleased_history/README.txt`
 
+## 11.17.1 (12/28/2026)
+### Bug Fixes
+* Validate block-based table index metadata before using it to position iterators or build a prefix index.
+
 ## 11.17.0 (12/17/2026)
 ### New Features
 * `ldb scan` now accepts `--seek_for_prev` to position at `--from` with `SeekForPrev()` and `--reverse` to iterate backward with `Prev()`.
