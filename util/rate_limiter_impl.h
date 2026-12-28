@@ -47,6 +47,9 @@ class GenericRateLimiter : public RateLimiter {
                Statistics* stats) override;
   void Request(const int64_t bytes, const Env::IOPriority pri,
                Statistics* stats, RateLimiter::OpType op_type) override;
+  size_t RequestToken(size_t bytes, size_t alignment,
+                      Env::IOPriority io_priority, Statistics* stats,
+                      RateLimiter::OpType op_type) override;
 
   int64_t GetSingleBurstBytes() const override {
     int64_t raw_single_burst_bytes =
@@ -113,7 +116,8 @@ class GenericRateLimiter : public RateLimiter {
  private:
   static constexpr int kMicrosecondsPerSecond = 1000000;
   void RequestImpl(int64_t bytes, Env::IOPriority pri, Statistics* stats,
-                   RateLimiter::OpType op_type);
+                   RateLimiter::OpType op_type,
+                   bool enforce_burst_limit = true);
   void RefillBytesAndGrantRequestsLocked();
   std::vector<Env::IOPriority> GeneratePriorityIterationOrderLocked();
   int64_t CalculateRefillBytesPerPeriodLocked(int64_t rate_bytes_per_sec);
