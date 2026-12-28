@@ -217,8 +217,13 @@ Status IndexValue::DecodeFrom(Slice* input, bool have_first_key,
 
   if (!have_first_key) {
     first_internal_key = Slice();
-  } else if (!GetLengthPrefixedSlice(input, &first_internal_key)) {
-    return Status::Corruption("bad first key in block info");
+  } else {
+    Slice key;
+    if (!GetLengthPrefixedSlice(input, &key) ||
+        key.size() < kNumInternalBytes) {
+      return Status::Corruption("bad first key in block info");
+    }
+    first_internal_key = key;
   }
 
   return Status::OK();

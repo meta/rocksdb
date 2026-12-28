@@ -1132,8 +1132,7 @@ class IndexBlockIter final : public BlockIter<IndexValue> {
 
   IndexValue value() const override {
     assert(Valid());
-    if (value_delta_encoded_ || global_seqno_state_ != nullptr ||
-        pad_min_timestamp_) {
+    if (ShouldDecodeValueEagerly()) {
       return decoded_value_;
     } else {
       IndexValue entry;
@@ -1237,9 +1236,12 @@ class IndexBlockIter final : public BlockIter<IndexValue> {
 
   inline bool ParseNextIndexKey();
 
-  // When value_delta_encoded_ is enabled it decodes the value which is assumed
-  // to be BlockHandle and put it to decoded_value_
-  inline void DecodeCurrentValue(bool is_shared);
+  bool ShouldDecodeValueEagerly() const {
+    return value_delta_encoded_ || have_first_key_ || pad_min_timestamp_;
+  }
+
+  // Decodes the current value, invalidating the iterator on corruption.
+  inline bool DecodeCurrentValue(bool is_shared);
 };
 
 }  // namespace ROCKSDB_NAMESPACE

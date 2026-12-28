@@ -806,15 +806,9 @@ bool DataBlockIter::ParseNextDataKey(bool* is_shared) {
 
 bool IndexBlockIter::ParseNextIndexKey() {
   bool is_shared = false;
-  bool ok = (value_delta_encoded_) ? ParseNextKey<DecodeEntryV4>(&is_shared)
-                                   : ParseNextKey<DecodeEntry>(&is_shared);
-  if (ok) {
-    if (value_delta_encoded_ || global_seqno_state_ != nullptr ||
-        pad_min_timestamp_) {
-      DecodeCurrentValue(is_shared);
-    }
-  }
-  return ok;
+  const bool ok = value_delta_encoded_ ? ParseNextKey<DecodeEntryV4>(&is_shared)
+                                       : ParseNextKey<DecodeEntry>(&is_shared);
+  return ok && (!ShouldDecodeValueEagerly() || DecodeCurrentValue(is_shared));
 }
 
 // The format:
@@ -828,20 +822,31 @@ bool IndexBlockIter::ParseNextIndexKey() {
 // is_shared is false, which included the first entry in each restart point.
 // Otherwise, the format is delta-size = the size of current block - the size o
 // last block.
-void IndexBlockIter::DecodeCurrentValue(bool is_shared) {
-  Slice v(value_.data(), data_ + restarts_ - value_.data());
-  // Delta encoding is used if `shared` != 0.
+bool IndexBlockIter::DecodeCurrentValue(bool is_shared) {
+  Slice v = value_delta_encoded_
+                ? Slice(value_.data(), data_ + restarts_ - value_.data())
+                : value_;
   assert(!value_delta_encoded_ || value_.size() == 0);
-  Status decode_s __attribute__((__unused__)) = decoded_value_.DecodeFrom(
+  Status s = decoded_value_.DecodeFrom(
       &v, have_first_key_,
       (value_delta_encoded_ && is_shared) ? &decoded_value_.handle : nullptr,
       value_delta_escape_);
-  assert(decode_s.ok());
-  value_ = Slice(value_.data(), v.data() - value_.data());
-  if (!values_section_ && value_delta_encoded_) {
-    assert(entry_.data() + entry_.size() == value_.data());
-    // values are inlined in the entry, so need to set next offset accordingly
-    entry_ = Slice(entry_.data(), entry_.size() + value_.size());
+  if (!s.ok()) {
+    CorruptionError(s.ToString());
+    return false;
+  }
+  if (have_first_key_ && !pad_min_timestamp_ &&
+      decoded_value_.first_internal_key.size() - kNumInternalBytes < ts_sz_) {
+    CorruptionError("first index key is missing its timestamp");
+    return false;
+  }
+  if (value_delta_encoded_) {
+    value_ = Slice(value_.data(), v.data() - value_.data());
+    if (!values_section_) {
+      assert(entry_.data() + entry_.size() == value_.data());
+      // Values are inlined in the entry, so adjust the next offset.
+      entry_ = Slice(entry_.data(), entry_.size() + value_.size());
+    }
   }
 
   if (global_seqno_state_ != nullptr) {
@@ -871,6 +876,7 @@ void IndexBlockIter::DecodeCurrentValue(bool is_shared) {
                                    decoded_value_.first_internal_key, ts_sz_);
     decoded_value_.first_internal_key = first_internal_key_with_ts_;
   }
+  return true;
 }
 
 template <class TValue>
@@ -882,6 +888,9 @@ void BlockIter<TValue>::FindKeyAfterBinarySeek(const Slice& target,
   // key.
   SeekToRestartPoint(index);
   NextImpl();
+  if (!Valid()) {
+    return;
+  }
   assert(cur_entry_idx_ >= 0);
 
   if (!skip_linear_scan) {
@@ -1127,6 +1136,9 @@ void BlockIter<TValue>::FindKeyAfterBinarySeekSuffix(const Slice& target_suffix,
                                                      bool skip_linear_scan) {
   SeekToRestartPoint(index);
   NextImpl();
+  if (!Valid()) {
+    return;
+  }
   assert(cur_entry_idx_ >= 0);
 
   if (!skip_linear_scan) {

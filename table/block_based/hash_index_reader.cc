@@ -42,7 +42,9 @@ Status HashIndexReader::Create(const BlockBasedTable* table,
   assert(rep != nullptr);
 
   CachableEntry<Block> index_block;
-  if (prefetch || !use_cache) {
+  const bool read_primary_index = prefetch || !use_cache;
+  uint32_t num_restarts = 0;
+  if (read_primary_index) {
     const Status s =
         ReadIndexBlock(table, prefetch_buffer, ro, use_cache,
                        /*get_context=*/nullptr, lookup_context, &index_block);
@@ -50,6 +52,7 @@ Status HashIndexReader::Create(const BlockBasedTable* table,
       return s;
     }
 
+    num_restarts = index_block.GetValue()->NumRestarts();
     if (use_cache && !pin) {
       index_block.Reset();
     }
@@ -109,11 +112,26 @@ Status HashIndexReader::Create(const BlockBasedTable* table,
     return Status::OK();
   }
 
+  if (!read_primary_index) {
+    // This read is only for the optional hash accelerator. Do not admit or
+    // pin a primary index that would otherwise be loaded on demand.
+    ReadOptions validation_options = ro;
+    validation_options.fill_cache = false;
+    CachableEntry<Block> primary_index;
+    s = ReadIndexBlock(table, prefetch_buffer, validation_options, use_cache,
+                       /*get_context=*/nullptr, lookup_context, &primary_index);
+    if (!s.ok()) {
+      // Keep the lazy reader; a real index lookup will report its own errors.
+      return Status::OK();
+    }
+    num_restarts = primary_index.GetValue()->NumRestarts();
+  }
+
   BlockPrefixIndex* prefix_index = nullptr;
   assert(rep->table_prefix_extractor);
-  s = BlockPrefixIndex::Create(rep->table_prefix_extractor.get(),
-                               prefixes_contents.data,
-                               prefixes_meta_contents.data, &prefix_index);
+  s = BlockPrefixIndex::Create(
+      rep->table_prefix_extractor.get(), prefixes_contents.data,
+      prefixes_meta_contents.data, num_restarts, &prefix_index);
   // TODO: log error
   if (s.ok()) {
     HashIndexReader* const hash_index_reader =
