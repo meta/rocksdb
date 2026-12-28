@@ -1,0 +1,1 @@
+Added `TableProperties::blob_reference_descriptor` and its name `TablePropertiesNames::kBlobReferenceDescriptorProperty` (`rocksdb.blob.reference-descriptor`). The field is internal to blob indirection and holds an encoded value; it is empty for an SST without blob reference metadata. The name is reserved for RocksDB, and user table property collectors must not emit it.

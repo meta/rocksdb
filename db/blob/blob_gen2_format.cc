@@ -42,15 +42,16 @@ namespace {
 // against a reference. Mirrors VerifyBlockChecksum() for the block-based
 // format, since a SimpleGen2Blob record's trailer uses the same
 // builtin-checksum scheme; shared by the scalar and batched readers so both
-// report the same diagnostics.
+// report the same diagnostics. `context` gives the context modifier;
+// `record_offset` is the record's file offset, for the error message.
 Status VerifySimpleGen2BlobChecksum(ChecksumType checksum_type,
-                                    uint32_t base_context_checksum,
+                                    const SimpleGen2ChecksumContext& context,
                                     const char* record, size_t payload_size,
                                     uint64_t record_offset,
                                     const std::string& file_name) {
   uint32_t stored = DecodeFixed32(record + payload_size + 1);
   const uint32_t modifier =
-      ChecksumModifierForContext(base_context_checksum, record_offset);
+      ChecksumModifierForContext(context.base, context.offset);
   stored -= modifier;
   const uint32_t computed = ComputeBuiltinChecksumWithLastByte(
       checksum_type, record, payload_size, record[payload_size]);
@@ -123,25 +124,13 @@ Status ReadAndVerifySimpleGen2BlobRecord(
 
   if (read_options.verify_checksums) {
     const Status checksum_status = VerifySimpleGen2BlobChecksum(
-        checksum_type, base_context_checksum, record, payload_size,
-        record_offset, file->file_name());
+        checksum_type, {base_context_checksum, record_offset}, record,
+        payload_size, record_offset, file->file_name());
     if (!checksum_status.ok()) {
       return checksum_status;
     }
   }
 
-  // The compression marker matched the blob index above, but SimpleGen2Blob
-  // payloads are currently written uncompressed only (see
-  // WriteSimpleGen2BlobRecord), so a record that actually carries a compression
-  // type is not readable here. This guards a corrupt or forward-incompatible
-  // record whose (compressed) marker happened to agree with a (compressed)
-  // index.
-  if (compression != kNoCompression) {
-    return Status::Corruption("Blob record compression " +
-                              std::to_string(static_cast<int>(compression)) +
-                              " is not supported in " + file->file_name() +
-                              " at offset " + std::to_string(record_offset));
-  }
   return Status::OK();
 }
 
@@ -225,7 +214,7 @@ constexpr size_t kGen2ReadInlineSize = 32;
 
 // Reads the byte ranges in `slots` from `file`. Each slot gets its bytes in buf
 // and its result in *status. The whole-record and the range batch readers below
-// share this helper. One call reads one batch: the reads of one SST and one
+// share this helper. One call reads one batch: the reads of one file and one
 // read kind (see the batch readers in blob_gen2_format.h).
 //
 // Background: FSRandomAccessFile::MultiRead requires that the requests of one
@@ -253,8 +242,9 @@ constexpr size_t kGen2ReadInlineSize = 32;
 //    reader reads into its own aligned buffer instead. It aligns the physical
 //    reads to the alignment that the file requires, and may merge them,
 //    before it calls the file system.
-// 4. Issue all physical reads in one MultiRead call. The call is made only when
-//    at least one slot needs bytes and preparing the I/O options succeeds.
+// 4. Issue all physical reads in one MultiRead call, or in one plain Read when
+//    there is only one physical read. The call is made only when at least one
+//    slot needs bytes and preparing the I/O options succeeds.
 // 5. Route results. Each member gets the status of its physical read. Each
 //    member that read OK copies its own slice of the returned bytes into its
 //    buf, unless the slice is already there. The covering member's buf is a
@@ -422,8 +412,16 @@ void MultiReadGen2(const ReadOptions& read_options,
   if (s.ok()) {
     AlignedBufferAllocationContext direct_io_context{&direct_io_buffer};
     TEST_SYNC_POINT_CALLBACK("MultiReadGen2:Requests", &read_reqs);
-    s = file->MultiRead(opts, read_reqs.data(), read_reqs.size(),
-                        &direct_io_context, &dbg);
+    if (read_reqs.size() == 1) {
+      // One physical read (for example, a Get of one relocated value) uses a
+      // plain positional read, without the MultiRead submit and wait.
+      TEST_SYNC_POINT("MultiReadGen2:SingleRead");
+      file->Read(opts, &read_reqs[0], &direct_io_context, &dbg);
+      s = Status::OK();
+    } else {
+      s = file->MultiRead(opts, read_reqs.data(), read_reqs.size(),
+                          &direct_io_context, &dbg);
+    }
   }
   if (!s.ok()) {
     // The call failed as a whole. s goes to every member below, so the
@@ -517,21 +515,13 @@ void ReadAndVerifySimpleGen2BlobRecords(const ReadOptions& read_options,
     }
     if (read_options.verify_checksums) {
       *reqs[i].status = VerifySimpleGen2BlobChecksum(
-          checksum_type, base_context_checksum, record, payload_size,
-          reqs[i].record_offset, file->file_name());
+          checksum_type,
+          reqs[i].checksum_context.value_or(SimpleGen2ChecksumContext{
+              base_context_checksum, reqs[i].record_offset}),
+          record, payload_size, reqs[i].record_offset, file->file_name());
       if (!reqs[i].status->ok()) {
         continue;
       }
-    }
-    // See ReadAndVerifySimpleGen2BlobRecord: the marker matched the index, but
-    // only uncompressed SimpleGen2Blob payloads are currently supported.
-    if (compression != kNoCompression) {
-      *reqs[i].status = Status::Corruption(
-          "Blob record compression " +
-          std::to_string(static_cast<int>(compression)) +
-          " is not supported in " + file->file_name() + " at offset " +
-          std::to_string(reqs[i].record_offset));
-      continue;
     }
   }
 }
@@ -585,19 +575,16 @@ void ReadSimpleGen2BlobRanges(const ReadOptions& read_options,
 IOStatus WriteSimpleGen2BlobRecord(WritableFileWriter* file,
                                    const WriteOptions& write_options,
                                    ChecksumType checksum_type,
-                                   uint32_t base_context_checksum,
-                                   uint64_t record_offset, const Slice& payload,
+                                   const SimpleGen2ChecksumContext& context,
+                                   const Slice& payload,
                                    CompressionType compression) {
   assert(file != nullptr);
-  // Placeholder for future embedded blob compression support; only
-  // uncompressed payloads are currently written.
-  assert(compression == kNoCompression);
 
   std::array<char, kSimpleGen2BlobTrailerSize> trailer{};
   trailer[0] = lossless_cast<char>(compression);
   uint32_t checksum = ComputeBuiltinChecksumWithLastByte(
       checksum_type, payload.data(), payload.size(), /*last_byte=*/trailer[0]);
-  checksum += ChecksumModifierForContext(base_context_checksum, record_offset);
+  checksum += ChecksumModifierForContext(context.base, context.offset);
   EncodeFixed32(trailer.data() + 1, checksum);
 
   IOOptions opts;

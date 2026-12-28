@@ -414,6 +414,16 @@ class DBImplSecondary : public DBImpl {
                           JobContext* job_context);
 
   std::unique_ptr<log::FragmentBufferedReader> manifest_reader_;
+  // Serializes catch-ups, and makes Close() and the destructor wait for a
+  // running catch-up. ReactiveVersionSet::ReadAndApply() releases mutex_ while
+  // it decodes MANIFEST records, checks relocation files, and finishes or frees
+  // blob metadata. Nothing else may start a catch-up or destroy the VersionSet
+  // meanwhile. Lock order: this mutex first, then mutex_. The users are:
+  // - TryCatchUpWithPrimary() and the follower's TryCatchUpWithLeader(). A
+  //   second caller waits for the first one and then does its own catch-up.
+  // - CloseImpl() and the destructor, because a catch-up uses the published
+  //   read view and the VersionSet until it ends.
+  std::mutex catch_up_mutex_;
   std::unique_ptr<log::Reader::Reporter> manifest_reporter_;
   std::unique_ptr<Status> manifest_reader_status_;
 
