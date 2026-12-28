@@ -7,12 +7,14 @@
 #include "table/block_based/block.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -33,6 +35,7 @@
 #include "table/block_based/block_based_table_reader.h"
 #include "table/block_based/block_builder.h"
 #include "table/block_based/block_cache.h"
+#include "table/block_based/block_prefix_index.h"
 #include "table/block_based/data_block_footer.h"
 #include "table/format.h"
 #include "table/internal_iterator.h"
@@ -2475,6 +2478,77 @@ TEST_F(BlockTest, SeparatedKVInvalidValuesSectionOffset) {
   ASSERT_FALSE(iter->Valid());
   ASSERT_TRUE(iter->status().IsCorruption());
   ASSERT_EQ(iter->status().ToString(), "Corruption: bad block contents");
+}
+
+// A corrupted hash index prefix metadata block must be rejected instead of
+// being fed to BlockPrefixIndex::Builder, whose block array sizing is uint32_t
+// arithmetic over the declared per-prefix block counts. Reaching Finish() with
+// a count of 0xffffffff sized the array to zero entries and then wrote 2^32 of
+// them, and counts summing past 2^32 did the same with a four entry array.
+TEST(BlockPrefixIndexTest, CorruptPrefixMetaBlock) {
+  std::shared_ptr<const SliceTransform> prefix_extractor(
+      NewFixedPrefixTransform(4));
+
+  // Each record is a (prefix_size, entry_index, num_blocks) triple, which is
+  // how HashIndexBuilder::FlushPendingPrefix() encodes one prefix.
+  auto create = [&prefix_extractor](
+                    const std::vector<std::array<uint32_t, 3>>& records,
+                    const Slice& prefixes) {
+    std::string meta;
+    for (const auto& record : records) {
+      PutVarint32(&meta, record[0]);
+      PutVarint32(&meta, record[1]);
+      PutVarint32(&meta, record[2]);
+    }
+    BlockPrefixIndex* prefix_index = nullptr;
+    Status s = BlockPrefixIndex::Create(prefix_extractor.get(), prefixes,
+                                        Slice(meta), &prefix_index);
+    delete prefix_index;
+    return s;
+  };
+
+  constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  // Mirrors kNoneBlock in block_prefix_index.cc: a bucket entry holds a block
+  // id below it, or, with the top bit set, an offset into the block array.
+  constexpr uint32_t kNoneBlock = 0x7FFFFFFF;
+  // An empty prefixes block, so every prefix_size below has to be 0 to satisfy
+  // the size consistency check that Create() already had.
+  const Slice kNoPrefixes;
+
+  const struct {
+    const char* name;
+    std::vector<std::array<uint32_t, 3>> records;
+  } kCorruptCases[] = {
+      // One prefix claiming every block: num_blocks + 1 wrapped to 0, so the
+      // block array was allocated with no entries at all.
+      {"one prefix spanning every block", {{0, 0, kMaxU32}}},
+      // Two prefixes whose block counts sum past 2^32, against a four entry
+      // array.
+      {"block counts wrapping past 2^32",
+       {{0, 0, 0x80000000}, {0, 0, 0x80000003}}},
+      // Counts that fit the block ids but sum past what a block array offset
+      // can address.
+      {"block counts past the block array offset range",
+       {{0, 0, 0x3FFFFFFF}, {0, 0, 0x3FFFFFFF}}},
+      // A prefix spanning no block at all.
+      {"prefix spanning no block", {{0, 5, 0}}},
+      // A prefix whose last block is not a block id a bucket entry can hold.
+      {"last block past the block id range", {{0, kMaxU32, 2}}},
+      {"last block at the empty bucket marker", {{0, kNoneBlock, 1}}},
+      // A single block whose id already sets the block array mask: Finish()
+      // stores it in a bucket as is and GetBlocks() reads it back as an offset
+      // into the block array.
+      {"block id setting the block array mask", {{0, 0x90000000, 1}}},
+  };
+  for (const auto& test_case : kCorruptCases) {
+    SCOPED_TRACE(test_case.name);
+    Status s = create(test_case.records, kNoPrefixes);
+    ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  }
+
+  // Metadata as HashIndexBuilder writes it is still accepted.
+  const std::string prefixes("abcdefgh");
+  ASSERT_OK(create({{4, 0, 2}, {4, 2, 3}}, Slice(prefixes)));
 }
 
 }  // namespace ROCKSDB_NAMESPACE
