@@ -3390,6 +3390,160 @@ TEST_F(DBSecondaryTest, OpenKeepsPrimaryTrashFiles) {
   ASSERT_OK(env_->FileExists(wal_trash));
 }
 
+TEST_F(DBSecondaryTest, ConcurrentCatchUpWaitsAcrossUnlockedManifestWork) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("key", "old"));
+  ASSERT_OK(Flush());
+  options.max_open_files = -1;
+  OpenSecondary(options);
+  ASSERT_OK(Put("key", "new"));
+  ASSERT_OK(Flush());
+
+  std::mutex gate_mutex;
+  std::condition_variable gate_cv;
+  bool paused = false;
+  bool release = false;
+  unsigned attempts = 0;
+  std::atomic<bool> second_completed{false};
+  SyncPoint* sync_point = SyncPoint::GetInstance();
+  sync_point->SetCallBack(
+      "DBImplSecondary::TryCatchUpWithPrimary:BeforeCatchUpLock", [&](void*) {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        ++attempts;
+        gate_cv.notify_all();
+      });
+  sync_point->SetCallBack("ManifestTailer::DecodeVersionEdit:Unlocked",
+                          [&](void*) {
+                            std::unique_lock<std::mutex> lock(gate_mutex);
+                            if (paused) {
+                              return;
+                            }
+                            paused = true;
+                            gate_cv.notify_all();
+                            gate_cv.wait(lock, [&] { return release; });
+                          });
+  sync_point->EnableProcessing();
+  Status first_status;
+  Status second_status;
+  port::Thread first(
+      [&] { first_status = db_secondary_->TryCatchUpWithPrimary(); });
+  {
+    std::unique_lock<std::mutex> lock(gate_mutex);
+    gate_cv.wait(lock, [&] { return paused; });
+  }
+  port::Thread second([&] {
+    second_status = db_secondary_->TryCatchUpWithPrimary();
+    second_completed.store(true);
+  });
+  {
+    std::unique_lock<std::mutex> lock(gate_mutex);
+    gate_cv.wait(lock, [&] { return attempts == 2; });
+    EXPECT_FALSE(second_completed.load());
+    release = true;
+    gate_cv.notify_all();
+  }
+  first.join();
+  second.join();
+  sync_point->DisableProcessing();
+  sync_point->ClearAllCallBacks();
+  ASSERT_OK(first_status);
+  ASSERT_OK(second_status);
+  VerifySecondaryValue("key", "new");
+}
+
+// A catch-up releases the DB mutex while it decodes a MANIFEST record. Close()
+// and the destructor destroy the VersionSet that the catch-up uses. So when one
+// of them starts at this moment, it must take the catch-up mutex, which it gets
+// only after the catch-up has ended.
+TEST_F(DBSecondaryTest, CloseAndDestructorWaitForRunningCatchUp) {
+  Options options = CurrentOptions();
+  options.env = env_;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  options.max_open_files = -1;
+
+  for (const bool call_close : {true, false}) {
+    SCOPED_TRACE(call_close ? "Close()" : "destructor");
+    OpenSecondary(options);
+    // Gives the catch-up a MANIFEST record to decode.
+    ASSERT_OK(Put("key", "value"));
+    ASSERT_OK(Flush());
+
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    bool catch_up_paused = false;
+    bool close_started = false;
+    bool catch_up_returned = false;
+    bool close_holds_mutex = false;
+    const std::string prefix = call_close
+                                   ? "DBImplSecondary::CloseImpl:"
+                                   : "DBImplSecondary::~DBImplSecondary:";
+    SyncPoint* const sync_point = SyncPoint::GetInstance();
+    // Pauses the catch-up until the close has started.
+    sync_point->SetCallBack("ManifestTailer::DecodeVersionEdit:Unlocked",
+                            [&](void*) {
+                              std::unique_lock<std::mutex> lock(gate_mutex);
+                              catch_up_paused = true;
+                              gate_cv.notify_all();
+                              gate_cv.wait(lock, [&] { return close_started; });
+                            });
+    sync_point->SetCallBack(prefix + "BeforeCatchUpLock", [&](void*) {
+      std::lock_guard<std::mutex> lock(gate_mutex);
+      close_started = true;
+      gate_cv.notify_all();
+    });
+    // The close waits here until the catch-up has returned. So a close that
+    // does not take the mutex fails the check below, and never destroys a
+    // VersionSet that the catch-up still uses. Another thread calls try_lock(),
+    // because a thread must not call it on a mutex that it holds.
+    sync_point->SetCallBack(prefix + "AfterCatchUpLock", [&](void* arg) {
+      auto* const catch_up_mutex = static_cast<std::mutex*>(arg);
+      std::unique_lock<std::mutex> lock(gate_mutex);
+      gate_cv.wait(lock, [&] { return catch_up_returned; });
+      port::Thread prober([&] {
+        close_holds_mutex = !catch_up_mutex->try_lock();
+        if (!close_holds_mutex) {
+          catch_up_mutex->unlock();
+        }
+      });
+      prober.join();
+    });
+    sync_point->EnableProcessing();
+
+    Status catch_up_status;
+    DB* const secondary = db_secondary_.get();
+    port::Thread catch_up_thread([&] {
+      catch_up_status = secondary->TryCatchUpWithPrimary();
+      std::lock_guard<std::mutex> lock(gate_mutex);
+      // Also set here, so that the test does not hang if the catch-up fails
+      // before it decodes a record.
+      catch_up_paused = true;
+      catch_up_returned = true;
+      gate_cv.notify_all();
+    });
+    {
+      std::unique_lock<std::mutex> lock(gate_mutex);
+      gate_cv.wait(lock, [&] { return catch_up_paused; });
+    }
+    Status close_status;
+    if (call_close) {
+      close_status = db_secondary_->Close();
+    } else {
+      db_secondary_.reset();
+    }
+    catch_up_thread.join();
+    sync_point->DisableProcessing();
+    sync_point->ClearAllCallBacks();
+    db_secondary_.reset();
+
+    ASSERT_OK(catch_up_status);
+    ASSERT_OK(close_status);
+    ASSERT_TRUE(close_holds_mutex);
+  }
+}
+
 TEST_F(DBSecondaryTest, NewIteratorsConsistentViewDuringCatchUp) {
   Options options;
   options.env = env_;
@@ -4374,6 +4528,88 @@ TEST_F(DBSecondaryManifestReadErrorTest, CatchUpResumesInsideAtomicGroup) {
 
   ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
   VerifySecondaryHasFlushes(cfs, kNumFlushes, kKeySize);
+}
+
+// As in CatchUpResumesInsideAtomicGroup, a failed MANIFEST read cuts an atomic
+// group, so the tailer holds the first records of the group. Then the primary
+// starts a new MANIFEST, so the next call switches to it. The new MANIFEST
+// lists every table file again in its first records, so the switch must drop
+// the records of the cut group. The tailer resets its read state without the
+// DB mutex when it switches.
+TEST_F(DBSecondaryManifestReadErrorTest,
+       CatchUpSwitchesManifestAfterReadErrorInsideAtomicGroup) {
+  Options options;
+  options.env = env_;
+  options.disable_auto_compactions = true;
+  options.atomic_flush = true;
+  const std::vector<std::string> cf_names = {"cf1", "cf2", "cf3"};
+  const std::vector<int> cfs = {0, 1, 2, 3};
+  CreateAndReopenWithCF(cf_names, options);
+  for (int cf : cfs) {
+    ASSERT_OK(Put(cf, "foo", "v1"));
+  }
+  ASSERT_OK(Flush(cfs));
+  OpenSecondaryOnFailingFs(options, cf_names);
+  const size_t records_read_at_open = ReadPrimaryManifestRecords().size();
+
+  // As in CatchUpResumesInsideAtomicGroup, the block boundaries cut groups.
+  constexpr int kNumFlushes = 4;
+  constexpr size_t kKeySize = 10000;
+  FlushWithLongKeys(cfs, kNumFlushes, kKeySize);
+
+  // Find the first block boundary after the first record of a group and before
+  // the end of that group.
+  const std::vector<ManifestRecord> records = ReadPrimaryManifestRecords();
+  uint64_t cut = 0;
+  for (size_t i = records_read_at_open; cut == 0 && i < records.size(); ++i) {
+    const VersionEdit& first = records[i].edit;
+    if (!first.IsInAtomicGroup()) {
+      continue;
+    }
+    const size_t last = i + first.GetRemainingEntries();
+    ASSERT_LT(last, records.size());
+    const uint64_t boundary = (records[i].end_offset + log::kBlockSize - 1) /
+                              log::kBlockSize * log::kBlockSize;
+    if (boundary < records[last].end_offset) {
+      cut = boundary;
+    }
+    i = last;
+  }
+  ASSERT_GT(cut, 0);
+
+  failing_fs_->FailReadsAt(cut);
+  const Status s = db_secondary_->TryCatchUpWithPrimary();
+  failing_fs_->Disarm();
+  ASSERT_EQ(Status::Code::kIOError, s.code()) << s.ToString();
+  ASSERT_EQ(1, failing_fs_->failed_reads());
+  auto* const reactive_versions = static_cast_with_check<ReactiveVersionSet>(
+      db_secondary_full()->GetVersionSet());
+  // The tailer holds the first records of the cut group.
+  ASSERT_GT(reactive_versions->TEST_read_edits_in_atomic_group(), 0);
+
+  // The primary writes a new MANIFEST when it opens, and CURRENT names it.
+  const uint64_t old_manifest_number = dbfull()->TEST_Current_Manifest_FileNo();
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "cf1", "cf2", "cf3"},
+                           options);
+  ASSERT_NE(old_manifest_number, dbfull()->TEST_Current_Manifest_FileNo());
+
+  int unlocked_switch_calls = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "ManifestTailer::PrepareToReadNewManifest:Unlocked", [&](void* arg) {
+        auto* const mu = static_cast<InstrumentedMutex*>(arg);
+        ASSERT_TRUE(mu->TryLock());
+        mu->Unlock();
+        ++unlocked_switch_calls;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(0, reactive_versions->TEST_read_edits_in_atomic_group());
+  ASSERT_EQ(1, unlocked_switch_calls);
+  VerifySecondaryHasFlushes(cfs, kNumFlushes, kKeySize);
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
 }
 
 // The next two tests replace the MANIFEST while the secondary has it open,
