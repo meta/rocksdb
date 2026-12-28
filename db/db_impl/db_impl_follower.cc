@@ -9,6 +9,7 @@
 #include <cinttypes>
 
 #include "db/arena_wrapped_db_iter.h"
+#include "db/db_impl/db_impl_tail_reader.h"
 #include "db/merge_context.h"
 #include "env/composite_env_wrapper.h"
 #include "env/fs_on_demand.h"
@@ -65,7 +66,7 @@ Status DBImplFollower::Recover(
   Status s;
   s = static_cast<ReactiveVersionSet*>(versions_.get())
           ->Recover(column_families, &manifest_reader_, &manifest_reporter_,
-                    &manifest_reader_status_);
+                    &manifest_reader_status_, RecoveryUnitGate());
   if (!s.ok()) {
     if (manifest_reader_status_) {
       manifest_reader_status_->PermitUncheckedError();
@@ -190,12 +191,10 @@ Status DBImplFollower::TryCatchUpWithLeader() {
 
 void DBImplFollower::PeriodicRefresh() {
   while (!stop_requested_.load()) {
-    MutexLock l(&mu_);
-    int64_t wait_until =
-        immutable_db_options_.clock->NowMicros() +
-        immutable_db_options_.follower_refresh_catchup_period_ms * 1000;
-    immutable_db_options_.clock->TimedWait(
-        &cv_, std::chrono::microseconds(wait_until));
+    // mu_ is held only around the waits, so that WakeCatchUp() never waits
+    // for a running catch-up, and a wake during a pass is kept for the next
+    // wait.
+    WaitForCatchUp(immutable_db_options_.follower_refresh_catchup_period_ms);
     if (stop_requested_.load()) {
       break;
     }
@@ -204,7 +203,8 @@ void DBImplFollower::PeriodicRefresh() {
          i < immutable_db_options_.follower_catchup_retry_count &&
          !stop_requested_.load();
          ++i) {
-      s = TryCatchUpWithLeader();
+      TEST_SYNC_POINT("DBImplFollower::PeriodicRefresh:BeforeCatchUp");
+      s = CatchUp();
 
       if (s.ok()) {
         ROCKS_LOG_INFO(immutable_db_options_.info_log,
@@ -212,10 +212,12 @@ void DBImplFollower::PeriodicRefresh() {
                        static_cast<unsigned long long>(i));
         break;
       }
-      wait_until = immutable_db_options_.clock->NowMicros() +
-                   immutable_db_options_.follower_catchup_retry_wait_ms * 1000;
-      immutable_db_options_.clock->TimedWait(
-          &cv_, std::chrono::microseconds(wait_until));
+      // No wait after the last attempt: the wait would clear a wake that came
+      // during that attempt, and the next pass would then start only after the
+      // full refresh period.
+      if (i + 1 < immutable_db_options_.follower_catchup_retry_count) {
+        WaitForCatchUp(immutable_db_options_.follower_catchup_retry_wait_ms);
+      }
     }
     if (!s.ok()) {
       ROCKS_LOG_WARN(immutable_db_options_.info_log,
@@ -224,7 +226,20 @@ void DBImplFollower::PeriodicRefresh() {
   }
 }
 
-Status DBImplFollower::Close() {
+void DBImplFollower::WaitForCatchUp(uint64_t wait_ms) {
+  MutexLock l(&mu_);
+  // StopCatchUpThread() sets stop_requested_ before it signals under mu_, so
+  // checking it here under mu_ loses no stop request.
+  if (!wake_requested_ && !stop_requested_.load()) {
+    const int64_t wait_until =
+        immutable_db_options_.clock->NowMicros() + wait_ms * 1000;
+    immutable_db_options_.clock->TimedWait(
+        &cv_, std::chrono::microseconds(wait_until));
+  }
+  wake_requested_ = false;
+}
+
+void DBImplFollower::StopCatchUpThread() {
   if (catch_up_thread_) {
     stop_requested_.store(true);
     {
@@ -234,6 +249,10 @@ Status DBImplFollower::Close() {
     catch_up_thread_->join();
     catch_up_thread_.reset();
   }
+}
+
+Status DBImplFollower::Close() {
+  StopCatchUpThread();
 
   ReleaseFileNumberFromPendingOutputs(pending_outputs_inserted_elem_);
 
@@ -265,6 +284,16 @@ Status DB::OpenAsFollower(
     const std::string& src_path,
     const std::vector<ColumnFamilyDescriptor>& column_families,
     std::vector<ColumnFamilyHandle*>* handles, std::unique_ptr<DB>* dbptr) {
+  return DBImplFollower::OpenImpl(db_options, dbname, src_path, column_families,
+                                  handles, dbptr, false /* tail_reader */);
+}
+
+Status DBImplFollower::OpenImpl(
+    const DBOptions& db_options, const std::string& dbname,
+    const std::string& src_path,
+    const std::vector<ColumnFamilyDescriptor>& column_families,
+    std::vector<ColumnFamilyHandle*>* handles, std::unique_ptr<DB>* dbptr,
+    bool tail_reader) {
   dbptr->reset();
 
   FileSystem* fs = db_options.env->GetFileSystem().get();
@@ -296,7 +325,9 @@ Status DB::OpenAsFollower(
 
   handles->clear();
   DBImplFollower* impl =
-      new DBImplFollower(tmp_opts, std::move(new_env), dbname, src_path);
+      tail_reader
+          ? new DBImplTailReader(tmp_opts, std::move(new_env), dbname, src_path)
+          : new DBImplFollower(tmp_opts, std::move(new_env), dbname, src_path);
   impl->versions_.reset(new ReactiveVersionSet(
       dbname, &impl->immutable_db_options_, impl->mutable_db_options_,
       impl->file_options_, impl->table_cache_.get(),
@@ -321,6 +352,9 @@ Status DB::OpenAsFollower(
       }
       handles->push_back(new ColumnFamilyHandleImpl(cfd, impl, &impl->mutex_));
     }
+  }
+  if (s.ok() && tail_reader) {
+    s = static_cast_with_check<DBImplTailReader>(impl)->FinishOpen();
   }
   SuperVersionContext sv_context(false /* create_superversion */);
   if (s.ok()) {

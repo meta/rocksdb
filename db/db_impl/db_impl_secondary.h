@@ -424,9 +424,41 @@ class DBImplSecondary : public DBImpl {
   // REQUIRES: mutex_ held
   void PublishSecondaryReadView();
 
-  // Reclaims retired views that have no readers. This must be called without
+  // Reclaims retired views that have no readers, then cleans up the
+  // SuperVersions that DeferSuperVersionCleanup() queued so far, and waits for
+  // the cleanups that the reclaimer thread runs. This must be called without
   // mutex_ because releasing a view's final SuperVersion can lock it.
   void CleanupRetiredSecondaryReadViews();
+
+  // Tail reader only. Background: a tail reader's reads never take the DB
+  // mutex (see DBImpl::tail_pub_mu_), but the cleanup of a SuperVersion's last
+  // reference needs it. So from this call on, a read that drops a last
+  // reference queues the SuperVersion, and the reclaimer thread cleans it up
+  // under the DB mutex (DeferSuperVersionCleanup()). Right after its first DB
+  // mutex hold, the catch-up cleans up the SuperVersions that are queued at
+  // that point (CleanupRetiredSecondaryReadViews()), so that their memtables
+  // and Versions are gone before its obsolete file scan and its write stop
+  // update. A SuperVersion that a read queues later waits for the reclaimer
+  // thread or the next pass. Iterator releases take the same path, so they do
+  // not purge obsolete files themselves; a later catch-up scan deletes those
+  // links.
+  void EnableSuperVersionCleanupDeferral();
+  bool DeferSuperVersionCleanup(SuperVersion* sv) override;
+
+  // While one exists, SuperVersions released on this thread are cleaned up
+  // inline. Used by the catch-up and the reclaimer thread, which may take the
+  // DB mutex and are the threads that drain the queue.
+  class InlineSuperVersionCleanupScope {
+   public:
+    InlineSuperVersionCleanupScope();
+    ~InlineSuperVersionCleanupScope();
+
+   private:
+    bool saved_;
+  };
+
+  // The number of queued and running deferred cleanups.
+  size_t TEST_PendingSuperVersionCleanups();
 
  private:
   friend class DB;
@@ -454,6 +486,9 @@ class DBImplSecondary : public DBImpl {
   // REQUIRES: retired_secondary_read_views_mutex_ held
   bool AllSecondaryReadViewsReclaimed() const;
   bool ReclaimRetiredSecondaryReadViews();
+
+  // Cleans up the SuperVersions queued at the time of the call (one batch).
+  void CleanupDeferredSuperVersions();
   void ReclaimRetiredSecondaryReadViewsLoop();
   void DrainRetiredSecondaryReadViews();
   void StopSecondaryReadViewReclaimer();
@@ -672,6 +707,11 @@ class DBImplSecondary : public DBImpl {
   std::vector<std::shared_ptr<const SecondaryReadView>>
       retired_secondary_read_views_;
   size_t secondary_read_view_reclaims_in_flight_ = 0;
+  // See EnableSuperVersionCleanupDeferral(). The three fields below are
+  // protected by retired_secondary_read_views_mutex_.
+  bool defer_sv_cleanup_ = false;
+  std::vector<SuperVersion*> deferred_sv_cleanups_;
+  size_t deferred_sv_cleanups_in_flight_ = 0;
   bool secondary_read_view_reclaimer_stopping_ = false;
   std::unique_ptr<port::Thread> secondary_read_view_reclaimer_;
 
