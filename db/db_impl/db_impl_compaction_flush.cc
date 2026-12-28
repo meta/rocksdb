@@ -578,6 +578,10 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
 #endif /* !NDEBUG */
 
   InitSnapshotContext(job_context);
+  // Whether this job's commit, which carries a fence token, failed in its own
+  // MANIFEST I/O (see FencedCommitCallback() and the error mapping at the
+  // end).
+  bool fence_manifest_io_failed = false;
   autovector<FSDirectory*> distinct_output_dirs;
   autovector<std::string> distinct_output_dir_paths;
   std::vector<std::unique_ptr<FlushJob>> jobs;
@@ -943,11 +947,29 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
       }
     }
 
+    // Fence mode: the token is decided at the commit, not when the job
+    // starts, because a seal can come after the job picked its memtables
+    // (see FenceTokenForCommit()).
+    const std::optional<FenceToken> fence_token =
+        FenceTokenForCommit(tmp_cfds, mems_list);
+    if (fence_token.has_value()) {
+      // Every edit of the atomic group carries the token, which is newer than
+      // the MANIFEST's (FenceTokenForCommit() checks it).
+      const FenceToken& token = *fence_token;
+      assert(!versions_->latest_fence_token().has_value() ||
+             token.ordinal > versions_->latest_fence_token()->ordinal);
+      for (const auto* mems : mems_list) {
+        (*mems)[0]->GetEdits()->SetFenceToken(token.ordinal, token.payload);
+      }
+    }
     s = InstallMemtableAtomicFlushResults(
         nullptr /* imm_lists */, tmp_cfds, mems_list, versions_.get(),
         &logs_with_prep_tracker_, &mutex_, tmp_file_meta,
         committed_flush_jobs_info, &job_context->memtables_to_free,
-        directories_.GetDbDir(), log_buffer);
+        directories_.GetDbDir(), log_buffer,
+        fence_token.has_value()
+            ? FencedCommitCallback(&fence_manifest_io_failed)
+            : std::function<void(const Status&)>());
   }
 
   // Reserve a pending flush-completion notification for every CF that the
@@ -1106,7 +1128,13 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
       // CURRENT file. With current code, it's just difficult to tell. So just
       // be pessimistic and try write to a new MANIFEST.
       // TODO: distinguish between MANIFEST write and CURRENT renaming
-      if (!versions_->io_status().ok()) {
+      if (fence_manifest_io_failed) {
+        // Fence mode: this job's MANIFEST write, which carried a fence token,
+        // failed in its own I/O. That error is unrecoverable; see
+        // SetUnrecoverableFenceManifestError() for the reason. Any other
+        // failure keeps the base mapping below.
+        SetUnrecoverableFenceManifestError(s);
+      } else if (!versions_->io_status().ok()) {
         // If WAL sync is successful (either WAL size is 0 or there is no IO
         // error), all the Manifest write will be map to soft error.
         // TODO: kManifestWriteNoWAL and kFlushNoWAL are misleading. Refactor
@@ -3099,12 +3127,19 @@ Status DBImpl::AtomicFlushMemTables(
 
 Status DBImpl::AtomicFlushMemTablesImpl(
     const FlushOptions& flush_options, FlushReason flush_reason,
-    const autovector<ColumnFamilyData*>& provided_candidate_cfds,
+    const autovector<ColumnFamilyData*>& requested_candidate_cfds,
     bool entered_write_thread, WriteThreadJoinMode join_mode,
     bool* made_progress) {
   if (made_progress != nullptr) {
     *made_progress = false;
   }
+  // Fence mode: a flush covers every column family, so that it never writes a
+  // token for a fence whose data in another column family is not flushed. An
+  // empty candidate list selects every column family.
+  const autovector<ColumnFamilyData*> no_candidate_cfds;
+  const autovector<ColumnFamilyData*>& provided_candidate_cfds =
+      immutable_db_options_.fence_mode ? no_candidate_cfds
+                                       : requested_candidate_cfds;
   if (!flush_options.wait && write_controller_.IsStopped()) {
     std::ostringstream oss;
     oss << "Writes have been stopped, thus unable to perform manual flush. "
@@ -3812,8 +3847,12 @@ void DBImpl::MaybeScheduleFlushOrCompaction() {
   auto bg_job_limits = GetBGJobLimits();
   bool is_flush_pool_empty =
       env_->GetBackgroundThreads(Env::Priority::HIGH) == 0;
+  // Fence mode runs at most one flush job at a time, so that flushes install
+  // in fence order (see DBOptions::fence_mode).
+  const int max_flushes =
+      immutable_db_options_.fence_mode ? 1 : bg_job_limits.max_flushes;
   while (!is_flush_pool_empty && unscheduled_flushes_ > 0 &&
-         bg_flush_scheduled_ < bg_job_limits.max_flushes) {
+         bg_flush_scheduled_ < max_flushes) {
     TEST_SYNC_POINT_CALLBACK(
         "DBImpl::MaybeScheduleFlushOrCompaction:BeforeSchedule",
         &unscheduled_flushes_);
@@ -3834,7 +3873,8 @@ void DBImpl::MaybeScheduleFlushOrCompaction() {
   if (is_flush_pool_empty) {
     while (unscheduled_flushes_ > 0 &&
            bg_flush_scheduled_ + bg_compaction_scheduled_ <
-               bg_job_limits.max_flushes) {
+               bg_job_limits.max_flushes &&
+           bg_flush_scheduled_ < max_flushes) {
       bg_flush_scheduled_++;
       FlushThreadArg* fta = new FlushThreadArg;
       fta->db_ = this;
@@ -4618,6 +4658,12 @@ bool DBImpl::EnqueuePendingFlush(const FlushRequest& flush_req) {
       enqueued = true;
     }
   } else {
+    if (FenceRulesActive() &&
+        FenceFlushQueueCovers(flush_req, error_handler_.IsBGWorkStopped())) {
+      // A covered request is dropped. As in base, work that is already queued
+      // is no new progress, so the write buffer manager tries another DB.
+      return false;
+    }
     if (flush_req.flush_reason == FlushReason::kWriteBufferManager &&
         write_buffer_manager_->ShouldTrackFlushInitiator()) {
       for (const FlushRequest& queued : flush_queue_) {
@@ -4656,6 +4702,37 @@ bool DBImpl::EnqueuePendingFlush(const FlushRequest& flush_req) {
     enqueued = true;
   }
   return enqueued;
+}
+
+bool DBImpl::FenceFlushQueueCovers(const FlushRequest& flush_req,
+                                   bool bg_work_stopped) const {
+  mutex_.AssertHeld();
+  // A queued request covers a new one only while a request still waits for a
+  // flush job (unscheduled_flushes_ > 0), because that job runs the next fence
+  // flush step. A request that a scheduled job already holds, or one that a
+  // job left in the queue when it returned early on a background error (see
+  // BackgroundFlush()), gets no new job, so the new request is queued and
+  // schedules one. Fence mode runs one flush job at a time, and each job
+  // builds its fence flush step from the DB state, so an extra request only
+  // adds one more job. The queue stays small: at most one waiting request plus
+  // the requests that jobs hold or left behind.
+  if (unscheduled_flushes_ == 0) {
+    return false;
+  }
+  // The recovery rule is in the declaration: while background work is
+  // stopped, only a queued recovery request covers a new recovery request.
+  // Otherwise the chain of recovery steps would stop. While background work
+  // runs, BackgroundFlush() accepts any request, so any queued fence request
+  // covers a new one.
+  const bool need_recovery =
+      bg_work_stopped && IsRecoveryFlush(flush_req.flush_reason);
+  for (const FlushRequest& queued : flush_queue_) {
+    if (queued.atomic_flush &&
+        (!need_recovery || IsRecoveryFlush(queued.flush_reason))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void DBImpl::EnqueuePendingCompaction(ColumnFamilyData* cfd) {
@@ -5041,6 +5118,88 @@ Status DBImpl::BackgroundFlush(bool* made_progress, JobContext* job_context,
       return Status::TryAgain();
     }
     superversion_contexts.clear();
+    if (FenceRulesActive()) {
+      // Fence job build. See the writer-protocol overview at
+      // FenceRulesActive() for the terms.
+      //
+      // The job is built from the DB state, whatever the request lists, so that
+      // no job that writes a token holds data after the fence of that token.
+      // The request's column families are only unreferenced. The build uses
+      // three rules (rule 1 to rule 3), in this order:
+      // 1. If the newest sealed fence group has no memtable left (for
+      //    example, a flush persisted its whole interval before the seal),
+      //    its token is committed alone first (token-only commit). Otherwise
+      //    a flush of later data could commit before the token, and the
+      //    token would claim a state that holds records after its fence.
+      // 2. If the newest group still has memtables, the job persists every
+      //    memtable through it (all older groups too). Its commit writes the
+      //    group's token.
+      // 3. Otherwise the job persists the memtables after the newest fence,
+      //    up to the newest atomic flush cut (AssignAtomicFlushSeq()). A
+      //    memtable switch over several column families releases the DB
+      //    mutex between column families, and only the cut is consistent
+      //    across them. The commit writes no token, unless a seal came after
+      //    the job started and the job holds the rest of that fence group
+      //    (FenceTokenForCommit()).
+      // Every job covers all column families, and one job runs at a time
+      // (MaybeScheduleFlushOrCompaction()), so flushes commit in stream
+      // order.
+      //
+      // Job state: a rule 2 job keeps a copy of its group in
+      // running_fence_job_group_. The copy is reset in two places: below at
+      // the build, and after FlushMemTablesToOutputFiles() returns. The end
+      // of BackgroundFlush() queues the next fence flush step
+      // (ScheduleFenceFlush()).
+      for (const auto& entry : flush_req.cfd_to_max_mem_id_to_persist) {
+        column_families_not_to_flush.push_back(entry.first);
+      }
+      // The token-only commit releases the DB mutex for its MANIFEST write,
+      // and a newer seal can land in that window. So check again until no
+      // token-only commit is left. The fence flush step below is then built
+      // in the same mutex hold as the last check. The loop repeats only while
+      // seals land faster than one MANIFEST write each, so it ends when the
+      // seals slow down.
+      *reason = flush_reason;
+      while (status.ok() && NewestFenceNeedsTokenOnlyCommit()) {
+        status = CommitFenceTokenOnly();
+      }
+      if (!status.ok()) {
+        break;
+      }
+      bool through_newest_group = false;
+      for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+        through_newest_group =
+            through_newest_group ||
+            (!cfd->IsDropped() && cfd->initialized() &&
+             cfd->imm()->HasMemTablesThroughId(FenceFlushLimitId(cfd)));
+      }
+      // A job through the newest group keeps a copy of that group. If a
+      // newer seal lands while the job runs, the job still writes the token
+      // of its own group (FenceTokenForCommit()).
+      running_fence_job_group_.reset();
+      if (through_newest_group) {
+        running_fence_job_group_ = fence_groups_.back();
+      }
+      superversion_contexts.reserve(
+          versions_->GetColumnFamilySet()->NumberOfColumnFamilies());
+      for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+        if (cfd->IsDropped() || !cfd->initialized()) {
+          continue;
+        }
+        const uint64_t max_id =
+            through_newest_group
+                ? FenceFlushLimitId(cfd)
+                : cfd->imm()->GetLatestMemTableID(true /* for_atomic_flush */);
+        if (!cfd->imm()->HasMemTablesThroughId(max_id)) {
+          continue;
+        }
+        cfd->Ref();
+        superversion_contexts.emplace_back(true);
+        bg_flush_args.emplace_back(cfd, max_id, &(superversion_contexts.back()),
+                                   flush_reason, true /* atomic_flush */);
+      }
+      break;
+    }
     superversion_contexts.reserve(
         flush_req.cfd_to_max_mem_id_to_persist.size());
 
@@ -5090,6 +5249,7 @@ Status DBImpl::BackgroundFlush(bool* made_progress, JobContext* job_context,
     }
     status = FlushMemTablesToOutputFiles(bg_flush_args, made_progress,
                                          job_context, log_buffer, thread_pri);
+    running_fence_job_group_.reset();
     TEST_SYNC_POINT("DBImpl::BackgroundFlush:BeforeFlush");
 // All the CFD/bg_flush_arg in the FlushReq must have the same flush reason, so
 // just grab the first one
@@ -5105,6 +5265,20 @@ Status DBImpl::BackgroundFlush(bool* made_progress, JobContext* job_context,
         arg.cfd_ = nullptr;
       }
     }
+  }
+  // Fence mode: after its token-only commits, a job persists at most one
+  // fence flush step (see FenceRulesActive()), so queue the next step if one
+  // is left. Otherwise a Flush() that waits for memtables after the newest
+  // fence could wait for ever.
+  if (status.ok() && FenceRulesActive() && !bg_flush_args.empty()) {
+    // Keep the reason: an error recovery flush must stay one, because the
+    // flush queue takes only recovery flushes while background work is
+    // stopped. A step queued with a recovery reason can run after the
+    // recovery ends, because a soft-error recovery lets writes and seals go
+    // on. It then runs like a recovery flush: it does not skip the job on a
+    // background error. Its data and token are still correct, because it is a
+    // normal fence flush step.
+    ScheduleFenceFlush(bg_flush_args[0].flush_reason_);
   }
   for (auto cfd : column_families_not_to_flush) {
     cfd->UnrefAndTryDelete();
