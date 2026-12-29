@@ -4251,8 +4251,8 @@ void VersionStorageInfo::ComputeFilesMarkedForPeriodicCompaction(
         // 2. Use oldest_ancestor_time if it is known (> 0).
         // 3. Use file's mtime metadata if neither is known.
         // The first two come from the MANIFEST, or else from the table
-        // properties of a pinned table reader, which only block-based tables
-        // write.
+        // properties of a pinned table reader, for table formats that record
+        // file times.
         // Don't consider the file at all if the modification time cannot be
         // correctly determined based on the above conditions.
         uint64_t file_modification_time = f->TryGetFileCreationTime();

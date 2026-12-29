@@ -84,6 +84,8 @@ class BlockBasedTableFactory : public TableFactory {
 
   bool IsRecordCountSupported() const override { return true; }
 
+  bool IsFileTimeRecordingSupported() const override { return true; }
+
   std::unique_ptr<TableFactory> Clone() const override {
     return std::make_unique<BlockBasedTableFactory>(*this);
   }
