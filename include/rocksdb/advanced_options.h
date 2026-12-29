@@ -906,7 +906,9 @@ struct AdvancedColumnFamilyOptions {
   // UINT64_MAX - 1 (0xfffffffffffffffe) is special flag to allow RocksDB to
   // pick default.
   //
-  // Default: 30 days if using block based table. 0 (disable) otherwise.
+  // Default: 30 days if the table format records file times (block based
+  // tables do; see TableFactory::IsFileTimeRecordingSupported()). 0 (disable)
+  // otherwise.
   //
   // Dynamically changeable through SetOptions() API
   // Note that dynamically changing this option only works for leveled and FIFO
@@ -934,7 +936,7 @@ struct AdvancedColumnFamilyOptions {
   //    For backward compatibility, the effective value of this option takes
   //    into account the value of option `ttl`. The logic is as follows:
   //    - both options are set to 30 days if they have the default value and
-  //    the table format is block based table.
+  //    the table format records file times (see Default below).
   //    - if both options are zero, zero is picked. Otherwise, we take the min
   //    value among non-zero options values (i.e. takes the stricter limit).
   //
@@ -962,8 +964,9 @@ struct AdvancedColumnFamilyOptions {
   // UINT64_MAX - 1 (0xfffffffffffffffe) is special flag to allow RocksDB to
   // pick default.
   //
-  // Default: 30 days if using block based table format + compaction filter +
-  //  leveled compaction or block based table format + universal compaction.
+  // Default: 30 days with leveled compaction and a compaction filter, or with
+  //  universal compaction, if the table format records file times (block
+  //  based tables do; see TableFactory::IsFileTimeRecordingSupported()).
   //  0 (disabled) otherwise.
   //
   // Dynamically changeable through SetOptions() API

@@ -658,6 +658,14 @@ class ExternalTableFactoryBase : public Customizable {
   // reads files written elsewhere returns false; see
   // TableFactory::IsTableBuilderSupported() for what RocksDB then requires.
   virtual bool IsTableBuilderSupported() const { return true; }
+
+  // Returns whether this factory's files keep RocksDB's properties block, so
+  // that the file times RocksDB records there survive: the builder's
+  // PutPropertiesBlock() stores the block and the reader's
+  // GetPropertiesBlock() returns it. Returning true also gives column families
+  // using this factory the `ttl` and `periodic_compaction_seconds` defaults of
+  // block-based tables; see TableFactory::IsFileTimeRecordingSupported().
+  virtual bool IsFileTimeRecordingSupported() const { return false; }
 };
 
 using ExternalTableFactory =

@@ -531,7 +531,8 @@ public interface AdvancedMutableColumnFamilyOptionsInterface<
    * Universal compaction: same as {@link #setPeriodicCompactionSeconds(long)},
    * applied when the DB is opened.
    * <p>
-   * Default: 30 days with block based tables, 0 (disabled) otherwise.
+   * Default: 30 days if the table format records file times (block based
+   * tables do), 0 (disabled) otherwise.
    * <p>
    * Dynamically changeable through
    * {@link RocksDB#setOptions(ColumnFamilyHandle, MutableColumnFamilyOptions)}.
@@ -573,9 +574,10 @@ public interface AdvancedMutableColumnFamilyOptionsInterface<
    * 0: Turn off Periodic compactions.
    * UINT64_MAX - 1 (i.e 0xfffffffffffffffe): Let RocksDB pick the default:
    * <ul>
-   *   <li>30 days with block based tables and universal compaction</li>
-   *   <li>30 days with block based tables, leveled compaction and a
-   *   compaction filter</li>
+   *   <li>30 days with universal compaction, if the table format records
+   *   file times (block based tables do)</li>
+   *   <li>30 days with leveled compaction and a compaction filter, if the
+   *   table format records file times</li>
    *   <li>0 (disabled) otherwise</li>
    * </ul>
    * With universal compaction, the smaller nonzero value of this option and
