@@ -7334,6 +7334,82 @@ TEST_F(DBTest2, BlockBasedTablePrefixGetIndexNotFound) {
   ASSERT_EQ("ok", Get("b1"));
 }
 
+// A hash index bucket can hold the blocks of several prefixes. SeekForPrev()
+// must find the last key of the target's prefix even when the bucket also
+// lists a later block that belongs to another prefix.
+TEST_F(DBTest2, HashIndexSeekForPrevSharedBucket) {
+  Options options = CurrentOptions();
+  options.compression = kNoCompression;
+  options.disable_auto_compactions = true;
+  options.prefix_extractor.reset(NewFixedPrefixTransform(1));
+  BlockBasedTableOptions table_options;
+  table_options.index_type = BlockBasedTableOptions::kHashSearch;
+  // One key per data block.
+  table_options.block_size = 100;
+  const std::string value(200, 'v');
+
+  // Which prefixes share a bucket depends on the hash function, so try many
+  // sets of prefixes and compare with the expected result.
+  Random rnd(301);
+  for (int round = 0; round < 30; ++round) {
+    SCOPED_TRACE("round " + std::to_string(round));
+    // The index key of a prefix's last block must be less than the target.
+    // Shortening usually prevents that, except for keys such as "b", "c".
+    table_options.index_shortening =
+        round % 2 == 0
+            ? BlockBasedTableOptions::IndexShorteningMode::kNoShortening
+            : BlockBasedTableOptions::IndexShorteningMode::kShortenSeparators;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+    std::set<std::string> keys;
+    for (char prefix = 'a'; prefix <= 'z'; ++prefix) {
+      if (rnd.OneIn(3)) {
+        const uint32_t count = 1 + rnd.Uniform(3);
+        for (uint32_t i = 0; i < count; ++i) {
+          keys.insert(std::string(1, prefix) +
+                      (i == 0 ? "" : std::to_string(2 * i + 1)));
+        }
+      }
+    }
+    if (keys.empty()) {
+      continue;
+    }
+    for (const std::string& key : keys) {
+      ASSERT_OK(Put(key, value));
+    }
+    ASSERT_OK(Flush());
+
+    ReadOptions read_options;
+    read_options.prefix_same_as_start = true;
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+    for (char prefix = 'a'; prefix <= 'z'; ++prefix) {
+      for (const char* suffix :
+           {"", "0", "1", "2", "3", "4", "5", "6", "\xff"}) {
+        const std::string target = std::string(1, prefix) + suffix;
+        SCOPED_TRACE("target " + Slice(target).ToString(/*hex=*/true));
+
+        std::set<std::string>::const_iterator it = keys.upper_bound(target);
+        const bool has_prev = it != keys.begin() && (*--it)[0] == prefix;
+        iter->SeekForPrev(target);
+        ASSERT_OK(iter->status());
+        ASSERT_EQ(has_prev, iter->Valid());
+        if (has_prev) {
+          ASSERT_EQ(*it, iter->key());
+        }
+
+        it = keys.lower_bound(target);
+        const bool has_next = it != keys.end() && (*it)[0] == prefix;
+        iter->Seek(target);
+        ASSERT_OK(iter->status());
+        ASSERT_EQ(has_next, iter->Valid());
+        if (has_next) {
+          ASSERT_EQ(*it, iter->key());
+        }
+      }
+    }
+  }
+}
+
 TEST_F(DBTest2, AutoPrefixMode1) {
   do {
     // create a DB with block prefix index

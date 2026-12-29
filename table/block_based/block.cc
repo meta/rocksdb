@@ -1526,49 +1526,55 @@ bool IndexBlockIter::BinaryBlockIndexSeek(const Slice& target,
     // we can further distinguish the case of key in the block or key not
     // existing, by comparing the target key and the key of the previous
     // block to the left of the block found.
-    if (block_ids[left] > 0 &&
+    const bool target_before_block =
+        block_ids[left] > 0 &&
         (left == left_bound || block_ids[left - 1] != block_ids[left] - 1) &&
-        CompareBlockKey(block_ids[left] - 1, target) > 0) {
+        CompareBlockKey(block_ids[left] - 1, target) > 0;
+    if (!target_before_block) {
+      *index = block_ids[left];
+      return true;
+    }
+    if (left == left_bound) {
       current_ = GetKeysEndOffset();
       *prefix_may_exist = false;
       return false;
     }
-
-    *index = block_ids[left];
-    return true;
-  } else {
-    assert(left > right);
-
-    // If the next block key is larger than seek key, it is possible that
-    // no key shares the prefix with `target`, or all keys with the same
-    // prefix as `target` are smaller than prefix. In the latter case,
-    // we are mandated to set the position the same as the total order.
-    // In the latter case, either:
-    // (1) `target` falls into the range of the next block. In this case,
-    //     we can place the iterator to the next block, or
-    // (2) `target` is larger than all block keys. In this case we can
-    //     keep the iterator invalidate without setting `prefix_may_exist`
-    //     to false.
-    // We might sometimes end up with setting the total order position
-    // while there is no key sharing the prefix as `target`, but it
-    // still follows the contract.
-    uint32_t right_index = block_ids[right];
-    assert(right_index + 1 <= num_restarts_);
-    if (right_index + 1 < num_restarts_) {
-      if (CompareBlockKey(right_index + 1, target) >= 0) {
-        *index = right_index + 1;
-        return true;
-      } else {
-        // We have to set the flag here because we are not positioning
-        // the iterator to the total order position.
-        *prefix_may_exist = false;
-      }
-    }
-
-    // Mark iterator invalid
-    current_ = GetKeysEndOffset();
-    return false;
+    // The block found belongs to another prefix in the same hash bucket. The
+    // prefix of `target` can still exist in the previous candidate block, with
+    // all of its keys smaller than `target`. Handle it like the case below.
+    --right;
   }
+  assert(left > right);
+
+  // If the next block key is larger than seek key, it is possible that
+  // no key shares the prefix with `target`, or all keys with the same
+  // prefix as `target` are smaller than prefix. In the latter case,
+  // we are mandated to set the position the same as the total order.
+  // In the latter case, either:
+  // (1) `target` falls into the range of the next block. In this case,
+  //     we can place the iterator to the next block, or
+  // (2) `target` is larger than all block keys. In this case we can
+  //     keep the iterator invalidate without setting `prefix_may_exist`
+  //     to false.
+  // We might sometimes end up with setting the total order position
+  // while there is no key sharing the prefix as `target`, but it
+  // still follows the contract.
+  uint32_t right_index = block_ids[right];
+  assert(right_index + 1 <= num_restarts_);
+  if (right_index + 1 < num_restarts_) {
+    if (CompareBlockKey(right_index + 1, target) >= 0) {
+      *index = right_index + 1;
+      return true;
+    } else {
+      // We have to set the flag here because we are not positioning
+      // the iterator to the total order position.
+      *prefix_may_exist = false;
+    }
+  }
+
+  // Mark iterator invalid
+  current_ = GetKeysEndOffset();
+  return false;
 }
 
 bool IndexBlockIter::PrefixSeek(const Slice& target, uint32_t* index,
