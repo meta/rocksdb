@@ -659,6 +659,12 @@ int SSTDumpTool::Run(int argc, char const* const* argv, Options options) {
       options.table_factory->GetOptions<BlockBasedTableOptions>()) {
     bbto = *options.table_factory->GetOptions<BlockBasedTableOptions>();
   }
+  // A caller's table factory of another kind can open files in formats that
+  // sst_dump does not recognize on its own.
+  const std::shared_ptr<TableFactory> fallback_table_factory =
+      options.table_factory->IsInstanceOf(TableFactory::kBlockBasedTableName())
+          ? nullptr
+          : options.table_factory;
   bbto.block_size = 16384;  // A popular choice for default
   // Maximize compression features available
   bbto.format_version = BlockBasedTableOptions::kLatestSupportedFormatVersion;
@@ -1048,9 +1054,9 @@ int SSTDumpTool::Run(int argc, char const* const* argv, Options options) {
         compression_max_compressed_bytes_per_kb;
 
     ROCKSDB_NAMESPACE::SstFileDumper dumper(
-        options, filename, Temperature::kUnknown, readahead_size,
-        verify_checksum, output_hex, decode_blob_index, EnvOptions(),
-        /*silent=*/json_output, show_sequence_number_type);
+        options, fallback_table_factory, filename, Temperature::kUnknown,
+        readahead_size, verify_checksum, output_hex, decode_blob_index,
+        EnvOptions(), /*silent=*/json_output, show_sequence_number_type);
 
     // Not a valid SST
     if (!dumper.getStatus().ok()) {

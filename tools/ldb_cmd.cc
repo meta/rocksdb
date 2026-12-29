@@ -4907,8 +4907,8 @@ void DumpSstFile(const Options& options, const std::string& filename,
   }
   // no verification
   ROCKSDB_NAMESPACE::SstFileDumper dumper(
-      options, filename, Temperature::kUnknown,
-      2 * 1024 * 1024 /* readahead_size */,
+      options, /*fallback_table_factory=*/nullptr, filename,
+      Temperature::kUnknown, 2 * 1024 * 1024 /* readahead_size */,
       /* verify_checksum */ false, output_hex, decode_blob_index);
   Status st = dumper.ReadSequential(true, std::numeric_limits<uint64_t>::max(),
                                     !from_key.empty(), from_key,

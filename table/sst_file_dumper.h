@@ -20,10 +20,15 @@ namespace ROCKSDB_NAMESPACE {
 
 class SstFileDumper {
  public:
-  explicit SstFileDumper(const Options& options, const std::string& file_name,
-                         Temperature file_temp, size_t readahead_size,
-                         bool verify_checksum, bool output_hex,
-                         bool decode_blob_index,
+  // The reader for a block-based, plain or cuckoo table is chosen by the
+  // footer's magic number. A file with any other magic number is opened with
+  // fallback_table_factory, if it is not null and its FileIsValidTable()
+  // recognizes the file.
+  explicit SstFileDumper(const Options& options,
+                         std::shared_ptr<TableFactory> fallback_table_factory,
+                         const std::string& file_name, Temperature file_temp,
+                         size_t readahead_size, bool verify_checksum,
+                         bool output_hex, bool decode_blob_index,
                          const EnvOptions& soptions = EnvOptions(),
                          bool silent = false,
                          bool show_sequence_number_type = false);
@@ -184,6 +189,17 @@ class SstFileDumper {
  private:
   // Get the TableReader implementation for the sst file
   Status GetTableReader(const std::string& file_path);
+
+  // The formats whose reader is chosen by table magic number
+  enum class MagicNumberFormat { kBlockBased, kPlain, kCuckoo, kOther };
+  static MagicNumberFormat GetMagicNumberFormat(uint64_t table_magic_number);
+
+  // Sets *matches to whether the file has a magic number of another format and
+  // fallback_table_factory_ recognizes it.
+  Status FallbackTableFactoryMatches(uint64_t file_size, bool* matches);
+  // Opens the file with fallback_table_factory_.
+  Status OpenWithFallbackTableFactory(uint64_t file_size);
+
   Status ReadTableProperties(uint64_t table_magic_number,
                              RandomAccessFileReader* file, uint64_t file_size,
                              FilePrefetchBuffer* prefetch_buffer);
@@ -232,6 +248,7 @@ class SstFileDumper {
   // options_ and internal_comparator_ will also be used in
   // ReadSequential internally (specifically, seek-related operations)
   Options options_;
+  std::shared_ptr<TableFactory> fallback_table_factory_;
 
   Status init_result_;
   std::unique_ptr<TableReader> table_reader_;

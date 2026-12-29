@@ -2414,12 +2414,12 @@ Status BackupEngineImpl::GetFileDbIdentities(Env* src_env,
 
   Options options;
   options.env = src_env;
-  SstFileDumper sst_reader(options, file_path, file_temp,
-                           2 * 1024 * 1024
-                           /* readahead_size */,
-                           true /* verify_checksum */, false /* output_hex */,
-                           false /* decode_blob_index */, src_env_options,
-                           true /* silent */);
+  SstFileDumper sst_reader(
+      options, /*fallback_table_factory=*/nullptr, file_path, file_temp,
+      2 * 1024 * 1024
+      /* readahead_size */,
+      true /* verify_checksum */, false /* output_hex */,
+      false /* decode_blob_index */, src_env_options, true /* silent */);
 
   const TableProperties* table_properties = nullptr;
   std::shared_ptr<const TableProperties> tp;

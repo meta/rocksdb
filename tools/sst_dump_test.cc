@@ -35,6 +35,7 @@
 #include "rocksdb/compression_type.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/env.h"
+#include "rocksdb/external_table.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/io_status.h"
@@ -53,6 +54,7 @@
 #include "table/block_based/block_based_table_factory.h"
 #include "table/sst_file_dumper.h"
 #include "table/table_builder.h"
+#include "test_util/simple_external_table_factory.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
@@ -426,10 +428,11 @@ TEST_F(SSTDumpToolTest, RecompressWholeInput) {
     // sizes
     createSST(opts, file_path, /*wide_column_one_in=*/3);
 
-    SstFileDumper dumper(opts, file_path, Temperature::kUnknown,
-                         1024 /*readahead_size*/, true /*verify_checksum*/,
-                         false /*output_hex*/, false /*decode_blob_index*/,
-                         EnvOptions(), /*silent=*/true);
+    SstFileDumper dumper(opts, /*fallback_table_factory=*/nullptr, file_path,
+                         Temperature::kUnknown, 1024 /*readahead_size*/,
+                         true /*verify_checksum*/, false /*output_hex*/,
+                         false /*decode_blob_index*/, EnvOptions(),
+                         /*silent=*/true);
     ASSERT_OK(dumper.getStatus());
     const TableProperties* input_props = dumper.GetInitTableProperties();
     ASSERT_NE(input_props, nullptr);
@@ -709,6 +712,101 @@ TEST_F(SSTDumpToolTest, RawOutput) {
   cleanup(opts, file_path);
 }
 
+// A format that sst_dump does not recognize is read through the caller's table
+// factory when that factory recognizes the file.
+TEST_F(SSTDumpToolTest, CallerTableFactory) {
+  Options opts;
+  opts.env = env();
+  opts.table_factory = NewExternalTableFactory(
+      std::make_shared<SimpleFullExternalTableFactory>());
+  const std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
+  createSST(opts, file_path);
+
+  // As in sst_dump, the configured factory is block-based, and the caller's
+  // factory is the fallback.
+  Options dumper_opts;
+  dumper_opts.env = env();
+  {
+    SstFileDumper dumper(dumper_opts, opts.table_factory, file_path,
+                         Temperature::kUnknown, /*readahead_size=*/1024,
+                         /*verify_checksum=*/true, /*output_hex=*/false,
+                         /*decode_blob_index=*/false, EnvOptions());
+    ASSERT_OK(dumper.getStatus());
+    // Reading every entry also checks their count against table properties.
+    ASSERT_OK(dumper.ReadSequential(/*print_kv=*/false, /*read_num_limit=*/0,
+                                    /*has_from=*/false, /*from_key=*/"",
+                                    /*has_to=*/false, /*to_key=*/""));
+    ASSERT_EQ(dumper.GetReadNumber(), kNumKey);
+    ASSERT_OK(dumper.VerifyChecksum());
+  }
+  {
+    SstFileDumper dumper(dumper_opts, /*fallback_table_factory=*/nullptr,
+                         file_path, Temperature::kUnknown,
+                         /*readahead_size=*/1024, /*verify_checksum=*/true,
+                         /*output_hex=*/false, /*decode_blob_index=*/false,
+                         EnvOptions());
+    ASSERT_EQ(dumper.getStatus().code(), Status::Code::kCorruption);
+  }
+
+  // The tool opens the file through the caller's factory for each command.
+  // (Run() succeeds once a file opens, even if the command then fails.)
+  for (const char* command : {"--command=scan", "--command=verify",
+                              "--show_properties", "--command=identify"}) {
+    SCOPED_TRACE(command);
+    char* usage[3];
+    auto cleanup_usage = CleanupUsage{usage};
+    PopulateCommandArgs(file_path, command, usage);
+    SSTDumpTool tool;
+    ASSERT_TOOL_PASS(tool.Run(3, usage, opts));
+  }
+
+  // Without the factory, nothing recognizes the file.
+  char* usage[3];
+  auto cleanup_usage = CleanupUsage{usage};
+  PopulateCommandArgs(file_path, "--command=scan", usage);
+  SSTDumpTool tool;
+  ASSERT_TOOL_FAIL(tool.Run(3, usage, dumper_opts));
+
+  cleanup(opts, file_path);
+}
+
+// With a caller's table factory that is not block-based, a block-based file is
+// still recompressed with the block-based options from the command line.
+TEST_F(SSTDumpToolTest, CallerTableFactoryKeepsBlockBasedOptions) {
+  Options opts;
+  opts.env = env();
+  const std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
+  createSST(opts, file_path);
+
+  std::vector<size_t> block_sizes;
+  SyncPoint::GetInstance()->SetCallBack(
+      "SstFileDumper::ShowCompressionSize:TableFactory", [&](void* arg) {
+        const auto* bbto = static_cast<TableFactory*>(arg)
+                               ->GetOptions<BlockBasedTableOptions>();
+        ASSERT_NE(bbto, nullptr);
+        block_sizes.push_back(bbto->block_size);
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  Options caller_opts;
+  caller_opts.env = env();
+  caller_opts.table_factory = NewExternalTableFactory(
+      std::make_shared<SimpleFullExternalTableFactory>());
+  char* usage[5];
+  auto cleanup_usage = CleanupUsage{usage};
+  PopulateCommandArgs(file_path, "--command=recompress", usage);
+  snprintf(usage[3], kOptLength, "--block_size=1024");
+  snprintf(usage[4], kOptLength, "--compression_types=kNoCompression");
+  SSTDumpTool tool;
+  ASSERT_TOOL_PASS(tool.Run(5, usage, caller_opts));
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_EQ(block_sizes, std::vector<size_t>{1024});
+
+  cleanup(opts, file_path);
+}
+
 TEST_F(SSTDumpToolTest, SstFileDumperMmapReads) {
   Options opts;
   opts.env = env();
@@ -723,10 +821,10 @@ TEST_F(SSTDumpToolTest, SstFileDumperMmapReads) {
     SaveAndRestore<bool> sar_opts(&opts.allow_mmap_reads, (i & 1) != 0);
     SaveAndRestore<bool> sar_env_opts(&env_opts.use_mmap_reads, (i & 2) != 0);
 
-    SstFileDumper dumper(opts, file_path, Temperature::kUnknown,
-                         1024 /*readahead_size*/, true /*verify_checksum*/,
-                         false /*output_hex*/, false /*decode_blob_index*/,
-                         env_opts);
+    SstFileDumper dumper(opts, /*fallback_table_factory=*/nullptr, file_path,
+                         Temperature::kUnknown, 1024 /*readahead_size*/,
+                         true /*verify_checksum*/, false /*output_hex*/,
+                         false /*decode_blob_index*/, env_opts);
     ASSERT_OK(dumper.getStatus());
     std::shared_ptr<const TableProperties> tp;
     ASSERT_OK(dumper.ReadTableProperties(&tp));
@@ -831,7 +929,8 @@ TEST_F(SSTDumpToolTest, RecompressReturnsSourceReadError) {
   Options failing_opts = opts;
   failing_opts.env = failing_env.get();
 
-  SstFileDumper dumper(failing_opts, file_path, Temperature::kUnknown,
+  SstFileDumper dumper(failing_opts, /*fallback_table_factory=*/nullptr,
+                       file_path, Temperature::kUnknown,
                        1024 /*readahead_size*/, true /*verify_checksum*/,
                        false /*output_hex*/, false /*decode_blob_index*/,
                        EnvOptions(), /*silent=*/true);
@@ -887,7 +986,8 @@ TEST_F(SSTDumpToolTest, RecompressInputPrefix) {
     Options dumper_opts = opts;
     dumper_opts.statistics = CreateDBStatistics();
     dumper_opts.table_factory = std::make_shared<BlockBasedTableFactory>();
-    SstFileDumper dumper(dumper_opts, file_path, Temperature::kUnknown,
+    SstFileDumper dumper(dumper_opts, /*fallback_table_factory=*/nullptr,
+                         file_path, Temperature::kUnknown,
                          1024 /*readahead_size*/, true /*verify_checksum*/,
                          false /*output_hex*/, false /*decode_blob_index*/,
                          EnvOptions(), /*silent=*/true);
@@ -982,10 +1082,11 @@ TEST_F(SSTDumpToolTest, RecompressInputPrefix) {
 
   // The first data block must fit
   {
-    SstFileDumper dumper(opts, file_path, Temperature::kUnknown,
-                         1024 /*readahead_size*/, true /*verify_checksum*/,
-                         false /*output_hex*/, false /*decode_blob_index*/,
-                         EnvOptions(), /*silent=*/true);
+    SstFileDumper dumper(opts, /*fallback_table_factory=*/nullptr, file_path,
+                         Temperature::kUnknown, 1024 /*readahead_size*/,
+                         true /*verify_checksum*/, false /*output_hex*/,
+                         false /*decode_blob_index*/, EnvOptions(),
+                         /*silent=*/true);
     ASSERT_OK(dumper.getStatus());
     SstFileDumper::InputPrefix prefix;
     ASSERT_EQ(dumper.MaterializeInputKVs(/*max_kv_bytes=*/1, &prefix).code(),
@@ -1016,10 +1117,11 @@ TEST_F(SSTDumpToolTest, RecompressInputPrefixRequiresBlockBasedTable) {
   std::string file_path = MakeFilePath("rocksdb_sst_test_plain.sst");
   createSST(opts, file_path);
 
-  SstFileDumper dumper(opts, file_path, Temperature::kUnknown,
-                       1024 /*readahead_size*/, true /*verify_checksum*/,
-                       false /*output_hex*/, false /*decode_blob_index*/,
-                       EnvOptions(), /*silent=*/true);
+  SstFileDumper dumper(opts, /*fallback_table_factory=*/nullptr, file_path,
+                       Temperature::kUnknown, 1024 /*readahead_size*/,
+                       true /*verify_checksum*/, false /*output_hex*/,
+                       false /*decode_blob_index*/, EnvOptions(),
+                       /*silent=*/true);
   ASSERT_OK(dumper.getStatus());
   SstFileDumper::InputPrefix prefix;
   ASSERT_EQ(dumper.MaterializeInputKVs(/*max_kv_bytes=*/1, &prefix).code(),
@@ -1049,7 +1151,8 @@ TEST_F(SSTDumpToolTest, PlainTableMmapReopenFailure) {
   Options failing_opts = opts;
   failing_opts.env = failing_env.get();
 
-  SstFileDumper dumper(failing_opts, file_path, Temperature::kUnknown,
+  SstFileDumper dumper(failing_opts, /*fallback_table_factory=*/nullptr,
+                       file_path, Temperature::kUnknown,
                        1024 /*readahead_size*/, true /*verify_checksum*/,
                        false /*output_hex*/, false /*decode_blob_index*/,
                        EnvOptions(), /*silent=*/true);
@@ -1064,10 +1167,11 @@ TEST_F(SSTDumpToolTest, ReadSequentialCountsOnlyTheKeysItRead) {
   std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
   createSST(opts, file_path);
 
-  SstFileDumper dumper(opts, file_path, Temperature::kUnknown,
-                       1024 /*readahead_size*/, true /*verify_checksum*/,
-                       false /*output_hex*/, false /*decode_blob_index*/,
-                       EnvOptions(), /*silent=*/true);
+  SstFileDumper dumper(opts, /*fallback_table_factory=*/nullptr, file_path,
+                       Temperature::kUnknown, 1024 /*readahead_size*/,
+                       true /*verify_checksum*/, false /*output_hex*/,
+                       false /*decode_blob_index*/, EnvOptions(),
+                       /*silent=*/true);
   ASSERT_OK(dumper.getStatus());
 
   constexpr uint64_t kLimit = 5;
@@ -1085,10 +1189,11 @@ TEST_F(SSTDumpToolTest, DumpTableOutputFileCreationFails) {
   std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
   createSST(opts, file_path, 10);
 
-  SstFileDumper dumper(opts, file_path, Temperature::kUnknown,
-                       1024 /*readahead_size*/, true /*verify_checksum*/,
-                       false /*output_hex*/, false /*decode_blob_index*/,
-                       EnvOptions(), /*silent=*/true);
+  SstFileDumper dumper(opts, /*fallback_table_factory=*/nullptr, file_path,
+                       Temperature::kUnknown, 1024 /*readahead_size*/,
+                       true /*verify_checksum*/, false /*output_hex*/,
+                       false /*decode_blob_index*/, EnvOptions(),
+                       /*silent=*/true);
   ASSERT_OK(dumper.getStatus());
 
   // Parent directory does not exist, so NewWritableFile fails and leaves the
@@ -1106,10 +1211,11 @@ TEST_F(SSTDumpToolTest, SstFileDumperVerifyNumRecords) {
   std::string file_path = MakeFilePath("rocksdb_sst_test.sst");
   {
     createSST(opts, file_path, 10);
-    SstFileDumper dumper(opts, file_path, Temperature::kUnknown,
-                         1024 /*readahead_size*/, true /*verify_checksum*/,
-                         false /*output_hex*/, false /*decode_blob_index*/,
-                         env_opts, /*silent=*/true);
+    SstFileDumper dumper(opts, /*fallback_table_factory=*/nullptr, file_path,
+                         Temperature::kUnknown, 1024 /*readahead_size*/,
+                         true /*verify_checksum*/, false /*output_hex*/,
+                         false /*decode_blob_index*/, env_opts,
+                         /*silent=*/true);
     ASSERT_OK(dumper.getStatus());
     ASSERT_OK(dumper.ReadSequential(
         /*print_kv=*/false,
@@ -1122,10 +1228,11 @@ TEST_F(SSTDumpToolTest, SstFileDumperVerifyNumRecords) {
   {
     // Test with range del
     createSST(opts, file_path, 10, /*range_del=*/true);
-    SstFileDumper dumper(opts, file_path, Temperature::kUnknown,
-                         1024 /*readahead_size*/, true /*verify_checksum*/,
-                         false /*output_hex*/, false /*decode_blob_index*/,
-                         env_opts, /*silent=*/true);
+    SstFileDumper dumper(opts, /*fallback_table_factory=*/nullptr, file_path,
+                         Temperature::kUnknown, 1024 /*readahead_size*/,
+                         true /*verify_checksum*/, false /*output_hex*/,
+                         false /*decode_blob_index*/, env_opts,
+                         /*silent=*/true);
     ASSERT_OK(dumper.getStatus());
     ASSERT_OK(dumper.ReadSequential(
         /*print_kv=*/false,
@@ -1143,10 +1250,11 @@ TEST_F(SSTDumpToolTest, SstFileDumperVerifyNumRecords) {
         });
     SyncPoint::GetInstance()->EnableProcessing();
     createSST(opts, file_path, 10);
-    SstFileDumper dumper(opts, file_path, Temperature::kUnknown,
-                         1024 /*readahead_size*/, true /*verify_checksum*/,
-                         false /*output_hex*/, false /*decode_blob_index*/,
-                         env_opts, /*silent=*/true);
+    SstFileDumper dumper(opts, /*fallback_table_factory=*/nullptr, file_path,
+                         Temperature::kUnknown, 1024 /*readahead_size*/,
+                         true /*verify_checksum*/, false /*output_hex*/,
+                         false /*decode_blob_index*/, env_opts,
+                         /*silent=*/true);
     ASSERT_OK(dumper.getStatus());
     Status s = dumper.ReadSequential(
         /*print_kv=*/false,
