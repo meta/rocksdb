@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "db/log_reader.h"
@@ -155,14 +156,8 @@ void WalManager::RecordIndeterminateWriteSequence(uint64_t wal_number,
   recovery_sequence_tracker_->Record(wal_number, start_sequence, end_sequence);
 }
 
-// 1. Go through all archived files and
-//    a. if ttl is enabled, delete outdated files
-//    b. if archive size limit is enabled, delete empty files,
-//        compute file number and size.
-// 2. If size limit is enabled:
-//    a. compute how many files should be deleted
-//    b. get sorted non-empty archived logs
-//    c. delete what should be deleted
+// Delete expired WALs first. If a size limit is set, also delete empty WALs
+// and then remove the oldest WALs until the remaining archive fits.
 void WalManager::PurgeObsoleteWALFiles() {
   bool const ttl_enabled = db_options_.WAL_ttl_seconds > 0;
   bool const size_limit_enabled = db_options_.WAL_size_limit_MB > 0;
@@ -202,8 +197,12 @@ void WalManager::PurgeObsoleteWALFiles() {
     return;
   }
 
-  size_t log_files_num = 0;
-  uint64_t log_file_size = 0;
+  uint64_t total_size = 0;
+  // Keep the file number and size from the same directory scan.
+  std::vector<std::pair<uint64_t, uint64_t>> archived_logs;
+  if (size_limit_enabled) {
+    archived_logs.reserve(files.size());
+  }
   const std::string archival_dir_prefix = archival_dir + "/";
   for (auto& f : files) {
     uint64_t number;
@@ -250,8 +249,8 @@ void WalManager::PurgeObsoleteWALFiles() {
           return;
         } else {
           if (file_size > 0) {
-            log_file_size = std::max(log_file_size, file_size);
-            ++log_files_num;
+            total_size += file_size;
+            archived_logs.emplace_back(number, file_size);
           } else {
             s = DeleteDBFile(&db_options_, file_path, archival_dir, false,
                              /*force_fg=*/!wal_in_db_path_);
@@ -270,43 +269,34 @@ void WalManager::PurgeObsoleteWALFiles() {
     }
   }
 
-  if (0 == log_files_num || !size_limit_enabled) {
+  constexpr uint64_t kMiB = 1024 * 1024;
+  if (!size_limit_enabled ||
+      db_options_.WAL_size_limit_MB > UINT64_MAX / kMiB) {
+    return;
+  }
+  const uint64_t limit_bytes = db_options_.WAL_size_limit_MB * kMiB;
+  if (total_size <= limit_bytes) {
     return;
   }
 
-  size_t const files_keep_num = static_cast<size_t>(
-      db_options_.WAL_size_limit_MB * 1024 * 1024 / log_file_size);
-  if (log_files_num <= files_keep_num) {
-    return;
-  }
-
-  size_t files_del_num = log_files_num - files_keep_num;
-  VectorWalPtr archived_logs;
-  s = GetSortedWalsOfType(archival_dir, archived_logs, kArchivedLogFile,
-                          /*need_seqno=*/false);
-  if (!s.ok()) {
-    ROCKS_LOG_WARN(db_options_.info_log,
-                   "Unable to get archived WALs from: %s: %s",
-                   archival_dir.c_str(), s.ToString().c_str());
-    files_del_num = 0;
-  } else if (files_del_num > archived_logs.size()) {
-    ROCKS_LOG_WARN(db_options_.info_log,
-                   "Trying to delete more archived log files than "
-                   "exist. Deleting all");
-    files_del_num = archived_logs.size();
-  }
-
-  for (size_t i = 0; i < files_del_num; ++i) {
-    std::string const file_path = archived_logs[i]->PathName();
-    s = DeleteDBFile(&db_options_, wal_dir_ + "/" + file_path, wal_dir_, false,
+  std::sort(archived_logs.begin(), archived_logs.end());
+  for (const auto& [number, file_size] : archived_logs) {
+    const std::string file_path = ArchivedLogFileName(wal_dir_, number);
+    s = DeleteDBFile(&db_options_, file_path, archival_dir, false,
                      /*force_fg=*/!wal_in_db_path_);
     if (!s.ok()) {
       ROCKS_LOG_WARN(db_options_.info_log, "Unable to delete file: %s: %s",
                      file_path.c_str(), s.ToString().c_str());
-      continue;
-    } else {
+      // Do not discard newer history to compensate for a failed deletion.
+      break;
+    }
+    {
       MutexLock l(&read_first_record_cache_mutex_);
-      read_first_record_cache_.erase(archived_logs[i]->LogNumber());
+      read_first_record_cache_.erase(number);
+    }
+    total_size -= file_size;
+    if (total_size <= limit_bytes) {
+      break;
     }
   }
 }
