@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 
 #include "port/lang.h"
@@ -51,6 +52,14 @@ ASSERT_FEATURE_COMPAT_HEADER();
 #ifdef __SSE4_2__
 #include <nmmintrin.h>
 #include <wmmintrin.h>
+#endif
+
+#if defined(__AVX512F__) && defined(__AVX512VL__) &&                          \
+    defined(__VPCLMULQDQ__) && defined(__SSE4_2__) && defined(__PCLMUL__) &&  \
+    (defined(__LP64__) || defined(_WIN64)) && !defined(NO_THREEWAY_CRC32C) && \
+    !defined(NO_VPCLMUL_CRC32C)
+#define ROCKSDB_CRC32C_VPCLMUL 1
+#include <immintrin.h>
 #endif
 
 #if defined(HAVE_ARM64_CRC)
@@ -434,7 +443,8 @@ std::string IsFastCrc32Supported() {
  * <davejwatson@fb.com>
  *
  */
-#if defined(__SSE4_2__) && defined(__PCLMUL__)
+#if defined(__SSE4_2__) && defined(__PCLMUL__) && \
+    !defined(ROCKSDB_CRC32C_VPCLMUL)
 
 #define CRCtriplet(crc, buf, offset)                  \
   crc##0 = _mm_crc32_u64(crc##0, *(buf##0 + offset)); \
@@ -1111,7 +1121,148 @@ uint32_t crc32c_3way(uint32_t crc, const char* buf, size_t len) {
   }
 }
 
-#endif //__SSE4_2__ && __PCLMUL__
+#endif  // __SSE4_2__ && __PCLMUL__ && !ROCKSDB_CRC32C_VPCLMUL
+
+#if defined(ROCKSDB_CRC32C_VPCLMUL)
+
+// Compute CRC-32C using 512-bit AVX-512 + VPCLMULQDQ carry-less folding and
+// SSE4.2 hardware CRC32C for the final reduction and tail bytes.
+//
+// Each 128-bit lane pair folds forward by D bits modulo the reflected
+// Castagnoli polynomial P(x) = 0x11edc6f41 using the constant
+// bitrev32(x^(D - 32) mod P) << 1:
+//   256 bytes (2048 bits): lo -> x^2080, hi -> x^2016
+//   128 bytes (1024 bits): lo -> x^1056, hi -> x^992
+//    64 bytes ( 512 bits): lo -> x^544,  hi -> x^480
+//    32 bytes ( 256 bits): lo -> x^288,  hi -> x^224
+//    16 bytes ( 128 bits): lo -> x^160,  hi -> x^96
+static inline uint64_t crc32c_vpclmul_tail(uint64_t crc, const uint8_t* p,
+                                           size_t len) {
+  while (len >= 8) {
+    uint64_t word = 0;
+    std::memcpy(&word, p, sizeof(word));
+    crc = _mm_crc32_u64(crc, word);
+    p += 8;
+    len -= 8;
+  }
+  uint32_t crc32 = static_cast<uint32_t>(crc);
+  if (len & 4) {
+    uint32_t word = 0;
+    std::memcpy(&word, p, sizeof(word));
+    crc32 = _mm_crc32_u32(crc32, word);
+    p += 4;
+  }
+  if (len & 2) {
+    uint16_t half = 0;
+    std::memcpy(&half, p, sizeof(half));
+    crc32 = _mm_crc32_u16(crc32, half);
+    p += 2;
+  }
+  if (len & 1) {
+    crc32 = _mm_crc32_u8(crc32, *p);
+  }
+  return crc32;
+}
+
+static inline __m512i crc32c_fold_zmm(__m512i acc, __m512i data,
+                                      __m512i k_fold) {
+  const __m512i lo = _mm512_clmulepi64_epi128(acc, k_fold, 0x00);
+  const __m512i hi = _mm512_clmulepi64_epi128(acc, k_fold, 0x11);
+  return _mm512_ternarylogic_epi64(lo, hi, data, 0x96);
+}
+
+static inline __m512i crc32c_broadcast_fold_k(uint64_t k_lo, uint64_t k_hi) {
+  const int64_t lo = static_cast<int64_t>(k_lo);
+  const int64_t hi = static_cast<int64_t>(k_hi);
+  return _mm512_set_epi64(hi, lo, hi, lo, hi, lo, hi, lo);
+}
+
+static uint32_t crc32c_vpclmul(uint32_t crc, const char* buf, size_t len) {
+  constexpr uint64_t kFold256Lo = 0x00dcb17aa4ULL;
+  constexpr uint64_t kFold256Hi = 0x00b9e02b86ULL;
+  constexpr uint64_t kFold128Lo = 0x006992cea2ULL;
+  constexpr uint64_t kFold128Hi = 0x000d3b6092ULL;
+  constexpr uint64_t kFold64Lo = 0x00740eef02ULL;
+  constexpr uint64_t kFold64Hi = 0x009e4addf8ULL;
+  constexpr uint64_t kFold32Lo = 0x01384aa63aULL;
+  constexpr uint64_t kFold32Hi = 0x00ba4fc28eULL;
+  constexpr uint64_t kFold16Lo = 0x00f20c0dfeULL;
+  constexpr uint64_t kFold16Hi = 0x014cd00bd6ULL;
+
+  uint64_t c = static_cast<uint64_t>(crc) ^ 0xffffffffu;
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(buf);
+
+  if (len < 128) {
+    return static_cast<uint32_t>(crc32c_vpclmul_tail(c, p, len)) ^ 0xffffffffu;
+  }
+
+  const __m512i k64 = crc32c_broadcast_fold_k(kFold64Lo, kFold64Hi);
+  __m512i x0 = _mm512_xor_si512(
+      _mm512_loadu_si512(p),
+      _mm512_zextsi128_si512(_mm_cvtsi64_si128(static_cast<int64_t>(c))));
+
+  if (len >= 256) {
+    __m512i x1 = _mm512_loadu_si512(p + 64);
+    __m512i x2 = _mm512_loadu_si512(p + 128);
+    __m512i x3 = _mm512_loadu_si512(p + 192);
+    p += 256;
+    len -= 256;
+
+    const __m512i k256 = crc32c_broadcast_fold_k(kFold256Lo, kFold256Hi);
+    while (len >= 256) {
+      x0 = crc32c_fold_zmm(x0, _mm512_loadu_si512(p), k256);
+      x1 = crc32c_fold_zmm(x1, _mm512_loadu_si512(p + 64), k256);
+      x2 = crc32c_fold_zmm(x2, _mm512_loadu_si512(p + 128), k256);
+      x3 = crc32c_fold_zmm(x3, _mm512_loadu_si512(p + 192), k256);
+      p += 256;
+      len -= 256;
+    }
+
+    const __m512i k128 = crc32c_broadcast_fold_k(kFold128Lo, kFold128Hi);
+    x0 = crc32c_fold_zmm(x0, x2, k128);
+    x1 = crc32c_fold_zmm(x1, x3, k128);
+    x0 = crc32c_fold_zmm(x0, x1, k64);
+  } else {
+    p += 64;
+    len -= 64;
+  }
+
+  while (len >= 64) {
+    x0 = crc32c_fold_zmm(x0, _mm512_loadu_si512(p), k64);
+    p += 64;
+    len -= 64;
+  }
+
+  // Fold 512 -> 256 bits
+  const __m256i k32 = _mm256_set_epi64x(
+      static_cast<int64_t>(kFold32Hi), static_cast<int64_t>(kFold32Lo),
+      static_cast<int64_t>(kFold32Hi), static_cast<int64_t>(kFold32Lo));
+  const __m256i y_lo = _mm512_castsi512_si256(x0);
+  const __m256i y_hi = _mm512_extracti64x4_epi64(x0, 1);
+  const __m256i y = _mm256_ternarylogic_epi64(
+      _mm256_clmulepi64_epi128(y_lo, k32, 0x00),
+      _mm256_clmulepi64_epi128(y_lo, k32, 0x11), y_hi, 0x96);
+
+  // Fold 256 -> 128 bits
+  const __m128i k16 = _mm_set_epi64x(static_cast<int64_t>(kFold16Hi),
+                                     static_cast<int64_t>(kFold16Lo));
+  const __m128i v_lo = _mm256_castsi256_si128(y);
+  const __m128i v_hi = _mm256_extracti128_si256(y, 1);
+  const __m128i v =
+      _mm_ternarylogic_epi64(_mm_clmulepi64_si128(v_lo, k16, 0x00),
+                             _mm_clmulepi64_si128(v_lo, k16, 0x11), v_hi, 0x96);
+
+  // Reduce 128 -> 32 bits with two hardware CRC32C instructions
+  uint64_t final_crc =
+      _mm_crc32_u64(0, static_cast<uint64_t>(_mm_cvtsi128_si64(v)));
+  final_crc =
+      _mm_crc32_u64(final_crc, static_cast<uint64_t>(_mm_extract_epi64(v, 1)));
+
+  return static_cast<uint32_t>(crc32c_vpclmul_tail(final_crc, p, len)) ^
+         0xffffffffu;
+}
+
+#endif  // ROCKSDB_CRC32C_VPCLMUL
 
 static inline Function Choose_Extend() {
 #ifdef HAVE_POWER8
@@ -1123,6 +1274,16 @@ static inline Function Choose_Extend() {
   } else {
     return ExtendImpl<DefaultCRC32>;
   }
+#elif defined(ROCKSDB_CRC32C_VPCLMUL)
+  // NOTE: runtime detection no longer supported on x86
+#ifdef _MSC_VER
+#pragma warning(disable : 4551)
+#endif
+  (void)ExtendImpl<DefaultCRC32>;  // suppress unused warning
+#ifdef _MSC_VER
+#pragma warning(default : 4551)
+#endif
+  return crc32c_vpclmul;
 #elif defined(__SSE4_2__) && defined(__PCLMUL__) && !defined NO_THREEWAY_CRC32C
   // NOTE: runtime detection no longer supported on x86
 #ifdef _MSC_VER
