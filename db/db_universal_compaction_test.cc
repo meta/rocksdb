@@ -2304,7 +2304,7 @@ TEST_F(DBTestUniversalCompaction2, PeriodicCompactionNonBlockBasedTable) {
   opts.num_levels = 5;
   env_->SetMockSleep();
 
-  // The 30-day default only applies to block-based tables.
+  // PlainTable does not record file times, so it gets no 30-day default.
   ASSERT_OK(TryReopen(opts));
   ASSERT_EQ(0, dbfull()->GetOptions().periodic_compaction_seconds);
 
