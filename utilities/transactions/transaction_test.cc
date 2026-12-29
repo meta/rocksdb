@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -16,10 +17,12 @@
 #include <thread>
 
 #include "db/db_impl/db_impl.h"
+#include "db_stress_tool/db_stress_txn_rollback.h"
 #include "port/port.h"
 #include "rocksdb/attribute_groups.h"
 #include "rocksdb/compaction_filter.h"
 #include "rocksdb/db.h"
+#include "rocksdb/listener.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/options.h"
 #include "rocksdb/perf_context.h"
@@ -2624,6 +2627,178 @@ TEST_P(TransactionTest, TwoPhaseOutOfOrderDelete) {
   s = db->Get(read_options, "cats", &value);
   ASSERT_OK(s);
   ASSERT_EQ(value, "dogs4");
+}
+
+namespace {
+// Records how the first background error recovery of a DB ends.
+class FirstRecoveryEndListener : public EventListener {
+ public:
+  // The default implementation leaves its copy of `bg_error` unchecked.
+  void OnErrorRecoveryBegin(BackgroundErrorReason /*reason*/, Status bg_error,
+                            bool* /*auto_recovery*/) override {
+    bg_error.PermitUncheckedError();
+  }
+
+  void OnErrorRecoveryEnd(const BackgroundErrorRecoveryInfo& info) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!ended_) {
+      ended_ = true;
+      new_bg_error_code_ = info.new_bg_error.code();
+      new_bg_error_ = info.new_bg_error.ToString();
+    }
+    cv_.notify_all();
+  }
+
+  // Waits up to `timeout` for the first recovery to end. Returns false on
+  // timeout. Otherwise sets `*code` and `*status` to the code and the text of
+  // the status the recovery ended with, which is OK when it succeeded.
+  bool WaitForEnd(std::chrono::seconds timeout, Status::Code* code,
+                  std::string* status) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!cv_.wait_for(lock, timeout, [this] { return ended_; })) {
+      return false;
+    }
+    *code = new_bg_error_code_;
+    *status = new_bg_error_;
+    return true;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool ended_ = false;
+  Status::Code new_bg_error_code_ = Status::Code::kOk;
+  std::string new_bg_error_;
+};
+}  // namespace
+
+// db_stress rolls back a prepared transaction whose commit failed with
+// RollbackPreparedTxnWithRecovery(), which calls DB::Resume() between rollback
+// attempts. The recovery flush of a manual Resume() can fail with a new
+// retryable error, here an injected read error while the flush reads back its
+// output file. The DB stays recoverable, so the rollback must be retried after
+// another Resume() instead of giving up.
+TEST_P(TransactionTest, RollbackPreparedAfterFailedManualResume) {
+  if (txn_db_options.write_policy != WRITE_COMMITTED) {
+    ROCKSDB_GTEST_BYPASS("Test applies to write-committed only");
+    return;
+  }
+  // Each Put below writes a 40 KB value, so two Puts fill a 64 KB memtable.
+  // With two memtables at most and every flush failing, writes stop after a
+  // few Puts.
+  options.write_buffer_size = 64 << 10;
+  options.max_write_buffer_number = 2;
+  options.min_write_buffer_number_to_merge = 1;
+  options.paranoid_file_checks = true;
+  // One automatic recovery attempt, which fails and ends 1000 microseconds
+  // later, before the manual Resume() calls below.
+  options.max_bgerror_resume_count = 1;
+  options.bgerror_resume_retry_interval = 1000;
+  std::shared_ptr<FirstRecoveryEndListener> recovery_end =
+      std::make_shared<FirstRecoveryEndListener>();
+  options.listeners.push_back(recovery_end);
+  ASSERT_OK(ReOpen());
+  DBImpl* db_impl = static_cast_with_check<DBImpl>(db->GetRootDB());
+
+  std::unique_ptr<Transaction> txn(db->BeginTransaction(WriteOptions()));
+  ASSERT_NE(txn, nullptr);
+  ASSERT_OK(txn->SetName("xid"));
+  ASSERT_OK(txn->Put("key", "value"));
+  ASSERT_OK(txn->Prepare());
+
+  // Until the third manual recovery starts, each flush fails with an injected
+  // retryable read error when it reads back its output file. In this test,
+  // only DB::Resume() reaches RecoverFromBGError(): the automatic recovery of a
+  // retryable error calls ResumeImpl() directly.
+  std::atomic<int> manual_recoveries{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "ErrorHandler::RecoverFromBGError:Context",
+      [&](void*) { manual_recoveries.fetch_add(1); });
+  SyncPoint::GetInstance()->SetCallBack(
+      "BuildTable:BeforeOutputValidation", [&](void*) {
+        if (manual_recoveries.load() < 3) {
+          fault_fs->SetThreadLocalErrorContext(
+              FaultInjectionIOType::kRead, /*seed=*/0, /*one_in=*/1,
+              /*retryable=*/true, /*has_data_loss=*/false);
+          fault_fs->EnableThreadLocalErrorInjection(
+              FaultInjectionIOType::kRead);
+        } else {
+          fault_fs->DisableThreadLocalErrorInjection(
+              FaultInjectionIOType::kRead);
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  Defer clear_sync_points([]() {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+  });
+
+  // The failed flush sets a soft background error that stops the other
+  // background work until a recovery succeeds. The automatic recovery fails
+  // the same way, uses up its one attempt, and ends with Aborted.
+  const std::string value(40 << 10, 'v');
+  ASSERT_OK(db->Put(WriteOptions(), "k0", value));
+  ASSERT_NOK(db->Flush(FlushOptions()));
+  Status::Code recovery_end_code = Status::Code::kOk;
+  std::string recovery_end_status;
+  ASSERT_TRUE(recovery_end->WaitForEnd(
+      std::chrono::minutes(5), &recovery_end_code, &recovery_end_status));
+  ASSERT_EQ(recovery_end_code, Status::Code::kAborted) << recovery_end_status;
+
+  // Writes stop. A stopped write fails with Incomplete while a background
+  // error is set and no recovery is in progress.
+  Status s;
+  for (int i = 1; i < 10 && s.ok(); ++i) {
+    s = db->Put(WriteOptions(), "k" + std::to_string(i), value);
+  }
+  ASSERT_EQ(s.code(), Status::Code::kIncomplete) << s.ToString();
+  s = txn->Commit();
+  ASSERT_EQ(s.code(), Status::Code::kIncomplete) << s.ToString();
+  ASSERT_TRUE(FaultInjectionTestFS::IsInjectedError(s)) << s.ToString();
+
+  // Manual recovery 1: the recovery flush of this Resume() fails with a
+  // retryable error, not Busy. The status Resume() returns carries no
+  // severity, so check that the stored background error stays below fatal.
+  s = db->Resume();
+  ASSERT_EQ(s.code(), Status::Code::kIOError) << s.ToString();
+  ASSERT_TRUE(FaultInjectionTestFS::IsInjectedError(s)) << s.ToString();
+  IOStatus resume_io_s = status_to_io_status(Status(s));
+  resume_io_s.PermitUncheckedError();
+  ASSERT_TRUE(resume_io_s.GetRetryable());
+  ASSERT_FALSE(resume_io_s.GetDataLoss());
+  const Status bg_error = db_impl->TEST_GetBGError();
+  ASSERT_NOK(bg_error);
+  ASSERT_LT(bg_error.severity(), Status::Severity::kFatalError);
+
+  // RollbackPreparedTxnWithRecovery():
+  // 1. Its first Rollback() fails with Incomplete, because writes are stopped.
+  // 2. Its first Resume() (manual recovery 2) fails like the one above. The
+  //    loop counts one retry and calls Resume() again.
+  // 3. Its second Resume() (manual recovery 3, with faults off) succeeds, and
+  //    so does the Rollback() after it, the second retry.
+  // The predicate is the injected-error part of
+  // StressTest::IsErrorInjectedAndRetryable(); its remote DB part needs
+  // db_stress flags.
+  const PreparedTxnRollbackResult rollback = RollbackPreparedTxnWithRecovery(
+      db, *txn, *SystemClock::Default(), [](const Status& error_s) {
+        IOStatus io_s = status_to_io_status(Status(error_s));
+        io_s.PermitUncheckedError();
+        return FaultInjectionTestFS::IsInjectedError(error_s) &&
+               !io_s.GetDataLoss();
+      });
+  ASSERT_OK(rollback.status);
+  ASSERT_EQ(rollback.recovery_retries, 2);
+  ASSERT_EQ(rollback.resume_busy_count, 0);
+  ASSERT_EQ(rollback.last_resume_status, Status::OK().ToString());
+  ASSERT_EQ(manual_recoveries.load(), 3);
+
+  std::string got;
+  ASSERT_EQ(db->Get(ReadOptions(), "key", &got).code(),
+            Status::Code::kNotFound);
+  std::vector<Transaction*> prepared_txns;
+  db->GetAllPreparedTransactions(&prepared_txns);
+  ASSERT_TRUE(prepared_txns.empty());
+  ASSERT_OK(db->Put(WriteOptions(), "key", "value2"));
 }
 
 TEST_P(TransactionTest, FirstWriteTest) {

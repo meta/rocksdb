@@ -45,6 +45,7 @@
 #include "db_stress_tool/db_stress_filters.h"
 #include "db_stress_tool/db_stress_stat.h"
 #include "db_stress_tool/db_stress_table_properties_collector.h"
+#include "db_stress_tool/db_stress_txn_rollback.h"
 #include "db_stress_tool/db_stress_wide_merge_operator.h"
 #include "file/file_util.h"
 #include "file/filename.h"
@@ -2462,48 +2463,19 @@ Status StressTest::CommitTxn(Transaction& txn, ThreadState* thread) {
       }
     }
     if (prepared && !s.ok()) {
-      Status rollback_s = txn.Rollback();
-      int rollback_recovery_retries = 0;
-      int resume_busy_count = 0;
-      std::string last_resume_status;
-      if (!rollback_s.ok() && IsErrorInjectedAndRetryable(rollback_s) &&
-          db_ != nullptr) {
-        // Retry budget: count only actual rollback attempts (after Resume
-        // succeeds), not time spent waiting for recovery to finish on another
-        // thread. With many concurrent threads hitting write errors, recovery
-        // can take much longer than individual threads' retry budgets.
-        constexpr int kMaxRollbackRetries = 100;
-        constexpr int kMaxResumeBusyWaits = 3000;
-        constexpr int kRetryIntervalMicros = 10 * 1000;
-        for (; rollback_recovery_retries < kMaxRollbackRetries &&
-               resume_busy_count < kMaxResumeBusyWaits && !rollback_s.ok();) {
-          const Status resume_s = db_->Resume();
-          if (resume_s.ok()) {
-            ++rollback_recovery_retries;
-            last_resume_status = resume_s.ToString();
-            rollback_s = txn.Rollback();
-            if (rollback_s.ok() || !IsErrorInjectedAndRetryable(rollback_s)) {
-              break;
-            }
-          } else if (!resume_s.IsBusy()) {
-            last_resume_status = resume_s.ToString();
-            break;
-          } else {
-            ++resume_busy_count;
-            last_resume_status = resume_s.ToString();
-          }
-          clock_->SleepForMicroseconds(kRetryIntervalMicros);
-        }
-      }
-      if (!rollback_s.ok()) {
+      const PreparedTxnRollbackResult rollback =
+          RollbackPreparedTxnWithRecovery(db_, txn, *clock_,
+                                          IsErrorInjectedAndRetryable);
+      if (!rollback.status.ok()) {
         fprintf(stderr,
                 "Rollback after failed prepared transaction commit failed: "
                 "txn=%s, commit_status=%s, rollback_status=%s, "
                 "recovery_retries=%d, resume_busy_count=%d, "
                 "last_resume_status=%s\n",
                 txn.GetName().c_str(), s.ToString().c_str(),
-                rollback_s.ToString().c_str(), rollback_recovery_retries,
-                resume_busy_count, last_resume_status.c_str());
+                rollback.status.ToString().c_str(), rollback.recovery_retries,
+                rollback.resume_busy_count,
+                rollback.last_resume_status.c_str());
         // The transaction stays prepared in the DB, and the caller resets the
         // expected values of its keys to their old values. The test cannot
         // keep those expected values correct:
