@@ -245,10 +245,10 @@ bool TtlCompactionFilter::Filter(int level, const Slice& key,
   if (DBWithTTLImpl::IsStale(old_val, ttl_, clock_)) {
     return true;
   }
-  if (user_comp_filter() == nullptr) {
+  if (user_comp_filter() == nullptr ||
+      old_val.size() < DBWithTTLImpl::kTSLength) {
     return false;
   }
-  assert(old_val.size() >= DBWithTTLImpl::kTSLength);
   Slice old_val_without_ts(old_val.data(),
                            old_val.size() - DBWithTTLImpl::kTSLength);
   if (user_comp_filter()->Filter(level, key, old_val_without_ts, new_val,
@@ -495,6 +495,9 @@ Status DBWithTTLImpl::SanityCheckTimestamp(const Slice& str) {
 bool DBWithTTLImpl::IsStale(const Slice& value, int32_t ttl,
                             SystemClock* clock) {
   if (ttl <= 0) {  // Data is fresh if TTL is non-positive
+    return false;
+  }
+  if (value.size() < kTSLength) {
     return false;
   }
   int64_t curtime;
