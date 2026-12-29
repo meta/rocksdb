@@ -516,6 +516,7 @@ DECLARE_uint32(min_tombstones_for_range_conversion);
 DECLARE_uint32(range_tombstone_conversion_cache_invalidation_threshold);
 DECLARE_uint32(ingest_wbwi_one_in);
 DECLARE_bool(universal_reduce_file_locking);
+DECLARE_bool(universal_skip_last_level_in_sorted_run_reduction);
 DECLARE_bool(use_multiscan);
 DECLARE_bool(multiscan_reverse);
 DECLARE_bool(multiscan_use_async_io);

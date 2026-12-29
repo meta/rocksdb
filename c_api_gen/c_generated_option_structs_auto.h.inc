@@ -1401,6 +1401,14 @@ extern ROCKSDB_LIBRARY_API unsigned char
 rocksdb_universal_compaction_options_get_reduce_file_locking(
     rocksdb_universal_compaction_options_t* opt);
 
+extern ROCKSDB_LIBRARY_API void
+rocksdb_universal_compaction_options_set_skip_last_level_in_sorted_run_reduction(
+    rocksdb_universal_compaction_options_t* opt, unsigned char v);
+
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_universal_compaction_options_get_skip_last_level_in_sorted_run_reduction(
+    rocksdb_universal_compaction_options_t* opt);
+
 /* CompactionOptionsFIFO */
 
 extern ROCKSDB_LIBRARY_API void

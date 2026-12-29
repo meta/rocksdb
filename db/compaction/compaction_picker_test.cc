@@ -4278,6 +4278,240 @@ TEST_F(CompactionPickerTest, UniversalSizeAmpTierCompactionLastLevel) {
   ASSERT_EQ(compaction->input_levels(6)->num_files, 0);
 }
 
+TEST_F(CompactionPickerTest, UniversalSizeRatioSkipLastLevel) {
+  // The proximal level is about the size of the last level, so a size ratio
+  // compaction starting at the proximal level would include the last level.
+  const uint64_t kFileSize = 100000;
+  const int kNumLevels = 7;
+  const int kLastLevel = kNumLevels - 1;
+  const int kProximalLevel = kLastLevel - 1;
+  const int kNumSortedRuns = 4;
+
+  ioptions_.compaction_style = kCompactionStyleUniversal;
+  mutable_cf_options_.preclude_last_level_data_seconds = 1000;
+  // With the default max_read_amp, the read amp limit is this trigger, so a
+  // sorted run count compaction needs more than kNumSortedRuns sorted runs.
+  mutable_cf_options_.level0_file_num_compaction_trigger = kNumSortedRuns;
+
+  struct TestCase {
+    bool skip_last_level;
+    int level0_slowdown_writes_trigger;
+    int level0_stop_writes_trigger;
+    bool expect_last_level_compaction;
+  };
+  const TestCase kTestCases[] = {
+      {false, kNumSortedRuns + 2, kNumSortedRuns + 2, true},
+      // No other pair of adjacent sorted runs is within size_ratio.
+      {true, kNumSortedRuns + 2, kNumSortedRuns + 2, false},
+      // The read amp limit equals the sorted run count, so only the size ratio
+      // compaction with the last level can reduce the sorted runs before one
+      // more sorted run delays writes, or while writes are stopped.
+      {true, kNumSortedRuns + 1, kNumSortedRuns + 2, true},
+      {true, kNumSortedRuns, kNumSortedRuns, true},
+  };
+
+  for (const TestCase& test_case : kTestCases) {
+    SCOPED_TRACE("skip_last_level_in_sorted_run_reduction = " +
+                 std::to_string(test_case.skip_last_level) +
+                 ", level0_slowdown_writes_trigger = " +
+                 std::to_string(test_case.level0_slowdown_writes_trigger) +
+                 ", level0_stop_writes_trigger = " +
+                 std::to_string(test_case.level0_stop_writes_trigger));
+    mutable_cf_options_.compaction_options_universal
+        .skip_last_level_in_sorted_run_reduction = test_case.skip_last_level;
+    mutable_cf_options_.level0_slowdown_writes_trigger =
+        test_case.level0_slowdown_writes_trigger;
+    mutable_cf_options_.level0_stop_writes_trigger =
+        test_case.level0_stop_writes_trigger;
+    UniversalCompactionPicker universal_compaction_picker(ioptions_, &icmp_);
+
+    NewVersionStorage(kNumLevels, kCompactionStyleUniversal);
+    Add(0, 100U, "100", "300", 1 * kFileSize);
+    Add(0, 101U, "200", "400", 10 * kFileSize);
+    Add(kProximalLevel, 90U, "100", "600", 100 * kFileSize);
+    Add(kLastLevel, 80U, "200", "300", 100 * kFileSize);
+    UpdateVersionStorageInfo();
+    ASSERT_EQ(vstorage_->l0_delay_trigger_count(), kNumSortedRuns);
+
+    std::unique_ptr<Compaction> compaction(
+        universal_compaction_picker.PickCompaction(
+            cf_name_, mutable_cf_options_, mutable_db_options_,
+            /*existing_snapshots=*/{}, /* snapshot_checker */ nullptr,
+            vstorage_.get(), &log_buffer_, /*full_history_ts_low=*/""));
+
+    if (!test_case.expect_last_level_compaction) {
+      ASSERT_TRUE(compaction.get() == nullptr);
+    } else {
+      ASSERT_TRUE(compaction.get() != nullptr);
+      ASSERT_EQ(compaction->compaction_reason(),
+                CompactionReason::kUniversalSizeRatio);
+      ASSERT_EQ(compaction->output_level(), kLastLevel);
+      ASSERT_EQ(compaction->start_level(), kProximalLevel);
+      ASSERT_EQ(compaction->input_levels(0)->num_files, 1);
+      ASSERT_EQ(compaction->input_levels(1)->num_files, 1);
+    }
+  }
+}
+
+TEST_F(CompactionPickerTest, UniversalSortedRunNumSkipLastLevel) {
+  // Only the proximal and last levels are available for compaction, and there
+  // are more sorted runs than allowed, so a compaction to reduce the number of
+  // sorted runs would merge them regardless of their sizes.
+  const uint64_t kFileSize = 100000;
+  const int kNumLevels = 7;
+  const int kLastLevel = kNumLevels - 1;
+  const int kProximalLevel = kLastLevel - 1;
+  const int kNumSortedRuns = 4;
+
+  ioptions_.compaction_style = kCompactionStyleUniversal;
+  mutable_cf_options_.preclude_last_level_data_seconds = 1000;
+  mutable_cf_options_.level0_file_num_compaction_trigger = 2;
+
+  struct TestCase {
+    bool skip_last_level;
+    int level0_slowdown_writes_trigger;
+    int level0_stop_writes_trigger;
+    bool expect_last_level_compaction;
+  };
+  const TestCase kTestCases[] = {
+      {false, kNumSortedRuns + 2, kNumSortedRuns + 2, true},
+      {true, kNumSortedRuns + 2, kNumSortedRuns + 2, false},
+      // One more sorted run would delay writes, or writes are stopped, so the
+      // last level is allowed back in as a last resort.
+      {true, kNumSortedRuns + 1, kNumSortedRuns + 2, true},
+      {true, kNumSortedRuns, kNumSortedRuns, true},
+  };
+
+  for (const TestCase& test_case : kTestCases) {
+    SCOPED_TRACE("skip_last_level_in_sorted_run_reduction = " +
+                 std::to_string(test_case.skip_last_level) +
+                 ", level0_slowdown_writes_trigger = " +
+                 std::to_string(test_case.level0_slowdown_writes_trigger) +
+                 ", level0_stop_writes_trigger = " +
+                 std::to_string(test_case.level0_stop_writes_trigger));
+    mutable_cf_options_.compaction_options_universal
+        .skip_last_level_in_sorted_run_reduction = test_case.skip_last_level;
+    mutable_cf_options_.level0_slowdown_writes_trigger =
+        test_case.level0_slowdown_writes_trigger;
+    mutable_cf_options_.level0_stop_writes_trigger =
+        test_case.level0_stop_writes_trigger;
+    UniversalCompactionPicker universal_compaction_picker(ioptions_, &icmp_);
+
+    NewVersionStorage(kNumLevels, kCompactionStyleUniversal);
+    Add(0, 100U, "100", "300", 1 * kFileSize);
+    Add(3, 95U, "100", "500", 1 * kFileSize);
+    Add(kProximalLevel, 90U, "100", "600", 1 * kFileSize);
+    Add(kLastLevel, 80U, "200", "300", 1000 * kFileSize);
+    file_map_[95U].first->being_compacted = true;
+    UpdateVersionStorageInfo();
+    ASSERT_EQ(vstorage_->l0_delay_trigger_count(), kNumSortedRuns);
+
+    std::unique_ptr<Compaction> compaction(
+        universal_compaction_picker.PickCompaction(
+            cf_name_, mutable_cf_options_, mutable_db_options_,
+            /*existing_snapshots=*/{}, /* snapshot_checker */ nullptr,
+            vstorage_.get(), &log_buffer_, /*full_history_ts_low=*/""));
+
+    if (!test_case.expect_last_level_compaction) {
+      ASSERT_TRUE(compaction.get() == nullptr);
+    } else {
+      ASSERT_TRUE(compaction.get() != nullptr);
+      ASSERT_EQ(compaction->compaction_reason(),
+                CompactionReason::kUniversalSortedRunNum);
+      ASSERT_EQ(compaction->output_level(), kLastLevel);
+      ASSERT_EQ(compaction->start_level(), kProximalLevel);
+      ASSERT_EQ(compaction->input_levels(0)->num_files, 1);
+      ASSERT_EQ(compaction->input_levels(1)->num_files, 1);
+    }
+  }
+}
+
+TEST_F(CompactionPickerTest,
+       UniversalSkipLastLevelStallRetryBeforeMarkedCompaction) {
+  // One more sorted run would delay writes, and one of two proximal level
+  // files is marked for compaction. Compacting the marked file into the last
+  // level leaves the proximal level non-empty and does not reduce the sorted
+  // run count, so the size ratio compaction that includes the last level must
+  // be picked first.
+  const uint64_t kFileSize = 100000;
+  const int kNumLevels = 7;
+  const int kLastLevel = kNumLevels - 1;
+  const int kProximalLevel = kLastLevel - 1;
+  const int kNumSortedRuns = 4;
+
+  ioptions_.compaction_style = kCompactionStyleUniversal;
+  mutable_cf_options_.preclude_last_level_data_seconds = 1000;
+  mutable_cf_options_.level0_file_num_compaction_trigger = kNumSortedRuns;
+  mutable_cf_options_.level0_slowdown_writes_trigger = kNumSortedRuns + 1;
+  mutable_cf_options_.level0_stop_writes_trigger = kNumSortedRuns + 2;
+  mutable_cf_options_.compaction_options_universal
+      .skip_last_level_in_sorted_run_reduction = true;
+  UniversalCompactionPicker universal_compaction_picker(ioptions_, &icmp_);
+
+  NewVersionStorage(kNumLevels, kCompactionStyleUniversal);
+  Add(0, 100U, "100", "300", 1 * kFileSize);
+  Add(0, 101U, "200", "400", 10 * kFileSize);
+  Add(kProximalLevel, 90U, "100", "300", 50 * kFileSize, /*path_id=*/0,
+      /*smallest_seq=*/100, /*largest_seq=*/100,
+      /*compensated_file_size=*/0, /*marked_for_compact=*/true);
+  Add(kProximalLevel, 91U, "400", "600", 50 * kFileSize);
+  Add(kLastLevel, 80U, "200", "300", 100 * kFileSize);
+  UpdateVersionStorageInfo();
+  ASSERT_EQ(vstorage_->FilesMarkedForCompaction().size(), 1);
+
+  std::unique_ptr<Compaction> compaction(
+      universal_compaction_picker.PickCompaction(
+          cf_name_, mutable_cf_options_, mutable_db_options_,
+          /*existing_snapshots=*/{}, /* snapshot_checker */ nullptr,
+          vstorage_.get(), &log_buffer_, /*full_history_ts_low=*/""));
+
+  ASSERT_TRUE(compaction.get() != nullptr);
+  ASSERT_EQ(compaction->compaction_reason(),
+            CompactionReason::kUniversalSizeRatio);
+  ASSERT_EQ(compaction->output_level(), kLastLevel);
+  ASSERT_EQ(compaction->start_level(), kProximalLevel);
+  ASSERT_EQ(compaction->input_levels(0)->num_files, 2);
+  ASSERT_EQ(compaction->input_levels(1)->num_files, 1);
+}
+
+TEST_F(CompactionPickerTest, UniversalSizeRatioSkipLastLevelOutputsToProximal) {
+  // With the last level skipped, a size ratio compaction that would have
+  // continued into the last level stops before it and outputs to the proximal
+  // level.
+  const uint64_t kFileSize = 100000;
+  const int kNumLevels = 7;
+  const int kLastLevel = kNumLevels - 1;
+  const int kProximalLevel = kLastLevel - 1;
+
+  ioptions_.compaction_style = kCompactionStyleUniversal;
+  mutable_cf_options_.preclude_last_level_data_seconds = 1000;
+  mutable_cf_options_.level0_file_num_compaction_trigger = 4;
+  mutable_cf_options_.compaction_options_universal
+      .skip_last_level_in_sorted_run_reduction = true;
+  UniversalCompactionPicker universal_compaction_picker(ioptions_, &icmp_);
+
+  NewVersionStorage(kNumLevels, kCompactionStyleUniversal);
+  Add(0, 100U, "100", "300", 1 * kFileSize);
+  Add(0, 101U, "200", "400", 1 * kFileSize);
+  Add(kProximalLevel, 90U, "100", "600", 2 * kFileSize);
+  Add(kLastLevel, 80U, "200", "300", 4 * kFileSize);
+  UpdateVersionStorageInfo();
+
+  std::unique_ptr<Compaction> compaction(
+      universal_compaction_picker.PickCompaction(
+          cf_name_, mutable_cf_options_, mutable_db_options_,
+          /*existing_snapshots=*/{}, /* snapshot_checker */ nullptr,
+          vstorage_.get(), &log_buffer_, /*full_history_ts_low=*/""));
+
+  ASSERT_TRUE(compaction.get() != nullptr);
+  ASSERT_EQ(compaction->compaction_reason(),
+            CompactionReason::kUniversalSizeRatio);
+  ASSERT_EQ(compaction->output_level(), kProximalLevel);
+  ASSERT_EQ(compaction->input_levels(0)->num_files, 2);
+  ASSERT_EQ(compaction->input_levels(kProximalLevel)->num_files, 1);
+  ASSERT_EQ(compaction->input_levels(kLastLevel)->num_files, 0);
+}
+
 TEST_F(CompactionPickerU64TsTest, Overlap) {
   int num_levels = ioptions_.num_levels;
   NewVersionStorage(num_levels, kCompactionStyleLevel);

@@ -1382,6 +1382,16 @@ static void rocksdb_roundtrip_test_rocksdb_universal_compaction_options(void) {
   rocksdb_universal_compaction_options_set_reduce_file_locking(obj, 0);
   CheckCondition(
       rocksdb_universal_compaction_options_get_reduce_file_locking(obj) == 0);
+  rocksdb_universal_compaction_options_set_skip_last_level_in_sorted_run_reduction(
+      obj, 1);
+  CheckCondition(
+      rocksdb_universal_compaction_options_get_skip_last_level_in_sorted_run_reduction(
+          obj) == 1);
+  rocksdb_universal_compaction_options_set_skip_last_level_in_sorted_run_reduction(
+      obj, 0);
+  CheckCondition(
+      rocksdb_universal_compaction_options_get_skip_last_level_in_sorted_run_reduction(
+          obj) == 0);
   rocksdb_universal_compaction_options_destroy(obj);
 }
 

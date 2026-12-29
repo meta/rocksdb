@@ -222,13 +222,14 @@ class UniversalCompactionBuilder {
 
   Compaction* MaybePickCompactionToReduceSortedRunsBasedFileRatio(
       Compaction* const prev_picked_c, int file_num_compaction_trigger,
-      unsigned int ratio) {
+      unsigned int ratio, bool skip_last_sorted_run) {
     if (prev_picked_c != nullptr ||
         sorted_runs_.size() <
             static_cast<size_t>(file_num_compaction_trigger)) {
       return prev_picked_c;
     }
-    Compaction* c = PickCompactionToReduceSortedRuns(ratio, UINT_MAX);
+    Compaction* c =
+        PickCompactionToReduceSortedRuns(ratio, UINT_MAX, skip_last_sorted_run);
     if (c != nullptr) {
       TEST_SYNC_POINT("PickCompactionToReduceSortedRunsReturnNonnullptr");
       ROCKS_LOG_BUFFER(log_buffer_,
@@ -241,7 +242,7 @@ class UniversalCompactionBuilder {
 
   Compaction* MaybePickCompactionToReduceSortedRuns(
       Compaction* const prev_picked_c, int file_num_compaction_trigger,
-      unsigned int ratio) {
+      unsigned int ratio, bool skip_last_sorted_run) {
     if (prev_picked_c != nullptr ||
         sorted_runs_.size() <
             static_cast<size_t>(file_num_compaction_trigger)) {
@@ -265,8 +266,8 @@ class UniversalCompactionBuilder {
       return nullptr;
     }
 
-    Compaction* c =
-        PickCompactionToReduceSortedRuns(UINT_MAX, max_num_files_to_compact);
+    Compaction* c = PickCompactionToReduceSortedRuns(
+        UINT_MAX, max_num_files_to_compact, skip_last_sorted_run);
     if (c != nullptr) {
       ROCKS_LOG_BUFFER(log_buffer_,
                        "[%s] Universal: picked for sorted run num compaction "
@@ -275,6 +276,29 @@ class UniversalCompactionBuilder {
                        "-- %d, max_run_size -- %" PRIu64 "\n",
                        cf_name_.c_str(), max_num_files_to_compact, max_num_runs,
                        max_run_size_);
+    }
+    return c;
+  }
+
+  Compaction* MaybePickSortedRunReductionWithLastLevelOnStall(
+      Compaction* const prev_picked_c, int file_num_compaction_trigger,
+      unsigned int ratio, bool skip_last_sorted_run) {
+    if (prev_picked_c != nullptr || !skip_last_sorted_run ||
+        !OneMoreSortedRunWouldStallWrites()) {
+      return prev_picked_c;
+    }
+    Compaction* c = MaybePickCompactionToReduceSortedRunsBasedFileRatio(
+        nullptr, file_num_compaction_trigger, ratio,
+        /*skip_last_sorted_run=*/false);
+    c = MaybePickCompactionToReduceSortedRuns(c, file_num_compaction_trigger,
+                                              ratio,
+                                              /*skip_last_sorted_run=*/false);
+    if (c != nullptr) {
+      ROCKS_LOG_BUFFER(log_buffer_,
+                       "[%s] Universal: included the last level in sorted run "
+                       "reduction because one more sorted run would slow "
+                       "down or stop writes\n",
+                       cf_name_.c_str());
     }
     return c;
   }
@@ -312,7 +336,8 @@ class UniversalCompactionBuilder {
 
   // Pick Universal compaction to limit read amplification
   Compaction* PickCompactionToReduceSortedRuns(
-      unsigned int ratio, unsigned int max_number_of_files_to_compact);
+      unsigned int ratio, unsigned int max_number_of_files_to_compact,
+      bool skip_last_sorted_run);
 
   // Pick Universal compaction to limit space amplification.
   Compaction* PickCompactionToReduceSizeAmp();
@@ -362,6 +387,22 @@ class UniversalCompactionBuilder {
            ioptions_.num_levels > 2 &&
            sorted_runs_.back().level == ioptions_.num_levels - 1 &&
            sorted_runs_.size() > 1;
+  }
+
+  bool ShouldSkipLastSortedRunForSortedRunReduction() const {
+    return mutable_cf_options_.compaction_options_universal
+               .skip_last_level_in_sorted_run_reduction &&
+           ShouldSkipLastSortedRunForSizeAmpCompaction();
+  }
+
+  // The sorted run terms of ColumnFamilyData::GetWriteStallConditionAndCause()
+  // for one more sorted run, which is the condition DB::Flush() waits on.
+  bool OneMoreSortedRunWouldStallWrites() const {
+    const int num_sorted_runs = vstorage_->l0_delay_trigger_count() + 1;
+    return num_sorted_runs >= mutable_cf_options_.level0_stop_writes_trigger ||
+           (mutable_cf_options_.level0_slowdown_writes_trigger >= 0 &&
+            num_sorted_runs >=
+                mutable_cf_options_.level0_slowdown_writes_trigger);
   }
   // Used in universal compaction when the allow_trivial_move
   // option is set. Checks whether there are any overlapping files
@@ -822,13 +863,19 @@ Compaction* UniversalCompactionBuilder::PickCompaction() {
       cf_name_.c_str(), sorted_runs_.size(), vstorage_->LevelSummary(&tmp));
 
   Compaction* c = nullptr;
+  const bool skip_last_sorted_run =
+      ShouldSkipLastSortedRunForSortedRunReduction();
 
   c = MaybePickPeriodicCompaction(c);
   c = MaybePickSizeAmpCompaction(c, file_num_compaction_trigger);
   c = MaybePickCompactionToReduceSortedRunsBasedFileRatio(
-      c, file_num_compaction_trigger, ratio);
+      c, file_num_compaction_trigger, ratio, skip_last_sorted_run);
   c = MaybePickCompactionToReduceSortedRuns(c, file_num_compaction_trigger,
-                                            ratio);
+                                            ratio, skip_last_sorted_run);
+  // Before deletion- and read-triggered compactions, which need not reduce the
+  // sorted run count.
+  c = MaybePickSortedRunReductionWithLastLevelOnStall(
+      c, file_num_compaction_trigger, ratio, skip_last_sorted_run);
   c = MaybePickDeleteTriggeredCompaction(c);
   c = MaybePickReadTriggeredCompaction(c);
 
@@ -927,7 +974,8 @@ uint32_t UniversalCompactionBuilder::GetPathId(
 // the next file in time order.
 //
 Compaction* UniversalCompactionBuilder::PickCompactionToReduceSortedRuns(
-    unsigned int ratio, unsigned int max_number_of_files_to_compact) {
+    unsigned int ratio, unsigned int max_number_of_files_to_compact,
+    bool skip_last_sorted_run) {
   unsigned int min_merge_width =
       mutable_cf_options_.compaction_options_universal.min_merge_width;
   unsigned int max_merge_width =
@@ -947,13 +995,16 @@ Compaction* UniversalCompactionBuilder::PickCompactionToReduceSortedRuns(
   // dealing with unsigned types.
   assert(sorted_runs_.size() > 0);
 
+  const size_t num_pickable_runs =
+      skip_last_sorted_run ? sorted_runs_.size() - 1 : sorted_runs_.size();
+
   // Considers a candidate file only if it is smaller than the
   // total size accumulated so far.
-  for (size_t loop = 0; loop < sorted_runs_.size(); loop++) {
+  for (size_t loop = 0; loop < num_pickable_runs; loop++) {
     candidate_count = 0;
 
     // Skip files that are already being compacted
-    for (sr = nullptr; loop < sorted_runs_.size(); loop++) {
+    for (sr = nullptr; loop < num_pickable_runs; loop++) {
       sr = &sorted_runs_[loop];
 
       if (!sr->being_compacted && !sr->level_has_marked_standalone_rangedel) {
@@ -996,8 +1047,7 @@ Compaction* UniversalCompactionBuilder::PickCompactionToReduceSortedRuns(
 
     // Check if the succeeding files need compaction.
     for (size_t i = loop + 1;
-         candidate_count < max_files_to_compact && i < sorted_runs_.size();
-         i++) {
+         candidate_count < max_files_to_compact && i < num_pickable_runs; i++) {
       const SortedRun* succeeding_sr = &sorted_runs_[i];
       if (succeeding_sr->being_compacted ||
           succeeding_sr->level_has_marked_standalone_rangedel) {

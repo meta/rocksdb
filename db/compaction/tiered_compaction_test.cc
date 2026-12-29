@@ -1083,6 +1083,188 @@ TEST_F(TieredCompactionTest, UniversalRangeDelete) {
   ASSERT_GT(GetSstSizeHelper(Temperature::kCold), 0);
 }
 
+// With skip_last_level_in_sorted_run_reduction, the proximal and last levels
+// alone can reach level0_stop_writes_trigger. A sorted run count compaction
+// must then still merge them, so that writes resume.
+TEST_F(TieredCompactionTest, UniversalSkipLastLevelResumesStoppedWrites) {
+  const int kNumLevels = 7;
+
+  auto options = CurrentOptions();
+  options.compaction_style = kCompactionStyleUniversal;
+  options.num_levels = kNumLevels;
+  options.preclude_last_level_data_seconds = 10000;
+  options.compaction_options_universal.skip_last_level_in_sorted_run_reduction =
+      true;
+  options.level0_file_num_compaction_trigger = 1;
+  options.level0_slowdown_writes_trigger = 2;
+  options.level0_stop_writes_trigger = 2;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+
+  std::atomic_uint64_t latest_cold_seq = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::PrepareTimes():preclude_last_level_min_seqno",
+      [&](void* arg) {
+        *static_cast<SequenceNumber*>(arg) = latest_cold_seq.load();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(Put(Key(1), "value1"));
+  ASSERT_OK(Flush());
+  latest_cold_seq = dbfull()->GetLatestSequenceNumber();
+  ASSERT_OK(Put(Key(2), "value2"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ASSERT_EQ("0,0,0,0,0,1,1", FilesPerLevel());
+
+  // All data is now cold, so merging the two sorted runs leaves one.
+  latest_cold_seq = dbfull()->GetLatestSequenceNumber();
+  ASSERT_OK(db_->SetOptions({{"disable_auto_compactions", "false"}}));
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+
+  ASSERT_EQ("0,0,0,0,0,0,1", FilesPerLevel());
+  ASSERT_FALSE(dbfull()->TEST_write_controler().IsStopped());
+  ASSERT_OK(Put(Key(3), "value3"));
+  ASSERT_EQ("value1", Get(Key(1)));
+  ASSERT_EQ("value2", Get(Key(2)));
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// With skip_last_level_in_sorted_run_reduction, a default DB::Flush() below
+// level0_stop_writes_trigger waits while one more sorted run would delay
+// writes. The last level must then be allowed back in, so that the wait ends.
+TEST_F(TieredCompactionTest, UniversalSkipLastLevelDefaultFlushBelowStop) {
+  const int kNumLevels = 7;
+  const int kProximalLevel = kNumLevels - 2;
+  const int kLastLevel = kNumLevels - 1;
+
+  auto options = CurrentOptions();
+  options.compaction_style = kCompactionStyleUniversal;
+  options.num_levels = kNumLevels;
+  options.preclude_last_level_data_seconds = 10000;
+  options.compaction_options_universal.skip_last_level_in_sorted_run_reduction =
+      true;
+  options.level0_file_num_compaction_trigger = 2;
+  options.level0_slowdown_writes_trigger = 3;
+  options.level0_stop_writes_trigger = 10;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+
+  std::atomic_uint64_t latest_cold_seq = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::PrepareTimes():preclude_last_level_min_seqno",
+      [&](void* arg) {
+        *static_cast<SequenceNumber*>(arg) = latest_cold_seq.load();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(Put(Key(1), "value1"));
+  ASSERT_OK(Flush());
+  latest_cold_seq = dbfull()->GetLatestSequenceNumber();
+  ASSERT_OK(Put(Key(2), "value2"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ASSERT_EQ("0,0,0,0,0,1,1", FilesPerLevel());
+
+  // The auto compaction starts only once the flush below waits, so the flush
+  // sees the two sorted runs, one below the slowdown trigger.
+  SyncPoint::GetInstance()->LoadDependency(
+      {{"DBImpl::WaitUntilFlushWouldNotStallWrites:StallWait",
+        "BackgroundCallCompaction:0"}});
+  ASSERT_OK(Put(Key(3), "value3"));
+  latest_cold_seq = dbfull()->GetLatestSequenceNumber();
+  ASSERT_OK(db_->SetOptions({{"disable_auto_compactions", "false"}}));
+  ASSERT_OK(db_->Flush(FlushOptions()));
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+
+  ASSERT_EQ(0, NumTableFilesAtLevel(kProximalLevel));
+  ASSERT_EQ(1, NumTableFilesAtLevel(kLastLevel));
+  ASSERT_FALSE(dbfull()->TEST_write_controler().NeedsDelay());
+  ASSERT_EQ("value1", Get(Key(1)));
+  ASSERT_EQ("value2", Get(Key(2)));
+  ASSERT_EQ("value3", Get(Key(3)));
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
+// With skip_last_level_in_sorted_run_reduction set through SetOptions(), size
+// ratio and sorted run count compactions leave out a last level that the
+// proximal level has grown to match.
+TEST_F(TieredCompactionTest, UniversalSkipLastLevelKeepsLastLevelOut) {
+  const int kNumLevels = 7;
+  const int kLastLevel = kNumLevels - 1;
+  const int kNumKeys = 100;
+
+  auto options = CurrentOptions();
+  options.compaction_style = kCompactionStyleUniversal;
+  options.num_levels = kNumLevels;
+  options.preclude_last_level_data_seconds = 10000;
+  options.level0_file_num_compaction_trigger = 2;
+  options.level0_slowdown_writes_trigger = 20;
+  options.level0_stop_writes_trigger = 30;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+
+  std::atomic_uint64_t latest_cold_seq = 0;
+  SyncPoint::GetInstance()->SetCallBack(
+      "CompactionJob::PrepareTimes():preclude_last_level_min_seqno",
+      [&](void* arg) {
+        *static_cast<SequenceNumber*>(arg) = latest_cold_seq.load();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  for (int i = 0; i < kNumKeys; i++) {
+    ASSERT_OK(Put(Key(i), "value" + std::to_string(i)));
+  }
+  ASSERT_OK(Flush());
+  latest_cold_seq = dbfull()->GetLatestSequenceNumber();
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  for (int i = kNumKeys; i < 2 * kNumKeys; i++) {
+    ASSERT_OK(Put(Key(i), "value" + std::to_string(i)));
+  }
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  ASSERT_EQ("0,0,0,0,0,1,1", FilesPerLevel());
+
+  auto last_level_file_numbers = [&]() {
+    std::vector<LiveFileMetaData> metas;
+    db_->GetLiveFilesMetaData(&metas);
+    std::vector<uint64_t> file_numbers;
+    for (const auto& meta : metas) {
+      if (meta.level == kLastLevel) {
+        file_numbers.push_back(meta.file_number);
+      }
+    }
+    return file_numbers;
+  };
+  const std::vector<uint64_t> expected_last_level_files =
+      last_level_file_numbers();
+
+  ASSERT_OK(db_->SetOptions({{"compaction_options_universal",
+                              "{skip_last_level_in_sorted_run_reduction=true}"},
+                             {"disable_auto_compactions", "false"}}));
+  for (int i = 2 * kNumKeys; i < 2 * kNumKeys + 3; i++) {
+    ASSERT_OK(Put(Key(i), "value" + std::to_string(i)));
+    ASSERT_OK(Flush());
+    ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  }
+
+  ASSERT_EQ(expected_last_level_files, last_level_file_numbers());
+  ASSERT_EQ("0,0,0,0,0,1,1", FilesPerLevel());
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+}
+
 TEST_F(TieredCompactionTest, SequenceBasedTieredStorageLevel) {
   const int kNumTrigger = 4;
   const int kNumLevels = 7;

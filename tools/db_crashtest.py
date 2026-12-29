@@ -683,6 +683,7 @@ default_params = {
     ),
     "ingest_wbwi_one_in": lambda: random.choice([0, 0, 100, 500]),
     "universal_reduce_file_locking": lambda: random.randint(0, 1),
+    "universal_skip_last_level_in_sorted_run_reduction": lambda: random.randint(0, 1),
     "compression_manager": lambda: random.choice(
         ["mixed"] * 1
         + ["none"] * 2

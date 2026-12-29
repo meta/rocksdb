@@ -7742,6 +7742,8 @@ void InitializeOptionsFromFlags(
       FLAGS_range_tombstone_conversion_cache_invalidation_threshold;
   options.compaction_options_universal.reduce_file_locking =
       FLAGS_universal_reduce_file_locking;
+  options.compaction_options_universal.skip_last_level_in_sorted_run_reduction =
+      FLAGS_universal_skip_last_level_in_sorted_run_reduction;
 }
 
 void InitializeOptionsGeneral(

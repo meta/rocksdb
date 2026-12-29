@@ -401,6 +401,11 @@ static std::unordered_map<std::string, OptionTypeInfo>
         {"reduce_file_locking",
          {offsetof(class CompactionOptionsUniversal, reduce_file_locking),
           OptionType::kBoolean, OptionVerificationType::kNormal,
+          OptionTypeFlags::kMutable}},
+        {"skip_last_level_in_sorted_run_reduction",
+         {offsetof(class CompactionOptionsUniversal,
+                   skip_last_level_in_sorted_run_reduction),
+          OptionType::kBoolean, OptionVerificationType::kNormal,
           OptionTypeFlags::kMutable}}};
 
 static std::unordered_map<std::string, OptionTypeInfo>
@@ -1377,6 +1382,11 @@ void MutableCFOptions::Dump(Logger* log) const {
                  static_cast<int>(compaction_options_universal.incremental));
   ROCKS_LOG_INFO(log, "compaction_options_universal.reduce_file_locking : %d",
                  compaction_options_universal.reduce_file_locking);
+  ROCKS_LOG_INFO(
+      log,
+      "compaction_options_universal.skip_last_level_in_sorted_run_reduction "
+      ": %d",
+      compaction_options_universal.skip_last_level_in_sorted_run_reduction);
 
   // FIFO Compaction Options
   ROCKS_LOG_INFO(log, "compaction_options_fifo.max_table_files_size : %" PRIu64,

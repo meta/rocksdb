@@ -2253,6 +2253,13 @@ DEFINE_bool(universal_reduce_file_locking,
                 .compaction_options_universal.reduce_file_locking,
             "See Options().compaction_options_universal.reduce_file_locking");
 
+DEFINE_bool(
+    universal_skip_last_level_in_sorted_run_reduction,
+    ROCKSDB_NAMESPACE::Options()
+        .compaction_options_universal.skip_last_level_in_sorted_run_reduction,
+    "See Options().compaction_options_universal."
+    "skip_last_level_in_sorted_run_reduction");
+
 DEFINE_uint64(
     multiscan_coalesce_threshold,
     ROCKSDB_NAMESPACE::MultiScanArgs(ROCKSDB_NAMESPACE::BytewiseComparator())
@@ -6593,6 +6600,9 @@ class Benchmark {
         FLAGS_range_tombstone_conversion_cache_invalidation_threshold;
     options.compaction_options_universal.reduce_file_locking =
         FLAGS_universal_reduce_file_locking;
+    options.compaction_options_universal
+        .skip_last_level_in_sorted_run_reduction =
+        FLAGS_universal_skip_last_level_in_sorted_run_reduction;
   }
 
   void InitializeOptionsGeneral(Options* opts, ToolHooks& hooks) {
