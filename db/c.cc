@@ -12398,6 +12398,17 @@ unsigned char rocksdb_universal_compaction_options_get_reduce_file_locking(
   return opt->rep->reduce_file_locking;
 }
 
+void rocksdb_universal_compaction_options_set_skip_last_level_in_sorted_run_reduction(
+    rocksdb_universal_compaction_options_t* opt, unsigned char v) {
+  opt->rep->skip_last_level_in_sorted_run_reduction = v;
+}
+
+unsigned char
+rocksdb_universal_compaction_options_get_skip_last_level_in_sorted_run_reduction(
+    rocksdb_universal_compaction_options_t* opt) {
+  return opt->rep->skip_last_level_in_sorted_run_reduction;
+}
+
 /* CompactionOptionsFIFO */
 
 void rocksdb_fifo_compaction_options_set_age_for_warm(

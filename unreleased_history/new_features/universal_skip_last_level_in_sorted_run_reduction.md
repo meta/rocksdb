@@ -1,0 +1,1 @@
+Added `CompactionOptionsUniversal::skip_last_level_in_sorted_run_reduction`. With `preclude_last_level_data_seconds > 0`, it keeps universal size ratio and sorted run count compactions out of the last level unless one more sorted run would slow down or stop writes, so a large proximal level no longer causes repeated rewrites of the whole last level.

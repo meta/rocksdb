@@ -129,6 +129,39 @@ class CompactionOptionsUniversal {
   // Dynamically changeable through the SetOptions() API.
   bool reduce_file_locking;
 
+  // Only takes effect when preclude_last_level_data_seconds > 0 and
+  // num_levels > 2, the configuration in which non-incremental size
+  // amplification compaction already leaves the last level out. If true, size
+  // ratio compactions (CompactionReason::kUniversalSizeRatio) and sorted run
+  // count compactions (CompactionReason::kUniversalSortedRunNum) also leave the
+  // last level out: they stop before it and write their output to the proximal
+  // level. As a last resort, when one more sorted run would reach
+  // level0_slowdown_writes_trigger or level0_stop_writes_trigger and no
+  // periodic, size amplification, size ratio or sorted run count compaction
+  // was picked, these compactions are picked as if this option were false,
+  // ahead of deletion-triggered and read-triggered compactions. That is the
+  // condition on which DB::Flush() waits by default, so the option does not
+  // keep the last level out of the only compaction that could end the wait.
+  // With level0_slowdown_writes_trigger close to
+  // level0_file_num_compaction_trigger, the last level is then often allowed
+  // back in. Other compactions that can include the last level, such as
+  // periodic, deletion-triggered, read-triggered, incremental size
+  // amplification and manual compactions, are not affected.
+  //
+  // Without this option, once the proximal level holds about as much data as
+  // the last level, a size ratio compaction merges the two and rewrites the
+  // whole last level, even though most of the proximal level data is too new
+  // to be placed there. This option trades that write amplification for
+  // space: data that becomes old enough for the last level can stay in the
+  // proximal level until a compaction that includes the last level runs, such
+  // as a periodic compaction (periodic_compaction_seconds). Without one, it can
+  // stay there indefinitely.
+  //
+  // Default: false
+  //
+  // Dynamically changeable through the SetOptions() API.
+  bool skip_last_level_in_sorted_run_reduction;
+
   // Default set of parameters
   CompactionOptionsUniversal()
       : size_ratio(1),
@@ -140,7 +173,8 @@ class CompactionOptionsUniversal {
         stop_style(kCompactionStopStyleTotalSize),
         allow_trivial_move(false),
         incremental(false),
-        reduce_file_locking(true) {}
+        reduce_file_locking(true),
+        skip_last_level_in_sorted_run_reduction(false) {}
 
   bool operator==(const CompactionOptionsUniversal& rhs) const = default;
 };

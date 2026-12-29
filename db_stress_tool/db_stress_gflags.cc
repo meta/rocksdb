@@ -2027,6 +2027,13 @@ DEFINE_bool(
     "Sets "
     "ColumnFamilyOptions().compaciton_options_universal.reduce_file_locking.");
 
+DEFINE_bool(
+    universal_skip_last_level_in_sorted_run_reduction,
+    ROCKSDB_NAMESPACE::ColumnFamilyOptions()
+        .compaction_options_universal.skip_last_level_in_sorted_run_reduction,
+    "Sets ColumnFamilyOptions().compaction_options_universal."
+    "skip_last_level_in_sorted_run_reduction.");
+
 DEFINE_bool(use_multiscan, false,
             "If set, use the batched MultiScan API for scans.");
 
