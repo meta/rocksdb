@@ -460,6 +460,12 @@ class ColumnFamilyData {
   // Validate CF options against DB options
   static Status ValidateOptions(const DBOptions& db_options,
                                 const ColumnFamilyOptions& cf_options);
+  // The memtable part of ValidateOptions(): the memtable factory's own
+  // ValidateOptions(). It does not include CheckConcurrentWritesSupported(),
+  // which callers that insert from one thread may skip. A rep can still
+  // ignore a setting its factory accepts.
+  static Status ValidateMemTableOptions(const DBOptions& db_options,
+                                        const ColumnFamilyOptions& cf_options);
   // REQUIRES: DB mutex held
   Status SetOptions(
       const DBOptions& db_options,

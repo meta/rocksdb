@@ -1682,6 +1682,15 @@ void ColumnFamilyData::ResetThreadLocalSuperVersions() {
   }
 }
 
+Status ColumnFamilyData::ValidateMemTableOptions(
+    const DBOptions& db_options, const ColumnFamilyOptions& cf_options) {
+  const MemTableRepFactory* factory = cf_options.memtable_factory.get();
+  if (factory == nullptr) {
+    return Status::OK();
+  }
+  return factory->ValidateOptions(db_options, cf_options);
+}
+
 Status ColumnFamilyData::ValidateOptions(
     const DBOptions& db_options, const ColumnFamilyOptions& cf_options) {
   Status s;
@@ -1697,8 +1706,8 @@ Status ColumnFamilyData::ValidateOptions(
   if (s.ok()) {
     s = CheckCFPathsSupported(db_options, cf_options);
   }
-  if (s.ok() && cf_options.memtable_factory != nullptr) {
-    s = cf_options.memtable_factory->ValidateOptions(db_options, cf_options);
+  if (s.ok()) {
+    s = ValidateMemTableOptions(db_options, cf_options);
   }
   if (!s.ok()) {
     return s;
