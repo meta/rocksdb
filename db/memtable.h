@@ -437,8 +437,6 @@ class ReadOnlyMemTable {
 
   uint64_t GetID() const { return id_; }
 
-  void SetFlushCompleted(bool completed) { flush_completed_ = completed; }
-
   uint64_t GetFileNumber() const { return file_number_; }
 
   void SetFileNumber(uint64_t file_num) { file_number_ = file_num; }

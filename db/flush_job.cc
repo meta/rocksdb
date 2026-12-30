@@ -189,8 +189,15 @@ void FlushJob::PickMemTable() {
   uint64_t max_next_log_number = 0;
 
   // Save the contents of the earliest memtable as a new Table
-  cfd_->imm()->PickMemtablesToFlush(max_memtable_id_, &mems_,
+  autovector<uint64_t> dropped_files;
+  cfd_->imm()->PickMemtablesToFlush(max_memtable_id_, &mems_, &dropped_files,
                                     &max_next_log_number);
+  for (uint64_t file_number : dropped_files) {
+    // Like after a failed install, see Run()
+    TableCache::ReleaseObsolete(cfd_->table_cache()->get_cache().get(),
+                                file_number, nullptr /*handle*/,
+                                mutable_cf_options_.uncache_aggressiveness);
+  }
   if (mems_.empty()) {
     return;
   }
