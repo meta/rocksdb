@@ -44,6 +44,10 @@ if(@WITH_NUMA@)
   find_dependency(NUMA)
 endif()
 
+if(@WITH_LIBURING@ AND "@uring_FOUND@")
+  find_dependency(uring)
+endif()
+
 find_dependency(Threads)
 
 include("${CMAKE_CURRENT_LIST_DIR}/RocksDBTargets.cmake")
