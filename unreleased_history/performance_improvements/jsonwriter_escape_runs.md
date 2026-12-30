@@ -1,0 +1,1 @@
+Restored flush speed on Windows (MSVC), lost in 11.14.0: `JSONWriter` now writes each run of characters that need no escaping in one call, instead of one `operator<<` per character, when building the event log (#15877).
