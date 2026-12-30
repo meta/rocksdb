@@ -55,6 +55,19 @@ public class RateLimiterTest {
   }
 
   @Test
+  public void requestConsumesTokens() {
+    try (final RateLimiter rateLimiter = new RateLimiter(1_000_000)) {
+      final long bytesBefore = rateLimiter.getTotalBytesThrough();
+      final long requestsBefore = rateLimiter.getTotalRequests();
+
+      rateLimiter.request(1);
+
+      assertThat(rateLimiter.getTotalBytesThrough() - bytesBefore).isEqualTo(1);
+      assertThat(rateLimiter.getTotalRequests() - requestsBefore).isEqualTo(1);
+    }
+  }
+
+  @Test
   public void autoTune() {
     try(final RateLimiter rateLimiter =
             new RateLimiter(1000, DEFAULT_REFILL_PERIOD_MICROS,
