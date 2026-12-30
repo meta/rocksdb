@@ -54,6 +54,45 @@ struct ReadOptions;
 // per-partition locks to allow concurrent blob writes without changing the
 // generation/flush contract. Follow-up PRs can also broaden compatibility as
 // the feature matures.
+//
+// Durability: each blob append is handed to the OS at once (flush-on-write),
+// but it is not synced. The WAL record of a blob direct write holds only a
+// BlobIndex, so a WAL sync must not make that record durable before its blob
+// bytes. Before every WAL sync that can make such a record durable,
+// DBImpl::SyncBlobDirectWriteFiles() calls SyncAllOpenFiles() on every manager,
+// which syncs the files with unsynced records and the directory entries of new
+// files. Each WAL sync calls it after it fixes the list of WALs to sync and
+// before the WAL fsync, so every WAL record appended before the WAL sync
+// started has durable blob bytes. A sync write leads its write group, appends
+// the group's blob values, syncs the blob files, and only then appends the
+// group's WAL record and syncs the WAL. SyncWAL() and FlushWAL(true) do not
+// keep writers out: the sync does not cover the blob value of a record appended
+// during it (see DBImpl::SyncBlobDirectWriteFiles()). The closed-WAL sync
+// before a flush syncs only closed WALs, which get no new records. Apart from
+// SyncBlobDirectWriteFiles(), a blob direct write file is synced only when it
+// is sealed. If a blob file fails to sync or seal, no later memtable flush can
+// succeed, so the flush stops the DB (see StopDBAfterBlobDirectWriteError() in
+// db_impl_compaction_flush.cc).
+//
+// Sync without the manager mutex: SyncAllOpenFiles() records the files to sync
+// under `mutex_`, releases it for the file and directory fsyncs, and takes it
+// again to update the bookkeeping. So a memtable switch, which takes `mutex_`
+// while it holds the DB mutex, and blob appends do not wait for those fsyncs.
+// Rules:
+// - Only one SyncAllOpenFiles() call of a manager runs at a time
+//   (`sync_mutex_`).
+// - A file whose WritableFile::IsSyncThreadSafe() returns false is synced
+//   under `mutex_`, because its sync cannot run while another thread appends.
+// - A seal closes the writer of a file, so a seal of a file whose fsync is in
+//   flight waits for that fsync (WaitForSyncLocked()). A memtable switch only
+//   moves the writer to a pending generation and does not wait.
+// - After the fsyncs, a file's sync_required flag is cleared only if the file
+//   got no append during them, and dir_sync_required_ only if no file was
+//   created during them.
+// Every WAL sync syncs the managers of all column families that use blob
+// direct write, not only the one being written or flushed. For example, a
+// flush of a column family without blob direct write runs the closed-WAL
+// sync, which syncs every such manager.
 class BlobFilePartitionManager {
  public:
   using FileNumberAllocator = std::function<uint64_t()>;
@@ -64,7 +103,7 @@ class BlobFilePartitionManager {
       std::shared_ptr<BlobFilePartitionStrategy> strategy,
       FileNumberAllocator file_number_allocator, FileSystem* fs,
       SystemClock* clock, Statistics* statistics,
-      const FileOptions& file_options, std::string db_path,
+      const FileOptions& file_options, std::string blob_dir,
       std::string column_family_name, uint64_t blob_file_size, bool use_fsync,
       uint64_t blob_writer_max_buffer_size, BlobFileCache* blob_file_cache,
       BlobFileCompletionCallback* blob_callback,
@@ -118,14 +157,58 @@ class BlobFilePartitionManager {
   // the flush that prepared a generation cannot remove it on its own.
   void CommitFlushedGenerations(uint64_t earliest_unflushed_memtable_id);
 
-  // In v1 flush-on-write mode each AddRecord flushes to the OS immediately, so
-  // there is nothing extra to do for the non-sync write path.
-  Status FlushAllOpenFiles(const WriteOptions& /*write_options*/) {
-    return Status::OK();
-  }
+  // DBImpl calls this before a WAL sync. It syncs the active and deferred
+  // blob files that have unsynced records, and the directory entries of new
+  // blob files. "Open" here means not sealed yet; a successful seal already
+  // synced the file. A failed seal can leave the BlobLogWriter object after
+  // its underlying writable file was closed (see the sync rules below). How a
+  // file moves:
+  // - The active file of a partition receives appends for the current
+  //   memtable.
+  // - At rollover (the next record would make the active file larger than
+  //   blob_file_size), the manager seals the file and keeps it with the
+  //   current memtable (current_generation_sealed_files_).
+  //   If that seal fails, the file keeps its error (seal_status) and can keep
+  //   its writer object (current_generation_failed_files_).
+  // - At a memtable switch, these files and every active partition file move
+  //   to a pending generation (pending_generations_). The sealed files go to
+  //   its sealed_files as SealedFile entries. The failed files and the active
+  //   files go to its deferred_files as DeferredFile entries.
+  // - The matching flush seals the remaining files (it writes and syncs the
+  //   footer and releases the writer) and registers all sealed files in the
+  //   MANIFEST when it commits. If a file already has a seal error, the flush
+  //   returns that error.
+  // Sync rules: the sync_required flag of a file tracks unsynced appends.
+  // This function syncs the active and deferred files that need it. If a
+  // failed file still has a writer and needs a sync, it returns the seal
+  // error, so the WAL sync fails. Creating a file marks the blob directory
+  // for a sync, and this function fsyncs the directory last, if marked.
+  // If the directory fsync fails, it sets `*dir_sync_failed` (when not null)
+  // to true. A failed directory fsync leaves nothing failed: the directory
+  // stays marked, so a later call tries it again. See "Durability" and "Sync
+  // without the manager mutex" in the class comment.
+  Status SyncAllOpenFiles(const WriteOptions& write_options,
+                          bool* dir_sync_failed);
 
-  // Sync the active open blob files before a sync WAL write.
-  Status SyncAllOpenFiles(const WriteOptions& write_options);
+  // Returns false if SyncAllOpenFiles() has nothing to do: no file has
+  // unsynced records and no new directory entry needs a sync. A WAL sync uses
+  // it to skip this manager without taking locks.
+  //
+  // Ordering: a blob append sets the flag (release store) before its write
+  // appends the WAL record. A WAL sync promises only the records of writes
+  // that completed before the sync started. Whatever orders such a write
+  // before the sync also makes the flag store visible to this acquire load:
+  //  - a write with sync=true: the group leader appends the blobs of its group
+  //    and then syncs on the same thread;
+  //  - the sync of closed WALs before a flush: the write thread and the DB
+  //    mutex around the memtable switch;
+  //  - SyncWAL() or FlushWAL(true): the caller, who calls it after the write
+  //    returned.
+  // A record that a writer appends during the sync is not covered anyway (see
+  // DBImpl::SyncBlobDirectWriteFiles()).
+  bool HasUnsyncedData() const {
+    return has_unsynced_data_.load(std::memory_order_acquire);
+  }
 
   // Returns blob files still owned by the manager and therefore not yet safe
   // to consider obsolete.
@@ -205,6 +288,8 @@ class BlobFilePartitionManager {
     // memtables still reference the file, so every flush of its generation
     // fails with this status.
     Status seal_status;
+    // The file has appended records that were not synced yet.
+    bool sync_required = false;
   };
 
   struct SealedFile {
@@ -239,6 +324,20 @@ class BlobFilePartitionManager {
   // Opens a new active blob file for one partition.
   Status OpenNewBlobFile(Partition* partition, uint32_t column_family_id,
                          CompressionType compression, uint32_t partition_idx);
+
+  // Fsyncs blob_dir_ so that the directory entries of new blob files survive a
+  // power loss. SyncAllOpenFiles() calls it when dir_sync_required_ is set.
+  // It reads only fs_ and blob_dir_, which do not change after construction,
+  // so it runs without `mutex_`.
+  Status SyncBlobDirectory(const WriteOptions& write_options);
+
+  // Waits while SyncAllOpenFiles() fsyncs `writer` without `mutex_`. Returns
+  // true if it waited: then `mutex_` was released, and the caller must look
+  // up its state again. A caller that closes or destroys a writer calls this
+  // first.
+  // REQUIRES: mutex_ held.
+  bool WaitForSyncLocked(const BlobLogWriter* writer);
+
   // Finalizes one active partition file and returns the MANIFEST addition.
   // Sets `*space_limit_reached` if the SstFileManager's max allowed space is
   // reached; the seal still succeeds.
@@ -288,8 +387,9 @@ class BlobFilePartitionManager {
   SystemClock* clock_;
   Statistics* statistics_;
   FileOptions file_options_;
-  // Column-family context used for file naming and callbacks.
-  std::string db_path_;
+  // The directory of this column family's blob files: its first cf_paths
+  // entry, which is not always the DB directory.
+  std::string blob_dir_;
   std::string column_family_name_;
   // File creation policy and shared blob-file infrastructure.
   uint64_t blob_file_size_;
@@ -309,14 +409,36 @@ class BlobFilePartitionManager {
   // One active writer slot per configured partition.
   std::vector<std::unique_ptr<Partition>> partitions_;
 
+  // Lets only one SyncAllOpenFiles() call run at a time. It is taken before
+  // `mutex_`, and nothing takes it while it holds `mutex_`.
+  port::Mutex sync_mutex_;
   // Protects partition state and generation queues.
   mutable port::Mutex mutex_;
+  // Signaled when SyncAllOpenFiles() finishes the fsyncs that it runs without
+  // `mutex_`. Uses `mutex_`.
+  port::CondVar sync_cv_{&mutex_};
+  // The writers that SyncAllOpenFiles() is fsyncing without `mutex_`. A
+  // writer keeps its address when it moves from a partition to a pending
+  // generation. Protected by `mutex_`.
+  std::vector<const BlobLogWriter*> syncing_writers_;
+  // Counts the files that OpenNewBlobFile() created, so that SyncAllOpenFiles()
+  // can tell whether a file was created during its directory fsync. Protected
+  // by `mutex_`.
+  uint64_t created_file_count_ = 0;
+  // See HasUnsyncedData(). Set under `mutex_` when a file gets unsynced
+  // records or a new directory entry. SyncAllOpenFiles() sets it again under
+  // `mutex_` to whether anything is still unsynced when it finishes.
+  std::atomic<bool> has_unsynced_data_{false};
   // Files already sealed while the current mutable memtable was active.
   std::vector<SealedFile> current_generation_sealed_files_;
   // Files whose seal failed while the current mutable memtable was active.
   std::vector<DeferredFile> current_generation_failed_files_;
   // FIFO immutable memtable generations waiting to be flushed.
   std::deque<GenerationBatch> pending_generations_;
+  // After a power loss, a new blob file can be missing, even if its data was
+  // synced, unless its directory entry was fsynced. Set by OpenNewBlobFile().
+  // Cleared after SyncBlobDirectory() succeeds.
+  bool dir_sync_required_ = false;
 
   // Tracks blob files still owned by active or deferred write-path state until
   // MANIFEST commit publishes them.
