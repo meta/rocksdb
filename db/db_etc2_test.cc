@@ -7696,6 +7696,18 @@ TEST_P(RenameCurrentTest, Compaction) {
   ASSERT_EQ("d_value", Get("d"));
 }
 
+namespace {
+std::map<Temperature, size_t> CountLiveSstFilesByTemp(DB& db) {
+  std::vector<LiveFileMetaData> metadata;
+  db.GetLiveFilesMetaData(&metadata);
+  std::map<Temperature, size_t> counts;
+  for (const auto& m : metadata) {
+    counts[m.temperature] += 1;
+  }
+  return counts;
+}
+}  // namespace
+
 TEST_F(DBTest2, VariousFileTemperatures) {
   constexpr size_t kNumberFileTypes = static_cast<size_t>(kBlobFile) + 1U;
 
@@ -7914,8 +7926,52 @@ TEST_F(DBTest2, VariousFileTemperatures) {
                                            {kCurrentFile, 1},
                                            {kOptionsFile, 1}}));
 
+      // After the reopen there are three SST files: the compaction output at
+      // last_level_temperature, the L0 file flushed before the reopen, and
+      // the L0 file that recovery wrote from "dog" in the WAL. Both L0 files
+      // use default_write_temperature, when the FileSystem creates them and in
+      // the MANIFEST (GetLiveFilesMetaData()).
+      {
+        TCM expected;
+        expected[options.default_write_temperature] += 2;
+        expected[options.last_level_temperature] += 1;
+        ASSERT_EQ(test_fs->CountCurrentSstFilesByTemp(), expected);
+        ASSERT_EQ(CountLiveSstFilesByTemp(*db_), expected);
+      }
+
       Destroy(options);
     }
+  }
+}
+
+TEST_F(DBTest2, RecoveryFlushWriteTemperature) {
+  // Unlike the FileSystem in VariousFileTemperatures, which wraps the legacy
+  // Env adapter, this one keeps the metadata_write_temperature that the DB's
+  // FileOptions start with in OptimizeForCompactionTableWrite(), as a native
+  // FileSystem does by default. The SST file written by recovery must still
+  // be created with default_write_temperature.
+  auto test_fs =
+      std::make_shared<FileTemperatureTestFS>(env_->target()->GetFileSystem());
+  std::unique_ptr<Env> env(new CompositeEnvWrapper(env_, test_fs));
+  for (Temperature default_write_temperature :
+       {Temperature::kUnknown, Temperature::kWarm}) {
+    SCOPED_TRACE("default_write_temperature=" +
+                 temperature_to_string[default_write_temperature]);
+    Options options = CurrentOptions();
+    options.env = env.get();
+    options.metadata_write_temperature = Temperature::kCold;
+    options.default_write_temperature = default_write_temperature;
+    DestroyAndReopen(options);
+    Defer closer([&] { Close(); });
+
+    // Only in the memtable and WAL, so recovery flushes it on reopen
+    ASSERT_OK(Put("foo", "1"));
+    Reopen(options);
+
+    using TCM = std::map<Temperature, size_t>;
+    const TCM expected{{default_write_temperature, 1}};
+    ASSERT_EQ(test_fs->CountCurrentSstFilesByTemp(), expected);
+    ASSERT_EQ(CountLiveSstFilesByTemp(*db_), expected);
   }
 }
 

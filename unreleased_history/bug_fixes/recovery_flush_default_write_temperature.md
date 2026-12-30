@@ -1,0 +1,1 @@
+Fixed `default_write_temperature` not applying to SST files written by flushes during WAL recovery in `DB::Open()`. Those files were recorded as `kUnknown` and created with `metadata_write_temperature`, or with a temperature set by `FileSystem::OptimizeForCompactionTableWrite()`.
