@@ -409,10 +409,15 @@ DEFINE_SYNC_AND_ASYNC(void, Version::MultiGet)
       vset_->block_cache_tracer_->is_tracing_enabled()) {
     tracing_mget_id = vset_->block_cache_tracer_->NextGetId();
   }
-  // Even though we know the batch size won't be > MAX_BATCH_SIZE,
-  // use autovector in order to avoid unnecessary construction of GetContext
-  // objects, which is expensive
+  // Construct only the GetContexts we need. The first 16 fit inline.
+  // Reserve the heap vector once to avoid moving GetContexts as it grows.
+  // In this range from DBImpl, KeysLeft() and the loop below both exclude
+  // done and skipped keys. The count fits in size_t even on 32-bit builds
+  // because MultiGetContext::MAX_BATCH_SIZE is 32.
   autovector<GetContext, 16> get_ctx;
+  get_ctx.reserve(static_cast<size_t>(range->KeysLeft()));
+  TEST_SYNC_POINT_CALLBACK("Version::MultiGet:AfterReserveGetContexts",
+                           &get_ctx);
   VersionBlobFetcher blob_fetcher(this, read_options);
   for (auto iter = range->begin(); iter != range->end(); ++iter) {
     assert(iter->s->ok() || iter->s->IsMergeInProgress());
@@ -433,6 +438,7 @@ DEFINE_SYNC_AND_ASYNC(void, Version::MultiGet)
     // key level errors
     *(iter->s) = Status::OK();
   }
+  TEST_SYNC_POINT_CALLBACK("Version::MultiGet:AfterBuildGetContexts", &get_ctx);
   int get_ctx_index = 0;
   for (auto iter = range->begin(); iter != range->end();
        ++iter, get_ctx_index++) {
