@@ -610,6 +610,15 @@ int main(int argc, char** argv) {
       exit(1);
     }
   }
+  if (factory->UseCustomKeyStorage()) {
+    // The benchmarks insert encoded entries through Allocate(); a rep that
+    // uses custom key storage takes them through AllocateValueForKey().
+    fprintf(stderr,
+            "memtablerep_bench does not support a memtablerep with custom key "
+            "storage: %s\n",
+            FLAGS_memtablerep.c_str());
+    exit(1);
+  }
 
   ROCKSDB_NAMESPACE::InternalKeyComparator internal_key_comp(
       ROCKSDB_NAMESPACE::BytewiseComparator());

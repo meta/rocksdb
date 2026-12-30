@@ -260,8 +260,16 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
     prev_cpu_read_nanos = IOSTATS(cpu_read_nanos);
   }
   Status mempurge_s = Status::NotFound("No MemPurge.");
+  // MemPurgeDecider samples memtable entries through UniqueRandomSample() and
+  // parses them as encoded entries, which a rep with custom key storage does
+  // not provide. ColumnFamilyData::ValidateMemTableOptions() rejects MemPurge
+  // for such a rep; if a flushed memtable uses custom key storage anyway, this
+  // check makes the flush a plain flush.
   if ((mempurge_threshold > 0.0) &&
       (flush_reason_ == FlushReason::kWriteBufferFull) && (!mems_.empty()) &&
+      std::none_of(
+          mems_.begin(), mems_.end(),
+          [](const ReadOnlyMemTable* m) { return m->UseCustomKeyStorage(); }) &&
       MemPurgeDecider(mempurge_threshold) && !(db_options_.atomic_flush)) {
     cfd_->SetMempurgeUsed();
     mempurge_s = MemPurge();

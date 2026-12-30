@@ -235,6 +235,19 @@ Status DBImpl::ValidateOptions(
   return s;
 }
 
+Status DBImpl::ValidateMemTableOptions(
+    const DBOptions& db_options,
+    const std::vector<ColumnFamilyDescriptor>& column_families) {
+  for (const ColumnFamilyDescriptor& cfd : column_families) {
+    Status s =
+        ColumnFamilyData::ValidateMemTableOptions(db_options, cfd.options);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return Status::OK();
+}
+
 Status DBImpl::ValidateOptions(const DBOptions& db_options) {
   if (db_options.read_io_executor_threads < 0) {
     return Status::InvalidArgument(

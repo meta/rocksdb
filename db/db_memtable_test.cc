@@ -5,7 +5,10 @@
 
 #include <array>
 #include <atomic>
+#include <deque>
 #include <functional>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -16,10 +19,13 @@
 #include "db/db_test_util.h"
 #include "db/memtable.h"
 #include "db/range_del_aggregator.h"
+#include "db/write_batch_internal.h"
 #include "memory/arena.h"
 #include "port/stack_trace.h"
+#include "rocksdb/experimental.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/slice_transform.h"
+#include "rocksdb/utilities/debug.h"
 #include "rocksdb/utilities/options_util.h"
 #include "test_util/testutil.h"
 #include "util/coding.h"
@@ -31,6 +37,8 @@ namespace ROCKSDB_NAMESPACE {
 class DBMemTableTest : public DBTestBase {
  public:
   DBMemTableTest() : DBTestBase("db_memtable_test", /*env_do_fsync=*/true) {}
+
+  void AssertOpensWithoutWritesReject(const Options& options);
 };
 
 class MockMemTableRep : public MemTableRep {
@@ -1231,6 +1239,1203 @@ TEST_F(DBMemTableTest, VectorConcurrentInsert) {
   ASSERT_OK(Flush(0));
   ASSERT_OK(Flush(1));
 }
+
+// A minimal MemTableRep with custom key storage, backed by a std::map keyed by
+// internal key, to exercise the UseCustomKeyStorage() interface
+// (AllocateValueForKey / GetWithEntryView / EntryView / Iterator::entry_view /
+// IsKeyPinned, the validating calls, GetIteratorWithOptions and
+// CreateMemTableRepWithOptions) and the MemTable plumbing for reps with custom
+// key storage without depending on a production rep. Like a rep that rebuilds
+// keys, it hands out keys that stay valid only until its iterator moves
+// (unless the iterator was created with pin_keys) or the GetWithEntryView()
+// callback returns, so a reader that keeps a key longer reads overwritten
+// bytes.
+namespace {
+// Test-only counter: how many times the custom-key-storage read path
+// (GetWithEntryView) ran.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<int> g_custom_key_storage_get_with_entry_view_calls{0};
+// Test-only counter: how many entries the custom-key-storage write path
+// (AllocateValueForKey) allocated.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<int> g_custom_key_storage_allocate_value_for_key_calls{0};
+// Test-only counter: how many inserts used an insert hint.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<int> g_custom_key_storage_insert_with_hint_calls{0};
+// Test-only: which validating calls ran (a bit per ValidatedCall), and
+// whether they report an injected corruption.
+enum ValidatedCall : int {
+  kGetValidated = 1 << 0,
+  kSeekValidated = 1 << 1,
+  kNextValidated = 1 << 2,
+  kPrevValidated = 1 << 3,
+  kSeekToFirstValidated = 1 << 4,
+  kSeekToLastValidated = 1 << 5,
+};
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<int> g_custom_key_storage_validated_calls{0};
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<bool> g_custom_key_storage_inject_corruption{false};
+// Test-only: how many entries the rep passed to MemTable's EntryView check
+// (memtable_verify_per_key_checksum_on_seek).
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<int> g_custom_key_storage_entry_checks{0};
+// Test-only: the MemTableRepOptions the factory last created a rep with.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<bool> g_custom_key_storage_paranoid{false};
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<uint32_t> g_custom_key_storage_protection_bytes{0};
+
+Status ValidatedCallStatus(ValidatedCall call) {
+  g_custom_key_storage_validated_calls.fetch_or(call);
+  return g_custom_key_storage_inject_corruption.load()
+             ? Status::Corruption("injected by CustomKeyStorageMapRep")
+             : Status::OK();
+}
+
+class CustomKeyStorageMapRep;
+// Test-only: the most recently created CustomKeyStorageMapRep, so a test can
+// corrupt its stored entries.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::atomic<CustomKeyStorageMapRep*> g_last_custom_key_storage_rep{nullptr};
+
+class CustomKeyStorageMapRep : public MemTableRep {
+ public:
+  // Orders internal keys with the user comparator directly (user key
+  // ascending, then sequence number and type descending), since the passed-in
+  // KeyComparator compares length-prefixed keys.
+  // With use_default_get_with_entry_view, GetWithEntryView() is the MemTableRep
+  // default, which reads through Iterator::entry_view().
+  CustomKeyStorageMapRep(const MemTableRep::KeyComparator& cmp,
+                         Allocator* allocator,
+                         bool use_default_get_with_entry_view)
+      : MemTableRep(allocator),
+        ikc_(cmp.user_comparator()),
+        entries_(KeyCmp{&ikc_}),
+        use_default_get_with_entry_view_(use_default_get_with_entry_view) {
+    g_last_custom_key_storage_rep.store(this);
+  }
+
+  ~CustomKeyStorageMapRep() override {
+    CustomKeyStorageMapRep* self = this;
+    g_last_custom_key_storage_rep.compare_exchange_strong(self, nullptr);
+  }
+
+  bool UseCustomKeyStorage() const override { return true; }
+
+  size_t NumEntriesForTesting() const { return entries_.size(); }
+  const MemTableRepIteratorOptions& last_iterator_options() const {
+    return last_iterator_options_;
+  }
+
+  // Flips the first value byte of every stored entry (after the one-byte
+  // varint32 value length), so the entry checksums no longer match.
+  void CorruptStoredValuesForTesting() {
+    for (auto& entry : entries_) {
+      const_cast<char*>(entry.second)[1] ^= 0x01;
+    }
+  }
+
+  KeyHandle AllocateValueForKey(const Slice& user_key, uint64_t packed_seq_type,
+                                size_t encoded_value_len,
+                                char** encoded_value_buf,
+                                const char** stored_timestamp) override {
+    g_custom_key_storage_allocate_value_for_key_calls.fetch_add(1);
+    // The map's key strings may move, so keep the timestamp in the allocator.
+    const size_t ts_sz = ikc_.user_comparator()->timestamp_size();
+    *stored_timestamp = nullptr;
+    if (ts_sz > 0) {
+      char* ts = allocator_->Allocate(ts_sz);
+      memcpy(ts, user_key.data() + user_key.size() - ts_sz, ts_sz);
+      *stored_timestamp = ts;
+    }
+    pending_key_.assign(user_key.data(), user_key.size());
+    PutFixed64(&pending_key_, packed_seq_type);
+    char* buf = allocator_->Allocate(encoded_value_len);
+    pending_encoded_value_ = buf;
+    *encoded_value_buf = buf;
+    return static_cast<KeyHandle>(buf);
+  }
+
+  void Insert(KeyHandle handle) override { InsertKey(handle); }
+
+  bool InsertKeyWithHint(KeyHandle handle, void** /*hint*/) override {
+    g_custom_key_storage_insert_with_hint_calls.fetch_add(1);
+    return InsertKey(handle);
+  }
+
+  bool InsertKey(KeyHandle handle) override {
+    assert(static_cast<char*>(handle) == pending_encoded_value_);
+    (void)handle;
+    // Keep the allocator buffer itself, as EntryView::encoded_value requires
+    // (in-place updates rewrite it).
+    entries_[pending_key_] = pending_encoded_value_;
+    return true;
+  }
+
+  bool Contains(const char* key) const override {
+    return entries_.count(GetLengthPrefixedSlice(key).ToString()) > 0;
+  }
+
+  void Get(const LookupKey& /*k*/, void* /*callback_args*/,
+           bool (* /*callback_func*/)(void* arg, const char* entry)) override {
+    assert(false);  // read through GetWithEntryView()
+  }
+
+  void GetWithEntryView(
+      const LookupKey& k, void* callback_args,
+      bool (*callback_func)(void* arg, const EntryView& entry)) override {
+    g_custom_key_storage_get_with_entry_view_calls.fetch_add(1);
+    if (use_default_get_with_entry_view_) {
+      MemTableRep::GetWithEntryView(k, callback_args, callback_func);
+      return;
+    }
+    const Slice user_key = k.user_key();
+    std::string key_copy;
+    for (Map::const_iterator it =
+             entries_.lower_bound(k.internal_key().ToString());
+         it != entries_.end() && SameUserKey(it->first, user_key); ++it) {
+      key_copy = it->first;
+      const bool keep_going =
+          callback_func(callback_args, EntryView{Slice(key_copy), it->second});
+      // The key is valid only during the callback.
+      std::fill(key_copy.begin(), key_copy.end(), 'x');
+      if (!keep_going) {
+        break;
+      }
+    }
+  }
+
+  // Calls key_validation_callback on each version it offers.
+  Status GetWithEntryViewAndValidate(
+      const LookupKey& k, void* callback_args,
+      bool (*callback_func)(void* arg, const EntryView& entry),
+      bool allow_data_in_errors, bool /*detect_key_out_of_order*/,
+      const EntryViewValidationCallback& key_validation_callback) override {
+    Status s = ValidatedCallStatus(kGetValidated);
+    const Slice user_key = k.user_key();
+    for (Map::const_iterator it =
+             entries_.lower_bound(k.internal_key().ToString());
+         s.ok() && it != entries_.end() && SameUserKey(it->first, user_key);
+         ++it) {
+      const EntryView entry{Slice(it->first), it->second};
+      if (key_validation_callback != nullptr) {
+        g_custom_key_storage_entry_checks.fetch_add(1);
+        s = key_validation_callback(entry, allow_data_in_errors);
+      }
+      if (s.ok() && !callback_func(callback_args, entry)) {
+        break;
+      }
+    }
+    return s;
+  }
+
+  size_t ApproximateMemoryUsage() override { return 0; }
+
+  // Whether an internal key has user_key's user key, ignoring timestamps
+  // (versions of a key may have any timestamp).
+  bool SameUserKey(const std::string& internal_key,
+                   const Slice& user_key) const {
+    return ikc_.user_comparator()->EqualWithoutTimestamp(
+        ExtractUserKey(internal_key), user_key);
+  }
+
+  MemTableRep::Iterator* GetIterator(Arena* arena) override {
+    return GetIteratorWithOptions(arena, MemTableRepIteratorOptions{});
+  }
+
+  MemTableRep::Iterator* GetIteratorWithOptions(
+      Arena* arena, const MemTableRepIteratorOptions& options) override {
+    last_iterator_options_ = options;
+    if (arena != nullptr) {
+      void* mem = arena->AllocateAligned(sizeof(Iter));
+      return new (mem) Iter(&entries_, options.pin_keys);
+    }
+    return new Iter(&entries_, options.pin_keys);
+  }
+
+ private:
+  struct KeyCmp {
+    const InternalKeyComparator* ikc;
+    bool operator()(const std::string& a, const std::string& b) const {
+      return ikc->Compare(a, b) < 0;
+    }
+  };
+  // Internal key to the encoded value's buffer from AllocateValueForKey().
+  using Map = std::map<std::string, const char*, KeyCmp>;
+
+  class Iter : public MemTableRep::Iterator {
+   public:
+    Iter(const Map* m, bool pin_keys)
+        : map_(m), it_(m->end()), pin_keys_(pin_keys) {}
+    bool Valid() const override { return it_ != map_->end(); }
+    const char* key() const override { return key_.data(); }
+    EntryView entry_view() const override {
+      return EntryView{key_, it_->second};
+    }
+    bool IsKeyPinned() const override { return pin_keys_; }
+    void Next() override {
+      ++it_;
+      RebuildKey();
+    }
+    void Prev() override {
+      if (it_ == map_->begin()) {
+        it_ = map_->end();
+      } else {
+        --it_;
+      }
+      RebuildKey();
+    }
+    void Seek(const Slice& internal_key, const char* memtable_key) override {
+      const Slice target = memtable_key != nullptr
+                               ? GetLengthPrefixedSlice(memtable_key)
+                               : internal_key;
+      it_ = map_->lower_bound(target.ToString());
+      RebuildKey();
+    }
+    void SeekForPrev(const Slice& internal_key,
+                     const char* memtable_key) override {
+      const Slice target = memtable_key != nullptr
+                               ? GetLengthPrefixedSlice(memtable_key)
+                               : internal_key;
+      it_ = map_->lower_bound(target.ToString());
+      if (!Valid()) {
+        SeekToLast();
+      } else if (it_->first != target.ToString()) {
+        Prev();
+      } else {
+        RebuildKey();
+      }
+    }
+    void SeekToFirst() override {
+      it_ = map_->begin();
+      RebuildKey();
+    }
+    void SeekToLast() override {
+      it_ = map_->empty() ? map_->end() : std::prev(map_->end());
+      RebuildKey();
+    }
+    // Each validating call makes the plain move, then reports an injected
+    // corruption if a test asked for one.
+    Status SeekWithEntryViewAndValidate(
+        const Slice& internal_key, const char* memtable_key,
+        bool allow_data_in_errors, bool /*detect_key_out_of_order*/,
+        const EntryViewValidationCallback& key_validation_callback) override {
+      Seek(internal_key, memtable_key);
+      if (Valid() && key_validation_callback != nullptr) {
+        g_custom_key_storage_entry_checks.fetch_add(1);
+        Status s = key_validation_callback(entry_view(), allow_data_in_errors);
+        if (!s.ok()) {
+          it_ = map_->end();
+          RebuildKey();
+          return s;
+        }
+      }
+      return AfterValidatedMove(kSeekValidated);
+    }
+    Status NextAndValidate(bool /*allow_data_in_errors*/) override {
+      Next();
+      return AfterValidatedMove(kNextValidated);
+    }
+    Status PrevAndValidate(bool /*allow_data_in_errors*/) override {
+      Prev();
+      return AfterValidatedMove(kPrevValidated);
+    }
+    Status SeekToFirstAndValidate(bool /*allow_data_in_errors*/) override {
+      SeekToFirst();
+      return AfterValidatedMove(kSeekToFirstValidated);
+    }
+    Status SeekToLastAndValidate(bool /*allow_data_in_errors*/) override {
+      SeekToLast();
+      return AfterValidatedMove(kSeekToLastValidated);
+    }
+
+   private:
+    Status AfterValidatedMove(ValidatedCall call) {
+      Status s = ValidatedCallStatus(call);
+      if (!s.ok()) {
+        it_ = map_->end();
+        RebuildKey();
+      }
+      return s;
+    }
+
+    // Without pin_keys, overwrites the previous key in place, so a key from an
+    // earlier position that a reader kept now reads the current key's bytes.
+    // With pin_keys, keeps a copy of every key for the iterator's lifetime.
+    void RebuildKey() {
+      if (!Valid()) {
+        key_ = Slice();
+        return;
+      }
+      if (pin_keys_) {
+        pinned_keys_.push_back(it_->first);
+        key_ = pinned_keys_.back();
+      } else {
+        key_buf_.assign(it_->first);
+        key_ = key_buf_;
+      }
+    }
+
+    const Map* map_;
+    Map::const_iterator it_;
+    const bool pin_keys_;
+    std::string key_buf_;
+    std::deque<std::string> pinned_keys_;
+    Slice key_;
+  };
+
+  // The settings of the most recently created iterator; std::map iterators
+  // see later inserts, so tailing needs no handling.
+  MemTableRepIteratorOptions last_iterator_options_;
+  InternalKeyComparator ikc_;
+  Map entries_;
+  std::string pending_key_;
+  char* pending_encoded_value_ = nullptr;
+  bool use_default_get_with_entry_view_;
+};
+
+class CustomKeyStorageMapRepFactory : public MemTableRepFactory {
+ public:
+  using MemTableRepFactory::CreateMemTableRep;
+  MemTableRep* CreateMemTableRep(const MemTableRep::KeyComparator& cmp,
+                                 Allocator* allocator,
+                                 const SliceTransform* /*transform*/,
+                                 Logger* /*logger*/) override {
+    return new CustomKeyStorageMapRep(cmp, allocator,
+                                      use_default_get_with_entry_view_);
+  }
+  MemTableRep* CreateMemTableRepWithOptions(
+      const MemTableRep::KeyComparator& cmp, Allocator* allocator,
+      const SliceTransform* transform, Logger* logger,
+      uint32_t /*column_family_id*/,
+      const MemTableRepOptions& rep_options) override {
+    g_custom_key_storage_paranoid.store(rep_options.paranoid_memory_checks);
+    g_custom_key_storage_protection_bytes.store(
+        rep_options.protection_bytes_per_key);
+    return CreateMemTableRep(cmp, allocator, transform, logger);
+  }
+  const char* Name() const override { return "CustomKeyStorageMapRepFactory"; }
+  bool IsInsertConcurrentlySupported() const override {
+    return report_concurrent_inserts_;
+  }
+  bool UseCustomKeyStorage() const override { return true; }
+
+  // Breaks the contract that a factory with custom key storage reports no
+  // concurrent insert support.
+  bool report_concurrent_inserts_ = false;
+
+ protected:
+  bool use_default_get_with_entry_view_ = false;
+};
+
+// Its reps use the default MemTableRep::GetWithEntryView().
+class CustomKeyStorageMapRepFactoryWithDefaultGetWithEntryView
+    : public CustomKeyStorageMapRepFactory {
+ public:
+  CustomKeyStorageMapRepFactoryWithDefaultGetWithEntryView() {
+    use_default_get_with_entry_view_ = true;
+  }
+  const char* Name() const override {
+    return "CustomKeyStorageMapRepFactoryWithDefaultGetWithEntryView";
+  }
+};
+
+// Writes Put("k", "value") in a batch with protection info, after flipping
+// the batch's last byte (the value's last byte) once the info was computed.
+Status WriteCorruptedProtectedPut(DB* db) {
+  WriteBatch batch(/*reserved_bytes=*/0, /*max_bytes=*/0,
+                   /*protection_bytes_per_key=*/8, /*default_cf_ts_sz=*/0);
+  Status s = batch.Put("k", "value");
+  if (!s.ok()) {
+    return s;
+  }
+  const Slice contents = WriteBatchInternal::Contents(&batch);
+  const_cast<char*>(contents.data())[contents.size() - 1] ^= 0x01;
+  WriteOptions write_options;
+  write_options.disableWAL = true;
+  return db->Write(write_options, &batch);
+}
+
+// Options whose memtables use CustomKeyStorageMapRepFactory, single-writer as
+// reps with custom key storage require, with the test rep's call counters
+// reset.
+Options CustomKeyStorageRepOptions(Options options) {
+  options.memtable_factory = std::make_shared<CustomKeyStorageMapRepFactory>();
+  options.allow_concurrent_memtable_write = false;
+  g_custom_key_storage_get_with_entry_view_calls.store(0);
+  g_custom_key_storage_allocate_value_for_key_calls.store(0);
+  g_custom_key_storage_insert_with_hint_calls.store(0);
+  g_custom_key_storage_validated_calls.store(0);
+  g_custom_key_storage_inject_corruption.store(false);
+  return options;
+}
+}  // namespace
+
+// Expects every open that does not run DB::Open's validation, and
+// UpdateManifestForFilesState(), to reject `options` with NotSupported.
+void DBMemTableTest::AssertOpensWithoutWritesReject(const Options& options) {
+  std::unique_ptr<DB> db;
+  ASSERT_EQ(DB::OpenForReadOnly(options, dbname_, &db).code(),
+            Status::kNotSupported);
+  ASSERT_EQ(
+      DB::OpenAsSecondary(options, dbname_, dbname_ + "_secondary", &db).code(),
+      Status::kNotSupported);
+  ASSERT_EQ(
+      DB::OpenAsFollower(options, dbname_ + "_follower", dbname_, &db).code(),
+      Status::kNotSupported);
+  ASSERT_EQ(db, nullptr);
+  ASSERT_EQ(RepairDB(dbname_, options).code(), Status::kNotSupported);
+  ASSERT_EQ(experimental::UpdateManifestForFilesState(
+                options, dbname_, {{kDefaultColumnFamilyName, options}})
+                .code(),
+            Status::kNotSupported);
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageRoundTrip) {
+  // Also with the default MemTableRep::GetWithEntryView().
+  const std::shared_ptr<MemTableRepFactory> factories[] = {
+      std::make_shared<CustomKeyStorageMapRepFactory>(),
+      std::make_shared<
+          CustomKeyStorageMapRepFactoryWithDefaultGetWithEntryView>()};
+  for (const auto& factory : factories) {
+    SCOPED_TRACE(factory->Name());
+    Options options = CustomKeyStorageRepOptions(CurrentOptions());
+    options.memtable_factory = factory;
+    // Exercise VerifyEntryChecksum(EntryView) on the custom-key-storage read
+    // path.
+    options.memtable_protection_bytes_per_key = 8;
+    options.merge_operator = MergeOperators::CreateStringAppendOperator();
+    DestroyAndReopen(options);
+
+    ASSERT_OK(Put("b", "vb1"));
+    ASSERT_OK(Put("a", "va"));
+    ASSERT_OK(Put("c", "vc"));
+    ASSERT_OK(Put("b", "vb2"));  // overwrite; newest version wins
+    // A point read of "b" must go past the Merge to the Put below it.
+    ASSERT_OK(Merge("b", "m"));
+
+    ASSERT_EQ("va", Get("a"));
+    ASSERT_EQ("vb2,m", Get("b"));
+    ASSERT_EQ("vc", Get("c"));
+    // The custom-key-storage write and read paths were actually used.
+    ASSERT_GT(g_custom_key_storage_allocate_value_for_key_calls.load(), 0);
+    ASSERT_GT(g_custom_key_storage_get_with_entry_view_calls.load(), 0);
+
+    // Scans in both directions return keys in order through the EntryView
+    // path.
+    ASSERT_EQ("(a->va)(b->vb2,m)(c->vc)", Contents());
+
+    // DB-level SeekForPrev() reaches the rep as Seek() then Prev(), so the
+    // rep's own SeekForPrev() is not exercised.
+    std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+    it->SeekForPrev("bb");
+    ASSERT_TRUE(it->Valid());
+    ASSERT_EQ("b", it->key().ToString());
+    it.reset();
+
+    // Flush reads the memtable through unpinned keys (IsKeyPinned()==false).
+    ASSERT_OK(Flush());
+    ASSERT_EQ("vb2,m", Get("b"));
+  }
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageRangeDeletion) {
+  // Range deletions go to range_del_table_, a skip list, even when the
+  // point-key rep uses custom key storage; reads combine the two.
+  Options options = CustomKeyStorageRepOptions(CurrentOptions());
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "va"));
+  ASSERT_OK(Put("b", "vb1"));
+  ASSERT_OK(Put("c", "vc"));
+  ASSERT_OK(
+      db_->DeleteRange(WriteOptions(), db_->DefaultColumnFamily(), "a", "c"));
+  ASSERT_OK(Put("b", "vb2"));
+  ASSERT_GT(g_custom_key_storage_allocate_value_for_key_calls.load(), 0);
+
+  auto check = [&]() {
+    ASSERT_EQ("NOT_FOUND", Get("a"));
+    ASSERT_EQ("vb2", Get("b"));
+    ASSERT_EQ("vc", Get("c"));
+    ASSERT_EQ("(b->vb2)(c->vc)", Contents());
+  };
+  check();
+  ASSERT_OK(Flush());
+  check();
+}
+
+TEST_F(DBMemTableTest, CustomKeyStoragePinDataPinsKeys) {
+  // The rep rebuilds each key into one buffer when its iterator moves. With
+  // pin_data, MemTable asks it to pin keys, so every key a DB iterator returns
+  // stays valid until the iterator is destroyed. Without pin_data, keys are not
+  // pinned and DBIter copies each one.
+  Options options = CustomKeyStorageRepOptions(CurrentOptions());
+  DestroyAndReopen(options);
+
+  std::vector<std::string> expected;
+  for (int i = 0; i < 50; ++i) {
+    expected.push_back(Key(i));
+    ASSERT_OK(Put(expected.back(), "v"));
+  }
+
+  for (bool pin_data : {false, true}) {
+    SCOPED_TRACE("pin_data=" + std::to_string(pin_data));
+    ReadOptions read_options;
+    read_options.pin_data = pin_data;
+    std::unique_ptr<Iterator> it(db_->NewIterator(read_options));
+    std::vector<Slice> kept;
+    std::vector<std::string> copied;
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      std::string pinned;
+      ASSERT_OK(it->GetProperty("rocksdb.iterator.is-key-pinned", &pinned));
+      ASSERT_EQ(pin_data ? "1" : "0", pinned);
+      kept.push_back(it->key());
+      copied.push_back(it->key().ToString());
+    }
+    ASSERT_OK(it->status());
+    ASSERT_EQ(expected, copied);
+    if (pin_data) {
+      std::vector<std::string> from_kept;
+      for (const Slice& key : kept) {
+        from_kept.push_back(key.ToString());
+      }
+      ASSERT_EQ(expected, from_kept);
+    }
+  }
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageIteratorGetsReadOptions) {
+  // MemTable creates the rep iterator with ReadOptions::pin_data and
+  // ReadOptions::tailing, and a tailing iterator's Next() returns entries
+  // inserted after it was positioned.
+  Options options = CustomKeyStorageRepOptions(CurrentOptions());
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", "va"));
+  CustomKeyStorageMapRep* rep = g_last_custom_key_storage_rep.load();
+  ASSERT_NE(rep, nullptr);
+
+  for (const bool pin_data : {false, true}) {
+    for (const bool tailing : {false, true}) {
+      SCOPED_TRACE(std::to_string(pin_data) + "/" + std::to_string(tailing));
+      ReadOptions read_options;
+      read_options.pin_data = pin_data;
+      read_options.tailing = tailing;
+      std::unique_ptr<Iterator> it(db_->NewIterator(read_options));
+      it->SeekToFirst();
+      ASSERT_TRUE(it->Valid());
+      ASSERT_EQ(rep->last_iterator_options().pin_keys, pin_data);
+      ASSERT_EQ(rep->last_iterator_options().tailing, tailing);
+    }
+  }
+
+  ReadOptions read_options;
+  read_options.tailing = true;
+  std::unique_ptr<Iterator> it(db_->NewIterator(read_options));
+  it->Seek("a");
+  ASSERT_TRUE(it->Valid());
+  ASSERT_OK(Put("b", "vb"));
+  it->Next();
+  ASSERT_TRUE(it->Valid());
+  ASSERT_EQ("b", it->key().ToString());
+  ASSERT_OK(it->status());
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageDetectsCorruptionThroughEntryView) {
+  // With memtable_protection_bytes_per_key, MemTable verifies each entry's
+  // checksum against the rep's stored key and encoded value (the EntryView
+  // overload of VerifyEntryChecksum), on point reads and when an iterator
+  // moves.
+  Options options = CustomKeyStorageRepOptions(CurrentOptions());
+  options.memtable_protection_bytes_per_key = 8;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "va"));
+  ASSERT_OK(Put("b", "vb"));
+  CustomKeyStorageMapRep* rep = g_last_custom_key_storage_rep.load();
+  ASSERT_NE(nullptr, rep);
+  rep->CorruptStoredValuesForTesting();
+
+  std::string value;
+  ASSERT_EQ(Status::kCorruption, db_->Get(ReadOptions(), "a", &value).code());
+  std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+  it->SeekToFirst();
+  ASSERT_FALSE(it->Valid());
+  ASSERT_EQ(Status::kCorruption, it->status().code());
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageReadsMergeOnBlobDirectWriteValue) {
+  // With blob direct write, the memtable holds a blob reference as the base
+  // value of a merge until a flush. Reads fetch the base value from the blob
+  // file, taking the reference from the entry's encoded value, which a rep with
+  // custom key storage stores apart from the key.
+  Options options = CustomKeyStorageRepOptions(CurrentOptions());
+  options.enable_blob_files = true;
+  options.enable_blob_direct_write = true;
+  options.min_blob_size = 32;
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  DestroyAndReopen(options);
+
+  // At least min_blob_size, so direct write stores it in a blob file.
+  const std::string base_value(96, 'b');
+  ASSERT_OK(Put("key", base_value));
+  ASSERT_OK(Merge("key", "op"));
+  ASSERT_GT(g_custom_key_storage_allocate_value_for_key_calls.load(), 0);
+
+  ASSERT_EQ(base_value + ",op", Get("key"));
+
+  std::vector<PinnableSlice> operands(2);
+  GetMergeOperandsOptions merge_operands_options;
+  merge_operands_options.expected_max_number_of_operands = 2;
+  int number_of_operands = 0;
+  ASSERT_OK(db_->GetMergeOperands(
+      ReadOptions(), db_->DefaultColumnFamily(), "key", operands.data(),
+      &merge_operands_options, &number_of_operands));
+  ASSERT_EQ(2, number_of_operands);
+  ASSERT_EQ(base_value, operands[0].ToString());
+  ASSERT_EQ("op", operands[1].ToString());
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageRejectsUnsupportedOptions) {
+  // A rep with custom key storage cannot serve MemPurge, so opening, creating
+  // a column family or changing the option to it fails with NotSupported.
+  const Options base = CustomKeyStorageRepOptions(CurrentOptions());
+  DestroyAndReopen(base);
+  Options mempurge = base;
+  mempurge.experimental_mempurge_threshold = 1.0;
+  ASSERT_EQ(TryReopen(mempurge).code(), Status::kNotSupported);
+
+  Reopen(base);
+  ColumnFamilyHandle* handle = nullptr;
+  ASSERT_EQ(db_->CreateColumnFamily(ColumnFamilyOptions(mempurge),
+                                    "unsupported", &handle)
+                .code(),
+            Status::kNotSupported);
+  ASSERT_EQ(handle, nullptr);
+  ASSERT_EQ(
+      db_->SetOptions({{"experimental_mempurge_threshold", "1.0"}}).code(),
+      Status::kNotSupported);
+  // Rejected changes leave the options as they were.
+  const Options current = db_->GetOptions();
+  ASSERT_EQ(current.experimental_mempurge_threshold, 0.0);
+  // The memtable still uses the rep.
+  ASSERT_OK(Put("k", "v"));
+  ASSERT_EQ("v", Get("k"));
+  ASSERT_GT(g_custom_key_storage_allocate_value_for_key_calls.load(), 0);
+
+  // DB::Open rejects concurrent writes with InvalidArgument.
+  Options concurrent = base;
+  concurrent.allow_concurrent_memtable_write = true;
+  ASSERT_EQ(TryReopen(concurrent).code(), Status::kInvalidArgument);
+
+  // A factory that also reports concurrent insert support is rejected, even
+  // with allow_concurrent_memtable_write = false.
+  auto factory = std::make_shared<CustomKeyStorageMapRepFactory>();
+  factory->report_concurrent_inserts_ = true;
+  Options misreporting = base;
+  misreporting.memtable_factory = factory;
+  ASSERT_EQ(TryReopen(misreporting).code(), Status::kInvalidArgument);
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageRejectsUnsupportedOptionsWithoutWrites) {
+  // Opens that do not run DB::Open's validation also build memtables (to
+  // replay the WAL), so they reject the same settings.
+  Options options = CustomKeyStorageRepOptions(CurrentOptions());
+  // Keep the write in the WAL, so the opens below replay it into a memtable.
+  options.avoid_flush_during_shutdown = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k", "v"));
+  Close();
+
+  Options unsupported = options;
+  unsupported.experimental_mempurge_threshold = 1.0;
+  AssertOpensWithoutWritesReject(unsupported);
+
+  // These opens replay the WAL on one thread, so they accept
+  // allow_concurrent_memtable_write (true by default), and the replayed
+  // memtable uses the rep.
+  Options read_only = options;
+  read_only.allow_concurrent_memtable_write = true;
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::OpenForReadOnly(read_only, dbname_, &db));
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "k", &value));
+  ASSERT_EQ("v", value);
+  ASSERT_GT(g_custom_key_storage_get_with_entry_view_calls.load(), 0);
+}
+
+TEST_F(DBMemTableTest, OpensWithoutWritesValidateMemTableFactory) {
+  // The read-only, secondary and follower opens, RepairDB and
+  // UpdateManifestForFilesState() run each memtable factory's
+  // ValidateOptions(), as DB::Open does, for any factory.
+  Options options = CurrentOptions();
+  options.memtable_factory.reset(NewSortedHashRepFactory(16));
+  options.avoid_flush_during_shutdown = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k", "v"));
+  Close();
+
+  Options unsupported = options;
+  unsupported.paranoid_memory_checks = true;
+  AssertOpensWithoutWritesReject(unsupported);
+
+  // The overloads that take column family descriptors check each column
+  // family, not only the default one.
+  const std::vector<ColumnFamilyDescriptor> column_families = {
+      {kDefaultColumnFamilyName, options}, {"cf1", unsupported}};
+  std::vector<ColumnFamilyHandle*> handles;
+  std::unique_ptr<DB> multi_cf_db;
+  ASSERT_EQ(DB::OpenForReadOnly(options, dbname_, column_families, &handles,
+                                &multi_cf_db)
+                .code(),
+            Status::kNotSupported);
+  ASSERT_EQ(multi_cf_db, nullptr);
+  ASSERT_EQ(RepairDB(dbname_, options, column_families).code(),
+            Status::kNotSupported);
+
+  // A fully compacted DB opened read-only (max_open_files = -1, no merge
+  // operator, no WAL) takes the CompactedDBImpl path, which also builds a
+  // memtable.
+  Options compacted = CustomKeyStorageRepOptions(CurrentOptions());
+  compacted.max_open_files = -1;
+  compacted.merge_operator.reset();
+  DestroyAndReopen(compacted);
+  ASSERT_OK(Put("k", "v"));
+  ASSERT_OK(Flush());
+  Close();
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::OpenForReadOnly(compacted, dbname_, &db));
+  db.reset();
+  compacted.experimental_mempurge_threshold = 1.0;
+  ASSERT_EQ(DB::OpenForReadOnly(compacted, dbname_, &db).code(),
+            Status::kNotSupported);
+  ASSERT_EQ(db, nullptr);
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageParanoidChecksUseValidatingCalls) {
+  // With paranoid_memory_checks, reads and flushes go through the rep's
+  // validating calls, including SeekToFirst() and SeekToLast(); without it,
+  // through the plain ones.
+  constexpr int kAllCalls = kGetValidated | kSeekValidated | kNextValidated |
+                            kPrevValidated | kSeekToFirstValidated |
+                            kSeekToLastValidated;
+  for (const bool paranoid : {true, false}) {
+    SCOPED_TRACE(paranoid ? "paranoid" : "not paranoid");
+    Options options = CustomKeyStorageRepOptions(CurrentOptions());
+    options.paranoid_memory_checks = paranoid;
+    DestroyAndReopen(options);
+    for (const char* k : {"a", "b", "c"}) {
+      ASSERT_OK(Put(k, std::string("v") + k));
+    }
+
+    ASSERT_EQ("vb", Get("b"));
+    {
+      std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+      it->SeekToFirst();
+      it->Next();
+      ASSERT_EQ("b", it->key().ToString());
+      it->SeekToLast();
+      it->Prev();
+      ASSERT_EQ("b", it->key().ToString());
+      it->Seek("b");
+      ASSERT_EQ("b", it->key().ToString());
+      it->SeekForPrev("b");
+      ASSERT_EQ("b", it->key().ToString());
+      ASSERT_OK(it->status());
+    }
+    ASSERT_EQ(g_custom_key_storage_validated_calls.load(),
+              paranoid ? kAllCalls : 0);
+
+    // A flush reads the memtable with SeekToFirst() and Next().
+    g_custom_key_storage_validated_calls.store(0);
+    ASSERT_OK(Flush());
+    ASSERT_EQ(g_custom_key_storage_validated_calls.load(),
+              paranoid ? (kSeekToFirstValidated | kNextValidated) : 0);
+    ASSERT_EQ("vb", Get("b"));
+  }
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageParanoidChecksReportCorruption) {
+  // A Corruption from the rep's validating calls fails the read or flush.
+  Options options = CustomKeyStorageRepOptions(CurrentOptions());
+  options.paranoid_memory_checks = true;
+  DestroyAndReopen(options);
+  for (const char* k : {"a", "b", "c"}) {
+    ASSERT_OK(Put(k, "v"));
+  }
+
+  g_custom_key_storage_inject_corruption.store(true);
+  std::string value;
+  ASSERT_EQ(db_->Get(ReadOptions(), "b", &value).code(), Status::kCorruption);
+  std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+  const std::vector<std::function<void()>> seeks = {
+      [&] { it->SeekToFirst(); }, [&] { it->SeekToLast(); },
+      [&] { it->Seek("b"); }, [&] { it->SeekForPrev("b"); }};
+  for (const auto& seek : seeks) {
+    seek();
+    ASSERT_FALSE(it->Valid());
+    ASSERT_EQ(it->status().code(), Status::kCorruption);
+  }
+  for (const bool forward : {true, false}) {
+    g_custom_key_storage_inject_corruption.store(false);
+    it->Seek("b");
+    ASSERT_TRUE(it->Valid());
+    g_custom_key_storage_inject_corruption.store(true);
+    if (forward) {
+      it->Next();
+    } else {
+      it->Prev();
+    }
+    ASSERT_FALSE(it->Valid());
+    ASSERT_EQ(it->status().code(), Status::kCorruption);
+  }
+  it.reset();
+  ASSERT_EQ(Flush().code(), Status::kCorruption);
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageVerifiesChecksumOnSeek) {
+  // memtable_verify_per_key_checksum_on_seek hands the rep MemTable's checksum
+  // check as an EntryView callback, for point reads and seeks; a failing check
+  // fails the read.
+  Options options = CustomKeyStorageRepOptions(CurrentOptions());
+  options.memtable_protection_bytes_per_key = 8;
+  options.memtable_verify_per_key_checksum_on_seek = true;
+  DestroyAndReopen(options);
+  for (const char* k : {"a", "b", "c"}) {
+    ASSERT_OK(Put(k, std::string("v") + k));
+  }
+  g_custom_key_storage_entry_checks.store(0);
+  ASSERT_EQ("vb", Get("b"));
+  const int after_get = g_custom_key_storage_entry_checks.load();
+  ASSERT_GT(after_get, 0);
+  {
+    std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+    it->Seek("b");
+    ASSERT_EQ("b", it->key().ToString());
+    it->SeekForPrev("b");
+    ASSERT_EQ("b", it->key().ToString());
+    ASSERT_OK(it->status());
+  }
+  ASSERT_GT(g_custom_key_storage_entry_checks.load(), after_get);
+  ASSERT_EQ(g_custom_key_storage_validated_calls.load(),
+            kGetValidated | kSeekValidated);
+
+  CustomKeyStorageMapRep* rep = g_last_custom_key_storage_rep.load();
+  ASSERT_NE(rep, nullptr);
+  rep->CorruptStoredValuesForTesting();
+  std::string value;
+  ASSERT_EQ(db_->Get(ReadOptions(), "b", &value).code(), Status::kCorruption);
+  std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+  it->Seek("b");
+  ASSERT_FALSE(it->Valid());
+  ASSERT_EQ(it->status().code(), Status::kCorruption);
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageFactoryGetsRepOptions) {
+  // The factory learns each memtable's paranoid_memory_checks and
+  // memtable_protection_bytes_per_key, which can change between memtables.
+  for (const bool paranoid : {false, true}) {
+    for (const uint32_t bytes : {0u, 8u}) {
+      SCOPED_TRACE(std::to_string(paranoid) + "/" + std::to_string(bytes));
+      Options options = CustomKeyStorageRepOptions(CurrentOptions());
+      options.paranoid_memory_checks = paranoid;
+      options.memtable_protection_bytes_per_key = bytes;
+      DestroyAndReopen(options);
+      ASSERT_EQ(g_custom_key_storage_paranoid.load(), paranoid);
+      ASSERT_EQ(g_custom_key_storage_protection_bytes.load(), bytes);
+
+      ASSERT_OK(db_->SetOptions(
+          {{"paranoid_memory_checks", paranoid ? "false" : "true"}}));
+      ASSERT_OK(Put("k", "v"));
+      ASSERT_OK(Flush());
+      ASSERT_EQ(g_custom_key_storage_paranoid.load(), !paranoid);
+      ASSERT_EQ("v", Get("k"));
+    }
+  }
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageInPlaceUpdates) {
+  // With inplace_update_support, MemTable rewrites a value that fits in the
+  // old one's space inside the rep's encoded value buffer, keeping the old
+  // sequence number, and adds an entry otherwise.
+  for (const uint32_t protection_bytes : {0u, 8u}) {
+    SCOPED_TRACE(protection_bytes);
+    Options options = CustomKeyStorageRepOptions(CurrentOptions());
+    options.inplace_update_support = true;
+    options.memtable_protection_bytes_per_key = protection_bytes;
+    DestroyAndReopen(options);
+    CustomKeyStorageMapRep* rep = g_last_custom_key_storage_rep.load();
+    ASSERT_NE(rep, nullptr);
+
+    // 128 bytes take a 2-byte length; 127 bytes, 1 byte, so the value moves.
+    ASSERT_OK(Put("k", std::string(128, 'a')));
+    const SequenceNumber first_seq = db_->GetLatestSequenceNumber();
+    ASSERT_OK(Put("k", std::string(127, 'b')));
+    ASSERT_OK(Put("k", "short"));
+    ASSERT_EQ(rep->NumEntriesForTesting(), size_t{1});
+    ASSERT_EQ("short", Get("k"));
+    std::vector<KeyVersion> versions;
+    ASSERT_OK(GetAllKeyVersions(db_.get(), OptSlice(), OptSlice(),
+                                std::numeric_limits<size_t>::max(), &versions));
+    ASSERT_EQ(versions.size(), size_t{1});
+    ASSERT_EQ(versions[0].value, "short");
+    ASSERT_EQ(versions[0].sequence, first_seq);
+
+    // A larger value does not fit, so it is a new entry.
+    ASSERT_OK(Put("k", "a longer value"));
+    ASSERT_EQ(rep->NumEntriesForTesting(), size_t{2});
+    ASSERT_EQ("a longer value", Get("k"));
+
+    // A value a range tombstone in this memtable deletes is not updated in
+    // place (the entry would stay deleted).
+    ASSERT_OK(Put("r", "value"));
+    ASSERT_OK(db_->DeleteRange(WriteOptions(), "r", "s"));
+    ASSERT_OK(Put("r", "v"));
+    ASSERT_EQ("v", Get("r"));
+
+    ASSERT_OK(Flush());
+    ASSERT_EQ("a longer value", Get("k"));
+    ASSERT_EQ("v", Get("r"));
+  }
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageInPlaceUpdateCallback) {
+  // inplace_callback edits the value in place (shrinking it), asks for a new
+  // entry, or makes no change, for a rep with custom key storage too.
+  Options options = CustomKeyStorageRepOptions(CurrentOptions());
+  options.inplace_update_support = true;
+  options.memtable_protection_bytes_per_key = 8;
+  options.inplace_callback =
+      [](char* existing_value, uint32_t* existing_value_size, Slice delta_value,
+         std::string* merged_value) -> UpdateStatus {
+    if (existing_value == nullptr) {
+      merged_value->assign(delta_value.data(), delta_value.size());
+      return UpdateStatus::UPDATED;
+    }
+    if (delta_value == "shrink") {
+      *existing_value_size = 1;
+      existing_value[0] = 's';
+      return UpdateStatus::UPDATED_INPLACE;
+    }
+    if (delta_value == "grow") {
+      merged_value->assign(existing_value, *existing_value_size);
+      merged_value->append("-grown");
+      return UpdateStatus::UPDATED;
+    }
+    return UpdateStatus::UPDATE_FAILED;
+  };
+  DestroyAndReopen(options);
+  CustomKeyStorageMapRep* rep = g_last_custom_key_storage_rep.load();
+  ASSERT_NE(rep, nullptr);
+
+  ASSERT_OK(Put("k", std::string(200, 'x')));
+  ASSERT_OK(Put("k", "shrink"));
+  ASSERT_EQ("s", Get("k"));
+  ASSERT_EQ(rep->NumEntriesForTesting(), size_t{1});
+  ASSERT_OK(Put("k", "grow"));
+  ASSERT_EQ("s-grown", Get("k"));
+  ASSERT_EQ(rep->NumEntriesForTesting(), size_t{2});
+  ASSERT_OK(Put("k", "unchanged"));
+  ASSERT_EQ("s-grown", Get("k"));
+  ASSERT_EQ(rep->NumEntriesForTesting(), size_t{2});
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageInPlaceUpdateChecksWriteProtection) {
+  // The write's protection info is checked against the updated entry: a
+  // batch corrupted after the protection info was computed fails the write.
+  Options options = CustomKeyStorageRepOptions(CurrentOptions());
+  options.inplace_update_support = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k", "value1"));
+
+  ASSERT_EQ(Status::kCorruption, WriteCorruptedProtectedPut(db_.get()).code());
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageUserTimestamps) {
+  // With user-defined timestamps, MemTable tracks its newest timestamp through
+  // the copy the rep keeps (AllocateValueForKey()'s stored_timestamp), not the
+  // caller's key buffer, which is freed after each write.
+  Options options = CustomKeyStorageRepOptions(CurrentOptions());
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  options.persist_user_defined_timestamps = false;
+  options.allow_concurrent_memtable_write = false;
+  DestroyAndReopen(options);
+  auto ts = [](uint64_t v) {
+    std::string s;
+    PutFixed64(&s, v);
+    return s;
+  };
+  // Separate writes, so each WriteBatch buffer is freed before the next.
+  ASSERT_OK(db_->Put(WriteOptions(), "k", ts(10), "v10"));
+  ASSERT_OK(db_->Put(WriteOptions(), "k", ts(30), "v30"));
+  ASSERT_OK(db_->Put(WriteOptions(), "j", ts(20), "j20"));
+  ASSERT_GT(g_custom_key_storage_allocate_value_for_key_calls.load(), 0);
+
+  std::string newest;
+  ASSERT_OK(
+      db_->GetNewestUserDefinedTimestamp(db_->DefaultColumnFamily(), &newest));
+  ASSERT_EQ(newest, ts(30));
+
+  for (const auto& [read_ts, expected] :
+       std::vector<std::pair<uint64_t, std::string>>{
+           {5, "NOT_FOUND"}, {10, "v10"}, {29, "v10"}, {30, "v30"}}) {
+    SCOPED_TRACE(read_ts);
+    const std::string read_ts_str = ts(read_ts);
+    Slice read_ts_slice(read_ts_str);
+    ReadOptions ro;
+    ro.timestamp = &read_ts_slice;
+    std::string value;
+    Status s = db_->Get(ro, "k", &value);
+    ASSERT_EQ(s.ok() ? value : "NOT_FOUND", expected);
+  }
+
+  // Without persisted timestamps, flushes (also the one during recovery) read
+  // the memtable through a timestamp-stripping iterator, which must read the
+  // rep's keys through entry_view() too.
+  auto get_latest = [&](const std::string& key) {
+    const std::string max_ts = ts(std::numeric_limits<uint64_t>::max());
+    Slice max_ts_slice(max_ts);
+    ReadOptions ro;
+    ro.timestamp = &max_ts_slice;
+    std::string value;
+    Status s = db_->Get(ro, key, &value);
+    return s.ok() ? value : s.ToString();
+  };
+  ASSERT_OK(Flush());
+  ASSERT_EQ(get_latest("k"), "v30");
+  ASSERT_EQ(get_latest("j"), "j20");
+  ASSERT_OK(db_->Put(WriteOptions(), "m", ts(40), "m40"));
+  Reopen(options);
+  ASSERT_EQ(get_latest("m"), "m40");
+  ASSERT_EQ(get_latest("k"), "v30");
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageSkipsBatchedMultiGet) {
+  // The batched memtable lookup reads encoded entries, so MemTable::MultiGet
+  // must look up keys of a rep with custom key storage one at a time (through
+  // GetWithEntryView).
+  Options options = CustomKeyStorageRepOptions(CurrentOptions());
+  options.memtable_batch_lookup_optimization = true;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a", "va"));
+  ASSERT_OK(Put("b", "vb1"));
+  ASSERT_OK(Put("b", "vb2"));
+  ASSERT_OK(Put("c", "vc"));
+  g_custom_key_storage_get_with_entry_view_calls.store(0);
+  ASSERT_EQ(MultiGet({"a", "b", "c", "d"}),
+            std::vector<std::string>({"va", "vb2", "vc", "NOT_FOUND"}));
+  ASSERT_GT(g_custom_key_storage_get_with_entry_view_calls.load(), 0);
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageSkipsInsertHints) {
+  // A custom-key-storage rep's key_slice aliases the caller's key buffer, so
+  // MemTable must not store its prefix in insert_hints_ (it would dangle after
+  // the write): with an insert-hint prefix extractor, every insert goes through
+  // InsertKey().
+  Options options = CustomKeyStorageRepOptions(CurrentOptions());
+  options.memtable_insert_with_hint_prefix_extractor.reset(
+      NewFixedPrefixTransform(1));
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("a1", "v1"));
+  ASSERT_OK(Put("a2", "v2"));
+  ASSERT_OK(Put("b1", "v3"));
+  ASSERT_GT(g_custom_key_storage_allocate_value_for_key_calls.load(), 0);
+  ASSERT_EQ(0, g_custom_key_storage_insert_with_hint_calls.load());
+  ASSERT_EQ("v1", Get("a1"));
+  ASSERT_EQ("v2", Get("a2"));
+  ASSERT_EQ("v3", Get("b1"));
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageAbandonsHandleOnProtectionFailure) {
+  // When the write's protection check fails, MemTable::Add returns before
+  // Insert*(), abandoning the handle from AllocateValueForKey(): the entry
+  // never becomes visible.
+  Options options = CustomKeyStorageRepOptions(CurrentOptions());
+  DestroyAndReopen(options);
+
+  ASSERT_EQ(Status::kCorruption, WriteCorruptedProtectedPut(db_.get()).code());
+  // The custom-key-storage write path ran (AllocateValueForKey) before the
+  // check failed, and the handle never reached the rep.
+  ASSERT_GT(g_custom_key_storage_allocate_value_for_key_calls.load(), 0);
+  CustomKeyStorageMapRep* rep = g_last_custom_key_storage_rep.load();
+  ASSERT_NE(nullptr, rep);
+  ASSERT_EQ(0, rep->NumEntriesForTesting());
+
+  ASSERT_EQ("NOT_FOUND", Get("k"));
+  std::unique_ptr<Iterator> it(db_->NewIterator(ReadOptions()));
+  it->SeekToFirst();
+  ASSERT_FALSE(it->Valid());
+  ASSERT_OK(it->status());
+}
+
+TEST_F(DBMemTableTest, CustomKeyStorageCountsSuccessiveMerges) {
+  // With max_successive_merges = 2, the third Merge finds two merge operands
+  // in the memtable (MemTable::CountSuccessiveMergeEntries, which reads keys
+  // through Iterator::entry_view() for a rep with custom key storage) and
+  // writes the merged value instead of another operand.
+  Options options = CustomKeyStorageRepOptions(CurrentOptions());
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  options.max_successive_merges = 2;
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Merge("k", "a"));
+  ASSERT_OK(Merge("k", "b"));
+  ASSERT_OK(Merge("k", "c"));
+  ASSERT_GT(g_custom_key_storage_allocate_value_for_key_calls.load(), 0);
+  ASSERT_EQ("a,b,c", Get("k"));
+  // Newest first: the merged value, then the two earlier operands.
+  ASSERT_EQ("[ a,b,c, b, a ]", AllEntriesFor("k"));
+}
+
+TEST_F(DBMemTableTest, DefaultGetWithEntryViewDecodesEncodedEntries) {
+  // The default GetWithEntryView() reads through the default
+  // Iterator::entry_view(), which decodes the encoded entry that key() points
+  // to, and offers every version of the key while the callback returns true.
+  InternalKeyComparator ikc(BytewiseComparator());
+  MemTable::KeyComparator cmp(ikc);
+  Arena arena;
+  std::unique_ptr<MemTableRep> rep(SkipListFactory().CreateMemTableRep(
+      cmp, &arena, /*transform=*/nullptr, /*logger=*/nullptr));
+  using Entries = std::vector<std::pair<std::string, std::string>>;
+  Entries expected;
+  for (const SequenceNumber seq : {SequenceNumber{5}, SequenceNumber{6}}) {
+    const std::string internal_key =
+        InternalKey("k", seq, kTypeValue).Encode().ToString();
+    const std::string value = "v" + std::to_string(seq);
+    std::string encoded;
+    PutLengthPrefixedSlice(&encoded, internal_key);
+    PutLengthPrefixedSlice(&encoded, value);
+    char* buf = nullptr;
+    KeyHandle handle = rep->Allocate(encoded.size(), &buf);
+    memcpy(buf, encoded.data(), encoded.size());
+    rep->Insert(handle);
+    // Newest first.
+    expected.insert(expected.begin(), {internal_key, value});
+  }
+
+  Entries seen;
+  rep->GetWithEntryView(
+      LookupKey("k", kMaxSequenceNumber), &seen,
+      [](void* arg, const MemTableRep::EntryView& entry) {
+        static_cast<Entries*>(arg)->emplace_back(
+            entry.internal_key.ToString(),
+            GetLengthPrefixedSlice(entry.encoded_value).ToString());
+        return true;
+      });
+  ASSERT_EQ(expected, seen);
+}
+
+// The MemTableRep key comparator exposes the wrapped user comparator so a rep
+// can check it was given a comparator it supports.
+TEST_F(DBMemTableTest, KeyComparatorExposesUserComparator) {
+  InternalKeyComparator ikc(BytewiseComparator());
+  MemTable::KeyComparator cmp(ikc);
+  const MemTableRep::KeyComparator& base = cmp;
+  ASSERT_EQ(base.user_comparator(), BytewiseComparator());
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {
