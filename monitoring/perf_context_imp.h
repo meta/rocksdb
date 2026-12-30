@@ -54,35 +54,37 @@ inline PerfContext& GetPerfContextFast() {
 #define PERF_TIMER_START(metric) perf_step_timer_##metric.Start();
 
 // Declare and set start time of the timer
-#define PERF_TIMER_GUARD(metric)                                          \
-  PerfStepTimer perf_step_timer_##metric(&(GetPerfContextFast().metric)); \
+#define PERF_TIMER_GUARD(metric)                      \
+  PerfStepTimer perf_step_timer_##metric(             \
+      [] { return &(GetPerfContextFast().metric); }); \
   perf_step_timer_##metric.Start();
 
 // Declare and set start time of the timer
-#define PERF_TIMER_GUARD_WITH_CLOCK(metric, clock)                       \
-  PerfStepTimer perf_step_timer_##metric(&(GetPerfContextFast().metric), \
-                                         clock);                         \
+#define PERF_TIMER_GUARD_WITH_CLOCK(metric, clock)           \
+  PerfStepTimer perf_step_timer_##metric(                    \
+      [] { return &(GetPerfContextFast().metric); }, clock); \
   perf_step_timer_##metric.Start();
 
 // Declare and set start time of the timer
-#define PERF_CPU_TIMER_GUARD(metric, clock)            \
-  PerfStepTimer perf_step_timer_##metric(              \
-      &(GetPerfContextFast().metric), clock, true,     \
-      PerfLevel::kEnableTimeAndCPUTimeExceptForMutex); \
+#define PERF_CPU_TIMER_GUARD(metric, clock)                       \
+  PerfStepTimer perf_step_timer_##metric(                         \
+      [] { return &(GetPerfContextFast().metric); }, clock, true, \
+      PerfLevel::kEnableTimeAndCPUTimeExceptForMutex);            \
   perf_step_timer_##metric.Start();
 
-#define PERF_CONDITIONAL_TIMER_FOR_MUTEX_GUARD(metric, condition, stats,      \
-                                               ticker_type)                   \
-  PerfStepTimer perf_step_timer_##metric(                                     \
-      &(GetPerfContextFast().metric), nullptr, false, PerfLevel::kEnableTime, \
-      stats, ticker_type);                                                    \
-  if (condition) {                                                            \
-    perf_step_timer_##metric.Start();                                         \
+#define PERF_CONDITIONAL_TIMER_FOR_MUTEX_GUARD(metric, condition, stats, \
+                                               ticker_type)              \
+  PerfStepTimer perf_step_timer_##metric(                                \
+      [] { return &(GetPerfContextFast().metric); }, nullptr, false,     \
+      PerfLevel::kEnableTime, stats, ticker_type);                       \
+  if (condition) {                                                       \
+    perf_step_timer_##metric.Start();                                    \
   }
 
-#define PERF_TIMER_FOR_WAIT_GUARD(metric)                                      \
-  PerfStepTimer perf_step_timer_##metric(                                      \
-      &(GetPerfContextFast().metric), nullptr, false, PerfLevel::kEnableWait); \
+#define PERF_TIMER_FOR_WAIT_GUARD(metric)                            \
+  PerfStepTimer perf_step_timer_##metric(                            \
+      [] { return &(GetPerfContextFast().metric); }, nullptr, false, \
+      PerfLevel::kEnableWait);                                       \
   perf_step_timer_##metric.Start();
 
 // Update metric with time elapsed since last START. start time is reset
