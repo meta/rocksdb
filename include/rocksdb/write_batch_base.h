@@ -90,6 +90,19 @@ class WriteBatchBase {
                        const SliceParts& value);
   virtual Status Merge(const SliceParts& key, const SliceParts& value);
 
+  // Adds an entity merge operand: merges the wide-column entity "columns"
+  // into the existing value of "key" in the column family. The merge operator
+  // of the column family must support entity operands (see
+  // MergeOperator::SupportsEntityOperands()). This method does not check it;
+  // DB::Write() checks it before it writes anything and returns NotSupported
+  // if the merge operator does not support entity operands. `columns` is a
+  // non-owning view, so the backing storage for each column name and value
+  // must remain valid until this method returns.
+  //
+  // The default implementation returns NotSupported.
+  virtual Status MergeEntity(ColumnFamilyHandle* column_family,
+                             const Slice& key, const WideColumns& columns);
+
   // If the database contains a mapping for "key", erase it.  Else do nothing.
   virtual Status Delete(ColumnFamilyHandle* column_family,
                         const Slice& key) = 0;

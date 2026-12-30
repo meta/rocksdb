@@ -686,6 +686,18 @@ class ExpectedStateTraceRecordHandler : public TraceRecord::Handler,
     return PutCF(column_family_id, key_with_ts, value);
   }
 
+  // An entity merge operand (--use_merge_entity) has the same effect on the
+  // expected state as a PutEntity of the same entity, because the stress
+  // merge operators return the newest operand.
+  Status MergeEntityCF(uint32_t column_family_id, const Slice& key_with_ts,
+                       const Slice& entity) override {
+    if (buffered_writes_ != nullptr) {
+      return WriteBatchInternal::MergeEntitySerialized(
+          buffered_writes_.get(), column_family_id, key_with_ts, entity);
+    }
+    return PutEntityCF(column_family_id, key_with_ts, entity);
+  }
+
   Status PutBlobIndexCF(uint32_t column_family_id, const Slice& key_with_ts,
                         const Slice& value) override {
     Slice key =

@@ -162,6 +162,17 @@ Status DBImpl::Merge(const WriteOptions& o, ColumnFamilyHandle* column_family,
   return DB::Merge(o, column_family, key, ts, val);
 }
 
+Status DBImpl::MergeEntity(const WriteOptions& options,
+                           ColumnFamilyHandle* column_family, const Slice& key,
+                           const WideColumns& columns) {
+  Status s = FailIfCfHasTs(column_family);
+  if (!s.ok()) {
+    return s;
+  }
+  // WriteImpl() checks the merge operator (see MergeEntityCheckCallback).
+  return DB::MergeEntity(options, column_family, key, columns);
+}
+
 Status DBImpl::Delete(const WriteOptions& write_options,
                       ColumnFamilyHandle* column_family, const Slice& key) {
   Status s = FailIfCfHasTs(column_family);
@@ -283,6 +294,12 @@ Status DBImpl::IngestWriteBatchWithIndex(
     return Status::NotSupported(
         "IngestWriteBatchWithIndex is not supported with "
         "enable_blob_direct_write");
+  }
+  // The ingested batch becomes a memtable (WBWIMemTable), which does not
+  // read entity merge operands.
+  if (WriteBatchInternal::HasMergeEntity(*wbwi->GetWriteBatch())) {
+    return Status::NotSupported(
+        "IngestWriteBatchWithIndex does not support entity merge operands");
   }
   Status s;
   if (write_options.protection_bytes_per_key > 0) {
@@ -888,6 +905,239 @@ Status DBImpl::SyncBlobDirectWriteManagers(
   return Status::OK();
 }
 
+namespace {
+
+// Checks a write batch that has entity merge operands, before any of it is
+// written. Every column family that gets an entity operand must have a merge
+// operator that supports entity operands, and no user-defined timestamps.
+// Otherwise the write fails with NotSupported and none of its records is
+// written, not even to the WAL. Column families that do not exist are skipped
+// (a dropped column family is removed from the column family set, so it does
+// not exist). The later memtable insert handles them the same way as other
+// records: it fails or skips them as ignore_missing_column_families says.
+//
+// DBImpl::WriteImplWithMergeEntity() runs the check as a write callback, which
+// wraps the caller's write callback, if there is one. The steps are:
+// 1. CollectColumnFamilies() runs in the caller's thread and collects the
+//    column families of the entity operands. If the batch cannot be read
+//    (for example, a corrupt batch), the write returns that error at once,
+//    before it joins the write thread.
+// 2. The write group leader calls Callback() on write_thread_. There the
+//    column family set can be read without the DB mutex, because column
+//    family create and drop enter write_thread_ unbatched. They do not enter
+//    nonmem_write_thread_, so for a write that goes there (two_write_queues
+//    with disable_memtable), WriteImplWithMergeEntity() calls
+//    CheckUnderMutex() first, under the DB mutex.
+// 3. With unordered_write, UnorderedWriteMemtable() calls Callback() a second
+//    time, off the write thread. That call reuses the first result.
+// 4. A non-OK result goes through the normal failed-callback path
+//    (WriteThread::Writer::CallbackFailed()): only this writer is skipped for
+//    the WAL and the memtable, and its Write() returns the status.
+class MergeEntityCheckCallback : public WriteCallback {
+ public:
+  // Collects into `*cf_ids` the IDs of the column families that get an entity
+  // merge operand in `batch`. Runs before the write joins the write thread,
+  // so it adds no work there. Returns the error of reading the batch, for
+  // example for a corrupt batch.
+  static Status CollectColumnFamilies(const WriteBatch& batch,
+                                      UnorderedSet<uint32_t>* cf_ids) {
+    MergeEntityColumnFamilyCollector collector;
+    Status s = batch.Iterate(&collector);
+    if (s.ok()) {
+      *cf_ids = collector.TakeIds();
+    }
+    return s;
+  }
+
+  // `cf_ids` comes from CollectColumnFamilies().
+  MergeEntityCheckCallback(UnorderedSet<uint32_t>&& cf_ids,
+                           const ColumnFamilySet* column_family_set,
+                           WriteCallback* inner)
+      : column_family_set_(column_family_set),
+        inner_(inner),
+        cf_ids_(std::move(cf_ids)) {}
+
+  Status Callback(DB* db) override {
+    // The column families are looked up only on the first call (see step 3
+    // in the class comment).
+    if (!check_status_.has_value()) {
+      check_status_ = CheckColumnFamilies();
+    }
+    if (!check_status_->ok()) {
+      return *check_status_;
+    }
+    return inner_ != nullptr ? inner_->Callback(db) : Status::OK();
+  }
+
+  // Runs the check now. Callback() then only calls the inner callback.
+  // REQUIRES: DB mutex held
+  Status CheckUnderMutex(InstrumentedMutex* db_mutex) {
+    db_mutex->AssertHeld();
+    check_status_ = CheckColumnFamilies();
+    return *check_status_;
+  }
+
+  bool AllowWriteBatching() override {
+    return inner_ == nullptr || inner_->AllowWriteBatching();
+  }
+
+  bool ChecksMergeEntity() const override { return true; }
+
+ private:
+  // Collects the IDs of the column families that get an entity merge operand.
+  // Every other record is accepted and ignored; the WriteBatch::Handler
+  // defaults would fail on some of them, such as a Put to a non-default column
+  // family or a transaction marker.
+  class MergeEntityColumnFamilyCollector : public WriteBatch::Handler {
+   public:
+    Status MergeEntityCF(uint32_t column_family_id, const Slice& /* key */,
+                         const Slice& /* entity */) override {
+      ids_.insert(column_family_id);
+      return Status::OK();
+    }
+    Status PutCF(uint32_t, const Slice&, const Slice&) override {
+      return Status::OK();
+    }
+    Status TimedPutCF(uint32_t, const Slice&, const Slice&, uint64_t) override {
+      return Status::OK();
+    }
+    Status PutEntityCF(uint32_t, const Slice&, const Slice&) override {
+      return Status::OK();
+    }
+    Status DeleteCF(uint32_t, const Slice&) override { return Status::OK(); }
+    Status SingleDeleteCF(uint32_t, const Slice&) override {
+      return Status::OK();
+    }
+    Status DeleteRangeCF(uint32_t, const Slice&, const Slice&) override {
+      return Status::OK();
+    }
+    Status MergeCF(uint32_t, const Slice&, const Slice&) override {
+      return Status::OK();
+    }
+    Status PutBlobIndexCF(uint32_t, const Slice&, const Slice&) override {
+      return Status::OK();
+    }
+    Status MarkBeginPrepare(bool) override { return Status::OK(); }
+    Status MarkEndPrepare(const Slice&) override { return Status::OK(); }
+    Status MarkNoop(bool) override { return Status::OK(); }
+    Status MarkRollback(const Slice&) override { return Status::OK(); }
+    Status MarkCommit(const Slice&) override { return Status::OK(); }
+    Status MarkCommitWithTimestamp(const Slice&, const Slice&) override {
+      return Status::OK();
+    }
+
+    UnorderedSet<uint32_t> TakeIds() { return std::move(ids_); }
+
+   private:
+    UnorderedSet<uint32_t> ids_;
+  };
+
+  Status CheckColumnFamilies() const {
+    for (uint32_t cf_id : cf_ids_) {
+      ColumnFamilyData* const cfd = column_family_set_->GetColumnFamily(cf_id);
+      if (cfd == nullptr) {
+        continue;
+      }
+      const MergeOperator* const merge_operator =
+          cfd->ioptions().merge_operator.get();
+      if (merge_operator == nullptr) {
+        return Status::NotSupported(
+            "MergeEntity requires a merge operator, column family: " +
+            cfd->GetName());
+      }
+      if (!merge_operator->SupportsEntityOperands()) {
+        return Status::NotSupported(
+            "MergeEntity requires a merge operator that supports entity "
+            "operands, column family: " +
+            cfd->GetName());
+      }
+      if (cfd->user_comparator()->timestamp_size() > 0) {
+        return Status::NotSupported(
+            "MergeEntity is not supported with user-defined timestamps, "
+            "column family: " +
+            cfd->GetName());
+      }
+    }
+    return Status::OK();
+  }
+
+  const ColumnFamilySet* const column_family_set_;
+  WriteCallback* const inner_;
+  UnorderedSet<uint32_t> cf_ids_;
+  // The result of the check. It is empty until the check runs, because the
+  // write can fail before the write group leader calls Callback(), for example
+  // on a background error.
+  std::optional<Status> check_status_;
+};
+
+}  // namespace
+
+Status DBImpl::CheckMergeEntityColumnFamilies(const WriteBatch& batch) {
+  if (!WriteBatchInternal::HasMergeEntity(batch)) {
+    return Status::OK();
+  }
+  UnorderedSet<uint32_t> cf_ids;
+  Status s = MergeEntityCheckCallback::CollectColumnFamilies(batch, &cf_ids);
+  if (!s.ok()) {
+    return s;
+  }
+  MergeEntityCheckCallback check(
+      std::move(cf_ids), versions_->GetColumnFamilySet(), nullptr /* inner */);
+  TEST_SYNC_POINT("DBImpl::CheckMergeEntityColumnFamilies:Lock");
+  InstrumentedMutexLock lock(&mutex_);
+  return check.CheckUnderMutex(&mutex_);
+}
+
+Status DBImpl::WriteImplWithMergeEntity(
+    const WriteOptions& write_options, WriteBatch* my_batch,
+    WriteCallback* callback, UserWriteCallback* user_write_cb,
+    uint64_t* wal_used, uint64_t log_ref, bool disable_memtable,
+    uint64_t* seq_used, size_t batch_cnt,
+    PreReleaseCallback* pre_release_callback,
+    PostMemTableCallback* post_memtable_callback,
+    std::shared_ptr<WriteBatchWithIndex> wbwi, WriteBatch* trace_batch_override,
+    bool skip_blob_direct_write_transform,
+    const DBImpl::DeferredPutEntityBatch* deferred_put_entities) {
+  // A batch with entity operands never comes with a WBWI. With a WBWI,
+  // my_batch is empty (ingestion) or holds the commit marker and the
+  // commit-time batch (a commit that bypasses the memtable), and a commit
+  // whose batch or commit-time batch has entity operands does not bypass
+  // the memtable (see WriteCommittedTxn::CommitInternal()).
+  assert(!wbwi);
+  // WritePrepared and WriteUnprepared transactions (seq_per_batch_) have
+  // their own write, rollback and recovery paths, which do not handle entity
+  // merge operands. Rejecting the batch here covers every way into those
+  // paths, such as a raw write to a transaction's batch before Prepare().
+  if (seq_per_batch_) {
+    return Status::NotSupported(
+        "Entity merge operands are not supported in WritePrepared and "
+        "WriteUnprepared transaction DBs");
+  }
+  UnorderedSet<uint32_t> cf_ids;
+  Status s =
+      MergeEntityCheckCallback::CollectColumnFamilies(*my_batch, &cf_ids);
+  if (!s.ok()) {
+    // The batch cannot be read, so nothing of it is written.
+    return s;
+  }
+  MergeEntityCheckCallback check(std::move(cf_ids),
+                                 versions_->GetColumnFamilySet(), callback);
+  if (two_write_queues_ && disable_memtable) {
+    // This write goes to nonmem_write_thread_, which does not exclude column
+    // family create and drop, so check the column families under the DB mutex.
+    InstrumentedMutexLock lock(&mutex_);
+    s = check.CheckUnderMutex(&mutex_);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return WriteImpl(write_options, my_batch, &check, user_write_cb, wal_used,
+                   log_ref, disable_memtable, seq_used, batch_cnt,
+                   pre_release_callback, post_memtable_callback,
+                   std::move(wbwi), trace_batch_override,
+                   skip_blob_direct_write_transform, deferred_put_entities);
+}
+
 Status DBImpl::WriteImpl(
     const WriteOptions& write_options, WriteBatch* my_batch,
     WriteCallback* callback, UserWriteCallback* user_write_cb,
@@ -946,6 +1196,17 @@ Status DBImpl::WriteImpl(
         "or WriteUnprepared transactions if "
         "DBOptions::recycle_log_file_num > 0");
   }
+  if (UNLIKELY(WriteBatchInternal::HasMergeEntity(*my_batch)) &&
+      (callback == nullptr || !callback->ChecksMergeEntity())) {
+    // The check is in a separate function, so that other writes pay only for
+    // this test. That function calls WriteImpl() again with a callback that
+    // runs the check.
+    return WriteImplWithMergeEntity(
+        write_options, my_batch, callback, user_write_cb, wal_used, log_ref,
+        disable_memtable, seq_used, batch_cnt, pre_release_callback,
+        post_memtable_callback, std::move(wbwi), trace_batch_override,
+        skip_blob_direct_write_transform, deferred_put_entities);
+  }
   WriteBatch* trace_batch =
       trace_batch_override != nullptr ? trace_batch_override : my_batch;
   // Non-preserved-order tracing runs before the write joins a group, so choose
@@ -991,7 +1252,7 @@ Status DBImpl::WriteImpl(
     return Status::NotSupported(
         "seq_per_batch currently does not honor post_memtable_callback");
   }
-  if (my_batch->HasDeleteRange() && immutable_db_options_.row_cache) {
+  if (immutable_db_options_.row_cache && my_batch->HasDeleteRange()) {
     return Status::NotSupported(
         "DeleteRange is not compatible with row cache.");
   }
@@ -1152,7 +1413,8 @@ Status DBImpl::WriteImpl(
       auto last_sequence = w.write_group->last_sequence;
       for (auto* tmp_w : *(w.write_group)) {
         assert(tmp_w);
-        if (tmp_w->post_memtable_callback) {
+        // A writer whose callback failed wrote nothing.
+        if (tmp_w->post_memtable_callback && !tmp_w->CallbackFailed()) {
           Status tmp_s =
               (*tmp_w->post_memtable_callback)(last_sequence, disable_memtable);
           // TODO: propagate the execution status of post_memtable_callback to
@@ -1233,6 +1495,8 @@ Status DBImpl::WriteImpl(
   // Set when the group's WAL record was written, but a later step failed
   // before the memtable insert. See the use below.
   bool wal_written_without_memtable_insert = false;
+  // Set when the write callbacks of the group already ran.
+  bool callbacks_checked = false;
   if (status.ok()) {
     if (deferred_put_entities != nullptr) {
       my_batch->Clear();
@@ -1264,8 +1528,17 @@ Status DBImpl::WriteImpl(
       // the transformed blob index.
       transformed_write_group_batches.emplace();
       transformed_write_group_batches->reserve(write_group.size);
+      // Run all callbacks first, so that no blob is written for a writer whose
+      // callback fails. If the group fails before the memtable insert, all of
+      // its writers fail, and all blobs become garbage (see the end of this
+      // function). This thread leads the write thread, so no other write runs
+      // between the callbacks and the memtable insert.
       for (auto* writer : write_group) {
         assert(writer != nullptr);
+        writer->CheckCallback(this);
+      }
+      callbacks_checked = true;
+      for (auto* writer : write_group) {
         if (!writer->ShouldWriteToMemtable()) {
           continue;
         }
@@ -1306,7 +1579,8 @@ Status DBImpl::WriteImpl(
     size_t pre_release_callback_cnt = 0;
     for (auto* writer : write_group) {
       assert(writer);
-      if (writer->CheckCallback(this)) {
+      if (callbacks_checked ? !writer->CallbackFailed()
+                            : writer->CheckCallback(this)) {
         valid_batches += writer->batch_cnt;
         if (writer->ShouldWriteToMemtable()) {
           total_count += WriteBatchInternal::Count(writer->batch);
@@ -1593,7 +1867,8 @@ Status DBImpl::WriteImpl(
     if (status.ok()) {
       for (auto* tmp_w : write_group) {
         assert(tmp_w);
-        if (tmp_w->post_memtable_callback) {
+        // A writer whose callback failed wrote nothing.
+        if (tmp_w->post_memtable_callback && !tmp_w->CallbackFailed()) {
           Status tmp_s =
               (*tmp_w->post_memtable_callback)(last_sequence, disable_memtable);
           // TODO: propagate the execution status of post_memtable_callback to
@@ -1635,10 +1910,17 @@ Status DBImpl::WriteImpl(
     write_thread_.ExitAsBatchGroupLeader(write_group, status);
   }
 
+  // The leader wrote the blobs of the whole group, so the result of the group
+  // decides if they stay live, and not the result of the leader's own callback.
+  // Here, w.status is the result of the memtable insert, which the leader does
+  // for the whole group.
+  if (status.ok() && w.status.ok() && blob_write_rollback_guard.has_value()) {
+    blob_write_rollback_guard->Dismiss();
+  }
   if (status.ok()) {
     status = w.FinalStatus();
   }
-  return finish_write(status);
+  return status;
 }
 
 Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
@@ -2084,9 +2366,9 @@ Status DBImpl::WriteImplWALOnly(
   }
   PERF_TIMER_START(write_pre_and_post_process_time);
 
-  if (!w.CallbackFailed()) {
-    WriteStatusCheck(status);
-  }
+  // `status` is the result of the whole group, so check it also when the
+  // leader's own callback failed.
+  WriteStatusCheck(status);
   if (status.ok()) {
     size_t index = 0;
     for (auto* writer : write_group) {
@@ -2537,9 +2819,13 @@ IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
 
   if (merged_batch == write_group.leader->batch) {
     write_group.leader->wal_used = cur_wal_number_;
-  } else if (write_with_wal > 1) {
+  } else {
+    // Also needed when only one writer of the group was not rejected, for
+    // example a Prepare().
     for (auto writer : write_group) {
-      writer->wal_used = cur_wal_number_;
+      if (!writer->CallbackFailed()) {
+        writer->wal_used = cur_wal_number_;
+      }
     }
   }
 
@@ -2669,9 +2955,13 @@ IOStatus DBImpl::ConcurrentWriteGroupToWAL(
   wal_write_mutex_.Lock();
   if (merged_batch == write_group.leader->batch) {
     write_group.leader->wal_used = cur_wal_number_;
-  } else if (write_with_wal > 1) {
+  } else {
+    // Also needed when only one writer of the group was not rejected, for
+    // example a Prepare().
     for (auto writer : write_group) {
-      writer->wal_used = cur_wal_number_;
+      if (!writer->CallbackFailed()) {
+        writer->wal_used = cur_wal_number_;
+      }
     }
   }
   *last_sequence = versions_->FetchAddLastAllocatedSequence(seq_inc);
@@ -3999,6 +4289,19 @@ Status DB::Merge(const WriteOptions& opt, ColumnFamilyHandle* column_family,
     return s;
   }
   return Write(opt, &batch);
+}
+
+Status DB::MergeEntity(const WriteOptions& options,
+                       ColumnFamilyHandle* column_family, const Slice& key,
+                       const WideColumns& columns) {
+  WriteBatch batch(/* reserved_bytes */ 0, /* max_bytes */ 0,
+                   options.protection_bytes_per_key,
+                   /* default_cf_ts_sz */ 0);
+  Status s = batch.MergeEntity(column_family, key, columns);
+  if (!s.ok()) {
+    return s;
+  }
+  return Write(options, &batch);
 }
 
 }  // namespace ROCKSDB_NAMESPACE

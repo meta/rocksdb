@@ -270,7 +270,7 @@ struct SstFileWriter::Rep {
       }
     }
 
-    assert(value_type == kTypeValue || value_type == kTypeMerge ||
+    assert(value_type == kTypeValue || IsMergeOperandType(value_type) ||
            value_type == kTypeDeletion ||
            value_type == kTypeDeletionWithTimestamp ||
            value_type == kTypeWideColumnEntity);
@@ -324,7 +324,12 @@ struct SstFileWriter::Rep {
     return AddImpl(user_key_with_ts, value, value_type);
   }
 
-  Status AddEntity(const Slice& user_key, const WideColumns& columns) {
+  // Adds a wide-column entity: a value (kTypeWideColumnEntity) or an entity
+  // merge operand (kTypeMergeEntity).
+  Status AddEntity(const Slice& user_key, const WideColumns& columns,
+                   ValueType value_type) {
+    assert(value_type == kTypeWideColumnEntity ||
+           value_type == kTypeMergeEntity);
     WideColumns sorted_columns(columns);
     WideColumnsHelper::SortColumns(sorted_columns);
 
@@ -336,7 +341,7 @@ struct SstFileWriter::Rep {
     if (entity.size() > size_t{std::numeric_limits<uint32_t>::max()}) {
       return Status::InvalidArgument("wide column entity is too large");
     }
-    return Add(user_key, entity, kTypeWideColumnEntity);
+    return Add(user_key, entity, value_type);
   }
 
   Status DeleteRangeImpl(const Slice& begin_key, const Slice& end_key) {
@@ -646,11 +651,16 @@ Status SstFileWriter::Put(const Slice& user_key, const Slice& timestamp,
 
 Status SstFileWriter::PutEntity(const Slice& user_key,
                                 const WideColumns& columns) {
-  return rep_->AddEntity(user_key, columns);
+  return rep_->AddEntity(user_key, columns, kTypeWideColumnEntity);
 }
 
 Status SstFileWriter::Merge(const Slice& user_key, const Slice& value) {
   return rep_->Add(user_key, value, ValueType::kTypeMerge);
+}
+
+Status SstFileWriter::MergeEntity(const Slice& user_key,
+                                  const WideColumns& columns) {
+  return rep_->AddEntity(user_key, columns, kTypeMergeEntity);
 }
 
 Status SstFileWriter::Delete(const Slice& user_key) {

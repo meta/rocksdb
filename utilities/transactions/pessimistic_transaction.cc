@@ -320,6 +320,63 @@ Status WriteCommittedTxn::PutEntityImpl(ColumnFamilyHandle* column_family,
                  });
 }
 
+Status WriteCommittedTxn::CheckMergeEntityBatch() {
+  const WriteBatch& wb = *write_batch_.GetWriteBatch();
+  if (!WriteBatchInternal::HasMergeEntity(wb)) {
+    return Status::OK();
+  }
+  if (WriteBatchInternal::HasKeyWithTimestamp(wb)) {
+    // Setting the commit timestamp does not handle entity operands, so such a
+    // transaction could never commit.
+    return Status::NotSupported(
+        "Entity merge operands are not supported in a transaction that also "
+        "writes to a column family with user-defined timestamps");
+  }
+  if (!batch_accessed_directly_) {
+    // Every entity operand came through MergeEntity() or
+    // MergeEntityUntracked(), which checked its column family. This skips the
+    // check below, which takes the DB mutex.
+    return Status::OK();
+  }
+  return db_impl_->CheckMergeEntityColumnFamilies(wb);
+}
+
+Status WriteCommittedTxn::Prepare() {
+  if (PrepareWritesBatch()) {
+    Status s = CheckMergeEntityBatch();
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return PessimisticTransaction::Prepare();
+}
+
+Status WriteCommittedTxn::Commit() {
+  if (CommitWritesBatch()) {
+    Status s = CheckMergeEntityBatch();
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return PessimisticTransaction::Commit();
+}
+
+Status WriteCommittedTxn::MergeEntityImpl(ColumnFamilyHandle* column_family,
+                                          const Slice& key,
+                                          const WideColumns& columns,
+                                          bool do_validate,
+                                          bool assume_tracked) {
+  return Operate(column_family, key, do_validate, assume_tracked,
+                 [column_family, &key, &columns, this]() {
+                   Status s = GetBatchForWrite()->MergeEntity(column_family,
+                                                              key, columns);
+                   if (s.ok()) {
+                     ++num_merges_;
+                   }
+                   return s;
+                 });
+}
+
 Status WriteCommittedTxn::Put(ColumnFamilyHandle* column_family,
                               const Slice& key, const Slice& value,
                               const bool assume_tracked) {
@@ -641,8 +698,8 @@ Status PessimisticTransaction::Prepare() {
 Status WriteCommittedTxn::PrepareInternal() {
   WriteOptions write_options = write_options_;
   write_options.disableWAL = false;
-  auto s = WriteBatchInternal::MarkEndPrepare(GetWriteBatch()->GetWriteBatch(),
-                                              name_);
+  auto s =
+      WriteBatchInternal::MarkEndPrepare(write_batch_.GetWriteBatch(), name_);
   assert(s.ok());
   class MarkLogCallback : public PreReleaseCallback {
    public:
@@ -672,7 +729,7 @@ Status WriteCommittedTxn::PrepareInternal() {
   const bool kDisableMemtable = true;
   SequenceNumber* const KIgnoreSeqUsed = nullptr;
   const size_t kNoBatchCount = 0;
-  s = db_impl_->WriteImpl(write_options, GetWriteBatch()->GetWriteBatch(),
+  s = db_impl_->WriteImpl(write_options, write_batch_.GetWriteBatch(),
                           kNoWriteCallback, /*user_write_cb=*/nullptr,
                           &log_number_, kRefNoLog, kDisableMemtable,
                           KIgnoreSeqUsed, kNoBatchCount, &mark_log_callback);
@@ -767,7 +824,7 @@ Status PessimisticTransaction::Commit() {
 }
 
 Status WriteCommittedTxn::CommitWithoutPrepareInternal() {
-  WriteBatchWithIndex* wbwi = GetWriteBatch();
+  WriteBatchWithIndex* wbwi = &write_batch_;
   assert(wbwi);
   WriteBatch* wb = wbwi->GetWriteBatch();
   assert(wb);
@@ -844,7 +901,7 @@ Status WriteCommittedTxn::CommitBatchInternal(WriteBatch* batch, size_t) {
 }
 
 Status WriteCommittedTxn::CommitInternal() {
-  WriteBatchWithIndex* wbwi = GetWriteBatch();
+  WriteBatchWithIndex* wbwi = &write_batch_;
   assert(wbwi);
   WriteBatch* wb = wbwi->GetWriteBatch();
   assert(wb);
@@ -936,6 +993,14 @@ Status WriteCommittedTxn::CommitInternal() {
   // entries. The bypass-memtable optimization commits through WBWI ingestion,
   // which skips that transformation and does not support kTypeBlobIndex.
   if (bypass_memtable && db_impl_->HasAnyBlobDirectWriteColumnFamily()) {
+    bypass_memtable = false;
+  }
+  // The bypass-memtable optimization ingests the WBWI as a memtable
+  // (WBWIMemTable), which does not read entity merge operands, so a
+  // transaction with entity operands, in its batch or in its commit-time
+  // batch, commits normally.
+  if (bypass_memtable && (WriteBatchInternal::HasMergeEntity(*wb) ||
+                          WriteBatchInternal::HasMergeEntity(*working_batch))) {
     bypass_memtable = false;
   }
   if (!bypass_memtable) {
@@ -1095,6 +1160,11 @@ Status PessimisticTransaction::LockBatch(WriteBatch* batch,
     }
     Status MergeCF(uint32_t column_family_id, const Slice& key,
                    const Slice& /* unused */) override {
+      RecordKey(column_family_id, key);
+      return Status::OK();
+    }
+    Status MergeEntityCF(uint32_t column_family_id, const Slice& key,
+                         const Slice& /* unused */) override {
       RecordKey(column_family_id, key);
       return Status::OK();
     }

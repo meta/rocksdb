@@ -87,6 +87,14 @@ class DBImplReadOnly : public DBImpl {
                const Slice& /*value*/) override {
     return Status::NotSupported("Not supported operation in read only mode.");
   }
+
+  using DBImpl::MergeEntity;
+  Status MergeEntity(const WriteOptions& /* options */,
+                     ColumnFamilyHandle* /* column_family */,
+                     const Slice& /* key */,
+                     const WideColumns& /* columns */) override {
+    return Status::NotSupported("Not supported operation in read only mode.");
+  }
   using DBImpl::Delete;
   Status Delete(const WriteOptions& /*options*/,
                 ColumnFamilyHandle* /*column_family*/,

@@ -211,6 +211,7 @@ void VersionEdit::AddExistingFile(int level, const FileMetaData& f,
           f.file_open_metadata);
   FileMetaData& added = new_files_.back().second;
   added.db_ownership_start_time = f.db_ownership_start_time;
+  added.has_entity_merge_operands = f.has_entity_merge_operands;
   added.data_file_provenance = f.data_file_provenance | provenance_flags_to_set;
 }
 
@@ -404,6 +405,8 @@ void VersionEdit::EncodeToNewFile4(const FileMetaData& f, int level,
   //
   // Customized encoding for fields:
   //   tag kPathId: 1 byte as path_id
+  //   tag kHasEntityMergeOperands: 1 byte, value 1, only when the file holds
+  //        entity merge operands
   //   tag kNeedCompaction:
   //        now only can take one char value 1 indicating need-compaction
   //
@@ -514,6 +517,11 @@ void VersionEdit::EncodeToNewFile4(const FileMetaData& f, int level,
     std::string varint_data_file_provenance;
     PutVarint32(&varint_data_file_provenance, f.data_file_provenance);
     PutLengthPrefixedSlice(dst, Slice(varint_data_file_provenance));
+  }
+  if (f.has_entity_merge_operands) {
+    PutVarint32(dst, NewFileCustomTag::kHasEntityMergeOperands);
+    char p = static_cast<char>(1);
+    PutLengthPrefixedSlice(dst, Slice(&p, 1));
   }
   TEST_SYNC_POINT_CALLBACK("VersionEdit::EncodeTo:NewFile4:CustomizeFields",
                            dst);
@@ -672,6 +680,12 @@ const char* VersionEdit::DecodeNewFile4From(Slice* input, int& max_level,
           if (!GetVarint32(&field, &f.data_file_provenance)) {
             return "invalid data file provenance";
           }
+          break;
+        case kHasEntityMergeOperands:
+          if (field.size() != 1 || field[0] != 1) {
+            return "invalid has-entity-merge-operands field";
+          }
+          f.has_entity_merge_operands = true;
           break;
         default:
           if ((custom_tag & kCustomTagNonSafeIgnoreMask) != 0) {
@@ -1209,6 +1223,9 @@ std::string VersionEdit::DebugString(bool hex_key) const {
     AppendNumberTo(&r, f.tail_size);
     r.append(" User-defined timestamps persisted: ");
     r.append(f.user_defined_timestamps_persisted ? "true" : "false");
+    if (f.has_entity_merge_operands) {
+      r.append(" has entity merge operands");
+    }
     if (!f.file_open_metadata.empty()) {
       r.append(" file_open_metadata_size: ");
       AppendNumberTo(&r, f.file_open_metadata.size());
@@ -1355,6 +1372,9 @@ std::string VersionEdit::DebugJSON(int edit_num, bool hex_key) const {
       jw << "TailSize" << f.tail_size;
       jw << "UserDefinedTimestampsPersisted"
          << f.user_defined_timestamps_persisted;
+      if (f.has_entity_merge_operands) {
+        jw << "HasEntityMergeOperands" << true;
+      }
       if (!f.file_open_metadata.empty()) {
         jw << "FileOpenMetadataSize" << f.file_open_metadata.size();
       }

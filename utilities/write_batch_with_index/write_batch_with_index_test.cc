@@ -28,6 +28,7 @@
 #include "db/lookup_key.h"
 #include "db/merge_context.h"
 #include "db/version_set.h"
+#include "db/wide/wide_columns_helper.h"
 #include "memory/arena.h"
 #include "memtable/wbwi_memtable.h"
 #include "options/cf_options.h"
@@ -39,6 +40,7 @@
 #include "rocksdb/types.h"
 #include "table/internal_iterator.h"
 #include "table/multiget_context.h"
+#include "test_util/entity_merge_test_util.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
@@ -3560,6 +3562,185 @@ TEST_P(WriteBatchWithIndexTest, GetEntityFromBatch) {
     ASSERT_TRUE(
         batch_->GetEntityFromBatch(db_->DefaultColumnFamily(), key, nullptr)
             .IsInvalidArgument());
+  }
+}
+
+// An entity merge operand that the caller wrote directly to the underlying
+// WriteBatch is not in the index. A rollback to a save point rebuilds the
+// index from the batch, and the rebuilt index has the operand.
+TEST_P(WriteBatchWithIndexTest, MergeEntityRawRecordRollbackToSavePoint) {
+  options_.merge_operator = std::make_shared<test::ColumnUpsertMergeOperator>();
+  ASSERT_OK(OpenDB());
+  ColumnFamilyHandle* const cfh = db_->DefaultColumnFamily();
+  ASSERT_OK(batch_->Put(cfh, "x", "v"));
+  ASSERT_OK(batch_->GetWriteBatch()->MergeEntity(cfh, "a", {{"c", "1"}}));
+  batch_->SetSavePoint();
+  ASSERT_OK(batch_->Put(cfh, "y", "w"));
+  ASSERT_OK(batch_->RollbackToSavePoint());
+
+  PinnableWideColumns columns;
+  ASSERT_OK(batch_->GetEntityFromBatchAndDB(db_.get(), read_opts_, cfh, "a",
+                                            &columns));
+  ASSERT_EQ((WideColumns{{"c", "1"}}), columns.columns());
+  std::string value;
+  ASSERT_OK(batch_->GetFromBatchAndDB(db_.get(), read_opts_, cfh, "x", &value));
+  ASSERT_EQ("v", value);
+  ASSERT_TRUE(batch_->GetFromBatchAndDB(db_.get(), read_opts_, cfh, "y", &value)
+                  .IsNotFound());
+}
+
+// Entity merge operands (MergeEntity()) in a batch are merged with the base
+// value from the batch or the DB, through the point-read APIs and the
+// iterator with base. With overwrite_key=true, an entity operand does not
+// replace the earlier updates of the key, like a plain Merge. A rollback to a
+// save point rebuilds the index with the entity operands.
+TEST_P(WriteBatchWithIndexTest, MergeEntity) {
+  options_.merge_operator = std::make_shared<test::ColumnUpsertMergeOperator>();
+  ASSERT_OK(OpenDB());
+  ColumnFamilyHandle* const cfh = db_->DefaultColumnFamily();
+  ASSERT_OK(db_->Put(write_opts_, "a", "base"));
+  ASSERT_OK(db_->PutEntity(write_opts_, cfh, "b", {{"x", "1"}}));
+
+  // Key "a" has a base value in the DB, then an entity operand, a plain
+  // operand and another entity operand in the batch.
+  ASSERT_OK(batch_->MergeEntity(cfh, "a", {{"c1", "1"}}));
+  ASSERT_OK(batch_->Merge(cfh, "a", "p"));
+  ASSERT_OK(batch_->MergeEntity(cfh, "a", {{"c2", "2"}}));
+  // Key "b" has an entity base value in the DB.
+  ASSERT_OK(batch_->MergeEntity(cfh, "b", {{"c", "3"}}));
+  // Key "c" has its base value in the batch.
+  ASSERT_OK(batch_->Put(cfh, "c", "v"));
+  ASSERT_OK(batch_->MergeEntity(cfh, "c", {{"c", "4"}}));
+  batch_->SetSavePoint();
+  // Key "d" has no base value. The rollback below removes it.
+  ASSERT_OK(batch_->MergeEntity(cfh, "d", {{"c", "5"}}));
+  ASSERT_OK(batch_->RollbackToSavePoint());
+  // Key "e" has no base value in the batch or the DB.
+  ASSERT_OK(batch_->MergeEntity(cfh, "e", {{"c", "6"}}));
+
+  const std::vector<std::pair<std::string, WideColumns>> expected{
+      {"a", {{"", "p"}, {"c1", "1"}, {"c2", "2"}}},
+      {"b", {{"c", "3"}, {"x", "1"}}},
+      {"c", {{"", "v"}, {"c", "4"}}},
+      {"e", {{"c", "6"}}},
+  };
+
+  std::vector<Slice> keys;
+  for (const auto& [key, columns] : expected) {
+    SCOPED_TRACE("key=" + key);
+    keys.emplace_back(key);
+    PinnableWideColumns result;
+    ASSERT_OK(batch_->GetEntityFromBatchAndDB(db_.get(), read_opts_, cfh, key,
+                                              &result));
+    ASSERT_EQ(columns, result.columns());
+    std::string value;
+    ASSERT_OK(
+        batch_->GetFromBatchAndDB(db_.get(), read_opts_, cfh, key, &value));
+    ASSERT_EQ(WideColumnsHelper::HasDefaultColumn(columns)
+                  ? WideColumnsHelper::GetDefaultColumn(columns).ToString()
+                  : std::string(),
+              value);
+  }
+  {
+    std::vector<PinnableWideColumns> results(keys.size());
+    std::vector<Status> statuses(keys.size());
+    batch_->MultiGetEntityFromBatchAndDB(
+        db_.get(), read_opts_, cfh, keys.size(), keys.data(), results.data(),
+        statuses.data(), false /* sorted_input */);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      ASSERT_OK(statuses[i]);
+      ASSERT_EQ(expected[i].second, results[i].columns());
+    }
+  }
+  {
+    std::vector<PinnableSlice> values(keys.size());
+    std::vector<Status> statuses(keys.size());
+    batch_->MultiGetFromBatchAndDB(db_.get(), read_opts_, cfh, keys.size(),
+                                   keys.data(), values.data(), statuses.data(),
+                                   false /* sorted_input */);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      ASSERT_OK(statuses[i]);
+      const WideColumns& columns = expected[i].second;
+      ASSERT_EQ(WideColumnsHelper::HasDefaultColumn(columns)
+                    ? WideColumnsHelper::GetDefaultColumn(columns)
+                    : Slice(),
+                values[i]);
+    }
+  }
+
+  // The batch alone resolves "c" (base value in the batch), and has only
+  // operands for "a".
+  {
+    PinnableWideColumns result;
+    ASSERT_OK(batch_->GetEntityFromBatch(cfh, "c", &result));
+    ASSERT_EQ(expected[2].second, result.columns());
+    ASSERT_EQ(Status::Code::kMergeInProgress,
+              batch_->GetEntityFromBatch(cfh, "a", &result).code());
+    ASSERT_EQ(Status::Code::kNotFound,
+              batch_->GetEntityFromBatch(cfh, "d", &result).code());
+  }
+
+  // The batch iterator returns the entity operands with their own type.
+  {
+    std::unique_ptr<WBWIIterator> iter(batch_->NewIterator(cfh));
+    iter->Seek("b");
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(kMergeEntityRecord, iter->Entry().type);
+    ASSERT_EQ("b", iter->Entry().key);
+  }
+
+  std::unique_ptr<Iterator> iter(
+      batch_->NewIteratorWithBase(cfh, db_->NewIterator(read_opts_, cfh)));
+  size_t i = 0;
+  for (iter->SeekToFirst(); iter->Valid(); iter->Next(), ++i) {
+    ASSERT_LT(i, expected.size());
+    ASSERT_EQ(expected[i].first, iter->key());
+    ASSERT_EQ(expected[i].second, iter->columns());
+  }
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(expected.size(), i);
+  for (iter->SeekToLast(); iter->Valid(); iter->Prev()) {
+    ASSERT_GT(i, 0U);
+    --i;
+    ASSERT_EQ(expected[i].first, iter->key());
+    ASSERT_EQ(expected[i].second, iter->columns());
+  }
+  ASSERT_OK(iter->status());
+  ASSERT_EQ(0U, i);
+
+  // An ingested batch becomes a memtable, which does not read entity merge
+  // operands, so the ingestion is rejected.
+  auto ingest_batch = std::make_shared<WriteBatchWithIndex>(
+      BytewiseComparator(), 0 /* reserved_bytes */, true /* overwrite_key */);
+  ASSERT_OK(ingest_batch->MergeEntity(cfh, "f", {{"c", "7"}}));
+  WriteOptions ingest_options;
+  ingest_options.disableWAL = true;
+  ASSERT_EQ(
+      Status::Code::kNotSupported,
+      db_->IngestWriteBatchWithIndex(ingest_options, ingest_batch).code());
+
+  // With a merge operator that does not support entity operands, reads of a
+  // key with entity operands in the batch fail with NotSupported.
+  iter.reset();
+  ReleaseSnapshot();
+  db_.reset();
+  options_.merge_operator = MergeOperators::CreateStringAppendOperator();
+  ASSERT_OK(OpenDB());
+  ColumnFamilyHandle* const reopened_cfh = db_->DefaultColumnFamily();
+  {
+    PinnableWideColumns result;
+    ASSERT_EQ(Status::Code::kNotSupported,
+              batch_
+                  ->GetEntityFromBatchAndDB(db_.get(), read_opts_, reopened_cfh,
+                                            "a", &result)
+                  .code());
+    ASSERT_EQ(Status::Code::kNotSupported,
+              batch_->GetEntityFromBatch(reopened_cfh, "c", &result).code());
+    std::unique_ptr<Iterator> base_iter(batch_->NewIteratorWithBase(
+        reopened_cfh, db_->NewIterator(read_opts_, reopened_cfh)));
+    base_iter->SeekToFirst();
+    ASSERT_FALSE(base_iter->Valid());
+    ASSERT_EQ(Status::Code::kNotSupported, base_iter->status().code());
   }
 }
 

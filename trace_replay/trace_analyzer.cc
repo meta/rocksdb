@@ -1603,6 +1603,12 @@ Status TraceAnalyzer::MergeCF(uint32_t column_family_id, const Slice& key,
                               column_family_id, key, value.size());
 }
 
+Status TraceAnalyzer::MergeEntityCF(uint32_t column_family_id, const Slice& key,
+                                    const Slice& entity) {
+  return OutputAnalysisResult(TraceOperationType::kMerge, write_batch_ts_,
+                              column_family_id, key, entity.size());
+}
+
 Status TraceAnalyzer::OutputAnalysisResult(TraceOperationType op_type,
                                            uint64_t timestamp,
                                            std::vector<uint32_t> cf_ids,

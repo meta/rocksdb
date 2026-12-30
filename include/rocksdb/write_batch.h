@@ -198,6 +198,13 @@ class WriteBatch : public WriteBatchBase {
     return Merge(nullptr, key, value);
   }
 
+  // Adds an entity merge operand for "key". See
+  // WriteBatchBase::MergeEntity(). Returns InvalidArgument for a column
+  // family with user-defined timestamps.
+  using WriteBatchBase::MergeEntity;
+  Status MergeEntity(ColumnFamilyHandle* column_family, const Slice& key,
+                     const WideColumns& columns) override;
+
   using WriteBatchBase::PutLogData;
   // Append a blob of arbitrary size to the records in this batch. The blob will
   // be stored in the transaction log but not in any other file. In particular,
@@ -321,6 +328,14 @@ class WriteBatch : public WriteBatchBase {
     // If user-defined timestamp is enabled, then `key` includes timestamp.
     virtual void Merge(const Slice& /*key*/, const Slice& /*value*/) {}
 
+    // Called for an entity merge operand (WriteBatch::MergeEntity()).
+    // `entity` is the serialized wide-column entity.
+    virtual Status MergeEntityCF(uint32_t /* column_family_id */,
+                                 const Slice& /* key */,
+                                 const Slice& /* entity */) {
+      return Status::NotSupported("MergeEntityCF not implemented");
+    }
+
     // If user-defined timestamp is enabled, then `key` includes timestamp.
     virtual Status PutBlobIndexCF(uint32_t /*column_family_id*/,
                                   const Slice& /*key*/,
@@ -409,7 +424,7 @@ class WriteBatch : public WriteBatchBase {
   // Returns true if DeleteRangeCF will be called during Iterate
   bool HasDeleteRange() const;
 
-  // Returns true if MergeCF will be called during Iterate
+  // Returns true if MergeCF or MergeEntityCF will be called during Iterate
   bool HasMerge() const;
 
   // Returns true if MarkBeginPrepare will be called during Iterate

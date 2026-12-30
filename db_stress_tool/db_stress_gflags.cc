@@ -1364,6 +1364,24 @@ DEFINE_uint32(use_put_entity_one_in, 0,
               "If greater than zero, PutEntity will be used once per every N "
               "write ops on average.");
 
+DEFINE_bool(use_merge_entity, false,
+            "If set together with use_merge and use_put_entity_one_in, the "
+            "merge writes to keys whose value base is a multiple of "
+            "use_put_entity_one_in are split between MergeEntity (half), a "
+            "plain Merge (a quarter) and PutEntity (a quarter), and the "
+            "stress merge operator accepts entity merge operands. "
+            "Must be the same for all runs on one DB, because later runs must "
+            "read the entity merge operands that earlier runs wrote.");
+
+DEFINE_uint32(
+    rejected_merge_entity_one_in, 0,
+    "If non-zero, about one in N write operations first writes an entity merge "
+    "operand that the DB must reject with NotSupported, because the stress "
+    "merge operator accepts entity merge operands only with use_merge_entity. "
+    "The rejected write can share a write group with the writes of other "
+    "threads, which must not be affected. It does not change the DB or the "
+    "expected state, so the value can differ between runs on one DB.");
+
 DEFINE_bool(use_attribute_group, false,
             "If set, use the attribute_group API to put/get entities");
 
