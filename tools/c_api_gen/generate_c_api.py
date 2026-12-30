@@ -177,6 +177,77 @@ def render_impl(fn: dict) -> list[str]:
         return lines
     raise ValueError(f"Unsupported function kind: {kind}")
 
+"""
+Export JSON for the function description for use by an external tool
+"""
+def render_json(fn: dict) -> list[str]:
+    return [json.dumps(fn)]
+
+class JSONOutputRenderer:
+    def __init__(self, prefix: list[str]):
+        self.prefix = prefix
+        self.lines = []
+ 
+    def render_next(self, obj):
+        if len(self.lines) > 0:
+            self.lines.append(",")
+        self.lines.extend(render_json(obj))
+
+    def render(self, fn: dict):
+        self.render_next(dict([("fn", fn)]))
+
+    def render_record(self, comments: dict[str,list[list[str]]]):
+        trimmed_comments = dict([])
+        for k,v in comments.items():
+            if v:
+                trimmed_comments[k] = v
+        self.render_next(dict([("records", comments)]))
+
+    def comment(self, s: str):
+        self.render_next(dict([("comment", s)]))
+
+    def output(self):
+        result = self.prefix.copy()
+        result.append("[");
+        result.extend(self.lines)
+        result.append("]");
+        return result
+
+class CHeaderRenderer:
+    def __init__(self, lines: list[str]):
+        self.lines = lines
+ 
+    def render(self, fn: dict):
+        self.lines.extend(render_decl(fn))
+        self.lines.append("")
+
+    def render_record(self, comments: dict[str,list[list[str]]]):
+        pass
+
+    def comment(self, s: str):
+        self.lines.append(f"/* {s} */")
+        self.lines.append("")            
+
+    def output(self):
+        return self.lines.copy()
+
+class CSourceRenderer:
+    def __init__(self, lines: list[str]):
+        self.lines = lines
+ 
+    def render(self, fn: dict):
+        self.lines.extend(render_impl(fn))
+        self.lines.append("")
+
+    def render_record(self, comments: dict[str,list[list[str]]]):
+        pass
+
+    def comment(self, s: str):
+        self.lines.append(f"/* {s} */")
+        self.lines.append("")            
+
+    def output(self):
+        return self.lines.copy()
 
 def regen_comment_lines(mode: str) -> list[str]:
     if mode == "header":
@@ -199,7 +270,7 @@ def regen_comment_lines(mode: str) -> list[str]:
 
 
 def section_comment_lines(
-    sections: list[str], header_out: Path, source_out: Path
+    sections: list[str], header_out: Path, source_out: Path, json_out: Path
 ) -> list[str]:
     lines = [
         "// To regenerate this file:",
@@ -222,6 +293,10 @@ def section_comment_lines(
         rel_source = source_out.relative_to(ROOT)
     except ValueError:
         rel_source = source_out
+    try:
+        rel_json = json_out.relative_to(ROOT)
+    except ValueError:
+        rel_json = json_out
     lines.append("//     --header-out")
     lines.append(f"//     {rel_header}")
     lines.append("//     --source-out")
@@ -234,14 +309,12 @@ def render_sections(spec: dict, mode: str, cmd_comment: list[str] | None = None)
     lines: list[str] = []
     lines.extend(HEADER_BANNER)
     lines.extend(cmd_comment if cmd_comment is not None else regen_comment_lines(mode))
+    renderer = CHeaderRenderer(lines) if mode == "header" else CSourceRenderer(lines) if mode == "source" else JSONOutputRenderer(lines)        
     for section in spec["sections"]:
-        lines.append(f'/* {section["name"]} */')
-        lines.append("")
+        renderer.comment(section["name"])
         for fn in section["functions"]:
-            render = render_decl if mode == "header" else render_impl
-            lines.extend(render(fn))
-            lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
+            renderer.render(fn)
+    return "\n".join(renderer.output()).rstrip() + "\n"
 
 
 def write_if_changed(path: Path, content: str) -> None:
@@ -255,6 +328,7 @@ def main() -> int:
     parser.add_argument("--spec", required=True, type=Path)
     parser.add_argument("--header-out", required=True, type=Path)
     parser.add_argument("--source-out", required=True, type=Path)
+    parser.add_argument("--json-out", required=True, type=Path)
     parser.add_argument(
         "--section",
         action="append",
@@ -280,15 +354,17 @@ def main() -> int:
     comment = regen_comment_lines("header")
     if args.section:
         comment = section_comment_lines(
-            args.section, args.header_out, args.source_out
+            args.section, args.header_out, args.source_out, args.json_out
         )
     header = render_sections(spec, "header", cmd_comment=comment)
     source = render_sections(spec, "source", cmd_comment=comment)
+    json_output = render_sections(spec, "json", cmd_comment=comment)
 
     if args.check:
         expected = {
             args.header_out: header,
             args.source_out: source,
+            args.json_out: json_output,
         }
         stale: list[str] = []
         for path, content in expected.items():
@@ -302,6 +378,8 @@ def main() -> int:
 
     write_if_changed(args.header_out, header)
     write_if_changed(args.source_out, source)
+    if hasattr(args, "json_out"):
+        write_if_changed(args.json_out, json_output)
     return 0
 
 

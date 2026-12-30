@@ -6,7 +6,7 @@ runs:
     run: |-
       set -euo pipefail
 
-      JAVA_HOME="$(/usr/libexec/java_home -v 21)"
+      JAVA_HOME="$(/usr/libexec/java_home -v 25)"
 
       echo "JAVA_HOME=${JAVA_HOME}" >> "$GITHUB_ENV"
       echo "JAVAC_ARGS=--release 8" >> "$GITHUB_ENV"

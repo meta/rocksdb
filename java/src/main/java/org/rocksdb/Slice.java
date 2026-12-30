@@ -58,6 +58,7 @@ public class Slice extends AbstractSlice<byte[]> {
    * @param owningNativeHandle true if the Java side owns the memory pointed to
    *     by this reference, false if ownership belongs to the C++ side
    */
+  @SuppressWarnings("PMD.ConstructorCallsOverridableMethod")
   Slice(final long nativeHandle, final boolean owningNativeHandle) {
     super();
     setNativeHandle(nativeHandle, owningNativeHandle);

@@ -29,7 +29,7 @@ from json import JSONDecoder
 from pathlib import Path
 from typing import Iterable
 
-from generate_c_api import render_decl, render_impl, write_if_changed
+from generate_c_api import CHeaderRenderer, CSourceRenderer, JSONOutputRenderer, write_if_changed
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -99,6 +99,7 @@ class OutputGroup:
     name: str
     header_out: Path
     source_out: Path
+    json_out: Path
     families: tuple[FamilyConfig, ...]
 
 
@@ -115,6 +116,7 @@ READ_OPTIONS_GROUP = OutputGroup(
     name="Auto-discovered ReadOptions simple",
     header_out=GENERATED_INCLUDE_ROOT / "c_generated_readoptions_auto.h.inc",
     source_out=GENERATED_SOURCE_ROOT / "c_generated_readoptions_auto.cc.inc",
+    json_out=GENERATED_SOURCE_ROOT / "c_generated_readoptions_auto.json",
     families=(
         FamilyConfig(
             struct_name="ReadOptions",
@@ -133,6 +135,7 @@ OPTION_STRUCTS_GROUP = OutputGroup(
     name="Auto-discovered option structs simple",
     header_out=GENERATED_INCLUDE_ROOT / "c_generated_option_structs_auto.h.inc",
     source_out=GENERATED_SOURCE_ROOT / "c_generated_option_structs_auto.cc.inc",
+    json_out=GENERATED_SOURCE_ROOT / "c_generated_option_structs_auto.json",
     families=(
         FamilyConfig(
             struct_name="DBOptions",
@@ -459,6 +462,7 @@ JOBINFO_GROUP = OutputGroup(
     name="Auto-discovered JobInfo metadata simple",
     header_out=GENERATED_INCLUDE_ROOT / "c_generated_jobinfo_auto.h.inc",
     source_out=GENERATED_SOURCE_ROOT / "c_generated_jobinfo_auto.cc.inc",
+    json_out=GENERATED_SOURCE_ROOT / "c_generated_jobinfo_auto.json",
     families=(
         FamilyConfig(
             struct_name="FlushJobInfo",
@@ -515,6 +519,7 @@ METADATA_VIEW_GROUP = OutputGroup(
     name="Auto-discovered metadata view structs simple",
     header_out=GENERATED_INCLUDE_ROOT / "c_generated_metadata_structs_auto.h.inc",
     source_out=GENERATED_SOURCE_ROOT / "c_generated_metadata_structs_auto.cc.inc",
+    json_out=GENERATED_SOURCE_ROOT / "c_generated_metadata_structs_auto.json",
     families=(
         FamilyConfig(
             struct_name="TableProperties",
@@ -765,6 +770,7 @@ def _dump_record(struct_name: str, header: Path) -> dict:
         _CLANG_BINARY,
         "-std=c++20",
         "-Wno-pragma-once-outside-header",
+        "-fparse-all-comments",
         "-I.",
         "-I./include",
         "-x",
@@ -791,6 +797,19 @@ def _dump_record(struct_name: str, header: Path) -> dict:
                 and node.get("name") == struct_name
                 and node.get("completeDefinition")
             ):
+                for sub in walk_ast(node):
+                    # Work through the "kind" of the sub, implement use of the comments.
+                    # Remove each kind from the loop when we're done, then remove the loop.
+                    if (
+                        sub.get("kind") in ("CXXMethodDecl", "CXXConstructorDecl", "CXXRecordDecl")
+                    ):
+                        for child in sub.get("inner", []):
+                            if (
+                                child.get("kind") in ("FullComment")
+                            ):
+                                print(f'Node {sub.get("kind")} {sub.get("name")}')
+                                for com in walk_ast(child):
+                                    print(f'Comment {com.get("kind")} {com.get("name")} {com.get("text")}')
                 return node
     raise RuntimeError(f"Could not find AST definition for {struct_name}")
 
@@ -806,24 +825,59 @@ def _public_base_names(node: dict) -> list[str]:
             names.append(simple)
     return names
 
+def _declaration_comments(node: dict) -> list[list[str]]:
+    for child in node.get("inner", []):
+        if (child.get("kind") in ("FullComment")):
+            paras = []                    
+            for para in child.get("inner", []):
+                if (para.get("kind") in ("ParagraphComment")):
+                    texts = []
+                    for text in walk_ast(para):
+                        if (text.get("kind") in ("TextComment") and text.get("text")):
+                            texts.append(text.get("text"))
+                    if len(texts) > 0:
+                        paras.append(texts)
+            return paras       
 
-def discover_fields(family: FamilyConfig) -> list[tuple[str, str]]:
+class FamilyField:
+    def __init__(self, name: str, type: str, comments: list[list[str]]):
+        self.name = name
+        self.type = type
+        self.comments = comments
+
+class Family:
+    def __init__(self, config: FamilyConfig):
+        self.config = config
+        self.struct_comments = dict([])
+        self.fields = []
+
+    def struct(self, name: str, comment: list[list[str]]):
+        self.struct_comments[name] = comment
+
+    def field(self, f: FamilyField):
+        self.fields.append(f)
+
+def discover_family(family: FamilyConfig) -> Family:
     # Include fields inherited from public base classes that are not themselves
     # managed families, so a family whose fields live in a shared base (e.g.
     # BackupEngineOptions : CheckpointOrBackupEngineOptions) still exposes them.
     # Base fields precede own fields, matching C++ subobject layout. Managed
     # bases are skipped so each managed family owns exactly its own fields (e.g.
     # ColumnFamilyOptions does not absorb AdvancedColumnFamilyOptions).
-    fields: list[tuple[str, str]] = []
     seen_bases: set[str] = set()
+    discovered_family = Family(family)
 
     def collect(struct_name: str) -> None:
         node = _dump_record(struct_name, family.header)
+        record_comments = _declaration_comments(node)
+        
         for base_name in _public_base_names(node):
             if base_name in MANAGED_FAMILY_NAMES or base_name in seen_bases:
                 continue
             seen_bases.add(base_name)
             collect(base_name)
+
+        discovered_family.struct(struct_name, _declaration_comments(node))
         # Members of an anonymous union are accessed as direct members. Clang
         # emits the unnamed union record followed by an implicit unnamed
         # FieldDecl for it.
@@ -851,18 +905,19 @@ def discover_fields(family: FamilyConfig) -> list[tuple[str, str]]:
             else:
                 members = []
             for member in members:
-                fields.append(
+                comments = _declaration_comments(member)
+                discovered_family.field(
                     (
                         member["name"],
                         _normalize_qual_type(
                             member["type"]["qualType"], struct_name
                         ),
+                        comments
                     )
                 )
 
     collect(family.struct_name)
-    return fields
-
+    return discovered_family
 
 def collect_function_names(root_file: Path, include_re: re.Pattern[str]) -> set[str]:
     names = set(FUNCTION_RE.findall(root_file.read_text()))
@@ -929,7 +984,7 @@ def scalar_return_type(qual_type: str) -> str | None:
     return None
 
 
-def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) -> list[dict] | None:
+def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str, comments: list[list[str]]) -> list[dict] | None:
     expr = family.field_expr_format.format(
         receiver_name=family.c_receiver_name, field_name=field_name
     )
@@ -940,20 +995,24 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
         return [
             {
                 "kind": "field_setter",
+                "struct": family.struct_name,
                 "name": setter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
                 "value_type": c_type,
                 "value_name": "v",
                 "field": expr,
+                "comments": comments,
             },
             {
                 "kind": "field_getter",
+                "struct": family.struct_name,
                 "name": getter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
                 "return_type": c_type,
                 "expr": expr,
+                "comments": comments,
             },
         ]
 
@@ -962,20 +1021,24 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
         return [
             {
                 "kind": "field_setter",
+                "struct": family.struct_name,                               
                 "name": setter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
                 "value_type": scalar_type,
                 "value_name": "v",
                 "field": expr,
+                "comments": comments,
             },
             {
                 "kind": "field_getter",
+                "struct": family.struct_name,
                 "name": getter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
                 "return_type": scalar_type,
                 "expr": expr,
+                "comments": comments,
             },
         ]
 
@@ -983,28 +1046,33 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
         return [
             {
                 "kind": "field_setter",
+                "struct": family.struct_name,
                 "name": setter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
                 "value_type": "const char*",
                 "value_name": "v",
                 "field": expr,
+                "comments": comments,
             },
             {
                 "kind": "string_field_getter",
+                "struct": family.struct_name,
                 "name": getter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
                 "len_type": "size_t*",
                 "len_name": "size",
                 "expr": expr,
-            },
+                "comments": comments,
+           },
         ]
 
     if qual_type == "std::chrono::microseconds":
         return [
             {
                 "kind": "field_setter",
+                "struct": family.struct_name,
                 "name": setter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
@@ -1012,14 +1080,17 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
                 "value_name": "microseconds",
                 "field": expr,
                 "value_expr": "std::chrono::microseconds(microseconds)",
+                "comments": comments,
             },
             {
                 "kind": "field_getter",
+                "struct": family.struct_name,
                 "name": getter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
                 "return_type": "uint64_t",
                 "expr": f"{expr}.count()",
+                "comments": comments,
             },
         ]
 
@@ -1027,6 +1098,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
         return [
             {
                 "kind": "field_setter",
+                "struct": family.struct_name,
                 "name": setter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
@@ -1034,14 +1106,17 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
                 "value_name": "v",
                 "field": expr,
                 "value_expr": f"static_cast<decltype({expr})>(v)",
+                "comments": comments,
             },
             {
                 "kind": "field_getter",
+                "struct": family.struct_name,
                 "name": getter,
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
                 "return_type": family.enum_c_type,
                 "expr": f"static_cast<{family.enum_c_type}>({expr})",
+                "comments": comments,
             },
         ]
 
@@ -1049,7 +1124,7 @@ def build_option_specs(family: FamilyConfig, field_name: str, qual_type: str) ->
 
 
 def build_metadata_specs(
-    family: FamilyConfig, field_name: str, qual_type: str
+    family: FamilyConfig, field_name: str, qual_type: str, comments: list[list[str]]
 ) -> list[dict] | None:
     expr = family.field_expr_format.format(
         receiver_name=family.c_receiver_name, field_name=field_name
@@ -1066,6 +1141,7 @@ def build_metadata_specs(
                 "len_type": "size_t*",
                 "len_name": "size",
                 "expr": expr,
+                "comments": comments,
             }
         ]
 
@@ -1077,6 +1153,7 @@ def build_metadata_specs(
                 "receiver_type": family.c_receiver_type,
                 "receiver_name": family.c_receiver_name,
                 "expr": expr,
+                "comments": comments,
             }
         ]
 
@@ -1089,6 +1166,7 @@ def build_metadata_specs(
                 "receiver_name": family.c_receiver_name,
                 "return_type": "unsigned char",
                 "expr": expr,
+                "comments": comments,
             }
         ]
 
@@ -1102,6 +1180,7 @@ def build_metadata_specs(
                 "receiver_name": family.c_receiver_name,
                 "return_type": scalar_type,
                 "expr": expr,
+                "comments": comments,
             }
         ]
 
@@ -1114,6 +1193,7 @@ def build_metadata_specs(
                 "receiver_name": family.c_receiver_name,
                 "return_type": family.enum_c_type,
                 "expr": f"static_cast<{family.enum_c_type}>({expr})",
+                "comments": comments,
             }
         ]
 
@@ -1150,14 +1230,14 @@ def apply_abi_type_overrides(specs: list[dict] | None) -> list[dict] | None:
     return specs
 
 
-def build_specs(family: FamilyConfig, field_name: str, qual_type: str) -> list[dict] | None:
+def build_specs(family: FamilyConfig, field_name: str, qual_type: str, comments: list[list[str]]) -> list[dict] | None:
     if family.mode == "options":
         return apply_abi_type_overrides(
-            build_option_specs(family, field_name, qual_type)
+            build_option_specs(family, field_name, qual_type, comments)
         )
     if family.mode == "metadata":
         return apply_abi_type_overrides(
-            build_metadata_specs(family, field_name, qual_type)
+            build_metadata_specs(family, field_name, qual_type, comments)
         )
     raise ValueError(f"Unknown family mode: {family.mode}")
 
@@ -1205,19 +1285,21 @@ def auto_header_banner(output_group: OutputGroup) -> list[str]:
     return lines
 
 
-def render_group(output_group: OutputGroup, functions_by_family: dict[str, list[dict]], mode: str) -> str:
+def render_group(output_group: OutputGroup,
+                 functions_by_family: dict[str, list[dict]],
+                 records_by_family: dict[str, dict[str, list[list[str]]]],
+                 mode: str) -> str:
     lines: list[str] = []
     lines.extend(auto_header_banner(output_group))
     lines.extend(regen_comment_lines(output_group))
+    renderer = CHeaderRenderer(lines) if mode == "header" else CSourceRenderer(lines) if mode == "source" else JSONOutputRenderer(lines)
     for family in output_group.families:
         section_name = family.section_name or family.struct_name
-        lines.append(f"/* {section_name} */")
-        lines.append("")
-        render = render_decl if mode == "header" else render_impl
+        renderer.comment(section_name)
+        renderer.render_record(records_by_family[family.struct_name])
         for fn in functions_by_family[family.struct_name]:
-            lines.extend(render(fn))
-            lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
+            renderer.render(fn)
+    return "\n".join(renderer.output()).rstrip() + "\n"
 
 
 def classify_function_coverage(
@@ -1250,10 +1332,15 @@ def generate_groups(blocklist_path: Path) -> tuple[dict[Path, str], list[str]]:
         source_generated: dict[str, list[dict]] = {
             family.struct_name: [] for family in output_group.families
         }
+        record_generated: dict[str, dict[list[list[str]]]] = {
+            family.struct_name: [] for family in output_group.families
+        }
         for family in output_group.families:
-            fields = discover_fields(family)
+            discovered = discover_family(family)
+            record_generated[family.struct_name] = discovered.struct_comments
+            fields = discovered.fields
             blocked_fields = blocklist.get(family.struct_name, {})
-            discovered_field_names = {field_name for field_name, _ in fields}
+            discovered_field_names = {field_name for field_name, _, _ in fields}
             for blocked_field_name in sorted(blocked_fields):
                 if blocked_field_name not in discovered_field_names:
                     errors.append(
@@ -1261,10 +1348,10 @@ def generate_groups(blocklist_path: Path) -> tuple[dict[Path, str], list[str]]:
                         f"{family.struct_name}.{blocked_field_name} not found in "
                         f"{family.header.relative_to(ROOT)}"
                     )
-            for field_name, qual_type in fields:
+            for field_name, qual_type, comments in fields:
                 if field_name in blocked_fields:
                     continue
-                specs = build_specs(family, field_name, qual_type)
+                specs = build_specs(family, field_name, qual_type, comments)
                 if specs is None:
                     errors.append(
                         "unsupported field in managed family: "
@@ -1284,10 +1371,13 @@ def generate_groups(blocklist_path: Path) -> tuple[dict[Path, str], list[str]]:
                         source_generated[family.struct_name].append(spec)
 
         outputs[output_group.header_out] = render_group(
-            output_group, header_generated, "header"
+            output_group, header_generated, record_generated, "header"
         )
         outputs[output_group.source_out] = render_group(
-            output_group, source_generated, "source"
+            output_group, source_generated, record_generated, "source"
+        )
+        outputs[output_group.json_out] = render_group(
+            output_group, source_generated, record_generated, "json"
         )
 
     return outputs, errors
