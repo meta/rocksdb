@@ -152,6 +152,22 @@ Status OptimisticTransaction::Rollback() {
   return Status::OK();
 }
 
+Status OptimisticTransaction::PrepareMultiGetForUpdate(
+    ColumnFamilyHandle*& column_family, const Slice*& timestamp,
+    ImplicitReadTimestamp& implicit_timestamp) {
+  column_family = column_family ? column_family : DefaultColumnFamily();
+  if (column_family->GetComparator()->timestamp_size() != 0) {
+    return Status::NotSupported(
+        "Optimistic MultiGetForUpdate does not support timestamped column "
+        "families");
+  }
+  if (timestamp) {
+    return TransactionBaseImpl::PrepareMultiGetForUpdate(
+        column_family, timestamp, implicit_timestamp);
+  }
+  return Status::OK();
+}
+
 // Record this key so that we can check it for conflicts at commit time.
 //
 // 'exclusive' is unused for OptimisticTransaction.

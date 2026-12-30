@@ -55,6 +55,10 @@ class OptimisticTransaction : public TransactionBaseImpl {
                  const bool assume_tracked = false) override;
 
  private:
+  Status PrepareMultiGetForUpdate(
+      ColumnFamilyHandle*& column_family, const Slice*& timestamp,
+      ImplicitReadTimestamp& implicit_timestamp) override;
+
   ROCKSDB_FIELD_UNUSED OptimisticTransactionDB* const txn_db_;
 
   friend class OptimisticTransactionCallback;

@@ -339,6 +339,14 @@ class WriteCommittedTxn : public PessimisticTransaction {
   TxnTimestamp GetCommitTimestamp() const override { return commit_timestamp_; }
 
  private:
+  Status PrepareMultiGetForUpdate(
+      ColumnFamilyHandle*& column_family, const Slice*& timestamp,
+      ImplicitReadTimestamp& implicit_timestamp) override;
+
+  Status ValidateReadTimestamp(const Slice* timestamp,
+                               ColumnFamilyHandle* column_family,
+                               bool do_validate);
+
   template <typename TValue>
   Status GetForUpdateImpl(const ReadOptions& read_options,
                           ColumnFamilyHandle* column_family, const Slice& key,
