@@ -15,13 +15,13 @@ Step 3: **Bloom filter check** -- If memtable bloom filters are enabled:
 - Prefix mode: Extract the prefix using `prefix_extractor` and check the prefix bloom
 - If the bloom filter says "definitely not present", skip the skiplist search entirely and return false (key not found in this memtable)
 
-Step 4: **Skiplist search** -- Call `GetFromTable()` which invokes `MemTableRep::Get()`. The skiplist positions itself at the first entry matching the user key and invokes the `SaveValue()` callback for each matching entry.
+Step 4: **Skiplist search** -- Call `GetFromTable()` which invokes `MemTableRep::Get()`. The skiplist positions itself at the first entry matching the user key and invokes the `SaveValue()` callback for each matching entry. For a key-owning rep (EXPERIMENTAL, see the `MemTableRep::OwnsKeys()` comment in `include/rocksdb/memtablerep.h`), `GetFromTable()` calls `MemTableRep::GetEntries()` instead, which passes each entry as an `EntryView` (the rep's internal key and the arena value part).
 
 ## SaveValue() Callback
 
 `SaveValue()` processes each skiplist entry found during the memtable search:
 
-Step 1: **Parse entry** -- Extract `user_key`, `sequence`, `type`, and `value` from the encoded memtable entry.
+Step 1: **Parse entry** -- Extract `user_key`, `sequence`, `type`, and `value` from the encoded memtable entry (or from the `EntryView` of a key-owning rep).
 
 Step 2: **User key match** -- Compare the entry's user key with the lookup key. If they differ, return true (continue iteration to next entry).
 

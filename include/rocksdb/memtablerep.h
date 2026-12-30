@@ -8,7 +8,8 @@
 // satisfy the following properties:
 //  (1) It does not store duplicate items.
 //  (2) It uses MemTableRep::KeyComparator to compare items for iteration and
-//     equality.
+//     equality. (A rep that owns its keys keeps the same order; see
+//     MemTableRep::OwnsKeys().)
 //  (3) It can be accessed concurrently by multiple readers and can support
 //     during reads. However, it needn't support multiple concurrent writes.
 //  (4) Items are never deleted.
@@ -58,6 +59,7 @@ namespace ROCKSDB_NAMESPACE {
 
 class Arena;
 class Allocator;
+class Comparator;
 class LookupKey;
 class SliceTransform;
 class Logger;
@@ -69,8 +71,11 @@ Slice GetLengthPrefixedSlice(const char* data);
 
 class MemTableRep {
  public:
-  // KeyComparator provides a means to compare keys, which are internal keys
-  // concatenated with values.
+  // KeyComparator provides a means to compare keys. The first operator()
+  // takes two length-prefixed internal keys (a varint32 length, then the
+  // internal key), such as the start of an encoded entry or a LookupKey's
+  // memtable key; the second compares one such key with a decoded internal
+  // key. A rep that owns its keys keeps raw internal keys (see OwnsKeys()).
   class KeyComparator {
    public:
     using DecodedType = ROCKSDB_NAMESPACE::Slice;
@@ -89,6 +94,12 @@ class MemTableRep {
     virtual int operator()(const char* prefix_len_key,
                            const Slice& key) const = 0;
 
+    // The user-key comparator this key comparator wraps, or nullptr if the
+    // subclass does not expose one. A MemTableRep can use it to check that it
+    // was given a comparator it supports (for example the default bytewise
+    // comparator without user timestamps).
+    virtual const Comparator* user_comparator() const { return nullptr; }
+
     KeyComparator() = default;
     KeyComparator(const KeyComparator&) = default;
     KeyComparator& operator=(const KeyComparator&) = default;
@@ -99,6 +110,122 @@ class MemTableRep {
 
   explicit MemTableRep(Allocator* allocator) : allocator_(allocator) {}
 
+  // EXPERIMENTAL. A memtable entry split into its internal key and its value
+  // part. Every rep can return one through Iterator::entry() (the default
+  // decodes the encoded entry); a rep that owns its keys (see OwnsKeys()) must
+  // return one, because it has no encoded entry.
+  struct EntryView {
+    // User key followed by the 8-byte packed sequence number and type. May
+    // point into a buffer owned by the rep or one of its iterators; see
+    // Iterator::IsKeyPinned() and GetEntries().
+    Slice internal_key;
+    // varint32 value length, the value, then the entry's checksum bytes.
+    // Must stay valid and unchanged for the rep's lifetime (normally the
+    // allocator buffer from AllocateWithKey()), because memtable values are
+    // reported as pinned.
+    const char* value_part = nullptr;
+  };
+
+  // EXPERIMENTAL. Key-owning reps.
+  //
+  // Background: by default MemTable gets one buffer from Allocate() for each
+  // entry and writes the encoded entry into it: varint32 internal key length,
+  // user key, 8-byte packed sequence number and type, varint32 value length,
+  // value, checksum bytes. The rep stores a pointer to that buffer. A rep that
+  // returns true here is a key-owning rep: it stores the internal key in its
+  // own structure, and the buffer from the allocator holds only the value part
+  // (see EntryView). Its factory must also return true from
+  // MemTableRepFactory::OwnsKeys(): MemTable reads the factory's answer to
+  // choose the skip-list fallback before it builds a rep. (MemTable also checks
+  // the rep it built, but then has to build and discard it.)
+  //
+  // Write path: MemTable calls AllocateWithKey(), fills the value part, then
+  // calls InsertKey() with the handle. It does not use insert hints for such
+  // reps.
+  //
+  // Read path: point reads call GetEntries(); scans and checksum checks call
+  // Iterator::entry(). MemTable never reads Iterator::key() or calls
+  // Contains() on such a rep, so key() may return any non-null pointer that
+  // stays valid while the iterator is at its position. MemTable may call
+  // entry() more than once per position (for example for the key, the value and
+  // the checksum), so a rep that rebuilds keys should do it when the iterator
+  // moves, not in entry(). Iterator::Seek(internal_key, memtable_key) gets the
+  // raw internal key; memtable_key is the length-prefixed key from LookupKey,
+  // or nullptr. GetEntries() callbacks, and the work a reader does while a rep
+  // iterator stays positioned, can block (for example a blob fetch for a merge
+  // base, a user merge operator, or a read callback that takes a mutex), so a
+  // rep should not hold a lock that writers need across a callback or while
+  // an iterator is positioned (a user iterator can stay positioned for as long
+  // as the application keeps it).
+  //
+  // Ordering: a key-owning rep must keep entries in the order
+  // MemTable::KeyComparator gives encoded entries: user key ascending by
+  // user_comparator(), then sequence number descending (newest first); the
+  // type does not take part. Readers depend on it; for example, a point read
+  // takes the newest visible version first and, unless it is a merge operand,
+  // stops there. KeyComparator::operator() needs at least one length-prefixed
+  // key, which a rep that keeps raw keys does not have. Such a rep can instead
+  // call KeyComparator::user_comparator() at creation to check that the
+  // comparator matches the order it uses (for example, the bytewise comparator
+  // without timestamps).
+  //
+  // Limits: key-owning reps take inserts from one writer at a time, because
+  // AllocateWithKey() lets the rep hold the pending key in one per-rep buffer
+  // until the matching Insert*() (see AllocateWithKey()); concurrent writers
+  // would overwrite each other's pending key. MemTable falls back to a skip
+  // list when allow_concurrent_memtable_write is true, and DB::Open rejects
+  // allow_concurrent_memtable_write = true when the factory returns false from
+  // IsInsertConcurrentlySupported(). Read-only, secondary and follower
+  // instances do not validate options, so they use a key-owning rep only when
+  // they also set allow_concurrent_memtable_write = false (its default is
+  // true). MemTable also falls
+  // back when any of these is configured: in-place updates, paranoid memory
+  // checks, per-key checksum verification on seek, or a user comparator with
+  // timestamps. MemPurge (experimental_mempurge_threshold > 0) does not cause
+  // a fallback, but a flush that includes such a memtable skips MemPurge.
+  // Iterators of such reps may report keys as not pinned
+  // (Iterator::IsKeyPinned() == false), so ReadOptions::pin_data does not pin
+  // their memtable keys.
+  //
+  // Memory: only memory from allocator_ is charged to the WriteBufferManager
+  // (and, through it, to the block cache). A rep that owns its keys should
+  // allocate its key storage from allocator_. Memory it allocates elsewhere is
+  // reported only through ApproximateMemoryUsage(), which counts in the
+  // memtable's memory usage (its flush trigger, memtable history trimming and
+  // size properties) but is not charged to the WriteBufferManager.
+  // ApproximateMemoryUsage() should not include memory from allocator_, which
+  // MemTable already counts.
+  //
+  // Write-time protection: the protection info from
+  // WriteOptions::protection_bytes_per_key is checked against the caller's key
+  // and the value bytes the memtable copies, not against the key and
+  // sequence/type the rep stores. The per-entry checksum
+  // (memtable_protection_bytes_per_key) is computed from the caller's data and
+  // verified against the rep's stored key on read, so corruption of the rep's
+  // copy is detected on read only, and only when
+  // memtable_protection_bytes_per_key > 0.
+  virtual bool OwnsKeys() const { return false; }
+
+  // EXPERIMENTAL. For reps that own keys: takes the entry's key (user key
+  // and packed sequence number and type) and returns a handle plus a buffer
+  // of value_part_len bytes for the value part (see EntryView), which the
+  // caller fills before passing the handle to an Insert*() call. At most one
+  // allocated handle may be pending insertion at a time: MemTable calls
+  // Insert*() right after AllocateWithKey() (or abandons the handle, see
+  // below), so the rep may keep the key in a per-rep buffer until then. The
+  // returned KeyHandle is opaque to MemTable. user_key is the
+  // caller's buffer and is valid only until the matching Insert*() returns,
+  // so the rep must copy it. A handle may never reach Insert*() (MemTable::Add
+  // returns early when the write's protection check fails); the rep must not
+  // expose an entry for it, and the next AllocateWithKey() replaces it.
+  virtual KeyHandle AllocateWithKey(const Slice& /*user_key*/,
+                                    uint64_t /*packed_seq_type*/,
+                                    size_t /*value_part_len*/,
+                                    char** /*value_part*/) {
+    assert(false);
+    return nullptr;
+  }
+
   // Allocate a buf of len size for storing key. The idea is that a
   // specific memtable representation knows its underlying data structure
   // better. By allowing it to allocate memory, it can possibly put
@@ -106,8 +233,9 @@ class MemTableRep {
   // prefetching more efficient.
   virtual KeyHandle Allocate(const size_t len, char** buf);
 
-  // Insert key into the collection. (The caller will pack key and value into a
-  // single buffer and pass that in as the parameter to Insert).
+  // Insert key into the collection. The handle comes from Allocate(), into
+  // whose buffer the caller packs key and value, or, for a rep that owns its
+  // keys, from AllocateWithKey() (see OwnsKeys()).
   // REQUIRES: nothing that compares equal to key is currently in the
   // collection, and no concurrent modifications to the table in progress
   virtual void Insert(KeyHandle handle) = 0;
@@ -214,6 +342,14 @@ class MemTableRep {
   virtual void Get(const LookupKey& k, void* callback_args,
                    bool (*callback_func)(void* arg, const char* entry));
 
+  // EXPERIMENTAL. For reps that own keys: like Get(), passing each entry as
+  // an EntryView whose internal_key is valid only during the callback. The
+  // default implementation iterates through Iterator::entry(); a rep may
+  // override it with a faster path.
+  virtual void GetEntries(const LookupKey& k, void* callback_args,
+                          bool (*callback_func)(void* arg,
+                                                const EntryView& entry));
+
   // Same as Get() but performs data integrity validation.
   virtual Status GetAndValidate(
       const LookupKey& /* k */, void* /* callback_args */,
@@ -280,6 +416,23 @@ class MemTableRep {
     // Returns the key at the current position.
     // REQUIRES: Valid()
     virtual const char* key() const = 0;
+
+    // EXPERIMENTAL. Returns the entry at the current position. The default
+    // decodes key() as an encoded entry; reps that own keys override it.
+    // REQUIRES: Valid()
+    virtual EntryView entry() const {
+      const Slice internal_key = GetLengthPrefixedSlice(key());
+      return {internal_key, internal_key.data() + internal_key.size()};
+    }
+
+    // EXPERIMENTAL. Whether entry().internal_key stays valid after the
+    // iterator moves (otherwise only until the next positioning call).
+    // Defaults to false, the safe answer for a key-owning rep that rebuilds
+    // keys on each move; MemTable asks only key-owning reps, so reps that do
+    // not own keys are unaffected. If false, the memtable's iterator reports
+    // its keys as not pinned, so DBIter copies the key, and
+    // ReadOptions::pin_data cannot pin keys from this memtable.
+    virtual bool IsKeyPinned() const { return false; }
 
     // Advances to the next position.
     // REQUIRES: Valid()
@@ -401,6 +554,20 @@ class MemTableRepFactory : public Customizable {
   // Return true if the current MemTableRep supports concurrent inserts
   // Default: false
   virtual bool IsInsertConcurrentlySupported() const { return false; }
+
+  // EXPERIMENTAL. Return true if reps created by this factory may store entry
+  // keys in their own structure rather than in the encoded entry (see
+  // MemTableRep::OwnsKeys()). A factory whose reps can own keys must return
+  // true; it may still return a rep that does not (for example its own
+  // fallback). The memtable reads this before constructing a rep so it can fall
+  // back to a skip list, without first building and discarding a key-owning
+  // rep, when one of the settings listed under Limits in
+  // MemTableRep::OwnsKeys() is in use (for example
+  // allow_concurrent_memtable_write). If a factory returns false but builds a
+  // rep that owns keys, the memtable discards that rep for a skip list when
+  // such a setting is in use, after building it.
+  // Default: false
+  virtual bool OwnsKeys() const { return false; }
 
   // Return true if the current MemTableRep supports detecting duplicate
   // <key,seq> at insertion time. If true, then MemTableRep::Insert* returns
