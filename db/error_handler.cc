@@ -633,14 +633,13 @@ void ErrorHandler::AddFilesToQuarantine(
   // file again (for example, the old MANIFEST). Each FindObsoleteFiles() copies
   // this list, so keep each file number only once. A failed batch can have
   // many files, for example a large ingestion or a refit of a whole level, and
-  // this runs under the DB mutex. So the lookup uses a hash set of the numbers
-  // in the list, which keeps the cost linear in the number of files.
-  UnorderedSet<uint64_t> quarantined(files_to_quarantine_.begin(),
-                                     files_to_quarantine_.end());
+  // this runs under the DB mutex. So the lookup uses the hash set of the
+  // numbers in the list, which keeps the cost linear in the number of new
+  // files.
   for (const auto* files : files_to_quarantine) {
     assert(files);
     for (uint64_t file_number : *files) {
-      if (!quarantined.insert(file_number).second) {
+      if (!quarantined_file_set_.insert(file_number).second) {
         continue;
       }
       files_to_quarantine_.push_back(file_number);
@@ -648,6 +647,7 @@ void ErrorHandler::AddFilesToQuarantine(
       is_first_one = false;
     }
   }
+  assert(quarantined_file_set_.size() == files_to_quarantine_.size());
   if (is_first_one) {
     // No new file number was added.
     return;
@@ -660,6 +660,7 @@ void ErrorHandler::AddFilesToQuarantine(
 void ErrorHandler::ClearFilesToQuarantine() {
   db_mutex_->AssertHeld();
   files_to_quarantine_.clear();
+  quarantined_file_set_.clear();
   ROCKS_LOG_INFO(db_options_.info_log,
                  "ErrorHandler: cleared files in quarantine.\n");
 }
