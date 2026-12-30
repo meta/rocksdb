@@ -276,6 +276,8 @@ Status ImportColumnFamilyJob::Run() {
       meta.db_ownership_start_time = f.db_ownership_start_time;
       meta.data_file_provenance =
           DataFileProvenanceForOrigin(DataFileProvenance::Origin::kImport);
+      meta.has_entity_merge_operands =
+          f.table_properties.num_entity_merge_operands > 0;
       VersionEdit dummy_version_edit;
       dummy_version_edit.AddFile(file_metadata.level, meta);
       s = dummy_version_builder.Apply(&dummy_version_edit);

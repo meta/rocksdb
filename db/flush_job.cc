@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <limits>
 #include <vector>
 
 #include "db/builder.h"
@@ -468,7 +469,13 @@ Status FlushJob::MemPurge() {
   // Place iterator at the First (meaning most recent) key node.
   iter->SeekToFirst();
 
-  const std::string* const full_history_ts_low = &(cfd_->GetFullHistoryTsLow());
+  // Use the job's copy of full_history_ts_low, taken when the job was
+  // created, because this function runs without the DB mutex. As in
+  // WriteLevel0Table(), an empty value means that there is none.
+  // MergeHelper::MergeUntil() asserts that a non-null value has the size of the
+  // user-defined timestamp.
+  const std::string* const full_history_ts_low =
+      full_history_ts_low_.empty() ? nullptr : &full_history_ts_low_;
   std::unique_ptr<CompactionRangeDelAggregator> range_del_agg(
       new CompactionRangeDelAggregator(&(cfd_->internal_comparator()),
                                        job_context_->snapshot_seqs,
@@ -562,6 +569,23 @@ Status FlushJob::MemPurge() {
       const Slice value = c_iter.value();
       new_first_seqno =
           ikey.sequence < new_first_seqno ? ikey.sequence : new_first_seqno;
+
+      // MemTable::Add() computes the length of the encoded entry in 32 bits,
+      // so it cannot store a larger entry. An entry larger than the output
+      // memtable (write_buffer_size) cannot fit either. In both cases, stop
+      // before Add() and fall back to a regular flush. The size here is an
+      // upper bound of the encoded entry: the internal key, the value, two
+      // varint32 lengths of at most 5 bytes each, and up to 8 bytes of
+      // protection info per key (memtable_protection_bytes_per_key).
+      const uint64_t max_encoded_size = uint64_t{ikey.user_key.size()} +
+                                        kNumInternalBytes + value.size() +
+                                        2 * 5 + 8;
+      if (max_encoded_size > maxSize ||
+          max_encoded_size > std::numeric_limits<uint32_t>::max()) {
+        s = Status::Aborted("Mempurge entry is larger than one memtable.");
+        new_mem_capacity = 1.0;
+        break;
+      }
 
       // Should we update "OldestKeyTime" ???? -> timestamp appear
       // to still be an "experimental" feature.

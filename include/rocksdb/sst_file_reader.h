@@ -65,7 +65,9 @@ class SstFileReader {
   // capabilities like filling cache, read ahead are disabled.
   std::unique_ptr<Iterator> NewTableIterator();
 
-  // Parses a raw key returned by NewTableIterator().
+  // Parses a raw key returned by NewTableIterator(). Returns Corruption for a
+  // key whose type is not valid in a stored internal key, for example an
+  // internal type that exists only in memory.
   // The Slice fields in parsed_key point into raw_table_key and are valid only
   // while raw_table_key remains valid.
   Status ParseTableIteratorKey(const Slice& raw_table_key,

@@ -128,6 +128,10 @@ enum NewFileCustomTag : uint32_t {
 
   // Forward incompatible (aka unignorable) fields
   kPathId,
+  // The file holds entity merge operands (value type kTypeMergeEntity). It is
+  // written only for such files, so that releases without that type fail to
+  // open the DB instead of reading the file. Other files get no new bytes.
+  kHasEntityMergeOperands,
 };
 
 class VersionSet;
@@ -365,6 +369,11 @@ struct FileMetaData {
   // flag when the file is created. Default to true, only when this flag is
   // false, it's explicitly written to Manifest.
   bool user_defined_timestamps_persisted = true;
+
+  // Whether the file holds entity merge operands, from the table property
+  // num_entity_merge_operands. Persisted in the MANIFEST as
+  // NewFileCustomTag::kHasEntityMergeOperands, only when true.
+  bool has_entity_merge_operands = false;
 
   // Minimum user-defined timestamp in the file. Empty if no UDT or unknown.
   // This is populated from the table properties "rocksdb.timestamp_min".
@@ -713,8 +722,8 @@ struct SubcompactionProgress {
           oss << parsed_key.sequence;
         }
         oss << ", type=";
-        if (parsed_key.type == kValueTypeForSeek) {
-          oss << "kValueTypeForSeek";
+        if (parsed_key.type == kValueTypeForResumeKey) {
+          oss << "kValueTypeForResumeKey";
         } else {
           oss << static_cast<int>(parsed_key.type);
         }

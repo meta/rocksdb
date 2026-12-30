@@ -89,6 +89,11 @@ struct ImmutableMemTableOptions {
   bool strict_max_successive_merges;
   Statistics* statistics;
   MergeOperator* merge_operator;
+  // Holds the result of merge_operator->SupportsEntityOperands(), or false
+  // when there is no merge operator. MemTableInserter passes it to
+  // MergeHelper::TimedFullMerge() when it merges a value at write time. It is
+  // computed once here, so each merge avoids a virtual call.
+  bool merge_operator_supports_entity_operands;
   Logger* info_log;
   uint32_t protection_bytes_per_key;
   bool allow_data_in_errors;
@@ -476,8 +481,9 @@ class ReadOnlyMemTable {
       // value.
       if (out_value || out_columns) {
         *s = MergeHelper::TimedFullMerge(
-            merge_operator, lookup_user_key, MergeHelper::kPlainBaseValue,
-            value, merge_context->GetOperands(), info_log, statistics, clock,
+            merge_operator, merge_operator->SupportsEntityOperands(),
+            lookup_user_key, MergeHelper::kPlainBaseValue, value,
+            *merge_context, info_log, statistics, clock,
             /* update_num_ops_stats */ true,
             /* op_failure_scope */ nullptr, out_value, out_columns);
       }
@@ -503,8 +509,9 @@ class ReadOnlyMemTable {
         // nullptr) since a failure must be propagated regardless of its
         // value.
         *s = MergeHelper::TimedFullMerge(
-            merge_operator, lookup_user_key, MergeHelper::kNoBaseValue,
-            merge_context->GetOperands(), logger, statistics, clock,
+            merge_operator, merge_operator->SupportsEntityOperands(),
+            lookup_user_key, MergeHelper::kNoBaseValue, *merge_context, logger,
+            statistics, clock,
             /* update_num_ops_stats */ true,
             /* op_failure_scope */ nullptr, out_value, out_columns);
       } else {
@@ -538,15 +545,19 @@ class ReadOnlyMemTable {
     merge_context->PushOperand(value, value_pinned /* operand_pinned */);
     PERF_COUNTER_ADD(internal_merge_point_lookup_count, 1);
 
-    if (do_merge && merge_operator->ShouldMerge(
-                        merge_context->GetOperandsDirectionBackward())) {
+    // ShouldMerge() gets the operands as raw bytes, so it is not called once
+    // an entity operand is collected (see merge_operator.h).
+    if (do_merge && !merge_context->HasEntityOperand() &&
+        merge_operator->ShouldMerge(
+            merge_context->GetOperandsDirectionBackward())) {
       if (out_value || out_columns) {
         // `op_failure_scope` (an output parameter) is not provided (set to
         // nullptr) since a failure must be propagated regardless of its
         // value.
         *s = MergeHelper::TimedFullMerge(
-            merge_operator, lookup_user_key, MergeHelper::kNoBaseValue,
-            merge_context->GetOperands(), logger, statistics, clock,
+            merge_operator, merge_operator->SupportsEntityOperands(),
+            lookup_user_key, MergeHelper::kNoBaseValue, *merge_context, logger,
+            statistics, clock,
             /* update_num_ops_stats */ true,
             /* op_failure_scope */ nullptr, out_value, out_columns);
       }
@@ -563,6 +574,35 @@ class ReadOnlyMemTable {
     }
 
     // no final value found yet
+    return false;
+  }
+
+  // Handles an entity merge operand (kTypeMergeEntity) for a point lookup.
+  // Unlike HandleTypeMerge(), it never calls ShouldMerge(), and it fails for
+  // GetMergeOperands(). Returns true only on an error, which is stored in `*s`
+  // and stops the lookup.
+  static bool HandleTypeMergeEntity(const Slice& value, bool value_pinned,
+                                    bool do_merge, MergeContext* merge_context,
+                                    const MergeOperator* merge_operator,
+                                    Status* s) {
+    if (!merge_operator) {
+      *s = Status::InvalidArgument(
+          "merge_operator is not properly initialized.");
+      return true;
+    }
+    if (!do_merge) {
+      // GetMergeOperands() returns each operand as raw bytes and has no way
+      // to say which operands are entities.
+      *s = Status::NotSupported(
+          "GetMergeOperands() does not support entity merge operands");
+      return true;
+    }
+    merge_context->PushEntityOperand(value, value_pinned /* operand_pinned */);
+    PERF_COUNTER_ADD(internal_merge_point_lookup_count, 1);
+    // ShouldMerge() gets the operands as raw bytes, so it is not called once
+    // an entity operand is collected (see merge_operator.h). The continue
+    // callback of HandleTypeMerge() is only for GetMergeOperands(), which
+    // fails above.
     return false;
   }
 

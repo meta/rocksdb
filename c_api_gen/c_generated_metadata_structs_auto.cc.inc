@@ -127,6 +127,11 @@ uint64_t rocksdb_table_properties_num_merge_operands(
   return props->rep.num_merge_operands;
 }
 
+uint64_t rocksdb_table_properties_num_entity_merge_operands(
+    const rocksdb_table_properties_t* props) {
+  return props->rep.num_entity_merge_operands;
+}
+
 uint64_t rocksdb_table_properties_num_range_deletions(
     const rocksdb_table_properties_t* props) {
   return props->rep.num_range_deletions;

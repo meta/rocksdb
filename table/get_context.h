@@ -250,7 +250,12 @@ class GetContext {
 
   uint64_t get_tracing_get_id() const { return tracing_get_id_; }
 
+  // Pushes a plain value (a plain merge operand, or a base value for
+  // GetMergeOperands()) to merge_context_.
   void push_operand(const Slice& value, Cleanable* value_pinner);
+
+  // Pushes an entity merge operand (kTypeMergeEntity) to merge_context_.
+  void push_entity_operand(const Slice& value, Cleanable* value_pinner);
 
  private:
   Status SaveWideColumnEntityToPinnable(
