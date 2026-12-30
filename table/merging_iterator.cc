@@ -789,7 +789,7 @@ void MergingIterator::SeekImpl(const Slice& target, size_t starting_level,
   ParsedInternalKey pik;
   if (!range_tombstone_iters_.empty()) {
     // pik is only used in InsertRangeTombstoneToMinHeap().
-    ParseInternalKey(target, &pik, false).PermitUncheckedError();
+    ParseInMemoryInternalKey(target, &pik, false).PermitUncheckedError();
   }
 
   // TODO: perhaps we could save some upheap cost by add all child iters first
@@ -1098,7 +1098,7 @@ void MergingIterator::SeekForPrevImpl(const Slice& target,
   InitMaxHeap();
   ParsedInternalKey pik;
   if (!range_tombstone_iters_.empty()) {
-    ParseInternalKey(target, &pik, false).PermitUncheckedError();
+    ParseInMemoryInternalKey(target, &pik, false).PermitUncheckedError();
   }
   for (size_t level = 0; level < starting_level; ++level) {
     PERF_TIMER_GUARD(seek_max_heap_time);
@@ -1367,7 +1367,7 @@ void MergingIterator::SwitchToForward() {
   // tombstone iter is !Valid(). Need to reseek here to make it valid again.
   if (!range_tombstone_iters_.empty()) {
     ParsedInternalKey pik;
-    ParseInternalKey(target, &pik, false /* log_err_key */)
+    ParseInMemoryInternalKey(target, &pik, false /* log_err_key */)
         .PermitUncheckedError();
     for (size_t i = 0; i < range_tombstone_iters_.size(); ++i) {
       UnownedPtr<TruncatedRangeDelIterator> iter =
@@ -1414,7 +1414,7 @@ void MergingIterator::SwitchToBackward() {
   }
 
   ParsedInternalKey pik;
-  ParseInternalKey(target, &pik, false /* log_err_key */)
+  ParseInMemoryInternalKey(target, &pik, false /* log_err_key */)
       .PermitUncheckedError();
   for (size_t i = 0; i < range_tombstone_iters_.size(); ++i) {
     UnownedPtr<TruncatedRangeDelIterator> iter =

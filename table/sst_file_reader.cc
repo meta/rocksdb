@@ -163,6 +163,19 @@ std::unique_ptr<Iterator> SstFileReader::NewTableIterator() {
 
 Status SstFileReader::ParseTableIteratorKey(const Slice& raw_table_key,
                                             ParsedEntryInfo* parsed_key) const {
+  // A raw table key is a stored key. ParseEntry() also accepts seek targets,
+  // whose type can be the in-memory type kTypeMaxValid, so check the type with
+  // the stored-key parser first. A key shorter than the 8-byte internal key
+  // footer (sequence number and type) goes to ParseEntry(), which returns
+  // InvalidArgument for it.
+  if (raw_table_key.size() >= kNumInternalBytes) {
+    ParsedInternalKey stored_key;
+    Status s = ParseInternalKey(raw_table_key, &stored_key,
+                                /*log_err_key=*/false);
+    if (!s.ok()) {
+      return s;
+    }
+  }
   return ParseEntry(raw_table_key, rep_->options.comparator, parsed_key);
 }
 

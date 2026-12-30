@@ -472,6 +472,36 @@ TEST_F(FormatTest, ReplaceInternalKeyWithMinTimestamp) {
   ASSERT_EQ(kTypeValue, new_key.type);
 }
 
+// kTypeMaxValid exists only in memory, and its value changes when a new type
+// is added, so a stored key with that type is corrupt. The legacy boundary
+// type 0x1A (kTypeLegacyTruncatedRangeDelBoundary) is accepted, because older
+// releases stored it in file boundaries.
+TEST_F(FormatTest, ParseStoredBoundaryTypes) {
+  ParsedInternalKey parsed;
+  const std::string max_valid = IKey("foo", 100, kTypeMaxValid);
+  ASSERT_TRUE(ParseInternalKey(max_valid, &parsed, false /* log_err_key */)
+                  .IsCorruption());
+  const std::string legacy =
+      IKey("foo", 100, kTypeLegacyTruncatedRangeDelBoundary);
+  ASSERT_OK(ParseInternalKey(legacy, &parsed, false /* log_err_key */));
+  ASSERT_EQ(kTypeLegacyTruncatedRangeDelBoundary, parsed.type);
+
+  // A seek target can have the in-memory type kTypeMaxValid, and
+  // ParseInMemoryInternalKey() accepts it. It still rejects a type that is
+  // not valid in memory either.
+  ASSERT_OK(
+      ParseInMemoryInternalKey(max_valid, &parsed, false /* log_err_key */));
+  ASSERT_EQ("foo", parsed.user_key);
+  ASSERT_EQ(100U, parsed.sequence);
+  ASSERT_EQ(kTypeMaxValid, parsed.type);
+  // PackSequenceAndType() asserts a valid type, so build the key by hand.
+  std::string invalid = "foo";
+  PutFixed64(&invalid, (uint64_t{100} << 8) | 0x7E);
+  ASSERT_TRUE(
+      ParseInMemoryInternalKey(invalid, &parsed, false /* log_err_key */)
+          .IsCorruption());
+}
+
 TEST(RocksdbVersionTest, Version) {
   // Test preprocessor macros for versioning
   ASSERT_GT(ROCKSDB_MAJOR, 0);

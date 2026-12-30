@@ -273,7 +273,10 @@ class IndexFactoryIterator {
 
   // Context for Seek, carrying the packed sequence+type tag of the
   // target key. Used by indexes that need sequence-number-aware block
-  // selection (e.g., when the same user key spans multiple blocks).
+  // selection (e.g., when the same user key spans multiple blocks). The type
+  // byte can be an internal value that is never stored (for example, for a
+  // range tombstone key cut off at a file boundary), and its value can change
+  // between releases, so compare the tag only as a number.
   struct SeekContext {
     uint64_t target_tag = 0;
   };
