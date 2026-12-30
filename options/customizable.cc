@@ -97,10 +97,23 @@ Status Customizable::GetOptionsMap(
   if (value.empty() || value == kNullptrString) {
     *id = "";
     props->clear();
-  } else if (customizable != nullptr) {
-    status =
-        Configurable::GetOptionsMap(value, customizable->GetId(), id, props);
-    if (status.ok() && customizable->IsInstanceOf(*id)) {
+  } else {
+    // Plain ID strings without property syntax may contain backslash-escaped
+    // characters (e.g. `capped\:8`); structured `{k=v;}` strings defer
+    // unescaping to each leaf OptionTypeInfo::Parse().
+    std::string unescaped_value;
+    const std::string* effective_value = &value;
+    if (config_options.input_strings_escaped &&
+        value.find('=') == std::string::npos) {
+      unescaped_value = UnescapeOptionString(value);
+      effective_value = &unescaped_value;
+    }
+    const std::string default_id =
+        customizable != nullptr ? customizable->GetId() : std::string();
+    status = Configurable::GetOptionsMap(*effective_value, default_id, id,
+                                         props);
+    if (status.ok() && customizable != nullptr &&
+        customizable->IsInstanceOf(*id)) {
       // The new ID and the old ID match, so the objects are the same type.
       // Try to get the existing options, ignoring any errors
       ConfigOptions embedded = config_options;
@@ -113,8 +126,6 @@ Status Customizable::GetOptionsMap(
         }
       }
     }
-  } else {
-    status = Configurable::GetOptionsMap(value, "", id, props);
   }
   return status;
 }

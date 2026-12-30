@@ -44,6 +44,7 @@
 #include "test_util/testutil.h"
 #include "util/file_checksum_helper.h"
 #include "util/random.h"
+#include "utilities/merge_operators.h"
 
 using std::map;
 using std::string;
@@ -1570,6 +1571,48 @@ TEST_F(LdbCmdTest, ScanSeekForPrevWithTimestamp) {
             RunScanCommand(
                 opts, {"--db=" + dbname, "scan", "--from=c", "--seek_for_prev"},
                 &printed));
+}
+
+TEST_F(LdbCmdTest, StringAppendDelimiterRoundTrip) {
+  Env* env = TryLoadCustomOrDefaultEnv();
+  const std::vector<std::string> delimiters = {
+      "\n", " ", "", ", ", "\\", "\t", ";", "#",
+  };
+
+  for (const std::string& delim : delimiters) {
+    Options app_opts;
+    app_opts.env = env;
+    app_opts.create_if_missing = true;
+    app_opts.merge_operator = MergeOperators::CreateStringAppendOperator(delim);
+
+    std::string dbname = test::PerThreadDBPath(env, "ldb_string_append");
+    ASSERT_OK(DestroyDB(dbname, app_opts));
+
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DB::Open(app_opts, dbname, &db));
+    ASSERT_OK(db->Put(WriteOptions(), "list", "a"));
+    ASSERT_OK(db->Merge(WriteOptions(), "list", "b"));
+    ASSERT_OK(db->Merge(WriteOptions(), "list", "c"));
+    ASSERT_OK(db->Flush(FlushOptions()));
+    ASSERT_OK(db->Merge(WriteOptions(), "list", "d"));
+    ASSERT_OK(db->Close());
+    db.reset();
+
+    Options ldb_base_opts;
+    ldb_base_opts.env = env;
+    std::string db_flag = "--db=" + dbname;
+    const char* compact_argv[] = {"./ldb", db_flag.c_str(), "compact"};
+    ASSERT_EQ(0, LDBCommandRunner::RunCommand(3, compact_argv, ldb_base_opts,
+                                              LDBOptions(), nullptr));
+
+    ASSERT_OK(DB::Open(app_opts, dbname, &db));
+    std::string val;
+    ASSERT_OK(db->Get(ReadOptions(), "list", &val));
+    ASSERT_EQ(val, "a" + delim + "b" + delim + "c" + delim + "d");
+    ASSERT_OK(db->Close());
+    db.reset();
+    ASSERT_OK(DestroyDB(dbname, app_opts));
+  }
 }
 
 }  // namespace ROCKSDB_NAMESPACE

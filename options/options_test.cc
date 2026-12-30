@@ -67,6 +67,7 @@
 #include "test_util/testutil.h"
 #include "util/random.h"
 #include "util/string_util.h"
+#include "utilities/merge_operators.h"
 #include "utilities/merge_operators/bytesxor.h"
 #include "utilities/merge_operators/sortlist.h"
 #include "utilities/merge_operators/string_append/stringappend.h"
@@ -4813,6 +4814,9 @@ TEST_F(OptionsParserTest, EscapeOptionString) {
   ASSERT_EQ(RocksDBOptionsParser::TrimAndRemoveComment(
                 "Escape \\# and # comment together   ."),
             "Escape \\# and");
+
+  ASSERT_EQ(EscapeOptionString("Tab\tand\nline\r"), "Tab\\tand\\nline\\r");
+  ASSERT_EQ(UnescapeOptionString("Tab\\tand\\nline\\r"), "Tab\tand\nline\r");
 }
 
 static void TestAndCompareOption(const ConfigOptions& config_options,
@@ -5341,6 +5345,38 @@ TEST_F(OptionTypeInfoTest, TestStruct) {
   ASSERT_EQ(e1.b.s, "66");
 }
 
+TEST_F(OptionTypeInfoTest, NestedStringOptionEdgeCases) {
+  struct StrStruct {
+    std::string s;
+  };
+  static std::unordered_map<std::string, OptionTypeInfo> str_struct_map = {
+      {"s", {offsetof(struct StrStruct, s), OptionType::kString}},
+  };
+  OptionTypeInfo struct_info = OptionTypeInfo::Struct(
+      "st", &str_struct_map, 0, OptionVerificationType::kNormal,
+      OptionTypeFlags::kNone);
+
+  ConfigOptions config_options;
+  const std::vector<std::string> cases = {
+      "",         " ",        "\t",      "\n",    "\r",   ", ",
+      " x",       "x ",       "\\",      "x\\y",  "x\\\\y", ";",
+      "a;b",      "{}",       "{a}",     "{a}{b}", "#",   " #",
+      "\\#",      " \n ",     std::string(1, '\0'), "\x01",
+  };
+  for (const std::string& val : cases) {
+    StrStruct src{val};
+    StrStruct dst{"sentinel"};
+    std::string serialized;
+    std::string mismatch;
+    ASSERT_OK(struct_info.Serialize(config_options, "st", &src, &serialized));
+    ASSERT_OK(struct_info.Parse(config_options, "st", serialized, &dst));
+    ASSERT_EQ(dst.s, val);
+    ASSERT_TRUE(
+        struct_info.AreEqual(config_options, "st", &src, &dst, &mismatch))
+        << mismatch;
+  }
+}
+
 TEST_F(OptionTypeInfoTest, TestArrayType) {
   OptionTypeInfo array_info = OptionTypeInfo::Array<std::string, 4>(
       0, OptionVerificationType::kNormal, OptionTypeFlags::kNone,
@@ -5617,6 +5653,88 @@ TEST_F(ConfigOptionsTest, MergeOperatorFromString) {
   delimiter = copy->GetOptions<std::string>("Delimiter");
   ASSERT_NE(delimiter, nullptr);
   ASSERT_EQ(*delimiter, "&&");
+}
+
+TEST_F(ConfigOptionsTest, StringAppendDelimiterRoundTrip) {
+  ConfigOptions escaped_opts;
+  escaped_opts.ignore_unknown_options = false;
+  escaped_opts.input_strings_escaped = true;
+  escaped_opts.sanity_level = ConfigOptions::kSanityLevelExactMatch;
+
+  const std::vector<std::string> delimiters = {
+      "",   " ",   "\t",  "\n",    "\r",      ", ",      " x",
+      "x ", "\\",  "x\\y", "x\\\\y", ";",      "{}",      "{a}",
+      "{a}{b}", "#", " #", "\\#",   ":",      "::",      "|",
+      ",",  "=",   " \n ", std::string(1, '\0'), "\x01",
+  };
+
+  for (const std::string& delim : delimiters) {
+    for (bool use_test_op : {false, true}) {
+      std::shared_ptr<MergeOperator> mop =
+          use_test_op
+              ? std::make_shared<StringAppendTESTOperator>(delim)
+              : MergeOperators::CreateStringAppendOperator(delim);
+
+      // 1. Direct Customizable ToString() -> CreateFromString() round-trip
+      std::string mop_str = mop->ToString(escaped_opts);
+      std::shared_ptr<MergeOperator> direct_copy;
+      ASSERT_OK(
+          MergeOperator::CreateFromString(escaped_opts, mop_str, &direct_copy));
+      ASSERT_NE(direct_copy, nullptr);
+      const std::string* direct_delim =
+          direct_copy->GetOptions<std::string>("Delimiter");
+      ASSERT_NE(direct_delim, nullptr);
+      ASSERT_EQ(*direct_delim, delim);
+      std::string mismatch;
+      ASSERT_TRUE(
+          mop->AreEquivalent(escaped_opts, direct_copy.get(), &mismatch))
+          << mismatch;
+
+      // 2. ColumnFamilyOptions string -> StringToMap -> MapToString -> parse
+      ColumnFamilyOptions base_cf;
+      base_cf.merge_operator = mop;
+      std::string cf_str;
+      ASSERT_OK(
+          GetStringFromColumnFamilyOptions(escaped_opts, base_cf, &cf_str));
+      std::unordered_map<std::string, std::string> cf_map;
+      ASSERT_OK(StringToMap(cf_str, &cf_map));
+      std::string rebuilt_str;
+      ASSERT_OK(MapToString(cf_map, &rebuilt_str));
+      ColumnFamilyOptions round_cf;
+      ASSERT_OK(GetColumnFamilyOptionsFromString(
+          escaped_opts, ColumnFamilyOptions(), rebuilt_str, &round_cf));
+      ASSERT_NE(round_cf.merge_operator, nullptr);
+      const std::string* round_delim =
+          round_cf.merge_operator->GetOptions<std::string>("Delimiter");
+      ASSERT_NE(round_delim, nullptr);
+      ASSERT_EQ(*round_delim, delim);
+      ASSERT_OK(RocksDBOptionsParser::VerifyCFOptions(escaped_opts, base_cf,
+                                                      round_cf, &cf_map));
+    }
+  }
+
+  // VerifyCFOptions with persisted opt_map detects delimiter mismatches under
+  // ExactMatch while preserving kCompareLoose behavior under LooselyCompatible.
+  ConfigOptions loose_opts = escaped_opts;
+  loose_opts.sanity_level = ConfigOptions::kSanityLevelLooselyCompatible;
+  const std::vector<std::pair<std::string, std::string>> mismatched_pairs = {
+      {",", "\n"}, {",", ""}, {" ", ""}, {", ", ","}, {"x\\y", "xy"},
+  };
+  for (const auto& [d1, d2] : mismatched_pairs) {
+    ColumnFamilyOptions cf1;
+    ColumnFamilyOptions cf2;
+    cf1.merge_operator = MergeOperators::CreateStringAppendOperator(d1);
+    cf2.merge_operator = MergeOperators::CreateStringAppendOperator(d2);
+    std::string cf2_str;
+    std::unordered_map<std::string, std::string> cf2_map;
+    ASSERT_OK(GetStringFromColumnFamilyOptions(escaped_opts, cf2, &cf2_str));
+    ASSERT_OK(StringToMap(cf2_str, &cf2_map));
+    ASSERT_TRUE(
+        RocksDBOptionsParser::VerifyCFOptions(escaped_opts, cf1, cf2, &cf2_map)
+            .IsInvalidArgument());
+    ASSERT_OK(
+        RocksDBOptionsParser::VerifyCFOptions(loose_opts, cf1, cf2, &cf2_map));
+  }
 }
 
 TEST_F(ConfigOptionsTest, ConfiguringOptionsDoesNotRevertRateLimiterBandwidth) {

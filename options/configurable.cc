@@ -578,7 +578,10 @@ Status ConfigurableHelper::SerializeOptions(const ConfigOptions& config_options,
           }
           if (!s.ok()) {
             return s;
-          } else if (!value.empty()) {
+          } else if (!value.empty() ||
+                     ((opt_info.GetType() == OptionType::kString ||
+                       opt_info.GetType() == OptionType::kEncodedString) &&
+                      opt_info.IsEditable(config_options))) {
             // <prefix><opt_name>=<value><delimiter>
             result->append(prefix)
                 .append(opt_name)
