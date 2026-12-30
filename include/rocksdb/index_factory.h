@@ -260,6 +260,10 @@ class IndexFactoryBuilder {
 // and simple BlockHandle values (offset + size). The BlockBasedTable
 // reader adapts these to the internal InternalIteratorBase<IndexValue>
 // interface automatically.
+//
+// The key in an IterateResult must remain valid until the next positioning
+// call (Seek, SeekToFirst, SeekToLast, Next, or Prev) or iterator destruction.
+// Prepare() must preserve the key. The table reader can read it afterward.
 // ---------------------------------------------------------------------------
 class IndexFactoryIterator {
  public:
