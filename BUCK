@@ -398,6 +398,7 @@ cpp_library_wrapper(name="rocksdb_lib", srcs=[
         "fbsource//xplat/folly/coro:collect",
         "fbsource//xplat/folly/coro:coroutine",
         "fbsource//xplat/folly/coro:nothrow",
+        "fbsource//xplat/folly/coro:result",
         "fbsource//xplat/folly/coro:task",
         "fbsource//xplat/folly/executors/thread_factory:named_thread_factory",
         "fbsource//xplat/folly/executors:io_executor",
@@ -480,7 +481,10 @@ cpp_library_wrapper(name="rocksdb_tools_lib", srcs=[
         "tools/simulated_hybrid_file_system.cc",
         "tools/tool_hooks.cc",
         "tools/trace_analyzer_tool.cc",
-    ], deps=[":rocksdb_lib"], headers=[
+    ], deps=[
+        ":rocksdb_lib",
+        "fbsource//xplat/folly/executors:cpu_thread_pool_executor",
+    ], headers=[
         "test_util/testutil.h",
         "tools/block_cache_analyzer/block_cache_trace_analyzer.h",
         "tools/simulated_hybrid_file_system.h",
