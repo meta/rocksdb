@@ -779,6 +779,104 @@ TEST_F(CoalescingIteratorTest, DifferentComparatorsInMultiCFs) {
   ASSERT_TRUE(iter->status().IsInvalidArgument());
 }
 
+TEST_F(CoalescingIteratorTest, UserDefinedTimestamps) {
+  Options options = GetDefaultOptions();
+  options.comparator = BytewiseComparatorWithU64Ts();
+  CreateColumnFamilies({"cf_1", "cf_2"}, options);
+  ASSERT_EQ(handles_.size(), 2U);
+
+  // Treating the last eight bytes of these keys as timestamps reverses
+  // their order.
+  const Slice first = "row-000001";
+  const Slice shared = "row-000002";
+  const Slice last = "row-000003";
+  std::string ts_buf;
+  const Slice ts = EncodeU64Ts(2, &ts_buf);
+  WriteOptions wo;
+  ASSERT_OK(db_->Put(wo, handles_[0], first, ts, "first"));
+  ASSERT_OK(db_->Put(wo, handles_[0], shared, ts, "left"));
+  ASSERT_OK(db_->Put(wo, handles_[1], shared, MinU64Ts(), "right"));
+  ASSERT_OK(db_->Put(wo, handles_[1], shared, MaxU64Ts(), "future"));
+  ASSERT_OK(db_->Put(wo, handles_[1], last, ts, "last"));
+
+  ReadOptions ro;
+  ro.timestamp = &ts;
+  for (bool lazy : {false, true}) {
+    ro.allow_unprepared_value = lazy;
+    auto iter = db_->NewCoalescingIterator(ro, handles_);
+    iter->Seek(first);
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(first, iter->key());
+    iter->Next();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(shared, iter->key());
+    ASSERT_TRUE(iter->PrepareValue());
+    ASSERT_EQ(Slice("right"), iter->value());
+    iter->Next();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(last, iter->key());
+    iter->Prev();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(shared, iter->key());
+    ASSERT_TRUE(iter->PrepareValue());
+    ASSERT_EQ(Slice("right"), iter->value());
+    iter->Prev();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ(first, iter->key());
+    ASSERT_OK(iter->status());
+
+    auto groups = db_->NewAttributeGroupIterator(ro, handles_);
+    groups->SeekForPrev(last);
+    ASSERT_TRUE(groups->Valid());
+    ASSERT_EQ(last, groups->key());
+    groups->Prev();
+    ASSERT_TRUE(groups->Valid());
+    ASSERT_EQ(shared, groups->key());
+    ASSERT_TRUE(groups->PrepareValue());
+    const WideColumns left{{kDefaultWideColumnName, "left"}};
+    const WideColumns right{{kDefaultWideColumnName, "right"}};
+    const IteratorAttributeGroups expected{
+        IteratorAttributeGroup(handles_[0], &left),
+        IteratorAttributeGroup(handles_[1], &right)};
+    ASSERT_EQ(expected, groups->attribute_groups());
+    groups->Next();
+    ASSERT_TRUE(groups->Valid());
+    ASSERT_EQ(last, groups->key());
+    ASSERT_OK(groups->status());
+  }
+}
+
+TEST_F(CoalescingIteratorTest, ShortKeysWithTimestamps) {
+  Options options = GetDefaultOptions();
+  options.comparator = ReverseBytewiseComparatorWithU64Ts();
+  CreateColumnFamilies({"cf_1", "cf_2"}, options);
+
+  // Even a shared key can be shorter than the timestamp.
+  const Slice ts = MaxU64Ts();
+  WriteOptions wo;
+  ASSERT_OK(db_->Put(wo, handles_[0], "a", ts, "a"));
+  ASSERT_OK(db_->Put(wo, handles_[0], "b", ts, "left"));
+  ASSERT_OK(db_->Put(wo, handles_[1], "b", ts, "right"));
+  ASSERT_OK(db_->Put(wo, handles_[1], "c", ts, "c"));
+
+  ReadOptions ro;
+  ro.timestamp = &ts;
+  auto iter = db_->NewCoalescingIterator(ro, handles_);
+  iter->SeekToFirst();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(Slice("c"), iter->key());
+  iter->Next();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(Slice("b"), iter->key());
+  ASSERT_EQ(Slice("right"), iter->value());
+  iter->Next();
+  ASSERT_TRUE(iter->Valid());
+  ASSERT_EQ(Slice("a"), iter->key());
+  iter->Next();
+  ASSERT_FALSE(iter->Valid());
+  ASSERT_OK(iter->status());
+}
+
 TEST_F(CoalescingIteratorTest, CustomComparatorsInMultiCFs) {
   // This test creates two column families with the same custom test
   // comparators (but instantiated independently). Attempting to create the
