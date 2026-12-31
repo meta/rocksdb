@@ -31,9 +31,11 @@
 #include "rocksdb/env.h"
 #include "rocksdb/io_dispatcher.h"
 #include "rocksdb/iterator.h"
+#include "rocksdb/memtablerep.h"
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/options.h"
 #include "rocksdb/system_clock.h"
+#include "rocksdb/write_buffer_manager.h"
 #include "table/internal_iterator.h"
 #include "table/iterator_wrapper.h"
 #include "trace_replay/trace_replay.h"
@@ -88,6 +90,7 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
       timestamp_size_(timestamp_ub_ ? timestamp_ub_->size() : 0),
       active_mem_(active_mem),
       memtable_seqno_lb_(kMaxSequenceNumber),
+      scan_flush_trigger_min_size_(0),
       memtable_op_scan_flush_trigger_(0),
       avg_op_scan_flush_trigger_(0),
       iter_step_since_seek_(1),
@@ -173,6 +176,17 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
       // avg_op_scan_flush_trigger_ requires memtable_op_scan_flush_trigger_ > 0
       avg_op_scan_flush_trigger_ =
           mutable_cf_options.memtable_avg_op_scan_flush_trigger;
+      // Each mempurge rewrites its previous output, so when the column family
+      // can mempurge (see FlushJob::MemPurgeDecider()), the triggers wait for a
+      // quarter of a write buffer of new data. This is decided when the
+      // iterator is created.
+      if (mutable_cf_options.experimental_mempurge_threshold > 0.0 &&
+          !(ioptions.write_buffer_manager &&
+            ioptions.write_buffer_manager->enabled()) &&
+          ioptions.memtable_factory->IsInstanceOf(
+              SkipListFactory::kClassName())) {
+        scan_flush_trigger_min_size_ = mutable_cf_options.write_buffer_size / 4;
+      }
     }
   } else {
     // memtable_op_scan_flush_trigger_ and avg_op_scan_flush_trigger_ are
