@@ -317,9 +317,14 @@ Status DBImpl::FlushMemTableToOutputFile(
                      job_context->job_id, s.ToString().c_str());
   }
 
+  // Under atomic flush, this job only mempurges (see ScheduleFlushes()).
+  const bool mempurge_job = s.ok() && immutable_db_options_.atomic_flush;
   if (s.ok()) {
     flush_job.PickMemTable();
     need_cancel = true;
+    if (mempurge_job) {
+      cfd->set_mempurge_job_running(true);
+    }
   }
   TEST_SYNC_POINT_CALLBACK(
       "DBImpl::FlushMemTableToOutputFile:AfterPickMemtables", &flush_job);
@@ -422,13 +427,29 @@ Status DBImpl::FlushMemTableToOutputFile(
                                       /*rollback_succeeding_memtables=*/false);
     flush_job.Cancel();
   }
+  bool left_for_atomic_flush = false;
+  if (mempurge_job) {
+    cfd->set_mempurge_job_running(false);
+    atomic_flush_install_cv_.SignalAll();
+    if (s.IsTryAgain()) {
+      // The memtables were not mempurged and stay in the immutable list. A
+      // pending atomic flush that covers them takes them. Otherwise the next
+      // writes to the column family start an atomic flush of all column
+      // families.
+      if (cfd->imm()->GetLatestMemTableID(true /* for_atomic_flush */) == 0) {
+        cfd->mem()->MarkForFlush();
+      }
+      left_for_atomic_flush = true;
+      s = Status::OK();
+    }
+  }
 
   if (s.ok() && !prepared_blob_memtable_ids.empty()) {
     cfd->blob_partition_manager()->CommitFlushedGenerations(
         cfd->imm()->GetEarliestMemTableID());
   }
 
-  if (s.ok()) {
+  if (s.ok() && !left_for_atomic_flush) {
     InstallSuperVersionAndScheduleWork(cfd, superversion_context,
                                        /*defer_snapshot_refresh=*/false);
     if (made_progress) {
@@ -489,7 +510,7 @@ Status DBImpl::FlushMemTableToOutputFile(
   }
   // If flush ran smoothly and no mempurge happened
   // install new SST file path.
-  if (s.ok() && (!switched_to_mempurge)) {
+  if (s.ok() && !switched_to_mempurge && !left_for_atomic_flush) {
     // may temporarily unlock and lock the mutex.
     NotifyOnFlushCompleted(cfd, mutable_cf_options,
                            flush_job.GetCommittedFlushJobsInfo());
@@ -698,11 +719,17 @@ Status DBImpl::AtomicFlushMemTablesToOutputFiles(
   // ones, and could then commit newer data of other column families before the
   // memtables of the newer flush. So wait until the newer flush rolls back too.
   // It does, because it waits for the older memtables.
+  // A mempurge job can also pick its memtables after this flush passed the wait
+  // in BackgroundFlush(), since the job syncs closed WAL files without the DB
+  // mutex before it picks. The job falls back when this atomic flush covers
+  // its memtables, so wait for it and pick them. The DB mutex stays held from
+  // this check to PickMemTable() below.
   const auto must_wait_to_pick = [&]() {
     for (const auto& arg : bg_flush_args) {
-      if (!arg.cfd_->IsDropped() &&
-          arg.cfd_->imm()->HasRolledBackFlushBeforeRunningFlush(
-              arg.max_memtable_id_)) {
+      if (arg.cfd_->mempurge_job_running() ||
+          (!arg.cfd_->IsDropped() &&
+           arg.cfd_->imm()->HasRolledBackFlushBeforeRunningFlush(
+               arg.max_memtable_id_))) {
         return true;
       }
     }
@@ -3441,6 +3468,10 @@ Status DBImpl::RetryFlushesForErrorRecovery(FlushReason flush_reason,
   if (immutable_db_options_.atomic_flush) {
     FlushRequest flush_req;
     flush_req.atomic_flush = true;
+    // The request persists only the memtables that an atomic flush covers.
+    // The others (MemPurge outputs, and memtables switched alone for a
+    // mempurge job) come after the last atomic cut, and are left to the next
+    // atomic flush.
     GenerateFlushRequest(cfds, flush_reason, &flush_req);
     EnqueuePendingFlush(flush_req);
     // Keep flush_memtable_ids aligned with cfds by walking cfds, since the
@@ -3568,12 +3599,17 @@ Status DBImpl::WaitUntilFlushWouldNotStallWrites(ColumnFamilyData* cfd,
       // No extra immutable Memtable will be created if the current Memtable is
       // empty.
       // Only a flush job lowers the number of memtables, and a MemPurge output
-      // schedules none. If the immutable memtables are only outputs that no
-      // flush job has picked and no pending atomic flush covers, and no flush
-      // is queued for this column family, this flush is the one that lowers
-      // it, so check only the other conditions.
+      // schedules none. Under atomic flush, neither do the memtables that a
+      // mempurge job leaves for an atomic flush (see
+      // FlushMemTableToOutputFile()). If the immutable memtables are only such
+      // memtables that no flush job has picked and no pending atomic flush
+      // covers, and no flush is queued for this column family, this flush is
+      // the one that lowers it, so check only the other conditions.
       const int num_unflushed_memtables =
-          !cfd->queued_for_flush() && cfd->imm()->HoldsOnlyFreeMemPurgeOutputs()
+          !cfd->queued_for_flush() &&
+                  (immutable_db_options_.atomic_flush
+                       ? cfd->imm()->HoldsOnlyFreeMemTables()
+                       : cfd->imm()->HoldsOnlyFreeMemPurgeOutputs())
               ? 0
               : cfd->GetUnflushedMemTableCountForWriteStallCheck();
       write_stall_condition =
@@ -5166,18 +5202,31 @@ Status DBImpl::BackgroundFlush(bool* made_progress, JobContext* job_context,
     superversion_contexts.reserve(
         flush_req.cfd_to_max_mem_id_to_persist.size());
 
+    // A column family whose memtables a mempurge job picked has no flush
+    // pending, and would be left out of this atomic flush.
+    while (flush_req.atomic_flush &&
+           std::any_of(flush_req.cfd_to_max_mem_id_to_persist.begin(),
+                       flush_req.cfd_to_max_mem_id_to_persist.end(),
+                       [](const auto& cfd_and_id) {
+                         return cfd_and_id.first->mempurge_job_running();
+                       })) {
+      TEST_SYNC_POINT("DBImpl::BackgroundFlush:WaitForMemPurge");
+      atomic_flush_install_cv_.Wait();
+    }
     for (const auto& [cfd, max_memtable_id] :
          flush_req.cfd_to_max_mem_id_to_persist) {
       if (cfd->IsDropped() || !cfd->imm()->IsFlushPending()) {
         // can't flush this CF, try next one
         column_families_not_to_flush.push_back(cfd);
-        if (immutable_db_options_.atomic_flush && !cfd->IsDropped() &&
+        if (immutable_db_options_.atomic_flush && flush_req.atomic_flush &&
+            !cfd->IsDropped() &&
             has_unpersisted_data_.load(std::memory_order_relaxed)) {
           // Older flushes can still hold its memtables. This flush must not
           // commit before them, because a crash could then lose their writes
           // that skipped the WAL. This order is needed only if all flushes are
-          // atomic. Other flushes commit each column family on its own.
-          assert(flush_req.atomic_flush);
+          // atomic. Other flushes commit each column family on its own. The
+          // request of a mempurge job is not atomic (see ScheduleFlushes()),
+          // and the job persists nothing.
           older_memtables.push_back(
               {cfd, max_memtable_id + 1, cfd->imm()->LastFlushPick()});
         }

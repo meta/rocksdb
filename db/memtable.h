@@ -566,6 +566,8 @@ class ReadOnlyMemTable {
 
   void MarkForFlush() { marked_for_flush_.StoreRelaxed(true); }
 
+  void ClearMarkForFlush() { marked_for_flush_.StoreRelaxed(false); }
+
   bool IsMarkedForFlush() const { return marked_for_flush_.LoadRelaxed(); }
 
   // The output of a MemPurge holds data that is already purged.
