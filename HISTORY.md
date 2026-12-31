@@ -1,6 +1,32 @@
 # Rocksdb Change Log
 > NOTE: Entries for next release do not go here. Follow instructions in `unreleased_history/README.txt`
 
+## 11.18.0 (12/30/2026)
+### New Features
+* External table readers can report approximate offsets and sizes through new `ExternalTableReaderBase::ApproximateOffsetOf()` and `ApproximateSize()` methods, so `DB::GetApproximateSizes()` no longer counts a key range that starts or ends inside an external table file as empty.
+* Added `CompactionOptionsUniversal::skip_last_level_in_sorted_run_reduction`. With `preclude_last_level_data_seconds > 0`, it keeps universal size ratio and sorted run count compactions out of the last level unless one more sorted run would slow down or stop writes, so a large proximal level no longer causes repeated rewrites of the whole last level.
+
+### Public API Changes
+* Added `TableFactory::IsFileTimeRecordingSupported()` and `ExternalTableFactoryBase::IsFileTimeRecordingSupported()`, both false by default. Table factories that return true get the same 30-day `ttl` and `periodic_compaction_seconds` defaults as block-based tables.
+
+### Behavior Changes
+* `NewHashSkipListRepFactory()` now replaces a `skiplist_height` outside [1, 32] or a `skiplist_branching_factor` outside [2, 65535] with the nearest value in range, instead of crashing on the first write with some of those values.
+* Copying or moving an `IOStatus` now preserves its `Status::severity()` and resets moved-from metadata consistently with `Status`. When background error recovery fails, the status returned by `DB::Resume()`, `DB::Flush()`, or passed to `EventListener::OnErrorRecoveryEnd()` can now carry the error's severity instead of always reporting `kNoError`.
+* I/O errors while persisting an `OPTIONS` file (`DB::Open()`, `DB::SetOptions()`, `DB::SetDBOptions()`, and column-family DDL) now preserve `Status::SubCode`, `Status::Severity`, and `IOStatus` metadata (`GetRetryable()`, `GetDataLoss()`, `GetScope()`). Added `Status::CopyPrependMessage()` and updated `Status::CopyAppendMessage()` to preserve these fields and handle empty or null status states safely.
+
+### Bug Fixes
+* Fixed a bug where, with `atomic_flush=true` and the WAL disabled, a crash could lose older writes in one column family and keep newer writes in another one. It could happen when two atomic flushes ran at the same time. Also fixed atomic flushes that could hang after a flush error with `paranoid_checks=false`.
+* Validate block-based table index metadata before using it to position iterators or build a prefix index.
+* `EncryptionProvider::NewCTRProvider()` is now documented as a demo implementation that has not been evaluated by security professionals. Fixed a security issue in which two files encrypted with it under the same key could share key stream, so that known content of one file could reveal content of the other. Files written by earlier versions remain affected until RocksDB rewrites them.
+* External table files now record the `oldest_ancestor_time`, `file_creation_time`, `oldest_key_time` and `newest_key_time` table properties, as block-based tables do. Previously `RepairDB()` lost the ages of such files, so `ttl` compaction never selected them again.
+* Fixed a possible crash, hang or missing SST file in a DB with `atomic_flush=false` that runs more than one flush at a time. It could happen when a flush with `FlushOptions::force_atomic_flush` (or `atomic_flush` in `GetLiveFilesStorageInfo()` or a backup) ran at the same time as a regular flush of the same column family. It could also happen when a flush failed to write the MANIFEST while a flush of a newer memtable completed.
+* Fixed a bug where `IngestExternalFile(s)()` and `CommitFileIngestionHandle(s)()` could succeed although an error had stopped the DB. After a failed WAL write, one snapshot could then return two different results, or the failed write could hide the ingested data after a reopen. These calls now fail with the background error after any error that has stopped the DB. The same files can be ingested again once the DB has recovered or was reopened.
+* Fixed a bug in which `NewJemallocNodumpAllocator()` with `JemallocAllocatorOptions::num_arenas` greater than 1 used only about half of the arenas (only one when `num_arenas` is 2).
+* Fixed a use-after-free when opening a secondary or follower instance (including the one that `DB::OpenAndCompact()` opens), or a DB with `best_efforts_recovery` or `best_efforts_blob_db_repair`, if the MANIFEST still had the records of a dropped column family, for example one that was created again with the same name.
+* `GetLiveFilesStorageInfo()`, and so Checkpoint and BackupEngine, now fail with `Corruption` when a WAL file that the DB still needs is missing from the WAL directory, instead of silently leaving it out of the copy.
+* Fixed a crash (an assertion failure in debug builds) on a read-only open of a DB whose MANIFEST tracks WALs, with `track_and_verify_wals_in_manifest=false`.
+* Fixed a use-after-free in the first catch-up after open of a secondary instance (`TryCatchUpWithPrimary()`) or a follower instance (its background catch-up). It happened when the MANIFEST that the instance opened still held the records of a column family that was dropped and then created again with the same name, and the instance opened with that column family name or it was the persistent stats column family.
+
 ## 11.17.0 (12/17/2026)
 ### New Features
 * `ldb scan` now accepts `--seek_for_prev` to position at `--from` with `SeekForPrev()` and `--reverse` to iterate backward with `Prev()`.
