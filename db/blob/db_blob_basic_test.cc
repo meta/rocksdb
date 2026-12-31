@@ -1533,12 +1533,83 @@ TEST_F(DBBlobBasicTest, MultiGetBlobExceedSoftLimit) {
   std::array<Status, kNumOfKeys> statuses;
   ReadOptions read_opts;
   read_opts.value_size_soft_limit = 1;
-  db_->MultiGet(read_opts, dbfull()->DefaultColumnFamily(), kNumOfKeys,
-                keys.data(), values.data(), statuses.data(),
-                /*sorted_input=*/true);
-  for (const auto& s : statuses) {
-    ASSERT_TRUE(s.IsAborted());
+  // Every blob exceeds the limit. Retrying just the aborted keys must
+  // make progress, including when only one key remains.
+  for (size_t first = 0; first < keys.size(); ++first) {
+    SCOPED_TRACE(first);
+    db_->MultiGet(read_opts, db_->DefaultColumnFamily(), keys.size() - first,
+                  keys.data() + first, values.data() + first,
+                  statuses.data() + first, /*sorted_input=*/true);
+
+    ASSERT_OK(statuses[first]);
+    ASSERT_EQ(value_bufs[first], values[first]);
+    for (size_t i = first + 1; i < keys.size(); ++i) {
+      ASSERT_EQ(Status::kAborted, statuses[i].code());
+    }
   }
+}
+
+TEST_F(DBBlobBasicTest, MultiGetBlobSoftLimitBeforeMerge) {
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  Reopen(options);
+
+  ASSERT_OK(Put("a", "blob"));
+  ASSERT_OK(Flush());
+  // A merge without a base value is finalized after the blob is fetched.
+  ASSERT_OK(Merge("b", "operand"));
+
+  const std::array<Slice, 2> keys = {"a", "b"};
+  std::array<PinnableSlice, 2> values;
+  std::array<Status, 2> statuses;
+  ReadOptions read_opts;
+  read_opts.value_size_soft_limit = 1;
+  db_->MultiGet(read_opts, db_->DefaultColumnFamily(), keys.size(), keys.data(),
+                values.data(), statuses.data());
+
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ("blob", values[0]);
+  ASSERT_EQ(Status::kAborted, statuses[1].code());
+}
+
+TEST_F(DBBlobBasicTest, MultiGetEntityBlobSoftLimitAcrossFiles) {
+  Options options = GetDefaultOptions();
+  options.enable_blob_files = true;
+  options.min_blob_size = 2;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+
+  // The inline value exactly fills the budget. One of the two blobs may
+  // cross the limit, regardless of which blob file is processed first.
+  const std::array<Slice, 3> keys = {"a", "b", "c"};
+  const std::array<Slice, 3> values = {"v", "blob_b", "blob_c"};
+  ASSERT_OK(Put(keys[0], values[0]));
+  ASSERT_OK(Put(keys[1], values[1]));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put(keys[2], values[2]));
+  ASSERT_OK(Flush());
+
+  ReadOptions read_opts;
+  read_opts.value_size_soft_limit = values[0].size();
+  std::array<PinnableWideColumns, 3> results;
+  std::array<Status, 3> statuses;
+  db_->MultiGetEntity(read_opts, db_->DefaultColumnFamily(), keys.size(),
+                      keys.data(), results.data(), statuses.data());
+
+  ASSERT_OK(statuses[0]);
+  size_t found = 0;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (statuses[i].ok()) {
+      const WideColumns expected{{kDefaultWideColumnName, values[i]}};
+      ASSERT_EQ(expected, results[i].columns());
+      ++found;
+    } else {
+      ASSERT_EQ(Status::kAborted, statuses[i].code());
+    }
+  }
+  ASSERT_EQ(2u, found);
 }
 
 TEST_F(DBBlobBasicTest, GetBlobInlinedTTLIndex) {

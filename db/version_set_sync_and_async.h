@@ -626,6 +626,10 @@ DEFINE_SYNC_AND_ASYNC(void, Version::MultiGet)
 
   if (!blob_ctxs.empty()) {
     MultiGetBlob(read_options, keys_with_blobs_range, blob_ctxs);
+    // Apply the soft limit before finalizing any remaining merges.
+    if (s.ok() && range->GetValueSize() > read_options.value_size_soft_limit) {
+      s = Status::Aborted();
+    }
   }
 
   // Process any left over keys
