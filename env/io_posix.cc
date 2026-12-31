@@ -49,7 +49,6 @@
 #include "folly/io/async/EventBase.h"
 #include "folly/io/async/EventBaseManager.h"
 #include "folly/io/async/IoUringBackend.h"
-#include "util/async_read_util.h"
 #endif  // USE_COROUTINES && FOLLY_HAS_LIBURING
 
 #if defined(OS_LINUX) && !defined(F_SET_RW_HINT)
@@ -688,12 +687,7 @@ struct PosixSubmitReadAsyncState final : public folly::IoSqeBase {
   void Complete(IOStatus status) {
     req->status = std::move(status);
     req->result = req->status.ok() ? Slice(req->scratch, total) : Slice();
-    // Lets a coroutine waiting for this read resume directly in this callback.
-    folly::EventBase* const outer_read_event_base =
-        CurrentThreadReadEventBase();
-    CurrentThreadReadEventBase() = event_base.get();
     cb(*req);
-    CurrentThreadReadEventBase() = outer_read_event_base;
     delete this;
   }
 

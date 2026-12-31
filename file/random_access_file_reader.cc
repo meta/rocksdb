@@ -354,11 +354,12 @@ bool RandomAccessFileReader::SubmitReadAsync(
     FSReadRequest& req, const IOOptions& opts,
     std::function<void(FSReadRequest&)> cb, IODebugContext* dbg) {
 #if USE_COROUTINES
-  folly::EventBase* read_event_base = PickReadEventBase(
-      file_system_ == nullptr ? nullptr : file_system_->GetReadExecutor());
+  folly::IOExecutor* read_executor =
+      file_system_ == nullptr ? nullptr : file_system_->GetReadExecutor();
+  folly::EventBase* read_event_base = PickReadEventBase(read_executor);
   if (read_event_base != nullptr) {
     StartAsyncRead(
-        read_event_base,
+        read_executor, read_event_base,
         [](RandomAccessFileReader* reader, FSReadRequest* task_req,
            IOOptions task_opts, std::function<void(FSReadRequest&)> task_cb,
            IODebugContext* task_dbg) -> folly::coro::Task<void> {
