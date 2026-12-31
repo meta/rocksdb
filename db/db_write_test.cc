@@ -1109,6 +1109,41 @@ TEST_P(DBWriteTest, IngestWriteBatchWithIndex) {
   ASSERT_NOK(db_->IngestWriteBatchWithIndex(wo, wbwi2));
 }
 
+TEST_F(DBWriteTestUnparameterized,
+       IngestWriteBatchWithIndexRejectsUserDefinedTimestamps) {
+  Options options = CurrentOptions();
+  Options ts_options = options;
+  ts_options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  CreateColumnFamilies({"ts"}, ts_options);
+  ReopenWithColumnFamilies({"default", "ts"},
+                           std::vector<Options>{options, ts_options});
+
+  WriteOptions wo;
+  wo.disableWAL = true;
+  auto wbwi = std::make_shared<WriteBatchWithIndex>(options.comparator, 0,
+                                                    /*overwrite_key=*/true);
+  ASSERT_OK(wbwi->Put(handles_[0], "key", "value"));
+  wbwi->SetSavePoint();
+  ASSERT_OK(wbwi->Put(handles_[1], "key", "value"));
+
+  // Rejected both before and after the timestamps are assigned.
+  ASSERT_TRUE(db_->IngestWriteBatchWithIndex(wo, wbwi).IsNotSupported());
+  std::string ts;
+  PutFixed64(&ts, 1);
+  ASSERT_OK(wbwi->GetWriteBatch()->UpdateTimestamps(
+      ts, [&](uint32_t cf_id) -> size_t {
+        return cf_id == handles_[1]->GetID() ? ts.size() : 0;
+      }));
+  ASSERT_TRUE(db_->IngestWriteBatchWithIndex(wo, wbwi).IsNotSupported());
+  // No part of the batch was applied.
+  ASSERT_EQ("NOT_FOUND", Get("key"));
+
+  // The batch can be ingested once it has no keys with timestamps.
+  ASSERT_OK(wbwi->RollbackToSavePoint());
+  ASSERT_OK(db_->IngestWriteBatchWithIndex(wo, wbwi));
+  ASSERT_EQ("value", Get("key"));
+}
+
 // With unordered_write, a write group allocates its sequence numbers before its
 // WAL write and moves LastSequence() only when it succeeds, so a failed WAL
 // write leaves LastSequence() behind LastAllocatedSequence(). File ingestion

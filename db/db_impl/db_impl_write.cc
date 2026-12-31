@@ -284,6 +284,20 @@ Status DBImpl::IngestWriteBatchWithIndex(
         "IngestWriteBatchWithIndex is not supported with "
         "enable_blob_direct_write");
   }
+  {
+    // Ingestion reads keys from the batch's index, which stores them without
+    // their timestamps.
+    InstrumentedMutexLock lock(&mutex_);
+    for (const auto& [cf_id, stat] : wbwi->GetCFStats()) {
+      const ColumnFamilyData* cfd =
+          versions_->GetColumnFamilySet()->GetColumnFamily(cf_id);
+      if (cfd && cfd->user_comparator()->timestamp_size() > 0) {
+        return Status::NotSupported(
+            "IngestWriteBatchWithIndex is not supported with user-defined "
+            "timestamps");
+      }
+    }
+  }
   Status s;
   if (write_options.protection_bytes_per_key > 0) {
     s = WriteBatchInternal::UpdateProtectionInfo(

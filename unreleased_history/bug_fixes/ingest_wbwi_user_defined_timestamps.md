@@ -1,0 +1,1 @@
+`DB::IngestWriteBatchWithIndex()` now returns `Status::NotSupported` for a batch that updates a column family with user-defined timestamps. Before, it returned OK but stored the keys without their timestamps, so the new values could not be read.
