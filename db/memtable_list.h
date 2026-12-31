@@ -361,6 +361,22 @@ class MemTableList {
   // flushing.
   bool IsFlushPendingOrRunning() const;
 
+  // Returns true if every immutable memtable is the output of a MemPurge that
+  // no flush job has picked and no pending atomic flush covers, including when
+  // there is none. A pending atomic flush, which
+  // FlushOptions::force_atomic_flush also requests without
+  // DBOptions::atomic_flush, covers the memtables that AssignAtomicFlushSeq()
+  // marked for it.
+  bool HoldsOnlyFreeMemPurgeOutputs() const {
+    for (ReadOnlyMemTable* m : current_->memlist_) {
+      if (m->flush_in_progress_ || !m->IsMemPurgeOutput() ||
+          m->atomic_flush_seqno_ != kMaxSequenceNumber) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   // Returns the earliest memtables that needs to be flushed. The returned
   // memtables are guaranteed to be in the ascending order of created time. They
   // can include memtables whose flush completed but could not be installed,
@@ -472,6 +488,7 @@ class MemTableList {
   // memtables.
   void FlushRequested() {
     flush_requested_ = true;
+    ++num_flush_requests_;
     // If there are some memtables stored in imm() that don't trigger
     // flush (eg: mempurge output memtable), then update imm_flush_needed.
     // Note: if race condition and imm_flush_needed is set to true
@@ -484,6 +501,16 @@ class MemTableList {
   }
 
   bool HasFlushRequested() { return flush_requested_; }
+
+  // The number of FlushRequested() calls so far. Unlike HasFlushRequested(),
+  // it does not go back when a flush job picks the memtables, even when it
+  // picks none.
+  uint64_t NumFlushRequests() const { return num_flush_requests_; }
+
+  // True while a thread in TryInstallMemtableFlushResults() commits flush
+  // results. It may have released the db mutex, and it also commits the
+  // results that other threads complete meanwhile.
+  bool IsCommitInProgress() const { return commit_in_progress_; }
 
   // Returns true if a trim history should be scheduled and the caller should
   // be the one to schedule it
@@ -639,6 +666,8 @@ class MemTableList {
 
   // Cached value of current_->HasHistory().
   std::atomic<bool> current_has_history_;
+
+  uint64_t num_flush_requests_ = 0;
 
   // The current memory usage.
   size_t current_memory_usage_;

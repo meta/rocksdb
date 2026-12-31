@@ -386,7 +386,6 @@ SequenceNumber MemTableListVersion::GetEarliestSequenceNumber(
 
 SequenceNumber MemTableListVersion::GetFirstSequenceNumber() const {
   SequenceNumber min_first_seqno = kMaxSequenceNumber;
-  // The first memtable in the list might not be the oldest one with mempurge
   for (const auto& m : memlist_) {
     min_first_seqno = std::min(m->GetFirstSequenceNumber(), min_first_seqno);
   }
@@ -508,8 +507,6 @@ void MemTableList::PickMemtablesToFlush(uint64_t max_memtable_id,
   // at the FRONT of the memlist (memlist.push_front(mem)). Therefore, by
   // iterating through the memlist starting at the end, the vector<MemTable*>
   // ret is filled with memtables already sorted in increasing MemTable ID.
-  // However, when the mempurge feature is activated, new memtables with older
-  // IDs will be added to the memlist.
   ++last_flush_pick_;
   auto it = memlist.rbegin();
   for (; it != memlist.rend(); ++it) {
