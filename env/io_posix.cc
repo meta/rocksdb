@@ -757,18 +757,21 @@ bool PosixRandomAccessFile::SubmitReadAsync(
   }
   assert(req.len == 0 || req.scratch != nullptr);
 
-  // Workers using the default EventBase backend read synchronously.
-  if (!IsCurrentThreadReadIOUringBackendAvailable()) {
+  // Read synchronously unless the thread runs an io_uring EventBase of this
+  // FileSystem in its loop. Threads of another executor run none, and a
+  // stopping read thread past its EventBase's loop would never complete the
+  // read.
+  assert(read_event_base_manager_);
+  folly::EventBase* event_base =
+      IsCurrentThreadReadIOUringBackendAvailable()
+          ? read_event_base_manager_->getExistingEventBase()
+          : nullptr;
+  if (event_base == nullptr || !event_base->inRunningEventBaseThread()) {
     req.status =
         Read(req.offset, req.len, opts, &(req.result), req.scratch, dbg);
     cb(req);
     return false;
   }
-
-  assert(read_event_base_manager_);
-  folly::EventBase* event_base =
-      read_event_base_manager_->getExistingEventBase();
-  assert(event_base != nullptr && event_base->inRunningEventBaseThread());
 
   auto* state = new PosixSubmitReadAsyncState(
       fd_, &req, std::move(cb), event_base,

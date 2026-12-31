@@ -7,6 +7,7 @@
 
 #if defined(USE_COROUTINES)
 #include <cassert>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -19,13 +20,26 @@
 #include "folly/io/async/EventBase.h"
 #include "folly/io/async/Request.h"
 #include "rocksdb/rocksdb_namespace.h"
+#include "test_util/sync_point.h"
 #include "util/defer.h"
 #include "util/mutexlock.h"
 
 namespace ROCKSDB_NAMESPACE {
 
-// A read executor whose EventBase the calling thread runs, and that EventBase,
-// once PickReadEventBase() or StartAsyncRead() finds them. A read that
+// A read executor thread that stops, for example when setNumThreads() lowers
+// the thread count, goes through three stages:
+// 1. It leaves its EventBase loop.
+// 2. The EventBase destructor keeps looping until no keep-alive token is left,
+//    so work added through a token still runs, in the loop.
+// 3. It runs destruction callbacks and leftover queued work outside the loop.
+//    That work can start reads. They must not use the EventBase, whose loop
+//    would never complete them, and a token taken then does not delay the
+//    destruction.
+//
+// The read executor whose EventBase the calling thread runs, and that
+// EventBase, once PickReadEventBase() or StartAsyncRead() finds them.
+// Otherwise the read executor that the thread last picked from, with a null
+// EventBase: the thread runs none of that executor's EventBases. A read that
 // completes on this thread resumes the waiting coroutine directly when its
 // executor is this EventBase. This relies on two FileSystem::GetReadExecutor()
 // rules: each executor thread keeps running the same EventBase until it exits,
@@ -40,22 +54,52 @@ inline OwnReadEventBase& CurrentThreadOwnReadEventBase() {
   return own;
 }
 
-// Returns the EventBase of `read_executor` to run a coroutine read on, or
-// nullptr without an executor: the calling thread's own EventBase when it is
-// a thread of `read_executor`, otherwise the one getEventBase() picks. Once a
-// thread finds its own EventBase, later calls skip getEventBase(), which takes
-// the executor's lock.
-inline folly::EventBase* PickReadEventBase(folly::IOExecutor* read_executor) {
+// Returns a keep-alive token for an EventBase of `read_executor` that a
+// coroutine read can run or submit its file reads on, or an empty token without
+// one: the calling thread's own EventBase when it is a thread of
+// `read_executor`, otherwise one the executor picks. A thread the executor
+// stops runs the work added through the token before it destroys the EventBase
+// (stage 2 above). The token is empty when the executor has no threads, and on
+// a thread past the loop of the EventBase it recorded as its own (stage 3).
+// Records the pick as the thread's own unless the thread already recorded its
+// own EventBase of another executor.
+inline folly::Executor::KeepAlive<folly::EventBase> PickReadEventBase(
+    folly::IOExecutor* read_executor) {
   if (read_executor == nullptr) {
-    return nullptr;
+    return {};
   }
   OwnReadEventBase& own = CurrentThreadOwnReadEventBase();
-  if (own.executor == read_executor) {
-    return own.event_base;
+  if (own.executor == read_executor && own.event_base != nullptr) {
+    // Past the loop (stage 3), the destructor would not wait for a token taken
+    // now.
+    if (!own.event_base->inRunningEventBaseThread()) {
+      return {};
+    }
+    return folly::getKeepAliveToken(own.event_base);
   }
-  folly::EventBase* event_base = read_executor->getEventBase();
-  if (event_base != nullptr && event_base->inRunningEventBaseThread()) {
-    own = {read_executor, event_base};
+  // getEventBaseKeepAlive() takes the token together with the pick, so the
+  // EventBase cannot be destroyed in between. Public builds can pin a folly
+  // without it, where the token is taken after getEventBase() returns.
+  auto pick =
+      [](auto* executor) -> folly::Executor::KeepAlive<folly::EventBase> {
+    if constexpr (requires { executor->getEventBaseKeepAlive(); }) {
+      return executor->getEventBaseKeepAlive();
+    } else {
+      return folly::getKeepAliveToken(executor->getEventBase());
+    }
+  };
+  folly::Executor::KeepAlive<folly::EventBase> event_base;
+  // folly::IOThreadPoolExecutor throws when it has no threads, for example
+  // after the application sets its thread count to 0.
+  try {
+    event_base = pick(read_executor);
+  } catch (const std::exception&) {
+    return {};
+  }
+  if (event_base && event_base->inRunningEventBaseThread()) {
+    own = {read_executor, event_base.get()};
+  } else if (event_base && own.event_base == nullptr) {
+    own = {read_executor, nullptr};
   }
   return event_base;
 }
@@ -63,20 +107,21 @@ inline folly::EventBase* PickReadEventBase(folly::IOExecutor* read_executor) {
 // Starts `task` on `event_base` of `read_executor`, inline when the call runs
 // in its loop. The thread running that loop records `event_base` as its own,
 // so reads that complete there resume `task` directly.
-inline void StartAsyncRead(folly::IOExecutor* read_executor,
-                           folly::EventBase* event_base,
-                           folly::coro::Task<void> task) {
-  auto start = [read_executor, event_base,
+inline void StartAsyncRead(
+    folly::IOExecutor* read_executor,
+    folly::Executor::KeepAlive<folly::EventBase> event_base,
+    folly::coro::Task<void> task) {
+  folly::EventBase* const event_base_ptr = event_base.get();
+  auto start = [read_executor, event_base_ptr,
                 task_with_executor = folly::coro::co_withExecutor(
-                    folly::Executor::getKeepAliveToken(event_base),
-                    std::move(task))]() mutable {
-    CurrentThreadOwnReadEventBase() = {read_executor, event_base};
+                    std::move(event_base), std::move(task))]() mutable {
+    CurrentThreadOwnReadEventBase() = {read_executor, event_base_ptr};
     std::move(task_with_executor).startInlineUnsafe([](auto&&) {});
   };
-  if (event_base->inRunningEventBaseThread()) {
+  if (event_base_ptr->inRunningEventBaseThread()) {
     start();
   } else {
-    event_base->runInEventBaseThread(std::move(start));
+    event_base_ptr->runInEventBaseThread(std::move(start));
   }
 }
 
@@ -113,10 +158,18 @@ inline void StartAsyncRead(folly::IOExecutor* read_executor,
 //   batch, worker W2: RunReadySteps()
 //     resumes the read, which finishes
 //   RunRead() returns the result
+//
+// Each step that defers file reads picks a read EventBase for them, and
+// RunStep() moves the step's token for it into the work it posts there. A
+// read thread that stops (see OwnReadEventBase) then waits only until that
+// work has submitted the file reads, not for this read's later steps, which
+// need the caller's executor. Waiting for those could deadlock a caller that
+// shrinks the read executor. The default FileSystem's file reads keep their
+// EventBase alive until they complete.
 class CallerExecutorRead final : public folly::Executor {
  public:
-  explicit CallerExecutorRead(folly::EventBase* read_event_base)
-      : read_event_base_(read_event_base) {}
+  explicit CallerExecutorRead(folly::IOExecutor* read_executor)
+      : read_executor_(read_executor) {}
 
   // The read whose step the calling thread runs, or nullptr.
   static CallerExecutorRead*& Current() {
@@ -124,7 +177,18 @@ class CallerExecutorRead final : public folly::Executor {
     return read;
   }
 
-  folly::EventBase* read_event_base() const { return read_event_base_; }
+  // The EventBase that the current step submits its file reads on, picked on
+  // the first call in the step, or nullptr when the read executor offers none.
+  // Called only in a step.
+  folly::EventBase* ReadEventBase() {
+    if (!picked_) {
+      picked_ = true;
+      read_event_base_ = PickReadEventBase(read_executor_);
+      TEST_SYNC_POINT_CALLBACK("CallerExecutorRead::ReadEventBase:Picked",
+                               read_event_base_.get());
+    }
+    return read_event_base_.get();
+  }
 
   bool finished() const { return finished_; }
   void Finish() { finished_ = true; }
@@ -138,13 +202,10 @@ class CallerExecutorRead final : public folly::Executor {
       SaveAndRestore<CallerExecutorRead*> current(&Current(), this);
       step();
     }
-    if (!finished_) {
-      SubmitDeferred();
-    } else {
-      // Only this read's own file reads defer, and the read cannot finish
-      // while one of them waits to be submitted.
-      assert(deferred_submits_.empty());
-    }
+    // Only this read's own file reads defer, and the read cannot finish while
+    // one of them waits to be submitted.
+    assert(!finished_ || deferred_submits_.empty());
+    SubmitDeferred();
   }
 
   // Submit all the file reads of one step together on the read EventBase.
@@ -191,22 +252,30 @@ class CallerExecutorRead final : public folly::Executor {
   }
 
  private:
+  // Posts the step's deferred file reads with the token for their EventBase,
+  // which the posted work holds until it has submitted them.
   void SubmitDeferred() {
-    if (deferred_submits_.size() == 1) {
-      read_event_base_->runInEventBaseThread(
-          std::move(deferred_submits_.front()));
-    } else if (!deferred_submits_.empty()) {
-      read_event_base_->runInEventBaseThread(
-          [submits = std::move(deferred_submits_)]() mutable {
-            for (folly::Func& submit : submits) {
-              submit();
-            }
-          });
+    picked_ = false;
+    folly::Executor::KeepAlive<folly::EventBase> event_base =
+        std::move(read_event_base_);
+    if (deferred_submits_.empty()) {
+      return;
     }
+    folly::EventBase* const event_base_ptr = event_base.get();
+    event_base_ptr->runInEventBaseThread(
+        [event_base = std::move(event_base),
+         submits = std::move(deferred_submits_)]() mutable {
+          for (folly::Func& submit : submits) {
+            submit();
+          }
+        });
     deferred_submits_.clear();
   }
 
-  folly::EventBase* const read_event_base_;
+  folly::IOExecutor* const read_executor_;
+  // Set by the first ReadEventBase() call in a step. Used only in steps.
+  folly::Executor::KeepAlive<folly::EventBase> read_event_base_;
+  bool picked_ = false;
   bool finished_ = false;
   SpinMutex mutex_{};
   std::vector<folly::Func> steps_;

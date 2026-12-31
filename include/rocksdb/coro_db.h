@@ -46,7 +46,7 @@ class SstFileReader;
 // work on the same thread waits until the awaiting coroutine yields.
 // * On an EventBase of the read executor, it starts inline on that EventBase.
 //   The read executor itself counts as any other executor. To start inline,
-//   await on an EventBase from its getEventBase().
+//   await on an EventBase from its getEventBaseKeepAlive().
 // * On any other executor, it starts on the awaiting thread and can resume
 //   on another thread of that executor after a suspension. A MultiGet can
 //   submit several file reads together on a read EventBase. Their I/O can

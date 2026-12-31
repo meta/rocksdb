@@ -496,7 +496,7 @@ TEST_F(RandomAccessFileReaderTest, CoroutineReadCompletedOnItsEventBase) {
     resumed_in_callback = loop_completion_file_ptr->in_callback;
     done.post();
   };
-  StartAsyncRead(&executor, event_base, read());
+  StartAsyncRead(&executor, folly::getKeepAliveToken(event_base), read());
   done.wait();
   // The callback can still be running on the EventBase.
   event_base->runInEventBaseThreadAndWait([] {});

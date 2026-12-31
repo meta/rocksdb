@@ -41,9 +41,11 @@ namespace ROCKSDB_NAMESPACE {
 //    coroutine's executor (CurrentThreadOwnReadEventBase()), without a trip
 //    through the EventBase loop, and otherwise through that executor.
 //    SubmitReadAsync() lets its callback run the rest of the query.
-// In a CallerExecutorRead, a thread that does not run its read EventBase
-// leaves the submission to the CallerExecutorRead, which submits on that
-// EventBase when the step ends.
+// In a CallerExecutorRead, a thread that does not run the step's read
+// EventBase leaves the submission to the CallerExecutorRead, which submits on
+// that EventBase when the step ends. Without a read EventBase, the thread
+// submits the reads itself, and the default FileSystem reads synchronously, as
+// it does on any thread that runs none of its EventBases in their loop.
 // It must be awaited in a folly::coro::Task, whose co_await supplies the
 // executor through viaIfAsync() and the async stack frame through
 // co_withAsyncStack.
@@ -111,9 +113,13 @@ class SubmitMultiReadAsync {
     // Only this read's own steps defer. A step can start another read, such as
     // a DB::GetAsync() from a hook, which submits its own file reads.
     CallerExecutorRead* caller_executor_read = CallerExecutorRead::Current();
-    if (caller_executor_read != nullptr &&
-        executor_.get() == caller_executor_read &&
-        !caller_executor_read->read_event_base()->inRunningEventBaseThread()) {
+    folly::EventBase* read_event_base =
+        caller_executor_read != nullptr &&
+                executor_.get() == caller_executor_read
+            ? caller_executor_read->ReadEventBase()
+            : nullptr;
+    if (read_event_base != nullptr &&
+        !read_event_base->inRunningEventBaseThread()) {
       // The default FileSystem submits reads only on a read EventBase. The
       // coroutine resumes in a later step of the read.
       caller_executor_read->DeferSubmit([this] {
