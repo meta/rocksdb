@@ -1,0 +1,1 @@
+Fixed `DBWithTTL` reads of values written from 2038-01-19T03:14:08Z on: `Get` and `MultiGet` returned `Corruption: Error: Timestamp < ttl feature release time!` and `KeyMayExist` returned false, because the stored 32-bit timestamp was read back as signed. The on-disk format does not change.
