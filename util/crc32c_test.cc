@@ -9,6 +9,7 @@
 #include "util/crc32c.h"
 
 #include <cstring>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "test_util/testharness.h"
@@ -117,6 +118,66 @@ TEST(CRC, Values) { ASSERT_NE(Value("a", 1), Value("foo", 3)); }
 
 TEST(CRC, Extend) {
   ASSERT_EQ(Value("hello world", 11), Extend(Value("hello ", 6), "world", 5));
+}
+
+namespace {
+uint32_t ReferenceCrc32c(uint32_t init, const char* data, size_t n) {
+  constexpr uint32_t kCastagnoliPoly = 0x82f63b78u;
+  uint32_t crc = init ^ 0xffffffffu;
+  for (size_t i = 0; i < n; ++i) {
+    crc ^= static_cast<uint8_t>(data[i]);
+    for (int bit = 0; bit < 8; ++bit) {
+      crc = (crc & 1u) ? ((crc >> 1) ^ kCastagnoliPoly) : (crc >> 1);
+    }
+  }
+  return crc ^ 0xffffffffu;
+}
+}  // namespace
+
+TEST(CRC, ExtendLengthsAndAlignments) {
+  const size_t kMaxLen = 16384;
+  std::vector<char> data(kMaxLen + 64);
+  for (size_t i = 0; i < data.size(); ++i) {
+    data[i] = static_cast<char>((i * 131u + 17u) ^ (i >> 3));
+  }
+
+  // Sweep every length through two 256-byte folding strides plus larger
+  // chunk/threshold boundaries across unaligned offsets 0..63.
+  std::vector<size_t> lengths;
+  for (size_t n = 0; n <= 520; ++n) {
+    lengths.push_back(n);
+  }
+  const size_t extra[] = {575,  576,  577,  767,  768,  769,  1023, 1024,
+                          1025, 2047, 2048, 2049, 3071, 3072, 3073, 4095,
+                          4096, 4097, 8191, 8192, 8193, 16384};
+  for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); ++i) {
+    lengths.push_back(extra[i]);
+  }
+
+  for (size_t i = 0; i < lengths.size(); ++i) {
+    const size_t len = lengths[i];
+    const size_t offset = len & 63u;
+    const uint32_t init =
+        static_cast<uint32_t>((len * 0x9e3779b1u) ^ 0xa5a55a5au);
+    const char* ptr = data.data() + offset;
+    const uint32_t expected = ReferenceCrc32c(init, ptr, len);
+    ASSERT_EQ(expected, Extend(init, ptr, len))
+        << "len=" << len << " offset=" << offset;
+    ASSERT_EQ(ReferenceCrc32c(0, ptr, len), Value(ptr, len))
+        << "len=" << len << " offset=" << offset;
+  }
+
+  // Verify incremental Extend stitching across fold and tail thresholds.
+  const size_t splits[] = {0, 1, 7, 8, 63, 64, 127, 128, 255, 256, 511, 512};
+  const size_t total = 1031;
+  const uint32_t full = Value(data.data() + 17, total);
+  ASSERT_EQ(ReferenceCrc32c(0, data.data() + 17, total), full);
+  for (size_t i = 0; i < sizeof(splits) / sizeof(splits[0]); ++i) {
+    const size_t split = splits[i];
+    const uint32_t part = Value(data.data() + 17, split);
+    ASSERT_EQ(full, Extend(part, data.data() + 17 + split, total - split))
+        << "split=" << split;
+  }
 }
 
 TEST(CRC, Mask) {
