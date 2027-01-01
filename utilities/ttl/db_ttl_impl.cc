@@ -15,6 +15,7 @@
 #include "db/db_impl/db_impl_metadata.h"
 #include "db/write_batch_internal.h"
 #include "logging/logging.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/env.h"
 #include "rocksdb/iterator.h"
@@ -28,6 +29,15 @@
 namespace ROCKSDB_NAMESPACE {
 
 namespace {
+
+Status CheckTimestampSupport(const ColumnFamilyOptions& options) {
+  if (options.comparator != nullptr &&
+      options.comparator->timestamp_size() != 0) {
+    return Status::NotSupported(
+        "DBWithTTL does not support user-defined timestamps");
+  }
+  return Status::OK();
+}
 
 Status CheckAndStripTimestamp(PinnableSlice* value) {
   Status status = DBWithTTLImpl::SanityCheckTimestamp(*value);
@@ -414,6 +424,17 @@ Status DBWithTTL::Open(
         "ttls size has to be the same as number of column families");
   }
 
+  for (const auto& column_family : column_families) {
+    Status s = CheckTimestampSupport(column_family.options);
+    if (!s.ok()) {
+      *dbptr = nullptr;
+      if (handles != nullptr) {
+        handles->clear();
+      }
+      return s;
+    }
+  }
+
   SystemClock* clock = (db_options.env == nullptr)
                            ? SystemClock::Default().get()
                            : db_options.env->GetSystemClock().get();
@@ -444,6 +465,13 @@ Status DBWithTTL::Open(
 Status DBWithTTLImpl::CreateColumnFamilyWithTtl(
     const ColumnFamilyOptions& options, const std::string& column_family_name,
     ColumnFamilyHandle** handle, int ttl) {
+  Status s = CheckTimestampSupport(options);
+  if (!s.ok()) {
+    if (handle != nullptr) {
+      *handle = nullptr;
+    }
+    return s;
+  }
   RegisterTtlClasses();
   ColumnFamilyOptions sanitized_options = options;
   DBWithTTLImpl::SanitizeOptions(ttl, &sanitized_options,
@@ -457,6 +485,58 @@ Status DBWithTTLImpl::CreateColumnFamily(const ColumnFamilyOptions& options,
                                          const std::string& column_family_name,
                                          ColumnFamilyHandle** handle) {
   return CreateColumnFamilyWithTtl(options, column_family_name, handle, 0);
+}
+
+Status DBWithTTLImpl::CreateColumnFamilies(
+    const ColumnFamilyOptions& options,
+    const std::vector<std::string>& column_family_names,
+    std::vector<ColumnFamilyHandle*>* handles) {
+  Status s = CheckTimestampSupport(options);
+  if (!s.ok()) {
+    assert(handles != nullptr);
+    handles->clear();
+    return s;
+  }
+  return db_->CreateColumnFamilies(options, column_family_names, handles);
+}
+
+Status DBWithTTLImpl::CreateColumnFamilies(
+    const std::vector<ColumnFamilyDescriptor>& column_families,
+    std::vector<ColumnFamilyHandle*>* handles) {
+  for (const auto& column_family : column_families) {
+    Status s = CheckTimestampSupport(column_family.options);
+    if (!s.ok()) {
+      assert(handles != nullptr);
+      handles->clear();
+      return s;
+    }
+  }
+  return db_->CreateColumnFamilies(column_families, handles);
+}
+
+Status DBWithTTLImpl::CreateColumnFamilyWithImport(
+    const ColumnFamilyOptions& options, const std::string& column_family_name,
+    const ImportColumnFamilyOptions& import_options,
+    const ExportImportFilesMetaData& metadata, ColumnFamilyHandle** handle) {
+  Status s = CheckTimestampSupport(options);
+  if (!s.ok()) {
+    return s;
+  }
+  return db_->CreateColumnFamilyWithImport(options, column_family_name,
+                                           import_options, metadata, handle);
+}
+
+Status DBWithTTLImpl::CreateColumnFamilyWithImport(
+    const ColumnFamilyOptions& options, const std::string& column_family_name,
+    const ImportColumnFamilyOptions& import_options,
+    const std::vector<const ExportImportFilesMetaData*>& metadatas,
+    ColumnFamilyHandle** handle) {
+  Status s = CheckTimestampSupport(options);
+  if (!s.ok()) {
+    return s;
+  }
+  return db_->CreateColumnFamilyWithImport(options, column_family_name,
+                                           import_options, metadatas, handle);
 }
 
 // Appends the current timestamp to the string.

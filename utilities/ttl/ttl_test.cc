@@ -19,6 +19,7 @@
 #include "db/db_impl/db_impl.h"
 #include "rocksdb/cleanable.h"
 #include "rocksdb/compaction_filter.h"
+#include "rocksdb/comparator.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
@@ -34,6 +35,7 @@
 #include "rocksdb/utilities/object_registry.h"
 #include "rocksdb/write_batch.h"
 #include "test_util/testharness.h"
+#include "test_util/testutil.h"
 #include "util/string_util.h"
 #include "utilities/merge_operators/bytesxor.h"
 #include "utilities/ttl/db_ttl_impl.h"
@@ -813,6 +815,164 @@ TEST_F(TtlTest, NewIteratorsStripTimestamps) {
       &iterators);
 
   delete second_cf;
+}
+
+TEST_F(TtlTest, RejectTimestampComparatorOnOpen) {
+  options_.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  ASSERT_EQ(Status::kNotSupported,
+            DBWithTTL::Open(options_, dbname_, &db_ttl_).code());
+  ASSERT_EQ(nullptr, db_ttl_);
+}
+
+TEST_F(TtlTest, RejectTimestampComparatorOnReadOnlyOpen) {
+  options_.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  {
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DB::Open(options_, dbname_, &db));
+  }
+  ASSERT_EQ(Status::kNotSupported,
+            DBWithTTL::Open(options_, dbname_, &db_ttl_, 0, true).code());
+  ASSERT_EQ(nullptr, db_ttl_);
+}
+
+TEST_F(TtlTest, RejectTimestampComparatorOnColumnFamilyOpen) {
+  ColumnFamilyOptions ts_options(options_);
+  ts_options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  std::vector<ColumnFamilyDescriptor> descriptors = {
+      {kDefaultColumnFamilyName, options_}, {"timestamped", ts_options}};
+  std::vector<ColumnFamilyHandle*> handles;
+  ASSERT_EQ(Status::kNotSupported,
+            DBWithTTL::Open(options_, dbname_, descriptors, &handles, &db_ttl_,
+                            {0, 0})
+                .code());
+  ASSERT_EQ(nullptr, db_ttl_);
+  ASSERT_TRUE(handles.empty());
+}
+
+TEST_F(TtlTest, RejectTimestampComparatorOnColumnFamilyCreation) {
+  OpenTtl();
+  DB* db = db_ttl_;
+  ColumnFamilyOptions ts_options(options_);
+  ts_options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  ColumnFamilyHandle* handle = nullptr;
+  ASSERT_EQ(Status::kNotSupported,
+            db->CreateColumnFamily(ts_options, "single", &handle).code());
+  ASSERT_EQ(nullptr, handle);
+  ASSERT_EQ(
+      Status::kNotSupported,
+      db_ttl_->CreateColumnFamilyWithTtl(ts_options, "with_ttl", &handle, 10)
+          .code());
+  ASSERT_EQ(nullptr, handle);
+
+  std::vector<ColumnFamilyHandle*> handles;
+  ASSERT_EQ(Status::kNotSupported,
+            db->CreateColumnFamilies(ts_options, {"batch"}, &handles).code());
+  ASSERT_TRUE(handles.empty());
+  ASSERT_EQ(
+      Status::kNotSupported,
+      db->CreateColumnFamilies(
+            {{"ordinary", options_}, {"timestamped", ts_options}}, &handles)
+          .code());
+  ASSERT_TRUE(handles.empty());
+
+  ExportImportFilesMetaData metadata;
+  metadata.db_comparator_name = ts_options.comparator->Name();
+  ASSERT_EQ(Status::kNotSupported,
+            db->CreateColumnFamilyWithImport(ts_options, "import_single", {},
+                                             metadata, &handle)
+                .code());
+  ASSERT_EQ(nullptr, handle);
+  const std::vector<const ExportImportFilesMetaData*> metadatas{&metadata};
+  ASSERT_EQ(Status::kNotSupported,
+            db->CreateColumnFamilyWithImport(ts_options, "import_multiple", {},
+                                             metadatas, &handle)
+                .code());
+  ASSERT_EQ(nullptr, handle);
+
+  std::vector<std::string> names;
+  ASSERT_OK(DB::ListColumnFamilies(options_, dbname_, &names));
+  ASSERT_EQ(std::vector<std::string>{kDefaultColumnFamilyName}, names);
+
+  ASSERT_OK(db->CreateColumnFamilies(options_, {"ordinary_batch"}, &handles));
+  for (auto* cf : handles) {
+    ASSERT_OK(db->DestroyColumnFamilyHandle(cf));
+  }
+  handles.clear();
+  ASSERT_OK(
+      db->CreateColumnFamilies({{"ordinary_descriptor", options_}}, &handles));
+  for (auto* cf : handles) {
+    ASSERT_OK(db->DestroyColumnFamilyHandle(cf));
+  }
+  metadata.db_comparator_name = options_.comparator->Name();
+  ASSERT_EQ(Status::kInvalidArgument,
+            db->CreateColumnFamilyWithImport(options_, "ordinary_import", {},
+                                             metadata, &handle)
+                .code());
+  ASSERT_EQ(nullptr, handle);
+  ASSERT_EQ(Status::kInvalidArgument,
+            db->CreateColumnFamilyWithImport(options_, "ordinary_imports", {},
+                                             metadatas, &handle)
+                .code());
+  ASSERT_EQ(nullptr, handle);
+  ASSERT_OK(db->Put(WriteOptions(), "key", "value"));
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "key", &value));
+  ASSERT_EQ("value", value);
+}
+
+TEST_F(TtlTest, RejectTimestampComparatorClearsColumnFamilyHandles) {
+  OpenTtl();
+  DB* db = db_ttl_;
+  std::vector<ColumnFamilyHandle*> handles;
+  ASSERT_OK(db->CreateColumnFamilies(options_, {"existing"}, &handles));
+  ASSERT_EQ(1U, handles.size());
+  std::unique_ptr<ColumnFamilyHandle> existing(handles.front());
+
+  ColumnFamilyOptions ts_options(options_);
+  ts_options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  ColumnFamilyHandle* handle = existing.get();
+  ASSERT_EQ(Status::kNotSupported,
+            db->CreateColumnFamily(ts_options, "single", &handle).code());
+  EXPECT_EQ(nullptr, handle);
+  handle = existing.get();
+  ASSERT_EQ(
+      Status::kNotSupported,
+      db_ttl_->CreateColumnFamilyWithTtl(ts_options, "with_ttl", &handle, 10)
+          .code());
+  EXPECT_EQ(nullptr, handle);
+
+  ASSERT_EQ(
+      Status::kNotSupported,
+      db->CreateColumnFamilies(ts_options, {"timestamped"}, &handles).code());
+  EXPECT_TRUE(handles.empty());
+
+  handles.assign(1, existing.get());
+  ASSERT_EQ(
+      Status::kNotSupported,
+      db->CreateColumnFamilies(
+            {{"ordinary", options_}, {"timestamped", ts_options}}, &handles)
+          .code());
+  EXPECT_TRUE(handles.empty());
+
+  handles.assign(1, existing.get());
+  DBWithTTL* rejected_db = db_ttl_;
+  ASSERT_EQ(Status::kNotSupported,
+            DBWithTTL::Open(options_, dbname_,
+                            {{kDefaultColumnFamilyName, options_},
+                             {"timestamped", ts_options}},
+                            &handles, &rejected_db, {0, 0})
+                .code());
+  EXPECT_EQ(nullptr, rejected_db);
+  EXPECT_TRUE(handles.empty());
+
+  std::vector<std::string> names;
+  ASSERT_OK(DB::ListColumnFamilies(options_, dbname_, &names));
+  ASSERT_EQ(2U, names.size());
+  ASSERT_EQ("existing", existing->GetName());
+  ASSERT_OK(db->Put(WriteOptions(), existing.get(), "key", "value"));
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), existing.get(), "key", &value));
+  ASSERT_EQ("value", value);
 }
 
 TEST_F(TtlTest, TtlFiftenYears) {
