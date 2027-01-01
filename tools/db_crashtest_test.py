@@ -1185,6 +1185,41 @@ class DBCrashTestTest(unittest.TestCase):
         self.assertEqual(1, finalized["disable_wal"])
         self.assertEqual(0, finalized["test_batches_snapshots"])
 
+    def test_finalize_best_efforts_recovery_applies_disable_wal_rules(self):
+        db_crashtest = self.load_db_crashtest()
+        for name, profile in (
+            # --best_efforts_recovery=1 on its own.
+            ("flag", {"best_efforts_recovery": 1}),
+            # --test_best_efforts_recovery with an explicit --disable_wal=0.
+            ("preset", db_crashtest.best_efforts_recovery_params),
+        ):
+            with self.subTest(profile=name):
+                base = dict(db_crashtest.default_params)
+                base.update(profile)
+                finalized = db_crashtest.finalize_and_sanitize(
+                    self.build_params(
+                        base,
+                        {
+                            "atomic_flush": 0,
+                            "disable_wal": 0,
+                            "enable_pipelined_write": 1,
+                            "ingest_external_file_one_in": 1000,
+                            "inplace_update_support": 0,
+                            "manual_wal_flush_one_in": 1000,
+                            "reopen": 20,
+                            "use_txn": 0,
+                        },
+                    )
+                )
+
+                self.assertEqual(1, finalized["disable_wal"])
+                # db_stress rejects disable_wal=1 with reopen > 0.
+                self.assertEqual(0, finalized["reopen"])
+                self.assertEqual(1, finalized["atomic_flush"])
+                self.assertEqual(0, finalized["enable_pipelined_write"])
+                self.assertEqual(0, finalized["ingest_external_file_one_in"])
+                self.assertEqual(0, finalized["manual_wal_flush_one_in"])
+
     def test_atomic_flush_is_random_with_wal_enabled(self):
         db_crashtest = self.load_db_crashtest()
         for name, profile in (
