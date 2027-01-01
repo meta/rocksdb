@@ -142,6 +142,21 @@ class PessimisticTransaction : public TransactionBaseImpl {
                      ColumnFamilyHandle* column_family = nullptr) override;
 
  protected:
+  // PrepareWritesBatch() returns true if Prepare() will write the batch as a
+  // prepare. CommitWritesBatch() returns true if Commit() will write the batch
+  // as a commit without prepare. The subclasses check entity merge operands
+  // only in these cases. So the other errors of Prepare() and Commit() come
+  // first: no name, expired, wrong state, not prepared, or a non-empty
+  // commit-time batch.
+  bool PrepareWritesBatch() const {
+    return !name_.empty() && !IsExpired() && txn_state_ == STARTED;
+  }
+  bool CommitWritesBatch() {
+    return !IsExpired() && txn_state_ == STARTED &&
+           (expiration_time_ > 0 || skip_prepare_) &&
+           WriteBatchInternal::Count(GetCommitTimeWriteBatch()) == 0;
+  }
+
   virtual Status PrepareInternal() = 0;
 
   virtual Status CommitWithoutPrepareInternal() = 0;
@@ -258,6 +273,17 @@ class WriteCommittedTxn : public PessimisticTransaction {
 
   ~WriteCommittedTxn() override {}
 
+  // An entity merge operand written directly to the batch
+  // (GetWriteBatch()->GetWriteBatch()) is not checked when it is added. These
+  // run CheckMergeEntityBatch() before the transaction state changes, so a
+  // failed Prepare() or commit without prepare leaves the transaction in
+  // STARTED, and Rollback() still works. Commit() of a prepared transaction
+  // is not checked here. The write path checks its batch again (see
+  // MergeEntityCheckCallback in db_impl_write.cc). This also covers a prepared
+  // transaction that was recovered after a reopen.
+  Status Prepare() override;
+  Status Commit() override;
+
   using TransactionBaseImpl::GetForUpdate;
   Status GetForUpdate(const ReadOptions& read_options,
                       ColumnFamilyHandle* column_family, const Slice& key,
@@ -339,6 +365,16 @@ class WriteCommittedTxn : public PessimisticTransaction {
   TxnTimestamp GetCommitTimestamp() const override { return commit_timestamp_; }
 
  private:
+  // Checks the entity merge operands of the batch. Prepare() and Commit() call
+  // it before the transaction state changes. Returns:
+  // - NotSupported if the batch also has a key in a column family with
+  //   user-defined timestamps, because the commit timestamp cannot be set on
+  //   entity operands.
+  // - Otherwise, the result of the merge operator check of the write path
+  //   (DBImpl::CheckMergeEntityColumnFamilies(), which takes the DB mutex).
+  // The write path still checks the batch before the WAL write.
+  Status CheckMergeEntityBatch();
+
   template <typename TValue>
   Status GetForUpdateImpl(const ReadOptions& read_options,
                           ColumnFamilyHandle* column_family, const Slice& key,

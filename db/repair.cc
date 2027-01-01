@@ -602,6 +602,7 @@ class Repairer {
       t->meta.file_creation_time = props->file_creation_time;
       t->meta.user_defined_timestamps_persisted =
           static_cast<bool>(props->user_defined_timestamps_persisted);
+      t->meta.has_entity_merge_operands = props->num_entity_merge_operands > 0;
     }
     if (status.ok()) {
       uint64_t tail_size = FileMetaData::CalculateTailSize(file_size, *props);

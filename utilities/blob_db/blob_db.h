@@ -131,6 +131,14 @@ class BlobDB : public StackableDB {
     return Status::NotSupported("Not supported operation in blob db.");
   }
 
+  using ROCKSDB_NAMESPACE::StackableDB::MergeEntity;
+  Status MergeEntity(const WriteOptions& /*options*/,
+                     ColumnFamilyHandle* /*column_family*/,
+                     const Slice& /*key*/,
+                     const WideColumns& /*columns*/) override {
+    return Status::NotSupported("Not supported operation in blob db.");
+  }
+
   Status Write(const WriteOptions& opts, WriteBatch* updates) override = 0;
 
   using ROCKSDB_NAMESPACE::StackableDB::NewIterator;

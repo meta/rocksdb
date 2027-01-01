@@ -139,6 +139,18 @@ class WritePreparedTxn : public PessimisticTransaction {
 
   ~WritePreparedTxn() override {}
 
+  // WritePrepared and WriteUnprepared transactions do not support entity
+  // merge operands. They can still reach the batch through a write to the
+  // indexed batch (GetWriteBatch()->MergeEntity()) or to the underlying
+  // WriteBatch. These check the batch before the transaction state changes,
+  // so a failed Prepare() or commit without prepare leaves the transaction in
+  // STARTED, and Rollback() still works. Without this check, the write would
+  // fail after the state change, and Rollback() would fail with
+  // InvalidArgument. Commit() of a prepared transaction is not checked,
+  // because it writes only the commit marker.
+  Status Prepare() override;
+  Status Commit() override;
+
   // To make WAL commit markers visible, the snapshot will be based on the last
   // seq in the WAL that is also published, LastPublishedSequence, as opposed to
   // the last seq in the memtable.

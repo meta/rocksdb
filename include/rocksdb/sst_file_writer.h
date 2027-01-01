@@ -174,6 +174,30 @@ class SstFileWriter {
   // REQUIRES: comparator is *not* timestamp-aware.
   Status Merge(const Slice& user_key, const Slice& value);
 
+  // Add an entity merge operand (key with the wide-column entity defined by
+  // "columns", see DB::MergeEntity()) to the currently opened file. The value
+  // is never stored as an embedded blob. `columns` is a non-owning view, so the
+  // backing storage for each column name and value must remain valid until this
+  // method returns. Ingestion does not check the merge operator of the column
+  // family, as for Merge(). If the column family has no merge operator, reads
+  // that must merge the key fail with InvalidArgument, and a compaction that
+  // must process the operand, automatic or manual, fails with InvalidArgument,
+  // and then all writes can fail until the DB is reopened (not with
+  // paranoid_checks=false). The compaction failure is the same for a Merge()
+  // operand. If its merge operator does not support entity operands, reads fail
+  // with NotSupported, and flush and compaction keep the operands unmerged (the
+  // normal deletion and compaction filter rules still apply). Do not start a
+  // DeleteRange() of the same file at `user_key`. After ingestion, an iterator
+  // that turns around (Next() after SeekForPrev() or Prev()) can skip a live
+  // key or return a deleted key, with status OK. This is a known issue for
+  // PutEntity() too. Every DB that ingests the file must run a release that
+  // supports entity merge operands: an older release (11.17 and older) can
+  // accept the file and then return old values without an error.
+  // REQUIRES: user_key is after any previously added point (Put/Merge/Delete)
+  //           key according to the comparator.
+  // REQUIRES: comparator is *not* timestamp-aware.
+  Status MergeEntity(const Slice& user_key, const WideColumns& columns);
+
   // Add a deletion key to currently opened file
   // REQUIRES: user_key is after any previously added point (Put/Merge/Delete)
   //           key according to the comparator.

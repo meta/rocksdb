@@ -144,10 +144,13 @@ bool WriteBatchWithIndex::Rep::UpdateExistingEntryWithCfId(
     most_recent_entry->has_single_del = true;
   }
   // Some sanity check for using Merge and SD on the same key.
+  const bool is_merge = type == kMergeRecord || type == kMergeEntityRecord;
   if (iter.Entry().type == kSingleDeleteRecord) {
-    assert(type != kMergeRecord);
+    assert(!is_merge);
   }
-  if (type == kMergeRecord) {
+  // A merge operand is added as a new update, so the earlier updates of the
+  // key stay in the index.
+  if (is_merge) {
     assert(iter.Entry().type != kSingleDeleteRecord);
     return false;
   } else {
@@ -284,6 +287,12 @@ Status WriteBatchWithIndex::Rep::ReBuildIndex() {
       case kTypeMerge:
         found++;
         AddOrUpdateIndexWithCfId(column_family_id, key, kMergeRecord,
+                                 last_entry_offset);
+        break;
+      case kTypeColumnFamilyMergeEntity:
+      case kTypeMergeEntity:
+        found++;
+        AddOrUpdateIndexWithCfId(column_family_id, key, kMergeEntityRecord,
                                  last_entry_offset);
         break;
       case kTypeLogData:
@@ -509,6 +518,19 @@ Status WriteBatchWithIndex::Merge(const Slice& key, const Slice& value) {
   auto s = rep->write_batch.Merge(key, value);
   if (s.ok()) {
     rep->AddOrUpdateIndex(key, kMergeRecord, last_entry_offset);
+  }
+  return s;
+}
+
+Status WriteBatchWithIndex::MergeEntity(ColumnFamilyHandle* column_family,
+                                        const Slice& key,
+                                        const WideColumns& columns) {
+  assert(rep);
+  size_t last_entry_offset = rep->write_batch.GetDataSize();
+  const Status s = rep->write_batch.MergeEntity(column_family, key, columns);
+  if (s.ok()) {
+    rep->AddOrUpdateIndex(column_family, key, kMergeEntityRecord,
+                          last_entry_offset);
   }
   return s;
 }

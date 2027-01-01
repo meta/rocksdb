@@ -335,6 +335,11 @@ class TraceAnalyzer : private TraceRecord::Handler,
   Status MergeCF(uint32_t column_family_id, const Slice& key,
                  const Slice& value) override;
 
+  // Counts an entity merge operand as a merge.
+  using WriteBatch::Handler::MergeEntityCF;
+  Status MergeEntityCF(uint32_t column_family_id, const Slice& key,
+                       const Slice& entity) override;
+
   // The following hanlders are not implemented, return Status::OK() to avoid
   // the running time assertion and other irrelevant falures.
   using WriteBatch::Handler::PutBlobIndexCF;

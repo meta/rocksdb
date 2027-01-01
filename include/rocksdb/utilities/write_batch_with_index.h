@@ -47,10 +47,14 @@ enum WriteType {
   kXIDRecord,
   kPutEntityRecord,
   kUnknownRecord,
+  // An entity merge operand (MergeEntity()). WriteEntry::value is the
+  // serialized entity. It is after kUnknownRecord so that the values of the
+  // earlier entries do not change.
+  kMergeEntityRecord,
 };
 
-// An entry for Put, PutEntity, Merge, Delete, or SingleDelete for write
-// batches. Used in WBWIIterator.
+// An entry for Put, PutEntity, Merge, MergeEntity, Delete, or SingleDelete for
+// write batches. Used in WBWIIterator.
 struct WriteEntry {
   WriteType type = kUnknownRecord;
   Slice key;
@@ -102,11 +106,11 @@ class WBWIIterator {
 };
 
 // A WriteBatchWithIndex with a binary searchable index built for all the keys
-// inserted. In Put(), PutEntity(), Merge(), Delete(), or SingleDelete(), the
-// corresponding function of the wrapped WriteBatch will be called. At the same
-// time, indexes will be built. By calling GetWriteBatch(), a user will get the
-// WriteBatch for the data they inserted, which can be used for DB::Write(). A
-// user can call NewIterator() to create an iterator.
+// inserted. In Put(), PutEntity(), Merge(), MergeEntity(), Delete(), or
+// SingleDelete(), the corresponding function of the wrapped WriteBatch will be
+// called. At the same time, indexes will be built. By calling GetWriteBatch(),
+// a user will get the WriteBatch for the data they inserted, which can be used
+// for DB::Write(). A user can call NewIterator() to create an iterator.
 // If there are multiple updates to the same key, the most recent update is
 // ordered first (i.e. the iterator will return the most recent update first).
 class WriteBatchWithIndex : public WriteBatchBase {
@@ -171,6 +175,12 @@ class WriteBatchWithIndex : public WriteBatchBase {
     return Status::NotSupported(
         "Merge does not support user-defined timestamp");
   }
+
+  // Adds an entity merge operand (see WriteBatchBase::MergeEntity()). Like a
+  // Merge, it is added as a new update even when overwrite_key is true.
+  using WriteBatchBase::MergeEntity;
+  Status MergeEntity(ColumnFamilyHandle* column_family, const Slice& key,
+                     const WideColumns& columns) override;
 
   using WriteBatchBase::Delete;
   Status Delete(ColumnFamilyHandle* column_family, const Slice& key) override;

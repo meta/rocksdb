@@ -96,9 +96,10 @@ struct OutputMetadata {
   // read returns NotFound because the key was created after the snapshot.
   //
   // A "later write" is any committed (visible) point operation of type Put,
-  // Delete, Merge, SingleDelete, BlobIndex, DeletionWithTimestamp,
-  // WideColumnEntity, or ValuePreferredSeqno, as well as a covering range
-  // tombstone (DeleteRange) with sequence number greater than the snapshot.
+  // Delete, Merge, MergeEntity (entity merge operand), SingleDelete, BlobIndex,
+  // DeletionWithTimestamp, WideColumnEntity, or ValuePreferredSeqno, as well as
+  // a covering range tombstone (DeleteRange) with sequence number greater than
+  // the snapshot.
   // For ordinary DB reads, a committed write that completes before this read
   // begins is guaranteed to be reported. A write that races with this read may
   // or may not be reported. A true result always identifies a committed write
@@ -740,6 +741,29 @@ class DB {
                        const Slice& /*key*/, const Slice& /*ts*/,
                        const Slice& /*value*/);
 
+  // Merges the wide-column entity defined by "columns" into the entry for
+  // "key", as an entity merge operand. The merge operator of the column
+  // family decides the result, as for Merge(). It must support entity
+  // operands (MergeOperator::SupportsEntityOperands()); otherwise this
+  // returns NotSupported. `columns` is a non-owning view. The backing storage
+  // for each column name and value must remain valid until this method
+  // returns.
+  //
+  // On a column family with user-defined timestamps, this returns
+  // InvalidArgument, like PutEntity(). In TTL DBs, the stacked BlobDB,
+  // read-only, secondary and compacted DBs, and pessimistic transaction DBs
+  // (WriteCommitted, WritePrepared and WriteUnprepared), it returns
+  // NotSupported.
+  //
+  // Returns OK on success, and a non-OK status on error.
+  virtual Status MergeEntity(const WriteOptions& options,
+                             ColumnFamilyHandle* column_family,
+                             const Slice& key, const WideColumns& columns);
+  virtual Status MergeEntity(const WriteOptions& options, const Slice& key,
+                             const WideColumns& columns) {
+    return MergeEntity(options, DefaultColumnFamily(), key, columns);
+  }
+
   // Apply the specified updates atomically to the database.
   // If `updates` contains no update, WAL will still be synced if
   // options.sync=true.
@@ -789,6 +813,8 @@ class DB {
   // The following options are currently not supported:
   // - unordered_write
   // - enable_pipelined_write
+  // A batch with entity merge operands (WriteBatchWithIndex::MergeEntity())
+  // returns NotSupported.
   virtual Status IngestWriteBatchWithIndex(
       const WriteOptions& /*options*/,
       std::shared_ptr<WriteBatchWithIndex> /*wbwi*/) {
@@ -989,6 +1015,17 @@ class DB {
   // OK status is returned if any merge operand is found.
   // NotFound status is returned if no merge operand is found.
   // Error status is returned if there is an error.
+  //
+  // NotSupported is returned when the lookup reaches an entity merge operand
+  // (a merge operand whose value is a wide-column entity; see
+  // MergeOperator::SupportsEntityOperands()), because `merge_operands` holds
+  // only raw bytes and cannot mark an operand as an entity (InvalidArgument if
+  // the column family has no merge operator). This can happen
+  // even when the application writes only Merge(): a merge operator whose
+  // PartialMergeMultiV2() returns new columns stores entity merge operands
+  // during flush and compaction. When `continue_cb` stops the lookup at a
+  // newer plain operand, the lookup does not reach the entity merge operand
+  // and this call can return OK.
   virtual Status GetMergeOperands(
       const ReadOptions& options, ColumnFamilyHandle* column_family,
       const Slice& key, PinnableSlice* merge_operands,
