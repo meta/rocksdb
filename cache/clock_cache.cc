@@ -10,6 +10,7 @@
 #include "cache/clock_cache.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <cassert>
 #include <cinttypes>
@@ -3126,10 +3127,16 @@ AutoHyperClockTable::HandleImpl* AutoHyperClockTable::Lookup(
     // negative, which is re-checked in the full Lookup. Also, this is a
     // technical UB data race according to TSAN, but we don't need to read
     // a "correct" value here for correct overall behavior.
+    const auto key_equal = [&] {
+      // Keep both key reads atomic so the compiler cannot merge the cheap
+      // probe with the definitive check after acquiring a reference.
+      return std::atomic_ref<UniqueId64x2>(h->hashed_key)
+                 .load(std::memory_order_relaxed) == hashed_key;
+    };
 #ifdef __SANITIZE_THREAD__
     bool probably_equal = Random::GetTLSInstance()->OneIn(2);
 #else
-    bool probably_equal = h->hashed_key == hashed_key;
+    bool probably_equal = key_equal();
 #endif
     if (probably_equal) {
       // Increment acquire counter for definitive check
@@ -3140,7 +3147,7 @@ AutoHyperClockTable::HandleImpl* AutoHyperClockTable::Lookup(
       // Check if it's a referencable (sharable) entry
       if (LIKELY(old_meta.IsShareable())) {
         assert(new_meta.GetRefcount() > 0);
-        if (LIKELY(h->hashed_key == hashed_key) &&
+        if (LIKELY(key_equal()) &&
             LIKELY(old_meta.IsVisible())) {
           return h;
         } else {
