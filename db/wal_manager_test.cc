@@ -5,8 +5,10 @@
 
 #include "db/wal_manager.h"
 
+#include <algorithm>
 #include <map>
 #include <string>
+#include <vector>
 
 #include "db/column_family.h"
 #include "db/db_impl/db_impl.h"
@@ -259,6 +261,92 @@ TEST_F(WalManagerTest, WALArchivalSizeLimit) {
 
   log_files = ListSpecificFiles(env_.get(), archive_dir, kWalFile);
   ASSERT_TRUE(log_files.empty());
+}
+
+TEST_F(WalManagerTest, WALArchivalSizeLimitPreservesHistory) {
+  db_options_.WAL_size_limit_MB = 1;
+  Init(nullptr /* clock_override */);
+
+  // Only one copy of the largest WAL fits, but all four WALs fit together.
+  RollTheLog(true);
+  Put("key", std::string(600 * 1024, 'a'));
+  CreateArchiveLogs(3, 1);
+  ASSERT_LT(GetLogDirSize(ArchivalDirectory(dbname_), env_.get()),
+            1024 * 1024U);
+
+  wal_manager_->PurgeObsoleteWALFiles();
+
+  auto iter = OpenWalIter(1);
+  ASSERT_EQ(4, CountRecords(iter.get()));
+}
+
+TEST_F(WalManagerTest, WALArchivalSizeLimitDeletesOldestFirst) {
+  constexpr size_t kMiB = 1024 * 1024;
+  db_options_.WAL_size_limit_MB = 1;
+  Init(nullptr /* clock_override */);
+
+  // Use exact file sizes and cross the point where lexicographic order
+  // differs from WAL number order. The two newest nonempty WALs fit exactly.
+  for (size_t second_size : {kMiB / 4, kMiB, kMiB + 1}) {
+    SCOPED_TRACE(second_size);
+    uint64_t number = 999998;
+    for (size_t size :
+         {kMiB / 4, second_size, kMiB / 4, 3 * kMiB / 4, size_t{0}}) {
+      ASSERT_OK(WriteStringToFile(env_.get(), std::string(size, 'x'),
+                                  ArchivedLogFileName(dbname_, number++)));
+    }
+    Reopen();
+    wal_manager_->PurgeObsoleteWALFiles();
+
+    auto logs =
+        ListSpecificFiles(env_.get(), ArchivalDirectory(dbname_), kWalFile);
+    std::sort(logs.begin(), logs.end());
+    EXPECT_EQ((std::vector<uint64_t>{1000000, 1000001}), logs);
+  }
+}
+
+TEST_F(WalManagerTest, WALArchivalSizeLimitOverflow) {
+  // This limit would wrap to zero if converted directly to uint64_t bytes.
+  db_options_.WAL_size_limit_MB = uint64_t{1} << 44;
+  Init(nullptr /* clock_override */);
+  CreateArchiveLogs(1, 1);
+  RollTheLog(true);
+
+  wal_manager_->PurgeObsoleteWALFiles();
+
+  // The size limit still enables empty WAL cleanup.
+  ASSERT_EQ(
+      std::vector<uint64_t>{1},
+      ListSpecificFiles(env_.get(), ArchivalDirectory(dbname_), kWalFile));
+}
+
+TEST_F(WalManagerTest, WALArchivalSizeLimitDeleteFailure) {
+  class FailFirstDeleteEnv : public EnvWrapper {
+   public:
+    using EnvWrapper::EnvWrapper;
+    Status DeleteFile(const std::string& path) override {
+      if (++attempts == 1) {
+        return Status::IOError("Injected WAL deletion failure");
+      }
+      return target()->DeleteFile(path);
+    }
+    int attempts = 0;
+  };
+
+  db_options_.WAL_size_limit_MB = 1;
+  Init(nullptr /* clock_override */);
+  RollTheLog(true);
+  Put("key", std::string(1024 * 1024, 'a'));
+  CreateArchiveLogs(2, 1);
+
+  FailFirstDeleteEnv failing_env(env_.get());
+  ImmutableDBOptions options = db_options_;
+  options.env = &failing_env;
+  WalManager manager(options, env_options_, nullptr /* io_tracer */);
+  manager.PurgeObsoleteWALFiles();
+
+  ASSERT_EQ(1, failing_env.attempts);
+  ASSERT_EQ(3, CountRecords(OpenWalIter(1).get()));
 }
 
 TEST_F(WalManagerTest, WALArchivalTtl) {
