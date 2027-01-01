@@ -172,6 +172,84 @@ TEST(CRC, Crc32cCombineBigSizeTest) {
   ASSERT_EQ(crc1_2, crc1_2_combine);
 }
 
+namespace {
+uint32_t ReferenceGfMul(uint32_t a, uint32_t b) {
+  constexpr uint32_t kCastagnoliPoly = 0x82f63b78u;
+  uint32_t p = 0;
+  for (int i = 0; i < 32; ++i) {
+    if (b & 0x80000000u) {
+      p ^= a;
+    }
+    a = (a & 1u) ? ((a >> 1) ^ kCastagnoliPoly) : (a >> 1);
+    b <<= 1;
+  }
+  return p;
+}
+
+uint32_t ReferenceCrc32cCombine(uint32_t crc1, uint32_t crc2, size_t crc2len) {
+  constexpr uint32_t kCastagnoliPoly = 0x82f63b78u;
+  uint32_t tmp = (~crc1) ^ 0xffffffffu;
+  for (size_t i = 0; i < (crc2len & 3u); ++i) {
+    for (int bit = 0; bit < 8; ++bit) {
+      tmp = (tmp & 1u) ? ((tmp >> 1) ^ kCastagnoliPoly) : (tmp >> 1);
+    }
+  }
+  uint32_t pow = kCastagnoliPoly;
+  size_t words = crc2len >> 2;
+  while (words != 0) {
+    if (words & 1u) {
+      tmp = ReferenceGfMul(tmp, pow);
+    }
+    pow = ReferenceGfMul(pow, pow);
+    words >>= 1;
+  }
+  return ~(tmp ^ (~crc2));
+}
+}  // namespace
+
+TEST(CRC, Crc32cCombineEdgeCases) {
+  // Verify exact parity for extreme CRC values (including MSB-set) across
+  // all small remainder lengths (0..3), word boundaries, and large 64-bit
+  // lengths.
+  const uint32_t extreme_crcs[] = {0u,          1u,          0x7fffffffu,
+                                   0x80000000u, 0x82f63b78u, 0xffffffffu};
+  const size_t num_extremes = sizeof(extreme_crcs) / sizeof(extreme_crcs[0]);
+  for (size_t i = 0; i < num_extremes; ++i) {
+    for (size_t j = 0; j < num_extremes; ++j) {
+      for (size_t len = 0; len <= 16; ++len) {
+        ASSERT_EQ(ReferenceCrc32cCombine(extreme_crcs[i], extreme_crcs[j], len),
+                  Crc32cCombine(extreme_crcs[i], extreme_crcs[j], len))
+            << "i=" << i << " j=" << j << " len=" << len;
+      }
+    }
+  }
+
+  for (size_t len = 0; len <= 512; ++len) {
+    const uint32_t c1 = static_cast<uint32_t>((len * 0x1234567u) ^ 0xcafebabeu);
+    const uint32_t c2 = static_cast<uint32_t>((len * 0x7654321u) ^ 0xdeadbeefu);
+    ASSERT_EQ(ReferenceCrc32cCombine(c1, c2, len), Crc32cCombine(c1, c2, len))
+        << "len=" << len;
+  }
+
+  if constexpr (sizeof(size_t) >= 8) {
+    for (unsigned int shift = 10; shift <= 60; shift += 5) {
+      const size_t base = static_cast<size_t>(1) << shift;
+      const size_t probe_lens[] = {base - 1, base, base + 1, base + 2,
+                                   base + 3};
+      for (size_t k = 0; k < sizeof(probe_lens) / sizeof(probe_lens[0]); ++k) {
+        const size_t len = probe_lens[k];
+        const uint32_t c1 =
+            static_cast<uint32_t>((len * 0x9e3779b1u) ^ 0x80000001u);
+        const uint32_t c2 =
+            static_cast<uint32_t>((len * 0x85ebca6bu) ^ 0xffffffffu);
+        ASSERT_EQ(ReferenceCrc32cCombine(c1, c2, len),
+                  Crc32cCombine(c1, c2, len))
+            << "shift=" << shift << " len=" << len;
+      }
+    }
+  }
+}
+
 }  // namespace ROCKSDB_NAMESPACE::crc32c
 
 // copied from folly

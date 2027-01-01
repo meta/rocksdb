@@ -1209,6 +1209,22 @@ static constexpr uint32_t crc32c_m = 0x82f63b78;
 static constexpr std::array<uint32_t, 62> const crc32c_powers =
     gf_powers_make<crc32c_m>{}(make_index_sequence<62>{});
 
+#if defined(__SSE4_2__) && defined(__PCLMUL__) && \
+    (defined(__LP64__) || defined(_WIN64))
+// Reflected GF(2) multiply modulo the Castagnoli polynomial (0x82f63b78).
+// Carry-less multiply yields a 63-bit reflected product p; shifting the low
+// bits left by 1 aligns degrees 31..0 with _mm_crc32_u32 (which multiplies by
+// x^32 mod P), and XORing with p >> 31 folds the upper 32 bits in place.
+static inline uint32_t gf_multiply_crc32c_hw(uint32_t a, uint32_t b) {
+  const __m128i va = _mm_cvtsi64_si128(static_cast<int64_t>(a));
+  const __m128i vb = _mm_cvtsi64_si128(static_cast<int64_t>(b));
+  const uint64_t p = static_cast<uint64_t>(
+      _mm_cvtsi128_si64(_mm_clmulepi64_si128(va, vb, 0x00)));
+  return _mm_crc32_u32(0, static_cast<uint32_t>(p << 1)) ^
+         static_cast<uint32_t>(p >> 31);
+}
+#endif
+
 // Expects a "pure" crc (see Crc32cCombine)
 static uint32_t Crc32AppendZeroes(
     uint32_t crc, size_t len_over_4, uint32_t polynomial,
@@ -1224,7 +1240,16 @@ static uint32_t Crc32AppendZeroes(
     len_bits >>= r;
     powers += r;
 
+#if defined(__SSE4_2__) && defined(__PCLMUL__) && \
+    (defined(__LP64__) || defined(_WIN64))
+    if (polynomial == crc32c_m) {
+      crc = gf_multiply_crc32c_hw(crc, *powers);
+    } else {
+      crc = gf_multiply_sw(crc, *powers, polynomial);
+    }
+#else
     crc = gf_multiply_sw(crc, *powers, polynomial);
+#endif
 
     len_bits >>= 1;
     powers++;
@@ -1237,9 +1262,11 @@ static inline uint32_t InvertedToPure(uint32_t crc) { return ~crc; }
 
 static inline uint32_t PureToInverted(uint32_t crc) { return ~crc; }
 
+#ifndef __SSE4_2__
 static inline uint32_t PureExtend(uint32_t crc, const char* buf, size_t size) {
   return InvertedToPure(Extend(PureToInverted(crc), buf, size));
 }
+#endif
 
 // Background:
 // RocksDB uses two kinds of crc32c values: masked and unmasked. Neither is
@@ -1291,12 +1318,21 @@ uint32_t Crc32cCombine(uint32_t crc1, uint32_t crc2, size_t crc2len) {
   uint32_t pure_crc2_init = static_cast<uint32_t>(-1);
 
   // Append up to 32 bits of zeroes in the normal way
-  char zeros[4] = {0, 0, 0, 0};
-  auto len = crc2len & 3;
+  const size_t len = crc2len & 3;
   uint32_t tmp = pure_crc1_with_init ^ pure_crc2_init;
+#ifdef __SSE4_2__
+  if (len & 2) {
+    tmp = _mm_crc32_u16(tmp, 0);
+  }
+  if (len & 1) {
+    tmp = _mm_crc32_u8(tmp, 0);
+  }
+#else
+  char zeros[4] = {0, 0, 0, 0};
   if (len) {
     tmp = PureExtend(tmp, zeros, len);
   }
+#endif
   return PureToInverted(
       Crc32AppendZeroes(tmp, crc2len / 4, crc32c_m, crc32c_powers) ^
       pure_crc2_with_init);
