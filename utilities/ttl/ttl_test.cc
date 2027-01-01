@@ -920,6 +920,29 @@ TEST_F(TtlTest, DeleteRangeTest) {
   CloseTtl();
 }
 
+// NewMultiScan() must strip the TTL timestamp from values, like NewIterator()
+TEST_F(TtlTest, MultiScanStripsTimestamp) {
+  OpenTtl();
+  ASSERT_OK(db_ttl_->Put(WriteOptions(), "a", "v1"));
+  ASSERT_OK(db_ttl_->Put(WriteOptions(), "b", "v2"));
+
+  MultiScanArgs scan_args(BytewiseComparator());
+  scan_args.insert("a", "c");
+  std::unique_ptr<MultiScan> multi_scan = db_ttl_->NewMultiScan(
+      ReadOptions(), db_ttl_->DefaultColumnFamily(), scan_args);
+  std::vector<std::pair<std::string, std::string>> entries;
+  for (auto range : *multi_scan) {
+    for (auto entry : range) {
+      entries.emplace_back(entry.first.ToString(), entry.second.ToString());
+    }
+  }
+  const std::vector<std::pair<std::string, std::string>> expected = {
+      {"a", "v1"}, {"b", "v2"}};
+  ASSERT_EQ(entries, expected);
+  multi_scan.reset();
+  CloseTtl();
+}
+
 class DummyFilter : public CompactionFilter {
  public:
   bool Filter(int /*level*/, const Slice& /*key*/, const Slice& /*value*/,

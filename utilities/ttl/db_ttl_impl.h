@@ -181,6 +181,10 @@ class TtlIterator : public Iterator {
 
   void Seek(const Slice& target) override { iter_->Seek(target); }
 
+  void Prepare(const MultiScanArgs& scan_opts) override {
+    iter_->Prepare(scan_opts);
+  }
+
   void SeekForPrev(const Slice& target) override { iter_->SeekForPrev(target); }
 
   void Next() override { iter_->Next(); }
