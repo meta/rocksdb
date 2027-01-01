@@ -2328,7 +2328,9 @@ void InternalDumpCommand::DoCommand() {
     if (ts_sz > 0) {
       user_key_without_ts.remove_suffix(ts_sz);
     }
-    if (has_to_ && ucmp->Compare(user_key_without_ts, to_) == 0) {
+    if (has_to_ &&
+        ucmp->CompareWithoutTimestamp(user_key_without_ts, /*a_has_ts=*/false,
+                                      to_, /*b_has_ts=*/false) == 0) {
       // GetAllKeyVersions() includes keys with user key `to_`, but idump has
       // traditionally excluded such keys.
       break;
@@ -2658,7 +2660,9 @@ void DBDumperCommand::DoDumpCommand() {
   for (; iter->Valid(); iter->Next()) {
     int rawtime = 0;
     // If end marker was specified, we stop before it
-    if (!null_to_ && ucmp->Compare(iter->key(), to_) >= 0) {
+    if (!null_to_ &&
+        ucmp->CompareWithoutTimestamp(iter->key(), /*a_has_ts=*/false, to_,
+                                      /*b_has_ts=*/false) >= 0) {
       break;
     }
     // Terminate if maximum number of keys have been dumped
@@ -4083,8 +4087,10 @@ void ScanCommand::DoCommand() {
             TimeToHumanString(ttl_start).c_str(),
             TimeToHumanString(ttl_end).c_str());
   }
-  for (;
-       it->Valid() && (!end_key_specified_ || it->key().ToString() < end_key_);
+  for (; it->Valid() &&
+         (!end_key_specified_ ||
+          ucmp->CompareWithoutTimestamp(it->key(), /*a_has_ts=*/false, end_key_,
+                                        /*b_has_ts=*/false) < 0);
        reverse_ ? it->Prev() : it->Next()) {
     if (is_db_ttl_) {
       TtlIterator* it_ttl = static_cast_with_check<TtlIterator>(it);

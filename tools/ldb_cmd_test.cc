@@ -1290,6 +1290,21 @@ int RunScanCommand(const Options& opts, const std::vector<std::string>& args,
   return ret;
 }
 
+// Runs ldb with `args` and collects everything it prints to stdout.
+int RunCommandAndCaptureStdout(const Options& opts,
+                               const std::vector<std::string>& args,
+                               std::string* output) {
+  std::vector<const char*> argv = {"./ldb"};
+  for (const std::string& arg : args) {
+    argv.push_back(arg.c_str());
+  }
+  testing::internal::CaptureStdout();
+  int ret = LDBCommandRunner::RunCommand(
+      static_cast<int>(argv.size()), argv.data(), opts, LDBOptions(), nullptr);
+  *output = testing::internal::GetCapturedStdout();
+  return ret;
+}
+
 std::string JoinArgs(const std::vector<std::string>& args) {
   std::string joined;
   for (const std::string& arg : args) {
@@ -1570,6 +1585,79 @@ TEST_F(LdbCmdTest, ScanSeekForPrevWithTimestamp) {
             RunScanCommand(
                 opts, {"--db=" + dbname, "scan", "--from=c", "--seek_for_prev"},
                 &printed));
+}
+
+TEST_F(LdbCmdTest, RangeEndWithReverseComparator) {
+  Env* base_env = TryLoadCustomOrDefaultEnv();
+  std::unique_ptr<Env> env(NewMemEnv(base_env));
+  Options opts;
+  opts.env = env.get();
+  opts.create_if_missing = true;
+  opts.comparator = ReverseBytewiseComparator();
+
+  const std::string dbname = test::PerThreadDBPath(env.get(), "ldb_cmd_test");
+  {
+    std::unique_ptr<DB> db;
+    ASSERT_OK(DB::Open(opts, dbname, &db));
+    for (const char* key : {"a", "b", "c", "d"}) {
+      ASSERT_OK(db->Put(WriteOptions(), key, "v"));
+    }
+  }
+
+  const std::string db_arg = "--db=" + dbname;
+  std::string output;
+  // The keys are ordered d, c, b, a, and --to is exclusive.
+  ASSERT_EQ(
+      0, RunCommandAndCaptureStdout(opts, {db_arg, "scan", "--to=b"}, &output));
+  ASSERT_EQ("d ==> v\nc ==> v\n", output);
+  ASSERT_EQ(0, RunCommandAndCaptureStdout(
+                   opts, {db_arg, "scan", "--from=c", "--to=a"}, &output));
+  ASSERT_EQ("c ==> v\nb ==> v\n", output);
+  ASSERT_EQ(
+      0, RunCommandAndCaptureStdout(opts, {db_arg, "dump", "--to=b"}, &output));
+  ASSERT_EQ("d ==> v\nc ==> v\nKeys in range: 2\n", output);
+}
+
+TEST_F(LdbCmdTest, RangeEndWithTimestamp) {
+  Env* base_env = TryLoadCustomOrDefaultEnv();
+  // Keys at least as long as a timestamp, and shorter ones.
+  for (const std::string prefix : {"long_key_", "k"}) {
+    SCOPED_TRACE(prefix);
+    std::unique_ptr<Env> env(NewMemEnv(base_env));
+    Options opts;
+    opts.env = env.get();
+    opts.create_if_missing = true;
+    opts.comparator = BytewiseComparatorWithU64Ts();
+
+    const std::string dbname = test::PerThreadDBPath(env.get(), "ldb_cmd_test");
+    {
+      std::unique_ptr<DB> db;
+      ASSERT_OK(DB::Open(opts, dbname, &db));
+      std::string ts;
+      for (const char* suffix : {"1", "2", "3"}) {
+        ASSERT_OK(db->Put(WriteOptions(), prefix + suffix, EncodeU64Ts(10, &ts),
+                          "v"));
+      }
+    }
+
+    const std::string db_arg = "--db=" + dbname;
+    const std::string to_arg = "--to=" + prefix + "3";
+    const std::string key1 = prefix + "1|timestamp:10";
+    const std::string key2 = prefix + "2|timestamp:10";
+    std::string output;
+    ASSERT_EQ(
+        0, RunCommandAndCaptureStdout(
+               opts, {db_arg, "scan", "--read_timestamp=20", to_arg}, &output));
+    ASSERT_EQ(key1 + " ==> v\n" + key2 + " ==> v\n", output);
+    ASSERT_EQ(
+        0, RunCommandAndCaptureStdout(opts, {db_arg, "dump", to_arg}, &output));
+    ASSERT_EQ(key1 + " ==> v\n" + key2 + " ==> v\nKeys in range: 2\n", output);
+    ASSERT_EQ(0, RunCommandAndCaptureStdout(opts, {db_arg, "idump", to_arg},
+                                            &output));
+    ASSERT_EQ("'" + key1 + "' seq:1, type:1 => v\n'" + key2 +
+                  "' seq:2, type:1 => v\nInternal keys in range: 2\n",
+              output);
+  }
 }
 
 }  // namespace ROCKSDB_NAMESPACE

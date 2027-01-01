@@ -1,0 +1,1 @@
+Fixed `ldb scan --to` in a column family with a non-bytewise comparator and `ldb dump --to` in a column family with user-defined timestamps. Both could stop at the wrong key, or print no keys, and still report success.
