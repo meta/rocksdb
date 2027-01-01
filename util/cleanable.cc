@@ -97,8 +97,11 @@ struct SharedCleanablePtr::Impl : public Cleanable {
   std::atomic<unsigned> ref_count{1};  // Start with 1 ref
   void Ref() { ref_count.fetch_add(1, std::memory_order_relaxed); }
   void Unref() {
-    if (ref_count.fetch_sub(1, std::memory_order_relaxed) == 1) {
-      // Last ref
+    // acq_rel: release orders this thread's accesses to the Cleanable before
+    // the decrement; acquire on the final decrement makes all other threads'
+    // accesses visible before ~Cleanable() runs the cleanups. A standalone
+    // acquire fence would also work but is not modelled by TSAN.
+    if (ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
       delete this;
     }
   }

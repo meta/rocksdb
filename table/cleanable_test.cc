@@ -7,10 +7,13 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <functional>
 #include <string>
 #include <utility>
+#include <vector>
 
+#include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/slice.h"
 #include "test_util/testutil.h"
@@ -205,6 +208,49 @@ TEST_F(CleanableTest, Delegation) {
   }
   // ~Cleanable
   ASSERT_EQ(5, res);
+}
+
+// Many threads share one SharedCleanablePtr. Each writes its own slot of a
+// plain (non-atomic) array and then drops its reference. The cleanup runs in
+// whichever thread drops the last reference and reads every slot, so it is
+// only race-free if Unref() orders each thread's writes before the final
+// delete (release on the decrement, acquire before delete). Run under TSAN.
+TEST_F(CleanableTest, SharedCleanablePtrConcurrentUnref) {
+  constexpr int kThreads = 8;
+  constexpr int kIterations = 1000;
+  for (int iter = 0; iter < kIterations; ++iter) {
+    std::array<int, kThreads> slots{};
+    int seen = 0;
+    struct Ctx {
+      std::array<int, kThreads>* slots;
+      int* seen;
+    } ctx{&slots, &seen};
+
+    SharedCleanablePtr scp;
+    scp.Allocate();
+    scp->RegisterCleanup(
+        [](void* arg1, void* /*arg2*/) {
+          auto* c = static_cast<Ctx*>(arg1);
+          for (int v : *c->slots) {
+            *c->seen += v;
+          }
+        },
+        &ctx, nullptr);
+
+    std::vector<port::Thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+      SharedCleanablePtr copy = scp;
+      threads.emplace_back([&slots, t, copy = std::move(copy)]() mutable {
+        slots[t] = 1;
+        copy.Reset();
+      });
+    }
+    scp.Reset();
+    for (auto& th : threads) {
+      th.join();
+    }
+    ASSERT_EQ(seen, kThreads);
+  }
 }
 
 static void ReleaseStringHeap(void* s, void*) {
