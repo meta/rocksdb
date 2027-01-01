@@ -1,1 +1,0 @@
-`GetLiveFilesStorageInfo()`, and so Checkpoint and BackupEngine, now fail with `Corruption` when a WAL file that the DB still needs is missing from the WAL directory, instead of silently leaving it out of the copy.

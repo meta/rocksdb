@@ -1,1 +1,0 @@
-`NewHashSkipListRepFactory()` now replaces a `skiplist_height` outside [1, 32] or a `skiplist_branching_factor` outside [2, 65535] with the nearest value in range, instead of crashing on the first write with some of those values.

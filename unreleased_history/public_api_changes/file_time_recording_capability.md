@@ -1,1 +1,0 @@
-Added `TableFactory::IsFileTimeRecordingSupported()` and `ExternalTableFactoryBase::IsFileTimeRecordingSupported()`, both false by default. Table factories that return true get the same 30-day `ttl` and `periodic_compaction_seconds` defaults as block-based tables.
