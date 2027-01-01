@@ -39,6 +39,7 @@
 #include "rocksdb/file_system.h"
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/options.h"
+#include "test_util/entity_merge_test_util.h"
 #include "test_util/merge_filter_test_util.h"
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
@@ -834,6 +835,163 @@ TEST_P(CompactionIteratorTest, MergeBeforeFilterSequenceZero) {
       }
     }
   }
+}
+
+// With kMergeBeforeFilter, operands that are not merged are filtered one by
+// one. A kChangeValue decision on an entity operand outputs a plain operand
+// with the plain operand type.
+TEST_P(CompactionIteratorTest, MergeBeforeFilterEntityOperandToPlain) {
+  if (GetParam()) {
+    return;
+  }
+  class ToPlainFilter : public CompactionFilter {
+   public:
+    const char* Name() const override { return "ToPlainFilter"; }
+    MergeOrder GetMergeOrder() const override {
+      return MergeOrder::kMergeBeforeFilter;
+    }
+    Decision FilterV3(int /* level */, const Slice& /* key */,
+                      ValueType value_type, const Slice* /* existing_value */,
+                      const WideColumns* existing_columns,
+                      std::string* new_value,
+                      std::vector<std::pair<std::string, std::string>>*
+                      /* new_columns */,
+                      std::string* /* skip_until */) const override {
+      if (value_type != ValueType::kMergeOperandEntity) {
+        return Decision::kKeep;
+      }
+      *new_value = "plain:" + existing_columns->front().value().ToString();
+      return Decision::kChangeValue;
+    }
+  };
+  ToPlainFilter filter;
+  // The picked operand is never used: without a base value or the bottom
+  // level, the operands are only partially merged, and this operator keeps
+  // them.
+  test::PickOperandMergeOperator merge(-1);
+  std::string entity;
+  ASSERT_OK(WideColumnSerialization::Serialize({{"c", "x"}}, entity));
+  RunTest({test::KeyStr("a", 5, kTypeMergeEntity),
+           test::KeyStr("a", 4, kTypeMerge)},
+          {entity, "p"},
+          {test::KeyStr("a", 5, kTypeMerge), test::KeyStr("a", 4, kTypeMerge)},
+          {"plain:x", "p"}, kMaxSequenceNumber, &merge, &filter);
+}
+
+// A merge-before-filter compaction filter for entity operand tests. It records
+// the value type of each operand it sees, and returns `decision` for entity
+// operands and kKeep for everything else. kChangeValue sets a plain operand
+// "plain", and kChangeWideColumnEntity sets the entity {c: y}.
+class EntityOperandMergeBeforeFilter : public CompactionFilter {
+ public:
+  explicit EntityOperandMergeBeforeFilter(Decision decision)
+      : decision_(decision) {}
+
+  const char* Name() const override { return "EntityOperandMergeBeforeFilter"; }
+  MergeOrder GetMergeOrder() const override {
+    return MergeOrder::kMergeBeforeFilter;
+  }
+  Decision FilterV3(
+      int /* level */, const Slice& /* key */, ValueType value_type,
+      const Slice* /* existing_value */,
+      const WideColumns* /* existing_columns */, std::string* new_value,
+      std::vector<std::pair<std::string, std::string>>* new_columns,
+      std::string* /* skip_until */) const override {
+    seen_types_.push_back(value_type);
+    if (value_type != ValueType::kMergeOperandEntity) {
+      return Decision::kKeep;
+    }
+    if (decision_ == Decision::kChangeValue) {
+      *new_value = "plain";
+    } else if (decision_ == Decision::kChangeWideColumnEntity) {
+      *new_columns = {{"c", "y"}};
+    }
+    return decision_;
+  }
+
+  const std::vector<ValueType>& seen_types() const { return seen_types_; }
+
+ private:
+  const Decision decision_;
+  mutable std::vector<ValueType> seen_types_;
+};
+
+// With kMergeBeforeFilter, an entity replacement of an operand is not a valid
+// merge operand, so it fails the compaction.
+TEST_P(CompactionIteratorTest, MergeBeforeFilterEntityOperandToEntityFails) {
+  if (GetParam()) {
+    return;
+  }
+  EntityOperandMergeBeforeFilter filter(
+      CompactionFilter::Decision::kChangeWideColumnEntity);
+  // This operator keeps the operands in a partial merge, so the operand is
+  // filtered alone.
+  test::PickOperandMergeOperator merge(-1);
+  std::string entity;
+  ASSERT_OK(WideColumnSerialization::Serialize({{"c", "x"}}, entity));
+  InitIterators({test::KeyStr("a", 5, kTypeMergeEntity)}, {entity}, {}, {},
+                kMaxSequenceNumber, kMaxSequenceNumber, &merge, &filter);
+  c_iter_->SeekToFirst();
+  ASSERT_FALSE(c_iter_->Valid());
+  ASSERT_TRUE(c_iter_->status().IsNotSupported())
+      << c_iter_->status().ToString();
+  ASSERT_EQ(
+      std::vector<CompactionFilter::ValueType>{
+          CompactionFilter::ValueType::kMergeOperandEntity},
+      filter.seen_types());
+}
+
+// With kMergeBeforeFilter, a partial merge that gives an entity result is
+// filtered as one entity operand. kKeep keeps the entity operand, and
+// kChangeValue gives a plain operand with the plain operand type.
+TEST_P(CompactionIteratorTest, MergeBeforeFilterEntityPartialResult) {
+  if (GetParam()) {
+    return;
+  }
+  test::ColumnUpsertMergeOperator merge;
+  std::string entity;
+  ASSERT_OK(WideColumnSerialization::Serialize({{"c", "x"}}, entity));
+  // The partial merge of the plain operand "p" and the entity operand {c: x}.
+  std::string partial_result;
+  ASSERT_OK(WideColumnSerialization::Serialize({{"", "p"}, {"c", "x"}},
+                                               partial_result));
+  for (CompactionFilter::Decision decision :
+       {CompactionFilter::Decision::kKeep,
+        CompactionFilter::Decision::kChangeValue}) {
+    SCOPED_TRACE(static_cast<int>(decision));
+    EntityOperandMergeBeforeFilter filter(decision);
+    const bool keep = decision == CompactionFilter::Decision::kKeep;
+    RunTest({test::KeyStr("a", 5, kTypeMergeEntity),
+             test::KeyStr("a", 4, kTypeMerge)},
+            {entity, "p"},
+            {test::KeyStr("a", 5, keep ? kTypeMergeEntity : kTypeMerge)},
+            {keep ? partial_result : std::string("plain")}, kMaxSequenceNumber,
+            &merge, &filter);
+    ASSERT_EQ(MergeHelper::Outcome::kPartial, merge_helper_->outcome());
+    ASSERT_EQ(
+        std::vector<CompactionFilter::ValueType>{
+            CompactionFilter::ValueType::kMergeOperandEntity},
+        filter.seen_types());
+  }
+}
+
+// At the bottommost level, entity operands that stay unmerged keep their
+// sequence numbers, like plain operands, so two operands of one key never get
+// the same internal key.
+TEST_P(CompactionIteratorTest, EntityOperandsKeepSequenceAtBottom) {
+  if (GetParam()) {
+    return;
+  }
+  // This operator does not support entity operands, so the operands are kept
+  // (kMustMerge) even at the bottom.
+  auto merge = MergeOperators::CreateStringAppendOperator();
+  std::string entity;
+  ASSERT_OK(WideColumnSerialization::Serialize({{"c", "x"}}, entity));
+  const std::vector<std::string> keys{test::KeyStr("a", 5, kTypeMergeEntity),
+                                      test::KeyStr("a", 4, kTypeMerge)};
+  const std::vector<std::string> values{entity, "p"};
+  RunTest(keys, values, keys, values, kMaxSequenceNumber, merge.get(),
+          nullptr /* compaction_filter */, true /* bottommost_level */);
 }
 
 TEST_P(CompactionIteratorTest, MergeBeforeFilterProtectedAggregate) {

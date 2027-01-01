@@ -477,9 +477,11 @@ class WriteBatchWithIndexInternal {
     // `op_failure_scope` (an output parameter) is not provided (set to
     // nullptr) since a failure must be propagated regardless of its value.
     return MergeHelper::TimedFullMerge(
-        ioptions->merge_operator.get(), key, MergeHelper::kNoBaseValue,
-        context.GetOperands(), ioptions->logger, ioptions->stats,
-        ioptions->clock, /* update_num_ops_stats */ false,
+        ioptions->merge_operator.get(),
+        ioptions->merge_operator->SupportsEntityOperands(), key,
+        MergeHelper::kNoBaseValue, context, ioptions->logger, ioptions->stats,
+        ioptions->clock,
+        /* update_num_ops_stats */ false,
         /* op_failure_scope */ nullptr, results...);
   }
 
@@ -501,9 +503,10 @@ class WriteBatchWithIndexInternal {
     // `op_failure_scope` (an output parameter) is not provided (set to
     // nullptr) since a failure must be propagated regardless of its value.
     return MergeHelper::TimedFullMerge(
-        ioptions->merge_operator.get(), key, base_tag, value,
-        context.GetOperands(), ioptions->logger, ioptions->stats,
-        ioptions->clock, /* update_num_ops_stats */ false,
+        ioptions->merge_operator.get(),
+        ioptions->merge_operator->SupportsEntityOperands(), key, base_tag,
+        value, context, ioptions->logger, ioptions->stats, ioptions->clock,
+        /* update_num_ops_stats */ false,
         /* op_failure_scope */ nullptr, results...);
   }
 

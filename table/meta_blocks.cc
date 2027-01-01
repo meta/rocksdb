@@ -201,6 +201,10 @@ void PropertyBlockBuilder::AddTableProperty(const TableProperties& props) {
   Add(TablePropertiesNames::kNumFilterEntries, props.num_filter_entries);
   Add(TablePropertiesNames::kDeletedKeys, props.num_deletions);
   Add(TablePropertiesNames::kMergeOperands, props.num_merge_operands);
+  if (props.num_entity_merge_operands > 0) {
+    Add(TablePropertiesNames::kEntityMergeOperands,
+        props.num_entity_merge_operands);
+  }
   Add(TablePropertiesNames::kNumRangeDeletions, props.num_range_deletions);
   Add(TablePropertiesNames::kNumDataBlocks, props.num_data_blocks);
   if (props.num_data_blocks_compression_rejected > 0) {
@@ -438,6 +442,8 @@ Status ParsePropertiesBlock(
        &new_table_properties->num_deletions},
       {TablePropertiesNames::kMergeOperands,
        &new_table_properties->num_merge_operands},
+      {TablePropertiesNames::kEntityMergeOperands,
+       &new_table_properties->num_entity_merge_operands},
       {TablePropertiesNames::kNumRangeDeletions,
        &new_table_properties->num_range_deletions},
       {TablePropertiesNames::kFormatVersion,

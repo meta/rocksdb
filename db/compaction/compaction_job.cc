@@ -3594,9 +3594,10 @@ Status CompactionJob::MaybeResumeSubcompactionProgressOnInputIterator(
                  cfd->GetName().c_str(), job_id_,
                  subcompaction_progress.ToString().c_str());
 
-  TEST_SYNC_POINT(
+  TEST_SYNC_POINT_CALLBACK(
       "CompactionJob::MaybeResumeSubcompactionProgressOnInputIterator:"
-      "BeforeSeek");
+      "BeforeSeek",
+      &subcompaction_progress.next_internal_key_to_compact);
   input_iter->Seek(subcompaction_progress.next_internal_key_to_compact);
 
   // An iterator that hit an error is also invalid, so check the status first,
@@ -3693,7 +3694,8 @@ void CompactionJob::UpdateSubcompactionProgress(
 
   IterKey next_ikey_to_compact;
   next_ikey_to_compact.SetInternalKey(ExtractUserKey(next_table_min_key),
-                                      kMaxSequenceNumber, kValueTypeForSeek);
+                                      kMaxSequenceNumber,
+                                      kValueTypeForResumeKey);
   subcompaction_progress.next_internal_key_to_compact =
       next_ikey_to_compact.GetInternalKey().ToString();
 

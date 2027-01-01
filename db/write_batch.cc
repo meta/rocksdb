@@ -144,6 +144,10 @@ struct BatchContentClassifier : public WriteBatch::Handler {
     return Status::OK();
   }
 
+  // A no-op record has no flag, but the classifier must accept it to reach the
+  // records after it.
+  Status MarkNoop(bool /*empty_batch*/) override { return Status::OK(); }
+
   Status MarkBeginPrepare(bool unprepare) override {
     content_flags |= ContentFlags::HAS_BEGIN_PREPARE;
     if (unprepare) {
@@ -1954,7 +1958,6 @@ Status WriteBatch::VerifyChecksum() const {
   Slice xid;
   char tag = 0;
   uint32_t column_family = 0;  // default
-  Status s;
   size_t prot_info_idx = 0;
   bool checksum_protected = true;
   while (!input.empty() && prot_info_idx < prot_info_->entries_.size()) {
@@ -1962,8 +1965,9 @@ Status WriteBatch::VerifyChecksum() const {
     // ReadRecordFromWriteBatch
     key.clear();
     value.clear();
-    s = ReadRecordFromWriteBatch(&input, &tag, &column_family, &key, &value,
-                                 &blob, &xid, /*write_unix_time=*/nullptr);
+    Status s = ReadRecordFromWriteBatch(&input, &tag, &column_family, &key,
+                                        &value, &blob, &xid,
+                                        /*write_unix_time=*/nullptr);
     if (!s.ok()) {
       return s;
     }
@@ -2903,10 +2907,11 @@ class MemTableInserter : public WriteBatch::Handler {
           // nullptr) since a failure must be propagated regardless of its
           // value.
           merge_status = MergeHelper::TimedFullMerge(
-              merge_operator, key, MergeHelper::kPlainBaseValue,
+              merge_operator, moptions->merge_operator_supports_entity_operands,
+              key, MergeHelper::kPlainBaseValue,
               WideColumnsHelper::GetDefaultColumn(columns), {value},
-              moptions->info_log, moptions->statistics,
-              SystemClock::Default().get(),
+              /* operand_types */ nullptr, moptions->info_log,
+              moptions->statistics, SystemClock::Default().get(),
               /* update_num_ops_stats */ false, /* op_failure_scope */ nullptr,
               &new_value, /* result_operand */ nullptr, &new_value_type);
         } else {
@@ -2914,9 +2919,10 @@ class MemTableInserter : public WriteBatch::Handler {
           // nullptr) since a failure must be propagated regardless of its
           // value.
           merge_status = MergeHelper::TimedFullMerge(
-              merge_operator, key, MergeHelper::kWideBaseValue, columns,
-              {value}, moptions->info_log, moptions->statistics,
-              SystemClock::Default().get(),
+              merge_operator, moptions->merge_operator_supports_entity_operands,
+              key, MergeHelper::kWideBaseValue, columns, {value},
+              /* operand_types */ nullptr, moptions->info_log,
+              moptions->statistics, SystemClock::Default().get(),
               /* update_num_ops_stats */ false, /* op_failure_scope */ nullptr,
               &new_value, /* result_operand */ nullptr, &new_value_type);
         }
