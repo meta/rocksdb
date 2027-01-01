@@ -2218,6 +2218,31 @@ TEST_F(CompactionPickerTest, CompactionPriMultipleFilesRoundRobin3) {
   DeleteVersionStorage();
 }
 
+TEST_F(CompactionPickerTest, MinOverlapPriorityAcrossPartialSort) {
+  NewVersionStorage(3, kCompactionStyleLevel);
+  ioptions_.compaction_pri = kMinOverlappingRatio;
+  mutable_cf_options_.ttl = 0;
+
+  // All files overlap the same L2 file. Larger L1 files have lower scores.
+  // Use sparse file numbers in reverse order and exceed the sorted prefix.
+  constexpr int kSorted = VersionStorageInfo::kNumberFilesToSort;
+  constexpr int kFiles = kSorted + 2;
+  for (int i = 0; i < kFiles; ++i) {
+    const std::string key = "k" + std::to_string(10000 + i);
+    Add(1, 10 * (kFiles - i), key.c_str(), key.c_str(), i + 1);
+  }
+  Add(2, 1, "a", "z", 1024);
+  vstorage_->LevelFiles(1)[0]->marked_for_compaction = true;
+  UpdateVersionStorageInfo();
+
+  const auto& order = vstorage_->FilesByCompactionPri(1);
+  ASSERT_EQ(vstorage_->LevelFiles(1).size(), order.size());
+  ASSERT_EQ(0, order.front());  // Marked files take priority over the score.
+  for (int i = 1; i < kSorted; ++i) {
+    ASSERT_EQ(kFiles - i, order[i]);
+  }
+}
+
 TEST_F(CompactionPickerTest, CompactionPriMinOverlappingManyFiles) {
   NewVersionStorage(6, kCompactionStyleLevel);
   ioptions_.compaction_pri = kMinOverlappingRatio;

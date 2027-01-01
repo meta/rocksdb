@@ -4577,7 +4577,10 @@ void SortFileByOverlappingRatio(
     const std::vector<FileMetaData*>& next_level_files, SystemClock* clock,
     int level, int num_non_empty_levels, uint64_t ttl,
     std::vector<Fsize>* temp) {
-  std::unordered_map<uint64_t, uint64_t> file_to_order;
+  // Fsize::index stays with the file as partial_sort moves entries around.
+  // Store scores in the original file order to avoid hashing file numbers.
+  std::vector<uint64_t> overlap_scores;
+  overlap_scores.reserve(files.size());
   auto next_level_it = next_level_files.begin();
 
   int64_t curr_time;
@@ -4612,9 +4615,8 @@ void SortFileByOverlappingRatio(
     uint64_t ttl_boost_score = (ttl > 0) ? ttl_booster.GetBoostScore(file) : 1;
     assert(ttl_boost_score > 0);
     assert(file->compensated_file_size != 0);
-    file_to_order[file->fd.GetNumber()] = overlapping_bytes * 1024U /
-                                          file->compensated_file_size /
-                                          ttl_boost_score;
+    overlap_scores.push_back(overlapping_bytes * 1024U /
+                             file->compensated_file_size / ttl_boost_score);
   }
 
   size_t num_to_sort = temp->size() > VersionStorageInfo::kNumberFilesToSort
@@ -4629,12 +4631,10 @@ void SortFileByOverlappingRatio(
         // help the trivial move case to have more files to
         // extend.
         if (f1.file->marked_for_compaction == f2.file->marked_for_compaction) {
-          if (file_to_order[f1.file->fd.GetNumber()] ==
-              file_to_order[f2.file->fd.GetNumber()]) {
+          if (overlap_scores[f1.index] == overlap_scores[f2.index]) {
             return icmp.Compare(f1.file->smallest, f2.file->smallest) < 0;
           }
-          return file_to_order[f1.file->fd.GetNumber()] <
-                 file_to_order[f2.file->fd.GetNumber()];
+          return overlap_scores[f1.index] < overlap_scores[f2.index];
         } else {
           return f1.file->marked_for_compaction >
                  f2.file->marked_for_compaction;
