@@ -11,12 +11,15 @@
 #include "db/db_iter.h"
 #include "db/dbformat.h"
 #include "db/lookup_key.h"
+#include "db/range_del_aggregator.h"
+#include "db/range_tombstone_fragmenter.h"
 #include "file/random_access_file_reader.h"
 #include "rocksdb/env.h"
 #include "rocksdb/file_checksum.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/utilities/types_util.h"
 #include "table/get_context.h"
+#include "table/merging_iterator.h"
 #include "table/sst_file_reader_impl.h"
 #include "table/table_builder.h"
 #include "table/table_iterator.h"
@@ -138,10 +141,26 @@ Iterator* SstFileReader::NewIterator(const ReadOptions& roptions) {
             nullptr /* read_callback */, nullptr /* cfh */,
             true /* expose_blob_index */, false /* allow_refresh */,
             /*active_mem=*/nullptr);
-  auto internal_iter = r->table_reader->NewIterator(
-      res->GetReadOptions(), r->moptions.prefix_extractor.get(),
-      res->GetArena(), false /* skip_filters */,
-      TableReaderCaller::kSSTFileReader);
+  const SliceTransform* prefix_extractor = r->moptions.prefix_extractor.get();
+  InternalIterator* internal_iter = r->table_reader->NewIterator(
+      res->GetReadOptions(), prefix_extractor, res->GetArena(),
+      false /* skip_filters */, TableReaderCaller::kSSTFileReader);
+  if (!roptions.ignore_range_deletions) {
+    std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
+        r->table_reader->NewRangeTombstoneIterator(res->GetReadOptions()));
+    if (range_del_iter != nullptr && !range_del_iter->empty()) {
+      const InternalKeyComparator* icmp = &r->ioptions.internal_comparator;
+      MergeIteratorBuilder builder(
+          icmp, res->GetArena(),
+          !roptions.total_order_seek && prefix_extractor != nullptr,
+          res->GetReadOptions().iterate_upper_bound);
+      builder.AddPointAndTombstoneIterator(
+          internal_iter, std::make_unique<TruncatedRangeDelIterator>(
+                             std::move(range_del_iter), icmp,
+                             nullptr /* smallest */, nullptr /* largest */));
+      internal_iter = builder.Finish();
+    }
+  }
   res->SetIterUnderDBIter(internal_iter);
   return res;
 }

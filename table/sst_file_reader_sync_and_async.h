@@ -48,6 +48,16 @@ DEFINE_SYNC_AND_ASYNC(std::vector<Status>, SstFileReader::Rep::MultiGet)
   for (size_t i = 0; i < num_keys; ++i) {
     sorted_keys[i] = &key_context[i];
   }
+  if (!roptions.ignore_range_deletions) {
+    std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
+        table_reader->NewRangeTombstoneIterator(roptions));
+    if (range_del_iter != nullptr) {
+      for (size_t i = 0; i < num_keys; ++i) {
+        key_context[i].max_covering_tombstone_seq =
+            range_del_iter->MaxCoveringTombstoneSeqnum(keys[i]);
+      }
+    }
+  }
 
   struct CompareKeyContext {
     explicit CompareKeyContext(const Comparator* comp) : comparator(comp) {}
@@ -119,6 +129,15 @@ DEFINE_SYNC_AND_ASYNC(Status, SstFileReader::Rep::Get)
                      key, value, nullptr /* columns */, nullptr /* timestamp */,
                      nullptr /* value_found */, &merge_context, true,
                      &max_covering_tombstone_seq, ioptions.clock);
+
+  if (!roptions.ignore_range_deletions) {
+    std::unique_ptr<FragmentedRangeTombstoneIterator> range_del_iter(
+        table_reader->NewRangeTombstoneIterator(roptions));
+    if (range_del_iter != nullptr) {
+      max_covering_tombstone_seq =
+          range_del_iter->MaxCoveringTombstoneSeqnum(key);
+    }
+  }
 
   LookupKey lkey(key, kMaxSequenceNumber);
   Status status =
