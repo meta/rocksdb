@@ -567,6 +567,51 @@ TEST_F(RateLimiterTest, AutoTuneIncreaseWhenFull) {
   ASSERT_LT(new_bytes_per_sec, orig_bytes_per_sec);
 }
 
+TEST_F(RateLimiterTest, AutoTuneLightTrafficStepsDownGradually) {
+  // Light traffic that is never throttled drains the limiter in no refill
+  // period. One tune period of it should lower the limit by one step, as any
+  // other period of low demand does, not drop it to the floor, from which
+  // climbing back to the maximum takes about 60 tune periods.
+  const int64_t kMaxBytesPerSec = 100 << 20;
+  const int64_t kRefillPeriodUs = 100 * 1000;
+  const int kRefillsPerTune = 100;  // needs to match util/rate_limiter.cc
+  const int64_t kTunePeriodUs = kRefillsPerTune * kRefillPeriodUs;
+
+  auto mock_clock =
+      std::make_shared<MockSystemClock>(Env::Default()->GetSystemClock());
+  auto stats = CreateDBStatistics();
+  std::unique_ptr<RateLimiter> rate_limiter(new GenericRateLimiter(
+      kMaxBytesPerSec, kRefillPeriodUs, 10 /* fairness */,
+      RateLimiter::Mode::kWritesOnly, mock_clock, true /* auto_tuned */,
+      0 /* single_burst_bytes */));
+
+  // The limit starts at half the maximum and rises 5% per tune period under
+  // full demand, so 30 tune periods bring it to the maximum.
+  while (mock_clock->NowMicros() < 30 * static_cast<uint64_t>(kTunePeriodUs)) {
+    rate_limiter->Request(rate_limiter->GetSingleBurstBytes(), Env::IO_LOW,
+                          stats.get(), RateLimiter::OpType::kWrite);
+  }
+  ASSERT_EQ(kMaxBytesPerSec, rate_limiter->GetBytesPerSecond());
+
+  // Light traffic for a little over one tune period: every refill period a
+  // request for 2% of the maximum's share of it, below even the floor.
+  const int64_t kLightBytes = kMaxBytesPerSec / 10 * 2 / 100;
+  const uint64_t end_us = mock_clock->NowMicros() + kTunePeriodUs * 3 / 2;
+  while (mock_clock->NowMicros() < end_us) {
+    const uint64_t start_us = mock_clock->NowMicros();
+    rate_limiter->Request(kLightBytes, Env::IO_LOW, stats.get(),
+                          RateLimiter::OpType::kWrite);
+    const uint64_t next_us = start_us + kRefillPeriodUs;
+    if (mock_clock->NowMicros() < next_us) {
+      mock_clock->SleepForMicroseconds(
+          static_cast<int>(next_us - mock_clock->NowMicros()));
+    }
+  }
+  // A step or two down from the maximum, far above the floor (1/20 of it).
+  ASSERT_LT(rate_limiter->GetBytesPerSecond(), kMaxBytesPerSec);
+  ASSERT_GT(rate_limiter->GetBytesPerSecond(), kMaxBytesPerSec / 2);
+}
+
 TEST_F(RateLimiterTest, WaitHangingBug) {
   // At t=0: Threads 0 and 1 request `kBytesPerRefill` bytes at low-pri. One
   // will be granted immediately and the other will enter `TimedWait()`.
