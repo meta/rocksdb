@@ -382,6 +382,26 @@ struct AdvancedColumnFamilyOptions {
   // compared to this `threshold` value:
   //     - if ratio<threshold: the flush is replaced by a mempurge operation
   //     - else: a regular flush operation takes place.
+  // Only a flush of full memtables, with no other flush of the column family
+  // running or pending, can be replaced. Not supported with a
+  // WriteBufferManager that limits memory, and memtables that cannot be
+  // sampled (representations other than skip list, or from
+  // IngestWriteBatchWithIndex()) are always flushed. With atomic_flush, a full
+  // memtable that can be mempurged is switched without the other column
+  // families, since a mempurge writes nothing to storage, if the column family
+  // then holds fewer than max_write_buffer_number - 1 immutable memtables, so
+  // not with the default max_write_buffer_number of 2. If it is not mempurged,
+  // an atomic flush of all column families writes it and the purged memtables:
+  // a pending one, or one that the next writes to its column family start.
+  // That flush also switches the column family's newer memtable, which the
+  // limit leaves room for. Lowering max_write_buffer_number with SetOptions()
+  // to at most the number of immutable memtables that a column family holds
+  // this way stops writes until max_write_buffer_number is raised again.
+  // A flush with allow_write_stall = false (the default in FlushOptions and
+  // CompactRangeOptions) does not wait for MemPurge outputs, which schedule no
+  // flush, or for memtables left for an atomic flush. With a
+  // max_write_buffer_number of 2, such a memtable and the memtable that the
+  // flush switches stop writes until the flush finishes.
   // Threshold values:
   //   0.0: mempurge deactivated (default).
   //   1.0: recommended threshold value.

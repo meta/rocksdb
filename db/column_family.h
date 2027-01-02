@@ -727,6 +727,10 @@ class ColumnFamilyData {
   void set_queued_for_compaction(bool value) { queued_for_compaction_ = value; }
   bool queued_for_flush() { return queued_for_flush_; }
   bool queued_for_compaction() { return queued_for_compaction_; }
+  // Under atomic flush, whether a flush job picked this column family's
+  // memtables to mempurge them (see DBImpl::ScheduleFlushes()).
+  void set_mempurge_job_running(bool value) { mempurge_job_running_ = value; }
+  bool mempurge_job_running() const { return mempurge_job_running_; }
 
   int compaction_aborted() const {
     return compaction_aborted_.obj_.load(std::memory_order_acquire);
@@ -979,6 +983,8 @@ class ColumnFamilyData {
 
   // If true --> this ColumnFamily is currently present in DBImpl::flush_queue_
   bool queued_for_flush_;
+
+  bool mempurge_job_running_ = false;
 
   // If true, this ColumnFamily is in DBImpl::compaction_queue_ or its parked
   // compaction set.
