@@ -1133,8 +1133,11 @@ void BlockBasedTableIterator::Prepare(const MultiScanArgs* multiscan_opts) {
   is_index_at_curr_block_ = false;
   is_at_first_key_from_index_ = false;
 
+  // Like MultiScanIndexIterator, the original index can borrow the ranges
+  // until reset or destruction. Record this before either operation can fail
+  // (collecting block handles or submitting the read job).
   index_iter_->Prepare(multiscan_opts);
-
+  index_iter_has_scan_ranges_ = !multiscan_opts->empty();
   std::vector<BlockHandle> scan_block_handles;
   std::vector<std::string> data_block_separators;
   std::vector<std::tuple<size_t, size_t>> block_index_ranges_per_scan;
