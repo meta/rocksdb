@@ -1,0 +1,1 @@
+With `atomic_flush`, `experimental_mempurge_threshold` > 0 now takes effect instead of being ignored, if `max_write_buffer_number` is at least 3. A full memtable that can be mempurged is switched and mempurged without flushing the other column families, and when it cannot be, all column families are flushed together, purged memtables included.
