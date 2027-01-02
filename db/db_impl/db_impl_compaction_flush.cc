@@ -188,7 +188,8 @@ IOStatus DBImpl::SyncClosedWals(const WriteOptions& write_options,
   TEST_SYNC_POINT("DBImpl::SyncClosedWals:Start");
 
   IOStatus io_s = SyncWalImpl(/*include_current_wal*/ false, write_options,
-                              job_context, synced_wals, retry_failed_wals);
+                              job_context, synced_wals, retry_failed_wals,
+                              /*wal_dir_sync_failed=*/nullptr);
   if (!io_s.ok()) {
     TEST_SYNC_POINT("DBImpl::SyncClosedWals:Failed");
   } else {

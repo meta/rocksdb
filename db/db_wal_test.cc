@@ -3653,6 +3653,8 @@ class DirFsyncTrackingFS : public FileSystemWrapper {
   }
 
   std::atomic<bool> fail_fsync{false};
+  // Whether the error of a failed fsync is retryable
+  std::atomic<bool> retryable_fsync_error{false};
 
  private:
   class TrackedDirectory : public FSDirectoryWrapper {
@@ -3672,7 +3674,9 @@ class DirFsyncTrackingFS : public FileSystemWrapper {
         fs_.fsync_reasons_.push_back(dir_fsync_options.reason);
       }
       if (fs_.fail_fsync.load()) {
-        return IOStatus::IOError("Injected directory fsync failure");
+        IOStatus s = IOStatus::IOError("Injected directory fsync failure");
+        s.SetRetryable(fs_.retryable_fsync_error.load());
+        return s;
       }
       return FSDirectoryWrapper::FsyncWithDirOptions(options, dbg,
                                                      dir_fsync_options);
@@ -3832,6 +3836,233 @@ TEST_F(DBWALTest, DropColumnFamilyThenPowerLossKeepsCurrentWal) {
 
   ASSERT_OK(TryReopen(options));
   ASSERT_EQ(Get("k0"), "v0");
+}
+
+// Simulates a power loss: closes the DB, then drops all data that was not
+// synced and all files whose directory was not synced after their creation
+static void PowerLoss(DBTestBase* test, FaultInjectionTestFS* fault_fs) {
+  fault_fs->SetFilesystemActive(false);
+  test->Close();
+  fault_fs->SetFilesystemActive(true);
+  ASSERT_OK(fault_fs->DropUnsyncedFileData());
+  ASSERT_OK(fault_fs->DeleteFilesCreatedAfterLastDirSync(IOOptions(), nullptr));
+}
+
+// A sync write that returned OK survives a power loss: it syncs its WAL and,
+// the first time for each WAL, the WAL directory. The WAL directory is
+// separate, because other steps sync the DB directory, for example the open.
+TEST_F(DBWALTest, SyncWriteSurvivesPowerLoss) {
+  auto fault_fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  fault_fs->SetInjectUnsyncedDataLoss(true);
+  std::unique_ptr<Env> fault_env(NewCompositeEnv(fault_fs));
+  Defer close_db([this] { Close(); });
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  for (bool two_write_queues : {false, true}) {
+    for (bool manual_wal_flush : {false, true}) {
+      SCOPED_TRACE("two_write_queues=" + std::to_string(two_write_queues) +
+                   " manual_wal_flush=" + std::to_string(manual_wal_flush));
+      Options options = CurrentOptions();
+      options.env = fault_env.get();
+      options.wal_dir = alternative_wal_dir_;
+      options.two_write_queues = two_write_queues;
+      options.manual_wal_flush = manual_wal_flush;
+      DestroyAndReopen(options);
+
+      // The first WAL of the DB
+      ASSERT_OK(db_->Put(sync_write, "k1", "v1"));
+      ASSERT_NO_FATAL_FAILURE(PowerLoss(this, fault_fs.get()));
+      ASSERT_OK(TryReopen(options));
+      EXPECT_EQ(Get("k1"), "v1");
+
+      // The new WAL after a flush
+      ASSERT_OK(Put("k2", "v2"));
+      ASSERT_OK(Flush());
+      ASSERT_OK(db_->Put(sync_write, "k3", "v3"));
+      ASSERT_NO_FATAL_FAILURE(PowerLoss(this, fault_fs.get()));
+      ASSERT_OK(TryReopen(options));
+      EXPECT_EQ(Get("k2"), "v2");
+      EXPECT_EQ(Get("k3"), "v3");
+    }
+  }
+}
+
+// A sync write also syncs the older WALs that are still needed. Here a WAL is
+// closed with unsynced data while its flush waits. The synced size of that WAL
+// goes to the MANIFEST only after its sync, so a failed sync does not make the
+// next open fail with Corruption.
+TEST_F(DBWALTest, SyncWriteSyncsClosedWal) {
+  auto fault_fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  fault_fs->SetInjectUnsyncedDataLoss(true);
+  std::unique_ptr<Env> fault_env(NewCompositeEnv(fault_fs));
+  Defer cleanup([this] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    Close();
+  });
+  // With fail_sync, all file operations fail from the first WAL sync of the
+  // write. A sync write reaches this sync point only with two_write_queues.
+  std::atomic<bool> fail_file_operations{false};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::SyncWalImpl:BeforeSyncWAL", [&](void*) {
+        if (fail_file_operations.load()) {
+          fault_fs->SetFilesystemActive(false);
+        }
+      });
+  // Counts the MANIFEST commits of synced WAL sizes by sync writes
+  std::atomic<int> manifest_commits{0};
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::ApplyWALToManifestAfterWALWrite:AfterLogAndApply",
+      [&](void*) { manifest_commits.fetch_add(1); });
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  for (bool background_close : {false, true}) {
+    for (bool fail_sync : {false, true}) {
+      SCOPED_TRACE("background_close=" + std::to_string(background_close) +
+                   " fail_sync=" + std::to_string(fail_sync));
+      Options options = CurrentOptions();
+      options.env = fault_env.get();
+      options.two_write_queues = true;
+      options.track_and_verify_wals_in_manifest = true;
+      options.background_close_inactive_wals = background_close;
+      DestroyAndReopen(options);
+
+      ASSERT_OK(db_->PauseBackgroundWork());
+      ASSERT_OK(Put("k1", "v1"));
+      FlushOptions flush_options;
+      flush_options.wait = false;
+      flush_options.allow_write_stall = true;
+      ASSERT_OK(db_->Flush(flush_options));
+      manifest_commits.store(0);
+      fail_file_operations.store(fail_sync);
+      SyncPoint::GetInstance()->EnableProcessing();
+      const Status s = db_->Put(sync_write, "k2", "v2");
+      SyncPoint::GetInstance()->DisableProcessing();
+      if (fail_sync) {
+        ASSERT_NOK(s);
+        ASSERT_EQ(manifest_commits.load(), 0);
+      } else {
+        ASSERT_OK(s);
+        ASSERT_EQ(manifest_commits.load(), 1);
+      }
+
+      ASSERT_NO_FATAL_FAILURE(PowerLoss(this, fault_fs.get()));
+      // Not fault_env, whose file sizes can include the dropped data
+      options.env = env_;
+      EXPECT_OK(TryReopen(options));
+      if (!fail_sync && db_ != nullptr) {
+        EXPECT_EQ(Get("k1"), "v1");
+        EXPECT_EQ(Get("k2"), "v2");
+      }
+    }
+  }
+}
+
+// With two_write_queues, a sync write first writes its record and then syncs
+// like SyncWAL(). Another thread can sync the WAL between these two steps. The
+// write must still make its record and the WAL directory durable, also when the
+// directory fsync of the other call fails.
+TEST_F(DBWALTest, SyncWriteRacesWithWalSync) {
+  auto fault_fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  fault_fs->SetInjectUnsyncedDataLoss(true);
+  std::unique_ptr<Env> fault_env(NewCompositeEnv(fault_fs));
+  Defer cleanup([this] {
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    Close();
+  });
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  for (bool manual_wal_flush : {false, true}) {
+    for (bool fail_dir_fsync : {false, true}) {
+      SCOPED_TRACE("manual_wal_flush=" + std::to_string(manual_wal_flush) +
+                   " fail_dir_fsync=" + std::to_string(fail_dir_fsync));
+      Options options = CurrentOptions();
+      options.env = fault_env.get();
+      options.wal_dir = alternative_wal_dir_;
+      options.two_write_queues = true;
+      options.manual_wal_flush = manual_wal_flush;
+      DestroyAndReopen(options);
+
+      // The write reaches this sync point first, after its record is in the WAL
+      // and before its own sync. The other call then reaches it too.
+      std::atomic<bool> other_call_started{false};
+      Status other_status;
+      SyncPoint::GetInstance()->SetCallBack(
+          "DBImpl::SyncWAL:Begin", [&](void*) {
+            if (other_call_started.exchange(true)) {
+              return;
+            }
+            port::Thread other_thread([&] {
+              if (fail_dir_fsync) {
+                // Only the directory fsync of this thread fails
+                fault_fs->SetThreadLocalErrorContext(
+                    FaultInjectionIOType::kMetadataWrite, /*seed=*/7,
+                    /*one_in=*/1, /*retryable=*/false,
+                    /*has_data_loss=*/false);
+                fault_fs->EnableThreadLocalErrorInjection(
+                    FaultInjectionIOType::kMetadataWrite);
+              }
+              other_status = manual_wal_flush ? db_->FlushWAL(/*sync=*/true)
+                                              : db_->SyncWAL();
+            });
+            other_thread.join();
+          });
+      SyncPoint::GetInstance()->EnableProcessing();
+      ASSERT_OK(db_->Put(sync_write, "k1", "v1"));
+      SyncPoint::GetInstance()->DisableProcessing();
+      ASSERT_TRUE(other_call_started.load());
+      ASSERT_EQ(other_status.code(),
+                fail_dir_fsync ? Status::kIOError : Status::kOk);
+      ASSERT_OK(dbfull()->TEST_GetBGError());
+      ASSERT_EQ(Get("k1"), "v1");
+
+      ASSERT_NO_FATAL_FAILURE(PowerLoss(this, fault_fs.get()));
+      options.env = env_;
+      ASSERT_OK(TryReopen(options));
+      ASSERT_EQ(Get("k1"), "v1");
+    }
+  }
+}
+
+// A sync write whose WAL directory fsync fails returns the error, although its
+// record is in the WAL, and the DB stops. DB::Resume() moves the DB to a new
+// WAL, so the failed write never comes back, also not after a reopen. The
+// result is the same with one and two write queues.
+TEST_F(DBWALTest, SyncWriteFailsIfWalDirSyncFails) {
+  auto fs = std::make_shared<DirFsyncTrackingFS>(env_->GetFileSystem(),
+                                                 alternative_wal_dir_);
+  // A plain IOError is fatal, and DB::Resume() cannot recover from it. It can
+  // recover from a retryable error.
+  fs->retryable_fsync_error = true;
+  std::unique_ptr<Env> fs_env(NewCompositeEnv(fs));
+  Defer close_db([this] { Close(); });
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  for (bool two_write_queues : {false, true}) {
+    SCOPED_TRACE("two_write_queues=" + std::to_string(two_write_queues));
+    Options options = CurrentOptions();
+    options.env = fs_env.get();
+    options.wal_dir = alternative_wal_dir_;
+    options.two_write_queues = two_write_queues;
+    options.max_bgerror_resume_count = 0;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("k1", "v1"));
+
+    fs->fail_fsync = true;
+    ASSERT_EQ(db_->Put(sync_write, "k2", "v2").code(), Status::kIOError);
+    fs->fail_fsync = false;
+    ASSERT_EQ(Put("k3", "v3").code(), Status::kIOError);
+    ASSERT_EQ(Get("k2"), "NOT_FOUND");
+
+    ASSERT_OK(db_->Resume());
+    ASSERT_OK(db_->Put(sync_write, "k4", "v4"));
+    ASSERT_OK(TryReopen(options));
+    ASSERT_EQ(Get("k1"), "v1");
+    ASSERT_EQ(Get("k2"), "NOT_FOUND");
+    ASSERT_EQ(Get("k3"), "NOT_FOUND");
+    ASSERT_EQ(Get("k4"), "v4");
+  }
 }
 
 TEST_F(DBWALTest, FixSyncWalOnObseletedWalWithNewManifestCausingMissingWAL) {
