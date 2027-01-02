@@ -3800,13 +3800,16 @@ Status DBImpl::GetEntityLazyImpl(const ReadOptions& read_options,
     return s;
   }
 
-  s = LazyWideColumnsHelper::Finalize(
+  // Keep GetImpl's OK subcode (e.g. kMergeOperandThresholdExceeded) on success.
+  Status finalize_status = LazyWideColumnsHelper::Finalize(
       result, key, version, read_options, cfd->blob_file_cache(),
       /*allow_write_path_fallback=*/cfd->blob_partition_manager() != nullptr,
       same_file_reader, std::move(pin));
-  if (!s.ok()) {
+  if (!finalize_status.ok()) {
     result->Reset();
+    return finalize_status;
   }
+  assert(finalize_status.subcode() == Status::kNone);
   return s;
 }
 
@@ -3841,13 +3844,15 @@ Status DBImpl::GetEntityLazyForBatch(const ReadOptions& read_options,
     return s;
   }
 
-  s = LazyWideColumnsHelper::FinalizeInBatch(
+  Status finalize_status = LazyWideColumnsHelper::FinalizeInBatch(
       result, key, version, read_options, cfd->blob_file_cache(),
       /*allow_write_path_fallback=*/cfd->blob_partition_manager() != nullptr,
       same_file_reader);
-  if (!s.ok()) {
+  if (!finalize_status.ok()) {
     result->Reset();
+    return finalize_status;
   }
+  assert(finalize_status.subcode() == Status::kNone);
   return s;
 }
 
