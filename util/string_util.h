@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <sstream>
@@ -13,11 +14,44 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__riscv_vector) && !defined(ROCKSDB_DISABLE_RVV_COMMON_PREFIX)
+#include <riscv_vector.h>
+#endif
+
 #include "rocksdb/rocksdb_namespace.h"
+#include "rocksdb/slice.h"
+#include "util/cast_util.h"
 
 namespace ROCKSDB_NAMESPACE {
 
-class Slice;
+static inline size_t CommonPrefixLength(const Slice& left, const Slice& right) {
+#if defined(__riscv_vector) && !defined(ROCKSDB_DISABLE_RVV_COMMON_PREFIX)
+  const size_t length = std::min(left.size(), right.size());
+  if (length >= 64) {
+    size_t offset =
+        Slice(left.data(), 8).difference_offset(Slice(right.data(), 8));
+    if (offset != 8) {
+      return offset;
+    }
+    while (offset < length) {
+      const size_t vector_length = __riscv_vsetvl_e8m4(length - offset);
+      const vuint8m4_t left_bytes = __riscv_vle8_v_u8m4(
+          lossless_cast<const uint8_t*>(left.data() + offset), vector_length);
+      const vuint8m4_t right_bytes = __riscv_vle8_v_u8m4(
+          lossless_cast<const uint8_t*>(right.data() + offset), vector_length);
+      const vbool2_t different =
+          __riscv_vmsne_vv_u8m4_b2(left_bytes, right_bytes, vector_length);
+      const long first = __riscv_vfirst_m_b2(different, vector_length);
+      if (first >= 0) {
+        return offset + lossless_cast<size_t>(first);
+      }
+      offset += vector_length;
+    }
+    return length;
+  }
+#endif
+  return left.difference_offset(right);
+}
 
 std::vector<std::string> StringSplit(const std::string& arg, char delim);
 
