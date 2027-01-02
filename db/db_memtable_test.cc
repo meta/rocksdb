@@ -13,11 +13,13 @@
 #include <utility>
 #include <vector>
 
+#include "db/db_impl/compacted_db_impl.h"
 #include "db/db_test_util.h"
 #include "db/memtable.h"
 #include "db/range_del_aggregator.h"
 #include "memory/arena.h"
 #include "port/stack_trace.h"
+#include "rocksdb/experimental.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/slice_transform.h"
 #include "rocksdb/utilities/options_util.h"
@@ -31,6 +33,8 @@ namespace ROCKSDB_NAMESPACE {
 class DBMemTableTest : public DBTestBase {
  public:
   DBMemTableTest() : DBTestBase("db_memtable_test", /*env_do_fsync=*/true) {}
+
+  void AssertOpensWithoutWritesReject(const Options& options);
 };
 
 class MockMemTableRep : public MemTableRep {
@@ -1231,6 +1235,89 @@ TEST_F(DBMemTableTest, VectorConcurrentInsert) {
   ASSERT_OK(Flush(0));
   ASSERT_OK(Flush(1));
 }
+
+// Expects every open that does not run DB::Open's validation, and
+// UpdateManifestForFilesState(), to reject `options` with NotSupported.
+void DBMemTableTest::AssertOpensWithoutWritesReject(const Options& options) {
+  std::unique_ptr<DB> db;
+  ASSERT_EQ(DB::OpenForReadOnly(options, dbname_, &db).code(),
+            Status::kNotSupported);
+  ASSERT_EQ(
+      DB::OpenAsSecondary(options, dbname_, dbname_ + "_secondary", &db).code(),
+      Status::kNotSupported);
+  ASSERT_EQ(
+      DB::OpenAsFollower(options, dbname_ + "_follower", dbname_, &db).code(),
+      Status::kNotSupported);
+  ASSERT_EQ(db, nullptr);
+  ASSERT_EQ(RepairDB(dbname_, options).code(), Status::kNotSupported);
+  ASSERT_EQ(experimental::UpdateManifestForFilesState(
+                options, dbname_, {{kDefaultColumnFamilyName, options}})
+                .code(),
+            Status::kNotSupported);
+}
+
+TEST_F(DBMemTableTest, OpensWithoutWritesValidateMemTableFactory) {
+  // The read-only, secondary and follower opens, RepairDB and
+  // UpdateManifestForFilesState() run each memtable factory's
+  // ValidateOptions(), as DB::Open does, for any factory.
+  Options options = CurrentOptions();
+  options.memtable_factory.reset(NewSortedHashRepFactory(16));
+  options.avoid_flush_during_shutdown = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k", "v"));
+  Close();
+
+  Options unsupported = options;
+  unsupported.paranoid_memory_checks = true;
+  AssertOpensWithoutWritesReject(unsupported);
+  // RepairDB() also checks the options it would give column families that it
+  // finds in table files but the caller does not name.
+  ASSERT_EQ(RepairDB(dbname_, options, {{kDefaultColumnFamilyName, options}},
+                     unsupported)
+                .code(),
+            Status::kNotSupported);
+
+  // The overloads that take column family descriptors check each column
+  // family, not only the default one.
+  const std::vector<ColumnFamilyDescriptor> column_families = {
+      {kDefaultColumnFamilyName, options}, {"cf1", unsupported}};
+  std::vector<ColumnFamilyHandle*> handles;
+  std::unique_ptr<DB> multi_cf_db;
+  ASSERT_EQ(DB::OpenForReadOnly(options, dbname_, column_families, &handles,
+                                &multi_cf_db)
+                .code(),
+            Status::kNotSupported);
+  ASSERT_EQ(multi_cf_db, nullptr);
+  ASSERT_EQ(experimental::UpdateManifestForFilesState(options, dbname_,
+                                                      column_families)
+                .code(),
+            Status::kNotSupported);
+  ASSERT_EQ(RepairDB(dbname_, options, column_families).code(),
+            Status::kNotSupported);
+}
+
+TEST_F(DBMemTableTest, CompactedReadOnlyOpenValidatesMemTableFactory) {
+  // A fully compacted DB opened read-only (max_open_files = -1, no merge
+  // operator, no WAL) takes the CompactedDBImpl path, which also builds a
+  // memtable, so it validates the memtable factory's options too.
+  Options options = CurrentOptions();
+  options.memtable_factory.reset(NewSortedHashRepFactory(16));
+  options.max_open_files = -1;
+  options.merge_operator.reset();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("k", "v"));
+  ASSERT_OK(Flush());
+  Close();
+  std::unique_ptr<DB> db;
+  ASSERT_OK(DB::OpenForReadOnly(options, dbname_, &db));
+  ASSERT_NE(dynamic_cast<CompactedDBImpl*>(db.get()), nullptr);
+  db.reset();
+  options.paranoid_memory_checks = true;
+  ASSERT_EQ(DB::OpenForReadOnly(options, dbname_, &db).code(),
+            Status::kNotSupported);
+  ASSERT_EQ(db, nullptr);
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

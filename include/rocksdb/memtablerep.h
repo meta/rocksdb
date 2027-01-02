@@ -394,9 +394,13 @@ class MemTableRepFactory : public Customizable {
   const char* Name() const override = 0;
 
   // ValidateOptions() (from Configurable) is called for each column family
-  // using this factory by DB::Open(), CreateColumnFamily(), SetOptions(), and
-  // SetDBOptions(), possibly with the DB mutex held. Implementations must be
-  // fast and must not call back into the DB.
+  // using this factory by DB::Open(), CreateColumnFamily(), SetOptions(),
+  // SetDBOptions(), the read-only, secondary and follower opens, RepairDB()
+  // and experimental::UpdateManifestForFilesState(), possibly with the DB
+  // mutex held. Implementations must be fast and must not call back into the
+  // DB. Offline tools that recover a VersionSet directly (for example ldb's
+  // reduce_levels) create reps for empty memtables without calling it, so
+  // CreateMemTableRep() must not assume it ran.
 
   // Return true if the current MemTableRep supports concurrent inserts
   // Default: false
@@ -549,8 +553,6 @@ MemTableRepFactory* NewHashLinkListRepFactory(
 //  - bucket_count == 0, or a bucket array at least as large as
 //    write_buffer_size.
 // Tailing iterators (ReadOptions::tailing) fail with Status::NotSupported.
-// Read-only, secondary, and follower instances do not validate options, so
-// these constraints are not enforced there.
 MemTableRepFactory* NewSortedHashRepFactory(size_t bucket_count);
 
 }  // namespace ROCKSDB_NAMESPACE
