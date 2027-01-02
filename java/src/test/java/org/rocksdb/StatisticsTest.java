@@ -39,6 +39,30 @@ public class StatisticsTest {
   }
 
   @Test
+  public void initialStatsLevel() {
+    for (final StatsLevel level : StatsLevel.values()) {
+      try (final Statistics statistics = new Statistics(level)) {
+        assertThat(statistics.statsLevel()).isEqualTo(level);
+      }
+    }
+  }
+
+  @Test
+  public void enableHistogramsAfterOpen() throws RocksDBException {
+    try (final Statistics statistics = new Statistics(StatsLevel.EXCEPT_HISTOGRAM_OR_TIMERS);
+        final Options options = new Options().setStatistics(statistics).setCreateIfMissing(true);
+        final RocksDB db = RocksDB.open(options, dbFolder.getRoot().getAbsolutePath())) {
+      final byte[] key = {1};
+      db.put(key, key);
+      assertThat(statistics.getTickerCount(TickerType.BYTES_WRITTEN)).isGreaterThan(0);
+      assertThat(statistics.getHistogramData(HistogramType.DB_WRITE).getCount()).isZero();
+      statistics.setStatsLevel(StatsLevel.ALL);
+      db.put(key, key);
+      assertThat(statistics.getHistogramData(HistogramType.DB_WRITE).getCount()).isEqualTo(1);
+    }
+  }
+
+  @Test
   public void statsLevel() throws RocksDBException {
     final Statistics statistics = new Statistics();
     statistics.setStatsLevel(StatsLevel.ALL);

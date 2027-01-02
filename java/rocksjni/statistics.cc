@@ -29,6 +29,19 @@ jlong Java_org_rocksdb_Statistics_newStatistics__(JNIEnv* env, jclass jcls) {
 
 /*
  * Class:     org_rocksdb_Statistics
+ * Method:    newStatisticsWithLevel
+ * Signature: (B)J
+ */
+jlong Java_org_rocksdb_Statistics_newStatisticsWithLevel(JNIEnv*, jclass,
+                                                         jbyte level) {
+  auto* statistics = new std::shared_ptr<ROCKSDB_NAMESPACE::Statistics>(
+      ROCKSDB_NAMESPACE::CreateDBStatisticsWithLevel(
+          ROCKSDB_NAMESPACE::StatsLevelJni::toCppStatsLevel(level)));
+  return GET_CPLUSPLUS_POINTER(statistics);
+}
+
+/*
+ * Class:     org_rocksdb_Statistics
  * Method:    newStatistics
  * Signature: (J)J
  */

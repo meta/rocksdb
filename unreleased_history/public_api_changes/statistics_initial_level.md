@@ -1,0 +1,1 @@
+Callers can now choose the initial statistics level with `CreateDBStatisticsWithLevel()`, `rocksdb_options_enable_statistics_with_level()`, or Java's `Statistics(StatsLevel)`. Starting with only tickers or with statistics disabled skips histogram storage until the first sample after a level change.

@@ -27,7 +27,16 @@ public enum StatsLevel {
      * If getting time is expensive on the platform to run, it can
      * reduce scalability to more threads, especially for writes.
      */
-    ALL((byte) 0x2);
+    ALL((byte) 0x2),
+
+    /** Disable all statistics. */
+    DISABLE_ALL((byte) 0x3),
+
+    /** Collect only tickers. */
+    EXCEPT_HISTOGRAM_OR_TIMERS((byte) 0x4),
+
+    /** Collect tickers and non-timing histograms. */
+    EXCEPT_TIMERS((byte) 0x5);
 
     private final byte value;
 

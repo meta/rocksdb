@@ -19,17 +19,106 @@
 #include <vector>
 
 #include "monitoring/instrumented_mutex.h"
+#include "monitoring/statistics_impl.h"
 #include "monitoring/thread_status_util.h"
 #include "port/stack_trace.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/perf_level.h"
 #include "rocksdb/utilities/options_type.h"
+#include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/cast_util.h"
 
 namespace ROCKSDB_NAMESPACE {
 
-class StatisticsTest : public testing::Test {};
+class StatisticsTest : public testing::Test {
+ protected:
+  static bool HasHistograms(const std::shared_ptr<Statistics>& stats) {
+    return static_cast_with_check<StatisticsImpl>(stats.get())
+               ->histograms_.Load() != nullptr;
+  }
+};
+
+TEST_F(StatisticsTest, InitialLevelControlsHistogramStorage) {
+  auto defaults = CreateDBStatistics();
+  ASSERT_EQ(kExceptDetailedTimers, defaults->get_stats_level());
+  ASSERT_TRUE(HasHistograms(defaults));
+  for (auto level : {kDisableAll, kExceptHistogramOrTimers, kExceptTimers,
+                     kExceptDetailedTimers, kExceptTimeForMutex, kAll}) {
+    auto stats = CreateDBStatisticsWithLevel(level);
+    ASSERT_EQ(level, stats->get_stats_level());
+    ASSERT_EQ(level > kExceptHistogramOrTimers, HasHistograms(stats));
+    stats->recordTick(BYTES_READ, 5);
+    ASSERT_EQ(level == kDisableAll ? 0u : 5u,
+              stats->getTickerCount(BYTES_READ));
+  }
+}
+
+TEST_F(StatisticsTest, EnableHistogramsAfterConstruction) {
+  auto stats = CreateDBStatisticsWithLevel(kExceptHistogramOrTimers);
+  stats->recordInHistogram(BYTES_PER_READ, 5);
+  HistogramData data;
+  stats->histogramData(BYTES_PER_READ, &data);
+  ASSERT_EQ(0U, data.count);
+  const auto empty = CreateDBStatistics();
+  ASSERT_EQ(empty->getHistogramString(BYTES_PER_READ),
+            stats->getHistogramString(BYTES_PER_READ));
+  ASSERT_EQ(empty->ToString(), stats->ToString());
+  ASSERT_OK(stats->Reset());
+  ASSERT_FALSE(HasHistograms(stats));
+
+  stats->set_stats_level(kExceptTimers);
+  stats->reportTimeToHistogram(DB_GET, 1);
+  ASSERT_FALSE(HasHistograms(stats));
+  stats->recordInHistogram(BYTES_PER_READ, 7);
+  ASSERT_TRUE(HasHistograms(stats));
+
+  stats->set_stats_level(kDisableAll);
+  stats->recordInHistogram(BYTES_PER_READ, 11);
+  stats->histogramData(BYTES_PER_READ, &data);
+  ASSERT_EQ(1U, data.count);
+  ASSERT_EQ(7U, data.sum);
+  stats->set_stats_level(kAll);
+  stats->recordInHistogram(BYTES_PER_READ, 3);
+  stats->histogramData(BYTES_PER_READ, &data);
+  ASSERT_EQ(2U, data.count);
+  ASSERT_EQ(10U, data.sum);
+  ASSERT_OK(stats->Reset());
+  ASSERT_EQ(empty->ToString(), stats->ToString());
+}
+
+#ifndef NDEBUG
+TEST_F(StatisticsTest, ConcurrentFirstSamplesAfterLevelChange) {
+  auto stats = CreateDBStatisticsWithLevel(kDisableAll);
+  stats->set_stats_level(kAll);
+  // Make both writers observe the missing array before either allocates it.
+  std::mutex mutex;
+  std::condition_variable cv;
+  int writers = 0;
+  auto* sync = SyncPoint::GetInstance();
+  sync->SetCallBack("StatisticsImpl::InitHistograms:BeforeLock", [&](void*) {
+    std::unique_lock<std::mutex> lock(mutex);
+    ++writers;
+    cv.notify_all();
+    cv.wait(lock, [&] { return writers == 2; });
+  });
+  sync->EnableProcessing();
+  std::thread writer([&] { stats->recordInHistogram(DB_GET, 3); });
+  stats->recordInHistogram(DB_WRITE, 5);
+  writer.join();
+  sync->DisableProcessing();
+  sync->ClearAllCallBacks();
+
+  HistogramData data;
+  stats->histogramData(DB_GET, &data);
+  ASSERT_EQ(1U, data.count);
+  ASSERT_EQ(3U, data.sum);
+  stats->histogramData(DB_WRITE, &data);
+  ASSERT_EQ(1U, data.count);
+  ASSERT_EQ(5U, data.sum);
+}
+#endif  // !NDEBUG
 
 // Sanity check to make sure that contents and order of TickersNameMap
 // match Tickers enum
