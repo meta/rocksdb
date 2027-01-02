@@ -112,6 +112,8 @@ DEFINE_SYNC_AND_ASYNC(Status, SstFileReader::Rep::Get)
       ioptions.internal_comparator.user_comparator();
   Statistics* statistics = ioptions.stats;
 
+  // SstPointLookup::Impl (db/coro_db.cc) builds the same GetContext and maps
+  // the status the same way. Change both together.
   MergeContext merge_context;
   SequenceNumber max_covering_tombstone_seq = 0;
   GetContext get_ctx(user_comparator, ioptions.merge_operator.get(),

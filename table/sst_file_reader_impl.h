@@ -15,6 +15,8 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+class BlockBasedTable;
+
 struct SstFileReader::Rep {
   Options options;
   EnvOptions soptions;
@@ -27,6 +29,10 @@ struct SstFileReader::Rep {
   std::unique_ptr<TableReader> table_reader;
 #if USE_COROUTINES
   folly::IOExecutor* read_executor = nullptr;
+  // The table reader as a BlockBasedTable when it supports the late I/O
+  // handoff of SstPointLookup (BlockBasedTable::SupportsLateHandoff()), else
+  // null. Every Open() sets it again for the new file.
+  BlockBasedTable* late_handoff_table = nullptr;
 #endif  // USE_COROUTINES
 
   DECLARE_SYNC_AND_ASYNC(std::vector<Status>, MultiGet,

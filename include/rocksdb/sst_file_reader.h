@@ -86,6 +86,7 @@ class SstFileReader {
   Status VerifyNumEntries(const ReadOptions& /*read_options*/);
 
  private:
+  friend class SstPointLookup;
   friend class CoroDB;
 
   struct Rep;

@@ -12,10 +12,14 @@
 #include <cassert>
 #include <coroutine>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
+#include "db/lookup_key.h"
+#include "db/merge_context.h"
 #include "folly/Executor.h"
+#include "folly/ScopeGuard.h"
 #include "folly/coro/Coroutine.h"
 #include "folly/coro/CurrentExecutor.h"
 #include "folly/coro/Nothrow.h"
@@ -28,8 +32,11 @@
 #include "rocksdb/coro_db.h"
 #include "rocksdb/file_system.h"
 #include "rocksdb/sst_file_reader.h"
+#include "table/block_based/block_based_table_reader.h"
+#include "table/get_context.h"
 #include "table/multiget_context.h"
 #include "table/sst_file_reader_impl.h"
+#include "test_util/sync_point.h"
 #include "util/async_read_util.h"
 #include "util/coro_stats_util.h"
 
@@ -156,6 +163,211 @@ folly::coro::Task<Status> CoroDB::CoGet(SstFileReader* reader,
   if (status.ok() && pinnable_value.IsPinned()) {
     value->assign(pinnable_value.data(), pinnable_value.size());
   }
+  co_return status;
+}
+
+// The state of one SstPointLookup. The late I/O handoff is described at
+// BlockBasedTable::SupportsLateHandoff(). Get() builds the lookup state in
+// place here, and the state must not move until the task from ReadPending()
+// ends: GetContext keeps pointers to the MergeContext and to the covering
+// tombstone sequence number next to it, the tail uses the LookupKey by
+// reference, and the tail iterates the cursor's index iterator.
+struct SstPointLookup::Impl {
+  // What the task from ReadPending() must do.
+  enum class Pending : uint8_t {
+    // No lookup is pending.
+    kNone,
+    // Finish the lookup from the cursor (the late I/O handoff tail).
+    kTail,
+    // Run CoroDB::CoGet(), for a file without the late I/O handoff.
+    kBaseCoGet,
+  };
+
+  // The per-lookup objects of SstFileReader::Get() (see
+  // SstFileReader::Rep::Get() in table/sst_file_reader_sync_and_async.h),
+  // built the same way.
+  struct LookupState {
+    LookupState(const SstFileReader::Rep& rep, const Slice& key,
+                PinnableSlice* value)
+        : get_context(rep.ioptions.internal_comparator.user_comparator(),
+                      rep.ioptions.merge_operator.get(), nullptr /* logger */,
+                      rep.ioptions.stats, GetContext::kNotFound, key, value,
+                      nullptr /* columns */, nullptr /* timestamp */,
+                      nullptr /* value_found */, &merge_context, true,
+                      &max_covering_tombstone_seq, rep.ioptions.clock),
+          lkey(key, kMaxSequenceNumber) {}
+
+    MergeContext merge_context;
+    SequenceNumber max_covering_tombstone_seq = 0;
+    GetContext get_context;
+    LookupKey lkey;
+  };
+
+  explicit Impl(SstFileReader* r) : reader(r) {}
+
+  // Releases the state of the last lookup, including its index iterator.
+  void Reset() {
+    cursor.reset();
+    state.reset();
+    pending = Pending::kNone;
+  }
+
+  // Saves the arguments of a lookup that Get() leaves pending. Only a pending
+  // lookup stores a ReadOptions copy in this object. The first phase makes its
+  // own short-lived kBlockCacheTier copy for each key that the filter does not
+  // reject.
+  void SetPending(Pending p, const ReadOptions& ro, const Slice& k,
+                  PinnableSlice* v) {
+    pending = p;
+    options = ro;
+    key = k;
+    value = v;
+  }
+
+  // Maps the result of the lookup to the status of SstFileReader::Get(), as
+  // SstFileReader::Rep::Get() does. Change both together.
+  Status FinishGet(Status status) {
+    GetContext& get_context = state->get_context;
+    get_context.ReportCounters();
+    if (status.ok()) {
+      switch (get_context.State()) {
+        case GetContext::kFound:
+          break;
+        case GetContext::kNotFound:
+        case GetContext::kDeleted:
+          status = Status::NotFound();
+          break;
+        case GetContext::kMerge:
+          status = Status::MergeInProgress();
+          break;
+        case GetContext::kCorrupt:
+        case GetContext::kUnexpectedBlobIndex:
+        case GetContext::kMergeOperatorFailed:
+          status = Status::Corruption();
+          break;
+      }
+    }
+    return status;
+  }
+
+  static folly::coro::Task<Status> RunPending(Impl* impl, Pending pending);
+
+  SstFileReader* const reader;
+  // The arguments of the pending lookup. Get() sets them only when it returns
+  // false. The ReadOptions copy is shallow, so everything that it points to
+  // belongs to the caller.
+  ReadOptions options;
+  Slice key;
+  PinnableSlice* value = nullptr;
+  std::optional<LookupState> state;
+  std::optional<LateHandoffCursor> cursor;
+  // Set by a Get() that returns false. Cleared by ReadPending(), and through
+  // Reset() by the next Get() and at the end of a tail task.
+  Pending pending = Pending::kNone;
+  // True while the task from ReadPending() runs, to catch a Get() that the
+  // contract forbids.
+  bool task_running = false;
+};
+
+SstPointLookup::SstPointLookup(SstFileReader* reader)
+    : impl_(std::make_unique<Impl>(reader)) {
+  assert(reader != nullptr);
+}
+
+SstPointLookup::~SstPointLookup() { assert(!impl_->task_running); }
+
+bool SstPointLookup::Get(const ReadOptions& options, const Slice& key,
+                         PinnableSlice* value, Status* status) {
+  Impl& impl = *impl_;
+  assert(!impl.task_running);
+  impl.Reset();
+  SstFileReader::Rep* rep = impl.reader->rep_.get();
+  if (options.read_tier == kBlockCacheTier || rep->read_executor == nullptr) {
+    // No storage read can move to the read executor: run the synchronous
+    // lookup, as CoroDB::CoGet() does without a read executor.
+    *status = impl.reader->Get(options, key, value);
+    return true;
+  }
+  BlockBasedTable* table = rep->late_handoff_table;
+  if (table == nullptr) {
+    // The file does not support the late I/O handoff. The task runs the whole
+    // lookup with CoroDB::CoGet().
+    impl.SetPending(Impl::Pending::kBaseCoGet, options, key, value);
+    return false;
+  }
+  value->Reset();
+  impl.state.emplace(*rep, key, value);
+  bool pending = false;
+  Status s = table->GetLateHandoffFirstPhase(
+      options, impl.state->lkey.internal_key(), &impl.state->get_context,
+      rep->moptions.prefix_extractor.get(), &impl.cursor, &pending);
+  // The first phase returns OK when it leaves the lookup pending.
+  assert(!pending || s.ok());
+  if (pending && s.ok()) {
+    impl.SetPending(Impl::Pending::kTail, options, key, value);
+    return false;
+  }
+  *status = impl.FinishGet(std::move(s));
+  impl.Reset();
+  return true;
+}
+
+folly::coro::Task<Status> SstPointLookup::ReadPending() {
+  TEST_SYNC_POINT("SstPointLookup::ReadPending");
+  const Impl::Pending pending = impl_->pending;
+  if (pending == Impl::Pending::kNone) {
+    // No Get() returned false since the last ReadPending(), or Get() returned
+    // true.
+    assert(false);
+    return []() -> folly::coro::Task<Status> {
+      co_return Status::InvalidArgument(
+          "SstPointLookup::ReadPending() without a pending Get()");
+    }();
+  }
+  // A second ReadPending() for the same Get() takes the branch above.
+  impl_->pending = Impl::Pending::kNone;
+  return Impl::RunPending(impl_.get(), pending);
+}
+
+folly::coro::Task<Status> SstPointLookup::Impl::RunPending(Impl* impl,
+                                                           Pending pending) {
+  impl->task_running = true;
+  SCOPE_EXIT { impl->task_running = false; };
+  if (pending == Pending::kBaseCoGet) {
+    co_return co_await folly::coro::co_nothrow(
+        CoroDB::CoGet(impl->reader, impl->options, impl->key, impl->value));
+  }
+  assert(pending == Pending::kTail);
+  SstFileReader::Rep* rep = impl->reader->rep_.get();
+  // Pick the read EventBase only now, at the miss, then run the tail there, or
+  // inline when the caller already runs on it or the executor has none.
+  folly::EventBase* read_event_base = PickReadEventBase(rep->read_executor);
+  auto* current_executor = co_await folly::coro::co_current_executor;
+  // As CoroDB::CoGet() does, capture and disable the stats configuration of
+  // the starting thread, and install it in the task that runs the tail.
+  CoroutineStatsConfig stats_config = CaptureAndDisableCoroutineStatsConfig();
+  assert(impl->cursor.has_value());
+  // The tail keeps a reference to the key, so it must live in this frame.
+  const Slice internal_key = impl->state->lkey.internal_key();
+  // The tail gets the caller's ReadOptions, which may read from storage.
+  folly::coro::Task<Status> tail = RunReadTask<Status>(
+      std::move(stats_config), rep->options.env,
+      [impl, &internal_key](BlockBasedTable* table) {
+        return table->GetLateHandoffTailFromCursor(impl->options, internal_key,
+                                                   &impl->state->get_context,
+                                                   &*impl->cursor);
+      },
+      rep->late_handoff_table);
+  Status status;
+  if (read_event_base == nullptr || read_event_base == current_executor) {
+    status = co_await folly::coro::co_nothrow(std::move(tail));
+  } else {
+    TEST_SYNC_POINT("SstPointLookup::ReadPending:Handoff");
+    status = co_await folly::coro::co_nothrow(folly::coro::co_withExecutor(
+        folly::Executor::getKeepAliveToken(read_event_base), std::move(tail)));
+  }
+  status = impl->FinishGet(std::move(status));
+  impl->Reset();
   co_return status;
 }
 

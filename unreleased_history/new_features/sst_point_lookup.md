@@ -1,0 +1,1 @@
+`SstPointLookup` (experimental, include/rocksdb/coro_db.h) looks up one key in an `SstFileReader`. For a supported block-based file, block cache hits and Bloom filter rejections finish on the calling thread, and a coroutine task is made only when a data block must be read from storage.
