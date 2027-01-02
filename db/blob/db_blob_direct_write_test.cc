@@ -13,8 +13,10 @@
 #include <atomic>
 #include <cassert>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <initializer_list>
@@ -80,6 +82,7 @@
 #include "util/compression.h"
 #include "util/defer.h"
 #include "utilities/fault_injection_env.h"
+#include "utilities/fault_injection_fs.h"
 #include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -2699,6 +2702,178 @@ TEST_F(DBBlobDirectWriteTest, CloseAfterFailedBlobSeal) {
     SyncPoint::GetInstance()->ClearAllCallBacks();
     fault_env->SetFilesystemActive(true);
   }
+}
+
+// A write with sync=true marks the WAL files as being synced before it writes
+// its blobs. If a blob write then fails, the write must clear the marks,
+// because every later sync waits for them. The parameter is the step that
+// fails.
+enum class FailedBlobStep {
+  kCreateFile,
+  kAppend,
+  kSealFullFile,
+  kSyncFile,
+  kPutEntityAppend,
+};
+
+class DBBlobDirectWriteSyncHangTest : public DBBlobDirectWriteTest {
+ protected:
+  // Runs `operation` in its own thread. If it does not return, aborts the test
+  // process, because a hung thread cannot be joined.
+  static Status RunOrAbortOnHang(const char* name,
+                                 const std::function<Status()>& operation) {
+    std::promise<Status> done;
+    std::future<Status> result = done.get_future();
+    port::Thread thread([&]() { done.set_value(operation()); });
+    if (result.wait_for(std::chrono::seconds(20)) !=
+        std::future_status::ready) {
+      fprintf(stderr, "%s hangs after a failed blob write\n", name);
+      std::abort();
+    }
+    thread.join();
+    return result.get();
+  }
+};
+
+class DBBlobDirectWriteFailedSyncWriteTest
+    : public DBBlobDirectWriteSyncHangTest,
+      public testing::WithParamInterface<FailedBlobStep> {};
+
+TEST_P(DBBlobDirectWriteFailedSyncWriteTest, LaterSyncsDoNotHang) {
+  const FailedBlobStep step = GetParam();
+  auto fault_fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  fault_fs->SetInjectUnsyncedDataLoss(false);
+  std::unique_ptr<Env> fault_env(new CompositeEnvWrapper(env_, fault_fs));
+  Options options = GetDirectWriteOptions();
+  options.env = fault_env.get();
+  options.listeners.emplace_back(
+      std::make_shared<DisableAutoRecoveryListener>());
+  if (step == FailedBlobStep::kSealFullFile) {
+    // One value fills the blob file, so the next write seals it.
+    options.blob_file_size = 2048;
+  }
+  DestroyAndReopen(options);
+  Defer close_db([this]() {
+    Close();
+    // The test cleanup uses the last options, whose env is gone then.
+    last_options_ = GetDirectWriteOptions();
+  });
+  // A flush syncs the closed WALs only if there are several column families.
+  CreateAndReopenWithCF({"other"}, options);
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  const std::string value(1024, 'v');
+  if (step != FailedBlobStep::kCreateFile) {
+    ASSERT_OK(Put(0, "before", value));
+  }
+
+  // Make one step of the blob write of "failed" fail.
+  const SequenceNumber sequence = db_->GetLatestSequenceNumber();
+  if (step == FailedBlobStep::kSealFullFile ||
+      step == FailedBlobStep::kSyncFile) {
+    SyncPoint::GetInstance()->SetCallBack(
+        "BlobLogWriter::Sync", [&](void* /*arg*/) {
+          fault_fs->SetFilesystemActive(false, IOStatus::NoSpace("injected"));
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+  } else {
+    fault_fs->SetFilesystemActive(false, IOStatus::NoSpace("injected"));
+  }
+  const Status failed =
+      step == FailedBlobStep::kPutEntityAppend
+          ? db_->PutEntity(sync_write, handles_[0], "failed",
+                           WideColumns{{"column", value}})
+          : db_->Put(sync_write, handles_[0], "failed", value);
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_fs->SetFilesystemActive(true);
+  ASSERT_TRUE(failed.IsNoSpace()) << failed.ToString();
+  ASSERT_EQ("NOT_FOUND", Get(0, "failed"));
+  ASSERT_EQ(sequence, db_->GetLatestSequenceNumber());
+
+  // The write did not reach the WAL, so later writes and syncs work. These
+  // values are too small for a blob file.
+  ASSERT_OK(RunOrAbortOnHang("A write with sync=true", [&]() {
+    return db_->Put(sync_write, handles_[0], "sync", "small");
+  }));
+  ASSERT_OK(RunOrAbortOnHang("SyncWAL()", [&]() { return db_->SyncWAL(); }));
+  // The flush of "other" switches the WAL and syncs the closed one.
+  ASSERT_OK(db_->Put(sync_write, handles_[1], "other", "small"));
+  ASSERT_OK(RunOrAbortOnHang(
+      "Flush()", [&]() { return db_->Flush(FlushOptions(), handles_[1]); }));
+  ASSERT_EQ("small", Get(0, "sync"));
+  ASSERT_EQ("small", Get(1, "other"));
+}
+
+INSTANTIATE_TEST_CASE_P(
+    DBBlobDirectWriteFailedSyncWriteTest, DBBlobDirectWriteFailedSyncWriteTest,
+    ::testing::Values(FailedBlobStep::kCreateFile, FailedBlobStep::kAppend,
+                      FailedBlobStep::kSealFullFile, FailedBlobStep::kSyncFile,
+                      FailedBlobStep::kPutEntityAppend));
+
+// Two sync writes form one write group, and the append of its first blob fails.
+// Both writes get the error, and a later sync does not hang.
+TEST_F(DBBlobDirectWriteSyncHangTest, FailedGroupOfTwoWriters) {
+  auto fault_fs = std::make_shared<FaultInjectionTestFS>(env_->GetFileSystem());
+  fault_fs->SetInjectUnsyncedDataLoss(false);
+  std::unique_ptr<Env> fault_env(new CompositeEnvWrapper(env_, fault_fs));
+  Options options = GetDirectWriteOptions();
+  options.env = fault_env.get();
+  options.listeners.emplace_back(
+      std::make_shared<DisableAutoRecoveryListener>());
+  DestroyAndReopen(options);
+  Defer close_db([this]() {
+    Close();
+    last_options_ = GetDirectWriteOptions();
+  });
+  WriteOptions sync_write;
+  sync_write.sync = true;
+  const std::string value(1024, 'v');
+  const SequenceNumber sequence = db_->GetLatestSequenceNumber();
+
+  // The leader waits until the second write is in the queue, and then takes it
+  // into its group.
+  std::promise<void> follower_joined;
+  std::atomic<bool> follower_started{false};
+  std::atomic<size_t> group_size{0};
+  Status follower_status;
+  port::Thread follower;
+  SyncPoint::GetInstance()->SetCallBack("WriteThread::JoinBatchGroup:Wait",
+                                        [&](void* /*arg*/) {
+                                          if (follower_started) {
+                                            follower_joined.set_value();
+                                          }
+                                        });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::WriteImpl:BeforeLeaderEnters", [&](void* /*arg*/) {
+        follower_started = true;
+        follower = port::Thread([&]() {
+          follower_status = db_->Put(sync_write, "follower", value);
+        });
+        follower_joined.get_future().wait();
+        fault_fs->SetFilesystemActive(false, IOStatus::NoSpace("injected"));
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "WriteThread::ExitAsBatchGroupLeader:Start", [&](void* arg) {
+        group_size = static_cast<WriteThread::WriteGroup*>(arg)->size;
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  const Status leader_status = db_->Put(sync_write, "leader", value);
+  follower.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  fault_fs->SetFilesystemActive(true);
+
+  ASSERT_EQ(2U, group_size);
+  ASSERT_TRUE(leader_status.IsNoSpace()) << leader_status.ToString();
+  ASSERT_TRUE(follower_status.IsNoSpace()) << follower_status.ToString();
+  ASSERT_EQ(sequence, db_->GetLatestSequenceNumber());
+  ASSERT_OK(RunOrAbortOnHang("A write with sync=true", [&]() {
+    return db_->Put(sync_write, "sync", "small");
+  }));
+  ASSERT_EQ("NOT_FOUND", Get("leader"));
+  ASSERT_EQ("NOT_FOUND", Get("follower"));
+  ASSERT_EQ("small", Get("sync"));
 }
 
 class DBBlobDirectWriteWithTimestampTest : public DBBasicTestWithTimestampBase {
