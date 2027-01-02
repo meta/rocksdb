@@ -3142,6 +3142,13 @@ AutoHyperClockTable::HandleImpl* AutoHyperClockTable::Lookup(
         assert(new_meta.GetRefcount() > 0);
         if (LIKELY(h->hashed_key == hashed_key) &&
             LIKELY(old_meta.IsVisible())) {
+          // Update the hit bit if not already set. `old_meta` was loaded by
+          // the acq_rel RMW above while pinning refcount > 0, and this
+          // relaxed RMW precedes the matching acq_rel Release and any
+          // eviction CasStrong in `h->meta`'s modification order.
+          if (eviction_callback_ && !old_meta.GetHit()) {
+            h->meta.ApplyRelaxed(SlotMeta::HitFlag::SetTransform());
+          }
           return h;
         } else {
           Unref(*h);
