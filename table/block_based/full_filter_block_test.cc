@@ -341,6 +341,54 @@ TEST_F(FullFilterBlockTest, SingleChunk) {
                                   /*lookup_context=*/nullptr, ReadOptions()));
 }
 
+TEST_F(FullFilterBlockTest, MalformedShortFilterFallsBackSafely) {
+  table_options_.filter_policy.reset(NewBloomFilterPolicy(10));
+
+  // FastLocalBloom metadata trailer with < 64 bytes of filter payload
+  // (e.g., 1 data byte + 5 metadata bytes = 6 bytes total). In -DNDEBUG builds,
+  // GetBloomBitsReader must fall back to AlwaysTrueFilter rather than reading
+  // past the buffer in FastLocalBloomImpl::HashMayMatchPrepared.
+  for (size_t payload_len : {size_t{1}, size_t{16}, size_t{63}}) {
+    std::string raw(payload_len + 5, '\0');
+    raw[payload_len + 0] = static_cast<char>(-1);  // New Bloom marker
+    raw[payload_len + 1] = static_cast<char>(0);   // FastLocalBloom
+    raw[payload_len + 2] = static_cast<char>(6);   // 64-byte block, 6 probes
+
+    Slice slice(raw);
+    CachableEntry<ParsedFullFilterBlock> block(
+        new ParsedFullFilterBlock(table_options_.filter_policy.get(),
+                                  BlockContents(slice)),
+        nullptr /* cache */, nullptr /* cache_handle */, true /* own_value */);
+
+    FullFilterBlockReader reader(table_.get(), std::move(block));
+    ASSERT_TRUE(reader.KeyMayMatch("probe_key",
+                                   /*const_ikey_ptr=*/nullptr,
+                                   /*get_context=*/nullptr,
+                                   /*lookup_context=*/nullptr, ReadOptions()));
+  }
+
+  // Standard128Ribbon metadata trailer with < 16 bytes of filter payload
+  // (1 data byte + 5 metadata bytes) and num_blocks = 2.
+  {
+    std::string raw(1 + 5, '\0');
+    raw[1] = static_cast<char>(-2);  // Standard128 Ribbon marker
+    raw[2] = static_cast<char>(0);   // seed
+    raw[3] = static_cast<char>(2);   // num_blocks = 2
+
+    Slice slice(raw);
+    CachableEntry<ParsedFullFilterBlock> block(
+        new ParsedFullFilterBlock(table_options_.filter_policy.get(),
+                                  BlockContents(slice)),
+        nullptr /* cache */, nullptr /* cache_handle */, true /* own_value */);
+
+    FullFilterBlockReader reader(table_.get(), std::move(block));
+    ASSERT_TRUE(reader.KeyMayMatch("probe_key",
+                                   /*const_ikey_ptr=*/nullptr,
+                                   /*get_context=*/nullptr,
+                                   /*lookup_context=*/nullptr, ReadOptions()));
+  }
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {
