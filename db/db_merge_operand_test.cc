@@ -559,6 +559,71 @@ TEST_F(DBMergeOperandTest, GetMergeOperandsLargeResultOptimization) {
   }
 }
 
+// The slices of a large result can be the last users of their column family,
+// after the column family was dropped and its last handle was destroyed.
+// Releasing the last slice then frees the column family, and with it the block
+// cache if nothing else owns that cache. The blocks that the result pins must
+// be released before that.
+TEST_F(DBMergeOperandTest,
+       GetMergeOperandsLargeResultOutlivesColumnFamilyWithOwnBlockCache) {
+  // Two operands of this size are enough for a result that pins its blocks.
+  const std::string operand(32 << 10, 'x');
+
+  // If the option is true, a purge job deletes the SuperVersion.
+  for (bool avoid_unnecessary_blocking_io : {false, true}) {
+    SCOPED_TRACE(avoid_unnecessary_blocking_io);
+    Options options = CurrentOptions();
+    options.merge_operator = MergeOperators::CreateStringAppendOperator();
+    options.avoid_unnecessary_blocking_io = avoid_unnecessary_blocking_io;
+    DestroyAndReopen(options);
+
+    ColumnFamilyHandle* cf = nullptr;
+    // In a debug build, the destructor of this cache type asserts that no block
+    // is pinned. So the test finds a wrong order also without ASAN.
+    std::shared_ptr<Cache> block_cache =
+        HyperClockCacheOptions(1 << 20).MakeSharedCache();
+    // The test watches the table factory, not the cache. A weak pointer to the
+    // cache would keep the memory of the cache object allocated, so ASAN could
+    // miss a use of the cache after its destructor.
+    std::weak_ptr<TableFactory> table_factory;
+    {
+      BlockBasedTableOptions table_options;
+      table_options.block_cache = block_cache;
+      ColumnFamilyOptions cf_options(options);
+      cf_options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+      table_factory = cf_options.table_factory;
+      ASSERT_OK(db_->CreateColumnFamily(cf_options, "own_cache", &cf));
+    }
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_OK(db_->Merge(WriteOptions(), cf, "key", operand));
+      ASSERT_OK(db_->Flush(FlushOptions(), cf));
+    }
+    // Flush() can return while the flush job still holds an old SuperVersion.
+    // That SuperVersion would keep the table factory alive.
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+    std::array<PinnableSlice, 2> merge_operands;
+    GetMergeOperandsOptions merge_operands_info;
+    merge_operands_info.expected_max_number_of_operands = 2;
+    int num_merge_operands = 0;
+    ASSERT_OK(db_->GetMergeOperands(ReadOptions(), cf, "key",
+                                    merge_operands.data(), &merge_operands_info,
+                                    &num_merge_operands));
+    ASSERT_EQ(2, num_merge_operands);
+    ASSERT_GT(block_cache->GetPinnedUsage(), 2 * operand.size());
+
+    block_cache.reset();
+    ASSERT_OK(db_->DropColumnFamily(cf));
+    ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+    merge_operands[0].Reset();
+    // Only the second slice keeps the column family and its options alive.
+    ASSERT_FALSE(table_factory.expired());
+    merge_operands[1].Reset();
+    ASSERT_OK(dbfull()->TEST_WaitForPurge());
+    ASSERT_TRUE(table_factory.expired());
+  }
+}
+
 TEST_F(DBMergeOperandTest, GetMergeOperandsShortCircuitInMemtable) {
   const int kNumOperands = 10;
   const int kNumOperandsToFetch = 5;

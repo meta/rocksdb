@@ -2422,6 +2422,60 @@ TEST_F(DBLazyEntityTest, ResultOutlivesGetEntityLazyCall) {
   ASSERT_EQ(value, big);
 }
 
+// A result can be the last user of its column family, after the column family
+// was dropped and its last handle was destroyed. Releasing the result then
+// frees the column family, and with it the block cache if nothing else owns
+// that cache. The result must release the block that it pins before that.
+TEST_F(DBLazyEntityTest, ResultOutlivesColumnFamilyWithOwnBlockCache) {
+  // If the option is true, a purge job deletes the SuperVersion.
+  for (bool avoid_unnecessary_blocking_io : {false, true}) {
+    SCOPED_TRACE(avoid_unnecessary_blocking_io);
+    Options options = GetLazyTestOptions();
+    options.avoid_unnecessary_blocking_io = avoid_unnecessary_blocking_io;
+    DestroyAndReopen(options);
+
+    ColumnFamilyHandle* cf = nullptr;
+    // In a debug build, the destructor of this cache type asserts that no block
+    // is pinned. So the test finds a wrong order also without ASAN.
+    std::shared_ptr<Cache> block_cache =
+        HyperClockCacheOptions(1 << 20).MakeSharedCache();
+    // The test watches the table factory, not the cache. A weak pointer to the
+    // cache would keep the memory of the cache object allocated, so ASAN could
+    // miss a use of the cache after its destructor.
+    std::weak_ptr<TableFactory> table_factory;
+    {
+      BlockBasedTableOptions table_options;
+      table_options.block_cache = block_cache;
+      ColumnFamilyOptions cf_options(options);
+      cf_options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+      table_factory = cf_options.table_factory;
+      ASSERT_OK(db_->CreateColumnFamily(cf_options, "own_cache", &cf));
+    }
+    const WideColumns columns{{"col", "value"}};
+    ASSERT_OK(db_->PutEntity(WriteOptions(), cf, "key", columns));
+    ASSERT_OK(db_->Flush(FlushOptions(), cf));
+
+    // Flush() can return while the flush job still holds an old SuperVersion.
+    // That SuperVersion would keep the table factory alive.
+    ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+
+    const size_t pinned_usage_before = block_cache->GetPinnedUsage();
+    LazyWideColumns lazy;
+    ASSERT_OK(db_->GetEntityLazy(ReadOptions(), cf, "key", &lazy));
+    ASSERT_EQ(1U, lazy.size());
+    ASSERT_GT(block_cache->GetPinnedUsage(), pinned_usage_before);
+
+    block_cache.reset();
+    ASSERT_OK(db_->DropColumnFamily(cf));
+    ASSERT_OK(db_->DestroyColumnFamilyHandle(cf));
+    // Only the result keeps the column family and its options alive.
+    ASSERT_FALSE(table_factory.expired());
+    lazy.Reset();
+    ASSERT_OK(dbfull()->TEST_WaitForPurge());
+    ASSERT_TRUE(table_factory.expired());
+  }
+}
+
 // Columns that are never pulled are never read from storage.
 TEST_F(DBLazyEntityTest, UnpulledColumnsAreNeverRead) {
   Options options = GetLazyTestOptions();

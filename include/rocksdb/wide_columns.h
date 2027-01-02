@@ -138,7 +138,9 @@ extern const WideColumns kNoWideColumns;
 // zero-copy Slices that point into one or more stable backing buffers held
 // or tracked by this object, so the result remains valid without the caller
 // retaining any other state. Like PinnableSlice, it is move-only and cheap to
-// move.
+// move. If its column family is or will be dropped, free a GetEntity() or
+// MultiGetEntity() result before you destroy the last handle, see
+// DB::DestroyColumnFamilyHandle().
 //
 // A result may be backed by a single buffer (e.g. a plain value or a serialized
 // entity) or by several buffers (e.g. after blob-referenced columns have been

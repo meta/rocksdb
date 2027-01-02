@@ -1,0 +1,1 @@
+Fixed a use-after-free that could crash the process when an application freed a large `GetMergeOperands()` result, or a `GetEntityLazy()` result, after it dropped the column family and destroyed its last handle.

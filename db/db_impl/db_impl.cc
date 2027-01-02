@@ -3402,8 +3402,13 @@ struct GetMergeOperandsState {
 
 static void CleanupGetMergeOperandsState(void* arg1, void* /*arg2*/) {
   GetMergeOperandsState* state = static_cast<GetMergeOperandsState*>(arg1);
-  CleanupSuperVersionHandle(state->sv_handle /* arg1 */, nullptr /* arg2 */);
+  SuperVersionHandle* sv_handle = state->sv_handle;
+  // Release the pinned blocks and blob values before the SuperVersion.
+  // Releasing the SuperVersion can free the last owners of the block cache or
+  // the blob cache, for example the options and the table readers of a dropped
+  // column family.
   delete state;
+  CleanupSuperVersionHandle(sv_handle /* arg1 */, nullptr /* arg2 */);
 }
 
 void DBImpl::PrepareGetMergeOperands(const GetImplOptions& get_impl_options,
