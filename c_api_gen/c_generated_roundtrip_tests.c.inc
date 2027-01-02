@@ -979,6 +979,10 @@ static void rocksdb_roundtrip_test_rocksdb_options(void) {
   rocksdb_options_set_verify_manifest_content_on_close(obj, 0);
   CheckCondition(rocksdb_options_get_verify_manifest_content_on_close(obj) ==
                  0);
+  rocksdb_options_set_verify_output_fill_cache(obj, 1);
+  CheckCondition(rocksdb_options_get_verify_output_fill_cache(obj) == 1);
+  rocksdb_options_set_verify_output_fill_cache(obj, 0);
+  CheckCondition(rocksdb_options_get_verify_output_fill_cache(obj) == 0);
   rocksdb_options_set_verify_output_flags(obj, 1);
   CheckCondition(rocksdb_options_get_verify_output_flags(obj) == 1);
   rocksdb_options_set_verify_output_flags(obj, 0);

@@ -745,6 +745,7 @@ Status BlockBasedTable::Open(
     std::unique_ptr<TableReader>* table_reader, uint64_t tail_size,
     std::shared_ptr<CacheReservationManager> table_reader_cache_res_mgr,
     std::shared_ptr<AtomicCacheReservationManager> readahead_cache_res_mgr,
+    bool verify_uncached_partition_checksums, bool retain_uncompression_dict,
     const std::shared_ptr<const SliceTransform>& prefix_extractor,
     UnownedPtr<CompressionManager> compression_manager,
     const bool prefetch_index_and_filter_in_cache, const bool skip_filters,
@@ -836,6 +837,8 @@ Status BlockBasedTable::Open(
   rep->footer = footer;
   rep->blob_source_ = blob_source;
   rep->readahead_cache_res_mgr = std::move(readahead_cache_res_mgr);
+  rep->verify_uncached_partition_checksums =
+      verify_uncached_partition_checksums;
 
   // For fully portable/stable cache keys, we need to read the properties
   // block before setting up cache keys. TODO: consider setting up a bootstrap
@@ -1005,7 +1008,7 @@ Status BlockBasedTable::Open(
       ro, prefetch_buffer.get(), metaindex_iter.get(), new_table.get(),
       prefetch_all, table_options, level, file_size,
       max_file_size_for_l0_meta_pin, avoid_shared_metadata_cache,
-      &lookup_context);
+      retain_uncompression_dict, &lookup_context);
 
   if (s.ok()) {
     // Update tail prefetch stats
@@ -1032,6 +1035,9 @@ Status BlockBasedTable::Open(
   }
 
   if (s.ok()) {
+    // The extra partition check is only for this open. The table cache can
+    // share the reader with later reads, so they must not see the flag.
+    rep->verify_uncached_partition_checksums = false;
     *table_reader = std::move(new_table);
   }
   return s;
@@ -1729,7 +1735,8 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
     InternalIterator* meta_iter, BlockBasedTable* new_table, bool prefetch_all,
     const BlockBasedTableOptions& table_options, const int level,
     size_t file_size, size_t max_file_size_for_l0_meta_pin,
-    bool avoid_shared_metadata_cache, BlockCacheLookupContext* lookup_context) {
+    bool avoid_shared_metadata_cache, bool retain_uncompression_dict,
+    BlockCacheLookupContext* lookup_context) {
   // Find filter handle and filter type
   if (rep_->filter_policy) {
     auto name = rep_->filter_policy->CompatibilityName();
@@ -2073,7 +2080,8 @@ Status BlockBasedTable::PrefetchIndexAndFilterBlocks(
     std::unique_ptr<UncompressionDictReader> uncompression_dict_reader;
     s = UncompressionDictReader::Create(
         this, ro, prefetch_buffer, use_cache, prefetch_all || pin_unpartitioned,
-        pin_unpartitioned, lookup_context, &uncompression_dict_reader);
+        pin_unpartitioned, retain_uncompression_dict, lookup_context,
+        &uncompression_dict_reader);
     if (!s.ok()) {
       return s;
     }
@@ -3213,6 +3221,23 @@ Status BlockBasedTable::VerifyChecksum(const ReadOptions& read_options,
   }
   s = VerifyChecksumInBlocks(read_options, iiter);
   return s;
+}
+
+Status BlockBasedTable::MaybeVerifyUncachedPartitionChecksum(
+    FilePrefetchBuffer* prefetch_buffer, const ReadOptions& ro,
+    const BlockHandle& handle, BlockType block_type, bool block_loaded) const {
+  assert(rep_->verify_uncached_partition_checksums);
+  if (block_loaded || ro.fill_cache || !ro.verify_checksums ||
+      ro.read_tier == kBlockCacheTier ||
+      rep_->table_options.block_cache == nullptr) {
+    return Status::OK();
+  }
+  BlockContents contents;
+  BlockFetcher block_fetcher(
+      rep_->file.get(), prefetch_buffer, rep_->footer, ro, handle, &contents,
+      rep_->ioptions, /*do_uncompress=*/false, /*maybe_compressed=*/false,
+      block_type, /*decompressor=*/nullptr, rep_->persistent_cache_options);
+  return block_fetcher.ReadBlockContents();
 }
 
 Status BlockBasedTable::VerifyChecksumInBlocks(

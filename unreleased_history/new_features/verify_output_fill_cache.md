@@ -1,0 +1,1 @@
+Added `AdvancedColumnFamilyOptions::verify_output_fill_cache` (default `true`, changeable through `SetOptions()`). When `false`, the open (which also runs with `verify_output_flags=kVerifyNone`) and the checks of a new compaction output file before install do not add the blocks they read from the file to the block cache; see the option comment for the memory trade-off.

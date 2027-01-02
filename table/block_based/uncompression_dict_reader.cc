@@ -23,7 +23,8 @@ namespace ROCKSDB_NAMESPACE {
 Status UncompressionDictReader::Create(
     const BlockBasedTable* table, const ReadOptions& ro,
     FilePrefetchBuffer* prefetch_buffer, bool use_cache, bool prefetch,
-    bool pin, BlockCacheLookupContext* lookup_context,
+    bool pin, bool retain_uncompression_dict,
+    BlockCacheLookupContext* lookup_context,
     std::unique_ptr<UncompressionDictReader>* uncompression_dict_reader) {
   assert(table);
   assert(table->get_rep());
@@ -39,7 +40,11 @@ Status UncompressionDictReader::Create(
       return s;
     }
 
-    if (use_cache && !pin) {
+    // retain_uncompression_dict keeps only a dictionary that this call owns. If
+    // the dictionary is an entry in the block cache, do not pin that entry.
+    const bool keep_owned_dict =
+        retain_uncompression_dict && uncompression_dict.GetOwnValue();
+    if (use_cache && !pin && !keep_owned_dict) {
       uncompression_dict.Reset();
     }
   }
