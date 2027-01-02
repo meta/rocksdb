@@ -2099,6 +2099,33 @@ TEST_F(DBWideBlobDirectWriteTest,
 }
 
 TEST_F(DBWideBlobDirectWriteTest,
+       MultiGetSoftLimitKeepsInlineValuesInLookupOrder) {
+  Options options = GetDirectWriteOptions();
+  Reopen(options);
+
+  // Both values are inline. The memtable lookup finds "b" before the SST
+  // lookup finds "a" and crosses the limit. Rechecking in sorted key order
+  // would incorrectly discard "b" even though no blob needs resolving.
+  ASSERT_OK(Put("a", "aaaaaaaa"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put("b", "bbb"));
+  ASSERT_EQ(CountBlobFiles(), 0U);
+
+  ReadOptions read_options;
+  read_options.value_size_soft_limit = 5;
+  const std::array<Slice, 2> keys{Slice("a"), Slice("b")};
+  std::array<PinnableSlice, 2> values;
+  std::array<Status, 2> statuses;
+  db_->MultiGet(read_options, db_->DefaultColumnFamily(), keys.size(),
+                keys.data(), values.data(), statuses.data());
+
+  ASSERT_OK(statuses[0]);
+  ASSERT_OK(statuses[1]);
+  ASSERT_EQ(values[0], "aaaaaaaa");
+  ASSERT_EQ(values[1], "bbb");
+}
+
+TEST_F(DBWideBlobDirectWriteTest,
        MultiGetSoftLimitBoundsDirectWritePlainValue) {
   // Same behavior for plain values stored as direct-write blob references (the
   // is_blob_index path): the first over-limit value is read (progress), and the
@@ -2124,6 +2151,17 @@ TEST_F(DBWideBlobDirectWriteTest,
   const std::array<Slice, 2> keys{Slice(first_key), Slice(second_key)};
   std::array<PinnableSlice, 2> values;
   std::array<Status, 2> statuses;
+  db_->MultiGet(read_options, db_->DefaultColumnFamily(), keys.size(),
+                keys.data(), values.data(), statuses.data());
+
+  ASSERT_OK(statuses[0]);
+  ASSERT_EQ(values[0], first_value);
+  ASSERT_TRUE(statuses[1].IsAborted());
+
+  // After flushing, overwrite only the first key. Its direct-write reference
+  // is resolved after the second key's blob has already been materialized.
+  ASSERT_OK(Flush());
+  ASSERT_OK(Put(first_key, first_value));
   db_->MultiGet(read_options, db_->DefaultColumnFamily(), keys.size(),
                 keys.data(), values.data(), statuses.data());
 

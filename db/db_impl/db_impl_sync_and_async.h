@@ -735,6 +735,7 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::MultiGetImpl)
       read_options.value_size_soft_limit !=
           std::numeric_limits<uint64_t>::max() &&
       read_options.read_tier != kBlockCacheTier;
+  bool resolved_direct_write = false;
   for (size_t i = start_key; i < start_key + num_keys - keys_left; ++i) {
     KeyContext* key = (*sorted_keys)[i];
     assert(key);
@@ -747,10 +748,11 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::MultiGetImpl)
            !PinnableWideColumnsHelper::GetUnresolvedBlobColumnIndices(
                 *key->columns)
                 .empty());
-      if (enforce_direct_write_soft_limit && has_unresolved_direct_write &&
+      // Only recheck already fetched values after resolving a reference.
+      // Inline-only reads already enforced the limit in lookup order.
+      if (enforce_direct_write_soft_limit &&
+          (has_unresolved_direct_write || resolved_direct_write) &&
           bytes_read > read_options.value_size_soft_limit) {
-        // Prior keys in this MultiGet have already returned more than the soft
-        // limit, so skip fetching this key's (possibly large) blob value(s).
         if (key->value != nullptr) {
           key->value->Reset();
         }
@@ -768,6 +770,9 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::MultiGetImpl)
                                  &blob_lookup_key_storage),
             /*resolve_direct_write_value=*/true, *memtable_blob_fetcher_ptr,
             key->value, key->columns, key->s, &key->is_blob_index);
+        if (has_unresolved_direct_write && key->s->ok()) {
+          resolved_direct_write = true;
+        }
       }
     }
 

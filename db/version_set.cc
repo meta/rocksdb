@@ -3271,6 +3271,16 @@ void Version::MultiGetBlob(
       assert(key_context->s);
 
       if (key_context->s->ok()) {
+        // The blob is resolved, even if the soft limit prevents returning it.
+        key_context->is_blob_index = false;
+
+        // Keep the value that crosses the limit so retrying the remaining
+        // keys makes progress even when one blob alone exceeds the limit.
+        if (range.GetValueSize() > read_options.value_size_soft_limit) {
+          *key_context->s = Status::Aborted();
+          continue;
+        }
+
         if (key_context->value) {
           *key_context->value = std::move(blob.result);
           range.AddValueSize(key_context->value->size());
@@ -3278,14 +3288,6 @@ void Version::MultiGetBlob(
           assert(key_context->columns);
           key_context->columns->SetPlainValue(std::move(blob.result));
           range.AddValueSize(key_context->columns->payload_size());
-        }
-        // MultiGetBlob() has already materialized the blob reference into the
-        // user-visible value, so clear this flag before later MultiGet
-        // post-processing checks whether further blob resolution is needed.
-        key_context->is_blob_index = false;
-
-        if (range.GetValueSize() > read_options.value_size_soft_limit) {
-          *key_context->s = Status::Aborted();
         }
       } else if (key_context->s->IsIncomplete()) {
         // read_options.read_tier == kBlockCacheTier
