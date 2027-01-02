@@ -1,0 +1,1 @@
+Fixed a bug where reads could return an older value of a key after a failed flush was retried. It could happen when more than one flush ran at a time and a newer memtable was flushed before the retry.
