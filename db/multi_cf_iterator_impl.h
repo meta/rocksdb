@@ -41,12 +41,13 @@ class MultiCfIteratorImpl {
           cfh_iter_pairs,
       ResetFunc reset_func, PopulateFunc populate_func)
       : allow_unprepared_value_(read_options.allow_unprepared_value),
-        comparator_(comparator),
+        compare_keys_{comparator, read_options.timestamp != nullptr &&
+                                      read_options.iter_start_ts == nullptr},
         cfh_iter_pairs_(std::move(cfh_iter_pairs)),
         reset_func_(std::move(reset_func)),
         populate_func_(std::move(populate_func)),
         heap_(MultiCfMinHeap(
-            MultiCfHeapItemComparator<std::greater<int>>(comparator_))) {}
+            MultiCfHeapItemComparator<std::greater<int>>(compare_keys_))) {}
   ~MultiCfIteratorImpl() { status_.PermitUncheckedError(); }
 
   // No copy allowed
@@ -125,7 +126,24 @@ class MultiCfIteratorImpl {
  private:
   Status status_;
   bool allow_unprepared_value_;
-  const Comparator* comparator_;
+  struct KeyComparator {
+    const Comparator* comparator;
+    bool timestamp_stripped;
+
+    int operator()(const MultiCfIteratorInfo& a,
+                   const MultiCfIteratorInfo& b) const {
+      const Slice lhs = a.iterator->key();
+      const Slice rhs = b.iterator->key();
+      // A point-in-time read exposes user keys without their timestamps.
+      // History iterators (iter_start_ts) expose internal keys instead.
+      if (timestamp_stripped) {
+        return comparator->CompareWithoutTimestamp(lhs, /*a_has_ts=*/false, rhs,
+                                                   /*b_has_ts=*/false);
+      }
+      return comparator->Compare(lhs, rhs);
+    }
+  };
+  KeyComparator compare_keys_;
   std::vector<std::pair<ColumnFamilyHandle*, std::unique_ptr<Iterator>>>
       cfh_iter_pairs_;
   ResetFunc reset_func_;
@@ -134,21 +152,21 @@ class MultiCfIteratorImpl {
   template <typename CompareOp>
   class MultiCfHeapItemComparator {
    public:
-    explicit MultiCfHeapItemComparator(const Comparator* comparator)
-        : comparator_(comparator) {}
+    explicit MultiCfHeapItemComparator(KeyComparator compare_keys)
+        : compare_keys_(compare_keys) {}
     bool operator()(const MultiCfIteratorInfo& a,
                     const MultiCfIteratorInfo& b) const {
       assert(a.iterator);
       assert(b.iterator);
       assert(a.iterator->Valid());
       assert(b.iterator->Valid());
-      int c = comparator_->Compare(a.iterator->key(), b.iterator->key());
+      int c = compare_keys_(a, b);
       assert(c != 0 || a.order != b.order);
       return c == 0 ? a.order - b.order > 0 : CompareOp()(c, 0);
     }
 
    private:
-    const Comparator* comparator_;
+    KeyComparator compare_keys_;
   };
 
   using MultiCfMinHeap =
@@ -186,11 +204,11 @@ class MultiCfIteratorImpl {
 
   void InitMinHeap() {
     heap_.template emplace<MultiCfMinHeap>(
-        MultiCfHeapItemComparator<std::greater<int>>(comparator_));
+        MultiCfHeapItemComparator<std::greater<int>>(compare_keys_));
   }
   void InitMaxHeap() {
     heap_.template emplace<MultiCfMaxHeap>(
-        MultiCfHeapItemComparator<std::less<int>>(comparator_));
+        MultiCfHeapItemComparator<std::less<int>>(compare_keys_));
   }
 
   template <typename BinaryHeap, typename ChildSeekFuncType>
@@ -250,8 +268,7 @@ class MultiCfIteratorImpl {
       assert(current.iterator->Valid());
       assert(current.iterator->status().ok());
 
-      if (comparator_->Compare(current.iterator->key(), top.iterator->key()) !=
-          0) {
+      if (compare_keys_(current, top) != 0) {
         break;
       }
 
@@ -343,8 +360,7 @@ class MultiCfIteratorImpl {
       assert(current.iterator->Valid());
       assert(current.iterator->status().ok());
 
-      if (comparator_->Compare(current.iterator->key(), top.iterator->key()) !=
-          0) {
+      if (compare_keys_(current, top) != 0) {
         break;
       }
 
