@@ -687,6 +687,103 @@ TEST_P(ComparatorDBTest, SeparatorSuccessorRandomizeTest) {
 
 }  // namespace ROCKSDB_NAMESPACE
 
+namespace ROCKSDB_NAMESPACE {
+namespace {
+
+void ScalarSeparator(std::string* key, const Slice& limit) {
+  const size_t length = std::min(key->size(), limit.size());
+  size_t offset = 0;
+  while (offset < length && (*key)[offset] == limit[offset]) {
+    ++offset;
+  }
+  if (offset == length) {
+    return;
+  }
+  const unsigned char first = static_cast<unsigned char>((*key)[offset]);
+  const unsigned char last = static_cast<unsigned char>(limit[offset]);
+  if (first >= last) {
+    return;
+  }
+  if (offset < limit.size() - 1 || first + 1 < last) {
+    (*key)[offset] = static_cast<char>(first + 1);
+    key->resize(offset + 1);
+    return;
+  }
+  ++offset;
+  while (offset < key->size() &&
+         static_cast<unsigned char>((*key)[offset]) == 255) {
+    ++offset;
+  }
+  if (offset < key->size()) {
+    (*key)[offset] =
+        static_cast<char>(static_cast<unsigned char>((*key)[offset]) + 1);
+    key->resize(offset + 1);
+  }
+}
+
+void CheckSeparatorRvv(const std::string& input, const Slice& limit) {
+  std::string expected = input;
+  ScalarSeparator(&expected, limit);
+  std::string actual = input;
+  BytewiseComparator()->FindShortestSeparator(&actual, limit);
+  ASSERT_EQ(expected, actual);
+  expected = input;
+  for (size_t offset = 0; offset < expected.size(); ++offset) {
+    const unsigned char byte = static_cast<unsigned char>(expected[offset]);
+    if (byte != 255) {
+      expected[offset] = static_cast<char>(byte + 1);
+      expected.resize(offset + 1);
+      break;
+    }
+  }
+  actual = input;
+  BytewiseComparator()->FindShortSuccessor(&actual);
+  ASSERT_EQ(expected, actual);
+}
+
+}
+
+TEST(SeparatorRvvTest, Boundaries) {
+  for (size_t size : {0, 1, 7, 8, 9, 63, 64, 65, 71, 72, 73, 127, 128, 129, 255,
+                      256, 257, 1024, 4096}) {
+    std::string input(size, 'a');
+    CheckSeparatorRvv(input, input);
+    CheckSeparatorRvv(input, input + 'b');
+    CheckSeparatorRvv(input + 'b', input);
+    CheckSeparatorRvv(std::string(size, static_cast<char>(255)), input);
+    for (size_t offset = 0; offset < size; ++offset) {
+      std::string limit = input;
+      limit[offset] = 'c';
+      CheckSeparatorRvv(input, limit);
+      limit.resize(offset + 1);
+      std::string adjacent = input;
+      adjacent[offset] = 'b';
+      adjacent.resize(offset + 1);
+      std::fill(input.begin() + offset + 1, input.end(),
+                static_cast<char>(255));
+      CheckSeparatorRvv(input, adjacent);
+      input.back() = 'a';
+      CheckSeparatorRvv(input, adjacent);
+      input.assign(size, 'a');
+    }
+  }
+}
+
+TEST(SeparatorRvvTest, Randomized) {
+  const uint32_t seed = static_cast<uint32_t>(Env::Default()->NowMicros());
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random random(seed);
+  for (size_t iteration = 0; iteration < 10000; ++iteration) {
+    const std::string prefix = random.RandomString(random.Uniform(4097));
+    const std::string left = prefix + random.RandomString(random.Uniform(129));
+    const std::string right = prefix + random.RandomString(random.Uniform(129));
+    CheckSeparatorRvv(left, right);
+    CheckSeparatorRvv(right, left);
+  }
+}
+
+}
+
 int main(int argc, char** argv) {
   ROCKSDB_NAMESPACE::port::InstallStackTraceHandler();
   ::testing::InitGoogleTest(&argc, argv);
