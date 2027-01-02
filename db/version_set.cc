@@ -1161,8 +1161,6 @@ bool SomeFileOverlapsRange(const InternalKeyComparator& icmp,
   return !BeforeFile(ucmp, largest_user_key, &file_level.files[index]);
 }
 
-namespace {
-
 TableCacheOpenOptions GetCompactionTableCacheOpenOptions(
     bool open_ephemeral_table_reader) {
   TableCacheOpenOptions options;
@@ -1171,6 +1169,8 @@ TableCacheOpenOptions GetCompactionTableCacheOpenOptions(
   options.skip_filters = open_ephemeral_table_reader;
   return options;
 }
+
+namespace {
 
 class LevelIterator final : public InternalIterator {
  public:
