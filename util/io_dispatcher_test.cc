@@ -1176,6 +1176,126 @@ TEST_F(IODispatcherTest, ReadSourceDeferredPrefetchCapturesSubmissionInputs) {
   EXPECT_TRUE(submitted_state.expired());
 }
 
+// Regression test for https://github.com/meta/rocksdb/issues/16105.
+// Thread A's Release() pops the pending scheduler but cannot dispatch it yet;
+// before A re-pushes it, thread B's Release() frees the remaining memory, sees
+// an empty queue and clears has_pending_. The scheduler must still dispatch.
+TEST_F(IODispatcherTest, PrefetchCoordinatorNoLostWakeupOnRepush) {
+  BlockBasedTableOptions table_options;
+  table_options.no_block_cache = true;
+  table_options.block_cache = nullptr;
+  table_options.block_size = 16 * 1024;
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> handles;
+  ASSERT_OK(CreateAndOpenSST(3, &table, &handles, &table_options));
+  ASSERT_GE(handles.size(), size_t{2});
+  const size_t b0 = BlockBasedTable::BlockSizeWithTrailer(handles[0]);
+  const size_t b1 = BlockBasedTable::BlockSizeWithTrailer(handles[1]);
+  ASSERT_EQ(handles[0].offset() + b0, handles[1].offset());
+
+  IODispatcherOptions dispatcher_options;
+  dispatcher_options.max_prefetch_memory_bytes = b0 + b1;
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher(dispatcher_options));
+
+  // Occupy the whole prefetch budget with two blocks.
+  std::shared_ptr<IOJob> occupying_job = std::make_shared<IOJob>();
+  occupying_job->table = table.get();
+  occupying_job->block_handles = {handles[0], handles[1]};
+  occupying_job->job_options.read_options.fill_cache = false;
+  std::shared_ptr<ReadSet> occupying_reads;
+  ASSERT_OK(dispatcher->SubmitJob(occupying_job, &occupying_reads));
+
+  // A job needing both blocks' worth of memory is queued as pending.
+  std::shared_ptr<IOJob> pending_job = std::make_shared<IOJob>();
+  pending_job->table = table.get();
+  pending_job->block_handles = {handles[0], handles[1]};
+  pending_job->job_options.read_options.fill_cache = false;
+  std::shared_ptr<ReadSet> pending_reads;
+  tracking_fs_->ClearReadOps();
+  ASSERT_OK(dispatcher->SubmitJob(pending_job, &pending_reads));
+  ASSERT_TRUE(tracking_fs_->GetReadOps().empty());
+
+  SyncPoint* sync_point = SyncPoint::GetInstance();
+  ScopedSyncPointCallbacks sync_point_callbacks(sync_point);
+  sync_point->LoadDependency(
+      {{"DefaultPrefetchCoordinator::TryDispatchPending:AfterPop",
+        "IODispatcherTest::LostWakeup:SecondRelease"},
+       {"IODispatcherTest::LostWakeup:SecondReleaseDone",
+        "DefaultPrefetchCoordinator::TryDispatchPending:BeforeRepush"}});
+  sync_point->EnableProcessing();
+
+  // A frees b0 and pops the pending job, which still does not fit.
+  std::thread first_release([&] { occupying_reads->ReleaseBlock(0); });
+  TEST_SYNC_POINT("IODispatcherTest::LostWakeup:SecondRelease");
+  // B frees the rest while the job is out of the queue.
+  occupying_reads->ReleaseBlock(1);
+  TEST_SYNC_POINT("IODispatcherTest::LostWakeup:SecondReleaseDone");
+  first_release.join();
+  sync_point->DisableProcessing();
+
+  // All prefetch memory is free, so the pending job must have been dispatched.
+  EXPECT_FALSE(tracking_fs_->GetReadOps().empty());
+}
+
+// Regression test for the Enqueue() window in
+// https://github.com/meta/rocksdb/issues/16105: a scheduler fails to acquire
+// memory, then all memory is released before it is enqueued. That Release()
+// sees has_pending_ == false and does not dispatch, so Enqueue() must re-check.
+TEST_F(IODispatcherTest, PrefetchCoordinatorNoLostWakeupOnEnqueue) {
+  BlockBasedTableOptions table_options;
+  table_options.no_block_cache = true;
+  table_options.block_cache = nullptr;
+  table_options.block_size = 16 * 1024;
+  std::unique_ptr<BlockBasedTable> table;
+  std::vector<BlockHandle> handles;
+  ASSERT_OK(CreateAndOpenSST(3, &table, &handles, &table_options));
+  ASSERT_GE(handles.size(), size_t{1});
+
+  IODispatcherOptions dispatcher_options;
+  dispatcher_options.max_prefetch_memory_bytes =
+      BlockBasedTable::BlockSizeWithTrailer(handles[0]);
+  std::unique_ptr<IODispatcher> dispatcher(NewIODispatcher(dispatcher_options));
+
+  // Occupy the whole prefetch budget.
+  std::shared_ptr<IOJob> occupying_job = std::make_shared<IOJob>();
+  occupying_job->table = table.get();
+  occupying_job->block_handles = {handles[0]};
+  occupying_job->job_options.read_options.fill_cache = false;
+  std::shared_ptr<ReadSet> occupying_reads;
+  ASSERT_OK(dispatcher->SubmitJob(occupying_job, &occupying_reads));
+
+  std::shared_ptr<IOJob> pending_job = std::make_shared<IOJob>();
+  pending_job->table = table.get();
+  pending_job->block_handles = {handles[0]};
+  pending_job->job_options.read_options.fill_cache = false;
+  std::shared_ptr<ReadSet> pending_reads;
+  tracking_fs_->ClearReadOps();
+
+  SyncPoint* sync_point = SyncPoint::GetInstance();
+  ScopedSyncPointCallbacks sync_point_callbacks(sync_point);
+  sync_point->LoadDependency({{"DefaultPrefetchScheduler::Start:BeforeEnqueue",
+                               "IODispatcherTest::EnqueueRace:Release"},
+                              {"IODispatcherTest::EnqueueRace:ReleaseDone",
+                               "DefaultPrefetchCoordinator::Enqueue"}});
+  sync_point->EnableProcessing();
+
+  // The submitter fails to acquire memory and pauses before Enqueue().
+  Status submit_status;
+  std::thread submitter([&] {
+    submit_status = dispatcher->SubmitJob(pending_job, &pending_reads);
+  });
+  TEST_SYNC_POINT("IODispatcherTest::EnqueueRace:Release");
+  // Release everything while nothing is marked pending.
+  occupying_reads->ReleaseBlock(0);
+  TEST_SYNC_POINT("IODispatcherTest::EnqueueRace:ReleaseDone");
+  submitter.join();
+  sync_point->DisableProcessing();
+
+  ASSERT_OK(submit_status);
+  // All prefetch memory is free, so the pending job must have been dispatched.
+  EXPECT_FALSE(tracking_fs_->GetReadOps().empty());
+}
+
 TEST_F(IODispatcherTest, ReadSourceSyncPrefetchAndInactiveContext) {
   BlockBasedTableOptions table_options;
   table_options.block_cache = nullptr;
