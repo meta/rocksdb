@@ -290,6 +290,15 @@ struct SuperVersion {
       MemTableListVersion* new_imm, Version* new_current,
       std::shared_ptr<const SeqnoToTimeMapping> new_seqno_to_time_mapping);
 
+  // Returns true if deleting this object deletes only a view of a replaced
+  // Version: no memtable and no base SuperVersion (see view_base_to_delete).
+  // REQUIRES: Cleanup() was called. DBImpl::AddSuperVersionsToFreeQueue() says
+  // why such an object must not wait for a purge job.
+  bool DeletesOnlyView() const {
+    assert(view_base == nullptr);
+    return is_replaced_version_view && view_base_to_delete == nullptr;
+  }
+
   // Share the ownership of the seqno to time mapping object referred to in this
   // SuperVersion. To be used by the new SuperVersion to be installed after this
   // one if seqno to time mapping does not change in between these two

@@ -3258,6 +3258,8 @@ void DBImpl::BackgroundCallPurge() {
     SuperVersion* sv = superversions_to_free_queue_.front();
     superversions_to_free_queue_.pop_front();
     mutex_.Unlock();
+    TEST_SYNC_POINT_CALLBACK(
+        "DBImpl::BackgroundCallPurge:BeforeDeleteSuperVersion", sv);
     delete sv;
     mutex_.Lock();
   }
@@ -3582,15 +3584,16 @@ void DBImpl::CleanupIteratorSuperVersion(SuperVersion* super_version,
 void DBImpl::UnlockAndPurgeObsoleteFiles(SuperVersion* sv_to_free,
                                          bool background_purge) {
   mutex_.AssertHeld();
+  const bool queue_sv = background_purge && sv_to_free != nullptr &&
+                        !sv_to_free->DeletesOnlyView();
   // Job id == 0 means that this is not our background process, but rather
   // user thread
   JobContext job_context(0);
   FindObsoleteFiles(&job_context, false, true);
   if (background_purge) {
-    const bool queues_work =
-        sv_to_free != nullptr || !job_context.wals_to_free.empty();
+    const bool queues_work = queue_sv || !job_context.wals_to_free.empty();
     ScheduleBgLogWriterClose(&job_context);
-    if (sv_to_free != nullptr) {
+    if (queue_sv) {
       AddSuperVersionsToFreeQueue(sv_to_free);
     }
     if (queues_work) {
@@ -3599,7 +3602,7 @@ void DBImpl::UnlockAndPurgeObsoleteFiles(SuperVersion* sv_to_free,
   }
   mutex_.Unlock();
 
-  if (!background_purge) {
+  if (!queue_sv) {
     delete sv_to_free;
   }
   if (job_context.HaveSomethingToDelete()) {
@@ -7314,6 +7317,7 @@ void DBImpl::CleanupSuperVersion(SuperVersion* sv) {
     {
       InstrumentedMutexLock l(&mutex_);
       sv->Cleanup();
+      defer_purge = defer_purge && !sv->DeletesOnlyView();
       if (defer_purge) {
         AddSuperVersionsToFreeQueue(sv);
         SchedulePurge();
