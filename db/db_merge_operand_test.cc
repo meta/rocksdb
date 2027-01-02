@@ -118,6 +118,21 @@ class DBMergeOperandTest : public DBTestBase {
 
   std::string SecondaryPath() const { return dbname_ + "_secondary"; }
 
+  void CreateMergeOperandsInRowCachedDB(int should_merge_limit) {
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.merge_operator =
+        std::make_shared<LimitedStringAppendMergeOp>(should_merge_limit, ',');
+    options.row_cache = NewLRUCache(1 << 20);
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("key", "base"));
+    ASSERT_OK(Flush());
+    ASSERT_OK(Merge("key", "a"));
+    ASSERT_OK(Merge("key", "b"));
+    ASSERT_OK(Merge("key", "c"));
+    ASSERT_OK(Flush());
+  }
+
   void VerifyGetMergeOperands(DB* db, const Slice& key,
                               const std::vector<std::string>& expected_operands,
                               bool expect_pinned,
@@ -742,6 +757,52 @@ TEST_F(DBMergeOperandTest, GetMergeOperandCallbackStopAtImm) {
 
   ASSERT_EQ("v1", merge_operands[0]);
   ASSERT_EQ("v2", merge_operands[1]);
+}
+
+TEST_F(DBMergeOperandTest, RowCacheDoesNotStoreEarlyStoppedGetMergeOperands) {
+  ASSERT_NO_FATAL_FAILURE(CreateMergeOperandsInRowCachedDB(0));
+  GetMergeOperandsOptions options;
+  options.expected_max_number_of_operands = 1;
+  options.continue_cb = [](Slice) { return false; };
+  PinnableSlice operand;
+  int num_operands = 0;
+  ASSERT_OK(db_->GetMergeOperands(ReadOptions(), db_->DefaultColumnFamily(),
+                                  "key", &operand, &options, &num_operands));
+  ASSERT_EQ(1, num_operands);
+  ASSERT_EQ("c", operand);
+
+  ASSERT_EQ("base,a,b,c", Get("key"));
+}
+
+TEST_F(DBMergeOperandTest, RowCacheDoesNotStoreEarlyStoppedMerge) {
+  for (bool multi_get : {false, true}) {
+    SCOPED_TRACE(multi_get);
+    ASSERT_NO_FATAL_FAILURE(CreateMergeOperandsInRowCachedDB(2));
+    if (multi_get) {
+      const Slice key("key");
+      PinnableSlice value;
+      Status status;
+      db_->MultiGet(ReadOptions(), db_->DefaultColumnFamily(), 1, &key, &value,
+                    &status);
+      ASSERT_OK(status);
+      ASSERT_EQ("b,c", value);
+    } else {
+      ASSERT_EQ("b,c", Get("key"));
+    }
+
+    GetMergeOperandsOptions options;
+    std::array<PinnableSlice, 4> operands;
+    options.expected_max_number_of_operands = operands.size();
+    int num_operands = 0;
+    ASSERT_OK(db_->GetMergeOperands(ReadOptions(), db_->DefaultColumnFamily(),
+                                    "key", operands.data(), &options,
+                                    &num_operands));
+    EXPECT_EQ(4, num_operands);
+    EXPECT_EQ("base", operands[0]);
+    EXPECT_EQ("a", operands[1]);
+    EXPECT_EQ("b", operands[2]);
+    EXPECT_EQ("c", operands[3]);
+  }
 }
 
 TEST_F(DBMergeOperandTest, GetMergeOperandsPrimaryInsufficientCapacity) {
