@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "cache/cache_entry_roles.h"
@@ -97,6 +98,21 @@ ReadScopedBlockBufferProviderRef GetReadScopedBlockBufferProvider(
 bool ShouldUseDataBlockCacheForIterator(
     const BlockBasedTableOptions& table_options, const ReadOptions& ro,
     bool allow_mmap_reads);
+
+// The index position of a point lookup that stopped at a data block cache miss
+// in BlockBasedTable::GetLateHandoffFirstPhase(). SstPointLookup
+// (include/rocksdb/coro_db.h) keeps it in its heap state, so it stays alive
+// and does not move while BlockBasedTable::GetLateHandoffTailFromCursor()
+// continues the lookup.
+struct LateHandoffCursor {
+  // The index iterator of the lookup, on the entry of the missed data block. It
+  // iterates over the index block that the index reader owns, so it stays valid
+  // after the first phase returns.
+  IndexBlockIter index_iter;
+  // True when a data block of the lookup held the user key: set by the first
+  // phase for the blocks before the miss, then updated by the tail.
+  bool matched = false;
+};
 
 // Copies block bytes into RocksDB-owned heap storage and records that ownership
 // in BlockContents. `src` may include a block trailer while `data_size` is the
@@ -228,6 +244,71 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
   // Whether this SST contains embedded (same-file) blob records, as advertised
   // by the embedded blob stats property.
   bool HasEmbeddedBlobRecords() const;
+
+#if USE_COROUTINES
+  // The late I/O handoff of SstPointLookup (include/rocksdb/coro_db.h) splits
+  // a point lookup in two phases:
+  // 1. GetLateHandoffFirstPhase() runs on the calling thread and takes data
+  //    blocks from the block cache only. It returns a final result, or stops
+  //    at the first data block that is not in the block cache.
+  // 2. GetLateHandoffTailFromCursor() then reads that block from storage,
+  //    normally on the read executor, and finishes the lookup from the same
+  //    index position.
+  // Together they return what Get() returns for the same arguments, with
+  // skip_filters=false. When the read of the missed block returns MemoryLimit
+  // (in practice, because its block cache insert failed), the result and the
+  // block cache tickers can differ (see the tail's first block read).
+  //
+  // SupportsLateHandoff() is true when this table can use the handoff. A lookup
+  // must need no storage read other than data block reads, which the first
+  // phase leaves to the tail. So this reader must hold the filter, the index
+  // and the uncompression dictionary in memory
+  // (cache_index_and_filter_blocks=false, no partitioned index or filter). The
+  // table must have no user-defined index, which can return its own iterator
+  // instead of filling the cursor. It must have no embedded blob values, which
+  // can need a second read of the same file after the data block. It must have
+  // no user-defined timestamps, because the two phases leave out the timestamp
+  // checks of Get(): TimestampMayMatch(), and the rule that keeps searching
+  // after SeekForGet() returns false for keys with timestamps. Reads must not
+  // use mmap: an mmap read is a memory access that io_uring cannot run, so the
+  // tail could not read asynchronously. Also, an uncompressed block that points
+  // into the mapped file is not inserted into the block cache, so the first
+  // phase would normally not find it there. For other tables, SstPointLookup
+  // runs the whole lookup with CoroDB::CoGet() when the reader has a read
+  // executor and read_tier is not kBlockCacheTier.
+  bool SupportsLateHandoff() const;
+
+  // Returns this table when SupportsLateHandoff() is true, else nullptr.
+  BlockBasedTable* AsLateHandoffTable() override {
+    return SupportsLateHandoff() ? this : nullptr;
+  }
+
+  // The first phase. Requires SupportsLateHandoff() and a `read_options` with
+  // read_tier other than kBlockCacheTier. Returns the status that Get() would
+  // return, with `*pending` false, when the lookup finishes from memory. When a
+  // data block is not in the block cache, it returns OK with `*pending` true,
+  // and `*cursor` holds the index position for the tail. `*cursor` is emplaced
+  // only when the filter does not reject the key. A miss in the primary block
+  // cache can block this call on a secondary cache read, as a Get() with
+  // read_tier=kBlockCacheTier can.
+  Status GetLateHandoffFirstPhase(const ReadOptions& read_options,
+                                  const Slice& key, GetContext* get_context,
+                                  const SliceTransform* prefix_extractor,
+                                  std::optional<LateHandoffCursor>* cursor,
+                                  bool* pending) const;
+
+  // The second phase, after GetLateHandoffFirstPhase() set `*pending`. It reads
+  // the missed block without a second block cache lookup (except when that read
+  // returns MemoryLimit, see the tail's first block read), then continues the
+  // lookup from `cursor` without a filter check or an index seek, and returns
+  // the status that Get() would return. `get_context` and `cursor` must be the
+  // objects passed to the first phase. `read_options` and `key` must have the
+  // same contents, and `read_options` must be the caller's ReadOptions, not the
+  // kBlockCacheTier copy.
+  folly::coro::Task<Status> GetLateHandoffTailFromCursor(
+      const ReadOptions& read_options, const Slice& key,
+      GetContext* get_context, LateHandoffCursor* cursor) const;
+#endif  // USE_COROUTINES
 
   // Reads a single same-file blob record referenced by `blob_index`.
   Status ResolveEmbeddedBlob(const ReadOptions& read_options,
@@ -644,6 +725,27 @@ class BlockBasedTable : public TableReader, public SameFileBlobReader {
                          const Slice& block_key, const Slice& referenced_key,
                          bool does_referenced_key_exist,
                          uint64_t referenced_data_size) const;
+
+#if USE_COROUTINES
+  // The data block scan of the late I/O handoff, for the tables that
+  // SupportsLateHandoff() accepts: seeks `biter`, passes the entries to
+  // `get_context` and writes the block cache trace record, as the Get() loop
+  // does for one block. Sets `*done` when the lookup must not read the next
+  // data block, and sets `*matched` when the user key was found. `*s` must be
+  // OK on entry. It is set to a non-OK status on a parse or read error.
+  inline void GetLateHandoffFromDataBlock(
+      const Slice& key, GetContext* get_context, DataBlockIter* biter,
+      const BlockCacheLookupContext& lookup_context, bool* matched, bool* done,
+      Status* s) const;
+
+  // The steps after the data block loop of the late I/O handoff, as in Get():
+  // counts a Bloom filter true positive when `matched`, and merges the status
+  // of `iiter` into `*s`.
+  inline void FinishLateHandoffLoop(bool matched,
+                                    const FilterBlockReader* filter,
+                                    InternalIteratorBase<IndexValue>* iiter,
+                                    Status* s) const;
+#endif  // USE_COROUTINES
 
   DECLARE_SYNC_AND_ASYNC_CONST(
       void, RetrieveMultipleBlocks, const ReadOptions& options,
