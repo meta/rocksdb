@@ -46,6 +46,10 @@ class ReadCallback {
     }
   }
 
+  // Can a snapshot sequence alone identify which versions are visible?
+  // By default a callback may distinguish readers at the same sequence.
+  virtual bool CanCacheBySnapshot() const { return false; }
+
   virtual const MetadataReadBounds* GetMetadataReadBounds() const {
     return nullptr;
   }

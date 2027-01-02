@@ -222,13 +222,8 @@ DEFINE_SYNC_AND_ASYNC(void, WritePreparedTxnDB::MultiGet)
   // A single-key batch needs no snapshot, because GetImpl already reads one
   // key at one sequence number.
   //
-  // With DBOptions::row_cache, the batch keeps reading each key at its own
-  // sequence number. A read with a snapshot keys its row-cache entries by the
-  // snapshot sequence number, and a later hit replays the cached value at that
-  // sequence number. While an older transaction is still prepared, the
-  // WritePrepared visibility check can reject that replayed value, so the key
-  // can read NotFound or an older value. Reads without a snapshot use row-cache
-  // entries without a sequence number, so this problem does not apply to them.
+  // With DBOptions::row_cache, preserve the documented per-key reads when
+  // the caller does not supply a snapshot.
   //
   // An ingestion can still reach only some keys of a batch: a file that keeps
   // sequence number 0 is visible to every snapshot, and each GetImpl call takes

@@ -3949,13 +3949,8 @@ TEST_P(TransactionTest, DBMultiGetImplicitSnapshot) {
 #endif  // USE_COROUTINES
 }
 
-// With DBOptions::row_cache, a MultiGet batch without ReadOptions::snapshot
-// keeps reading each key at its own sequence number. A batch snapshot would key
-// the row-cache entries by its sequence number, and while an older transaction
-// is still prepared, the second read of a key (a row-cache hit at the same
-// sequence number) would return NotFound. Keys a and b are read twice by a
-// two-key MultiGet, and key c twice by a single Get. The second read of each
-// key is a row-cache hit, and both reads must return the value.
+// A prepared transaction must not prevent row-cache hits on an older,
+// fully visible file. Exercise both DB::MultiGet and DB::Get.
 TEST_P(TransactionTest, DBMultiGetWithRowCache) {
   options.row_cache = NewLRUCache(1 << 20);
   options.statistics = CreateDBStatistics();
@@ -4000,6 +3995,102 @@ TEST_P(TransactionTest, DBMultiGetWithRowCache) {
     ASSERT_EQ(round == 0 ? 0 : 3,
               options.statistics->getTickerCount(ROW_CACHE_HIT));
   }
+}
+
+// A commit can change which version in an SST is visible without changing the
+// file number. A read before the commit must not hide the committed value.
+TEST_P(TransactionTest, RowCacheAcrossCommit) {
+  options.row_cache = NewLRUCache(1 << 20);
+  ASSERT_OK(ReOpen());
+  ASSERT_OK(db->Put(WriteOptions(), "key", "old"));
+  std::unique_ptr<Transaction> writer(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(writer->SetName("writer"));
+  ASSERT_OK(writer->Put("key", "new"));
+  ASSERT_OK(writer->Prepare());
+  Defer rollback_if_prepared([&]() {
+    if (writer->GetState() == Transaction::PREPARED) {
+      EXPECT_OK(writer->Rollback());
+    }
+  });
+  ASSERT_OK(db->Flush(FlushOptions()));
+
+  std::string value;
+  ASSERT_OK(db->Get(ReadOptions(), "key", &value));
+  ASSERT_EQ("old", value);
+  ASSERT_OK(writer->Commit());
+  ASSERT_OK(db->Get(ReadOptions(), "key", &value));
+  EXPECT_EQ("new", value);
+
+  std::unique_ptr<Transaction> reader(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(reader->GetForUpdate(ReadOptions(), "key", &value));
+  EXPECT_EQ("new", value);
+}
+
+// A snapshot taken while another key is prepared can have a sequence number
+// that is itself invisible. A cached value need not have that sequence number.
+TEST_P(TransactionTest, RowCacheSnapshotWithPreparedKey) {
+  options.row_cache = NewLRUCache(1 << 20);
+  ASSERT_OK(ReOpen());
+  ASSERT_OK(db->Put(WriteOptions(), "key", "value"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+  std::unique_ptr<Transaction> writer(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(writer->SetName("writer"));
+  ASSERT_OK(writer->Put("other", "new"));
+  ASSERT_OK(writer->Prepare());
+  Defer rollback([&]() { EXPECT_OK(writer->Rollback()); });
+  if (options.two_write_queues) {
+    // Prepare does not publish its sequence number with two write queues.
+    ASSERT_OK(db->Put(WriteOptions(), "z", "vz"));
+  }
+
+  ReadOptions ro;
+  ro.snapshot = db->GetSnapshot();
+  ASSERT_NE(nullptr, ro.snapshot);
+  Defer release([&]() { db->ReleaseSnapshot(ro.snapshot); });
+  std::string value;
+  ASSERT_OK(db->Get(ro, "key", &value));
+  ASSERT_EQ("value", value);
+  const Slice key("key");
+  PinnableSlice result;
+  Status status;
+  db->MultiGet(ro, db->DefaultColumnFamily(), 1, &key, &result, &status);
+  ASSERT_OK(status);
+  ASSERT_EQ("value", result.ToString());
+
+  // Transaction::MultiGet can use a batched table lookup even when the
+  // transaction DB handles each key with a separate Get.
+  std::unique_ptr<Transaction> reader(db->BeginTransaction(WriteOptions()));
+  result.Reset();
+  reader->MultiGet(ro, db->DefaultColumnFamily(), 1, &key, &result, &status);
+  ASSERT_OK(status);
+  ASSERT_EQ("value", result.ToString());
+}
+
+// WRITE_UNPREPARED can flush a transaction's own writes to an SST. Read one
+// key from inside the transaction first and the other from outside first.
+TEST_P(TransactionTest, RowCacheReadOwnWrites) {
+  options.row_cache = NewLRUCache(1 << 20);
+  ASSERT_OK(ReOpen());
+  ASSERT_OK(db->Put(WriteOptions(), "a", "old"));
+  ASSERT_OK(db->Put(WriteOptions(), "b", "old"));
+  std::unique_ptr<Transaction> writer(db->BeginTransaction(WriteOptions()));
+  ASSERT_OK(writer->SetName("writer"));
+  Defer rollback([&]() { EXPECT_OK(writer->Rollback()); });
+  ASSERT_OK(writer->Put("a", "new"));
+  ASSERT_OK(writer->Put("b", "new"));
+  // The fixture sets the flush threshold to one byte. Flush b as well.
+  ASSERT_OK(writer->Put("other", "x"));
+  ASSERT_OK(db->Flush(FlushOptions()));
+
+  std::string value;
+  ASSERT_OK(writer->Get(ReadOptions(), "a", &value));
+  EXPECT_EQ("new", value);
+  ASSERT_OK(db->Get(ReadOptions(), "a", &value));
+  EXPECT_EQ("old", value);
+  ASSERT_OK(db->Get(ReadOptions(), "b", &value));
+  EXPECT_EQ("old", value);
+  ASSERT_OK(writer->Get(ReadOptions(), "b", &value));
+  EXPECT_EQ("new", value);
 }
 
 // An external file ingestion that sees a live snapshot assigns a global
