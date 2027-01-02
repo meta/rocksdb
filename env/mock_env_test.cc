@@ -23,6 +23,30 @@ class MockEnvTest : public testing::Test {
   ~MockEnvTest() override { delete env_; }
 };
 
+TEST_F(MockEnvTest, GetAbsolutePath) {
+  FileSystem* fs = env_->GetFileSystem().get();
+  std::string absolute_path;
+  ASSERT_OK(fs->GetAbsolutePath("/db", IOOptions(), &absolute_path, nullptr));
+  ASSERT_EQ("/db", absolute_path);
+  ASSERT_EQ(Status::kNotSupported,
+            fs->GetAbsolutePath("db", IOOptions(), &absolute_path, nullptr)
+                .code());
+  ASSERT_EQ(Status::kNotSupported,
+            fs->GetAbsolutePath("", IOOptions(), &absolute_path, nullptr)
+                .code());
+
+#ifdef OS_WIN
+  for (const char* path : {"C:\\db", "d:/db", "C:\\", "\\\\server\\share"}) {
+    SCOPED_TRACE(path);
+    ASSERT_OK(fs->GetAbsolutePath(path, IOOptions(), &absolute_path, nullptr));
+    ASSERT_EQ(path, absolute_path);
+  }
+  ASSERT_EQ(Status::kNotSupported,
+            fs->GetAbsolutePath("C:db", IOOptions(), &absolute_path, nullptr)
+                .code());
+#endif  // OS_WIN
+}
+
 TEST_F(MockEnvTest, Corrupt) {
   const std::string kGood = "this is a good string, synced to disk";
   const std::string kCorrupted = "this part may be corrupted";

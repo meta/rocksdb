@@ -27,6 +27,17 @@
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
+#ifdef OS_WIN
+bool HasAbsoluteDrivePath(const std::string& path) {
+  if (path.size() < 3 || path[1] != ':' ||
+      (path[2] != kFilePathSeparator && path[2] != '/')) {
+    return false;
+  }
+  const char drive = path[0];
+  return (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z');
+}
+#endif  // OS_WIN
+
 int64_t MaybeCurrentTime(const std::shared_ptr<SystemClock>& clock) {
   int64_t time = 1337346000;  // arbitrary fallback default
   clock->GetCurrentTime(&time).PermitUncheckedError();
@@ -628,16 +639,26 @@ IOStatus MockFileSystem::GetAbsolutePath(const std::string& db_path,
                                          std::string* output_path,
                                          IODebugContext* /*dbg*/) {
   *output_path = NormalizeMockPath(db_path);
-  if (output_path->at(0) != '/') {
-    return IOStatus::NotSupported("GetAbsolutePath");
-  } else {
+  if (!output_path->empty() && output_path->front() == '/') {
     return IOStatus::OK();
   }
+#ifdef OS_WIN
+  if ((!output_path->empty() && output_path->front() == kFilePathSeparator) ||
+      HasAbsoluteDrivePath(*output_path)) {
+    return IOStatus::OK();
+  }
+#endif  // OS_WIN
+  return IOStatus::NotSupported("GetAbsolutePath");
 }
 
 std::string MockFileSystem::NormalizeMockPath(const std::string& path) {
   std::string p = NormalizePath(path);
-  if (p.back() == kFilePathSeparator && p.size() > 1) {
+  if (p.size() > 1 && p.back() == kFilePathSeparator) {
+#ifdef OS_WIN
+    if (p.size() == 3 && HasAbsoluteDrivePath(p)) {
+      return p;
+    }
+#endif  // OS_WIN
     p.pop_back();
   }
   return p;
