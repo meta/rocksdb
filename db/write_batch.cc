@@ -825,19 +825,29 @@ void WriteBatchInternal::SetDefaultColumnFamilyTimestampSize(
 std::tuple<Status, uint32_t, size_t>
 WriteBatchInternal::GetColumnFamilyIdAndTimestampSize(
     WriteBatch* b, ColumnFamilyHandle* column_family) {
-  uint32_t cf_id = GetColumnFamilyID(column_family);
+  uint32_t cf_id = 0;
   size_t ts_sz = 0;
   Status s;
   if (column_family) {
-    const Comparator* const ucmp = column_family->GetComparator();
+    // Read the ID and comparator from cfd rather than through GetID() and
+    // GetComparator(), which would each call the virtual cfd() again. Handles
+    // without a cfd, such as test doubles, use those accessors instead.
+    ColumnFamilyData* cfd =
+        static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+    const Comparator* ucmp;
+    if (cfd) {
+      cf_id = cfd->GetID();
+      ucmp = cfd->user_comparator();
+    } else {
+      cf_id = column_family->GetID();
+      ucmp = column_family->GetComparator();
+    }
     if (ucmp) {
       ts_sz = ucmp->timestamp_size();
       if (0 == cf_id && b->default_cf_ts_sz_ != ts_sz) {
         s = Status::InvalidArgument("Default cf timestamp size mismatch");
       }
     }
-    auto* cfd =
-        static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
     if (cfd && cfd->ioptions().disallow_memtable_writes) {
       s = Status::InvalidArgument(
           "This column family has disallow_memtable_writes=true");
@@ -854,7 +864,10 @@ Status CheckColumnFamilyTimestampSize(ColumnFamilyHandle* column_family,
   if (!column_family) {
     return Status::InvalidArgument("column family handle cannot be null");
   }
-  const Comparator* const ucmp = column_family->GetComparator();
+  ColumnFamilyData* cfd =
+      static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
+  const Comparator* const ucmp =
+      cfd ? cfd->user_comparator() : column_family->GetComparator();
   assert(ucmp);
   size_t cf_ts_sz = ucmp->timestamp_size();
   if (0 == cf_ts_sz) {
@@ -863,8 +876,6 @@ Status CheckColumnFamilyTimestampSize(ColumnFamilyHandle* column_family,
   if (cf_ts_sz != ts.size()) {
     return Status::InvalidArgument("timestamp size mismatch");
   }
-  auto* cfd =
-      static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->cfd();
   if (cfd && cfd->ioptions().disallow_memtable_writes) {
     return Status::InvalidArgument(
         "This column family has disallow_memtable_writes=true");
