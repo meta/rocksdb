@@ -13,7 +13,6 @@
 #include "db/blob/blob_constants.h"
 #include "db/blob/blob_fetcher.h"
 #include "db/blob/blob_index.h"
-#include "rocksdb/cleanable.h"
 #include "rocksdb/options.h"
 #include "rocksdb/slice.h"
 #include "rocksdb/status.h"
@@ -171,14 +170,6 @@ class ReadPathBlobResolver {
   // Returns the total number of columns in the entity.
   size_t NumColumns() const;
 
-  // Register a cleanup function that will be called when the resolver is
-  // destroyed. Used to pin resources (e.g., SuperVersion) that must remain
-  // alive while the resolver exists.
-  void RegisterCleanup(Cleanable::CleanupFunction function, void* arg1,
-                       void* arg2) {
-    cleanable_.RegisterCleanup(function, arg1, arg2);
-  }
-
  private:
   // Maps the public (ReadOptions::verify_checksums, force_verify) pair to the
   // internal 3-valued verify policy, once at this boundary (see
@@ -222,9 +213,6 @@ class ReadPathBlobResolver {
   // unique_ptr to prevent invalidation when the vector grows.
   std::vector<std::pair<size_t, std::unique_ptr<PinnableSlice>>>
       resolved_cache_;
-
-  // Cleanable for pinning resources (e.g., SuperVersion).
-  Cleanable cleanable_;
 };
 
 }  // namespace ROCKSDB_NAMESPACE
