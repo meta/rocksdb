@@ -1,0 +1,1 @@
+`SSTDumpTool::Run()` can open files in other formats through a table factory passed in `Options` that is not block-based, when its `TableFactory::FileIsValidTable()` recognizes them, so tools built with a custom or external table factory can inspect its files.

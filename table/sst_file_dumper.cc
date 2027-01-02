@@ -43,6 +43,7 @@
 #include "table/meta_blocks.h"
 #include "table/plain/plain_table_factory.h"
 #include "table/table_reader.h"
+#include "test_util/sync_point.h"
 #include "util/cast_util.h"
 #include "util/coding.h"
 #include "util/compression.h"
@@ -51,12 +52,12 @@
 
 namespace ROCKSDB_NAMESPACE {
 
-SstFileDumper::SstFileDumper(const Options& options,
-                             const std::string& file_path,
-                             Temperature file_temp, size_t readahead_size,
-                             bool verify_checksum, bool output_hex,
-                             bool decode_blob_index, const EnvOptions& soptions,
-                             bool silent, bool show_sequence_number_type)
+SstFileDumper::SstFileDumper(
+    const Options& options,
+    std::shared_ptr<TableFactory> fallback_table_factory,
+    const std::string& file_path, Temperature file_temp, size_t readahead_size,
+    bool verify_checksum, bool output_hex, bool decode_blob_index,
+    const EnvOptions& soptions, bool silent, bool show_sequence_number_type)
     : file_name_(file_path),
       read_num_(0),
       file_temp_(file_temp),
@@ -66,6 +67,7 @@ SstFileDumper::SstFileDumper(const Options& options,
       soptions_(soptions),
       silent_(silent),
       options_(options),
+      fallback_table_factory_(std::move(fallback_table_factory)),
       ioptions_(options_),
       moptions_(ColumnFamilyOptions(options_)),
       // TODO: plumb Env::IOActivity, Env::IOPriority
@@ -109,6 +111,14 @@ Status SstFileDumper::GetTableReader(const std::string& file_path) {
 
   file_.reset(new RandomAccessFileReader(std::move(file), file_path));
 
+  if (s.ok() && fallback_table_factory_ != nullptr) {
+    bool matches = false;
+    s = FallbackTableFactoryMatches(file_size, &matches);
+    if (s.ok() && matches) {
+      return OpenWithFallbackTableFactory(file_size);
+    }
+  }
+
   FilePrefetchBuffer prefetch_buffer(ReadaheadParams(),
                                      !fopts.use_mmap_reads /* enable */,
                                      false /* track_min_offset */);
@@ -131,13 +141,13 @@ Status SstFileDumper::GetTableReader(const std::string& file_path) {
   }
 
   if (s.ok()) {
-    if (magic_number == kPlainTableMagicNumber ||
-        magic_number == kLegacyPlainTableMagicNumber ||
-        magic_number == kCuckooTableMagicNumber) {
+    const MagicNumberFormat format = GetMagicNumberFormat(magic_number);
+    if (format == MagicNumberFormat::kPlain ||
+        format == MagicNumberFormat::kCuckoo) {
       soptions_.use_mmap_reads = true;
       fopts.use_mmap_reads = soptions_.use_mmap_reads;
 
-      if (magic_number == kCuckooTableMagicNumber) {
+      if (format == MagicNumberFormat::kCuckoo) {
         fopts = soptions_;
         fopts.temperature = file_temp_;
         fopts.file_checksum_func_name = kNoFileChecksumFuncName;
@@ -186,6 +196,66 @@ Status SstFileDumper::GetTableReader(const std::string& file_path) {
                        &table_reader_);
   }
   return s;
+}
+
+SstFileDumper::MagicNumberFormat SstFileDumper::GetMagicNumberFormat(
+    uint64_t table_magic_number) {
+  if (table_magic_number == kBlockBasedTableMagicNumber) {
+    return MagicNumberFormat::kBlockBased;
+  }
+  if (table_magic_number == kPlainTableMagicNumber ||
+      table_magic_number == kLegacyPlainTableMagicNumber) {
+    return MagicNumberFormat::kPlain;
+  }
+  if (table_magic_number == kCuckooTableMagicNumber) {
+    return MagicNumberFormat::kCuckoo;
+  }
+  return MagicNumberFormat::kOther;
+}
+
+Status SstFileDumper::FallbackTableFactoryMatches(uint64_t file_size,
+                                                  bool* matches) {
+  *matches = false;
+  const IOOptions opts;
+  FSRandomAccessFile& file = *AsFSRandomAccessFile(file_.get());
+  // Unlike the footer, the trailing magic number can be read even when the
+  // rest of the footer is in another format.
+  uint64_t magic_number = 0;
+  Status s = ReadTableMagicNumber(opts, file, file_size, &magic_number);
+  if (!s.ok() ||
+      GetMagicNumberFormat(magic_number) != MagicNumberFormat::kOther) {
+    return s;
+  }
+  s = fallback_table_factory_->FileIsValidTable(opts, file, file_size, matches);
+  if (s.IsNotSupported()) {
+    // The factory cannot recognize its files, so the file is opened as before
+    *matches = false;
+    return Status::OK();
+  }
+  return s;
+}
+
+Status SstFileDumper::OpenWithFallbackTableFactory(uint64_t file_size) {
+  options_.table_factory = fallback_table_factory_;
+  if (!silent_) {
+    fprintf(stdout, "Sst file format: %s\n", options_.table_factory->Name());
+  }
+  // The format is opaque here, so the comparator comes from the caller's
+  // options rather than from table properties.
+  internal_comparator_ = InternalKeyComparator(options_.comparator);
+  Status s = NewTableReader(ioptions_, soptions_, internal_comparator_,
+                            file_size, &table_reader_);
+  if (!s.ok()) {
+    return s;
+  }
+  const std::shared_ptr<const TableProperties> properties =
+      table_reader_->GetTableProperties();
+  if (properties == nullptr) {
+    return Status::Corruption("Table reader has no table properties",
+                              file_name_);
+  }
+  table_properties_ = std::make_unique<TableProperties>(*properties);
+  return Status::OK();
 }
 
 Status SstFileDumper::NewTableReader(
@@ -720,6 +790,8 @@ Status SstFileDumper::ShowCompressionSize(
     // Currently need block-based table for compression
     opts.table_factory = std::make_shared<BlockBasedTableFactory>();
   }
+  TEST_SYNC_POINT_CALLBACK("SstFileDumper::ShowCompressionSize:TableFactory",
+                           opts.table_factory.get());
 
   // Create internal Options types
   const ImmutableOptions imoptions(opts);
@@ -962,7 +1034,8 @@ Status SstFileDumper::ReadTableProperties(uint64_t table_magic_number,
 Status SstFileDumper::SetTableOptionsByMagicNumber(
     uint64_t table_magic_number) {
   assert(table_properties_);
-  if (table_magic_number == kBlockBasedTableMagicNumber) {
+  const MagicNumberFormat format = GetMagicNumberFormat(table_magic_number);
+  if (format == MagicNumberFormat::kBlockBased) {
     // Preserve BlockBasedTableOptions on options_ when possible
     if (!options_.table_factory->IsInstanceOf(
             TableFactory::kBlockBasedTableName())) {
@@ -992,8 +1065,7 @@ Status SstFileDumper::SetTableOptionsByMagicNumber(
         options_.prefix_extractor.reset(NewNoopTransform());
       }
     }
-  } else if (table_magic_number == kPlainTableMagicNumber ||
-             table_magic_number == kLegacyPlainTableMagicNumber) {
+  } else if (format == MagicNumberFormat::kPlain) {
     options_.allow_mmap_reads = true;
 
     PlainTableOptions plain_table_options;
@@ -1009,7 +1081,7 @@ Status SstFileDumper::SetTableOptionsByMagicNumber(
     if (!silent_) {
       fprintf(stdout, "Sst file format: plain table\n");
     }
-  } else if (table_magic_number == kCuckooTableMagicNumber) {
+  } else if (format == MagicNumberFormat::kCuckoo) {
     ioptions_.allow_mmap_reads = true;
 
     options_.table_factory.reset(NewCuckooTableFactory());

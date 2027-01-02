@@ -934,6 +934,8 @@ class DBCrashTestTest(unittest.TestCase):
             "get_properties_of_all_tables_one_in": 0,
             "ingest_external_file_with_embedded_blobs": 0,
             "ingest_wbwi_one_in": 0,
+            "daily_offpeak_time_utc": "",
+            "periodic_compaction_seconds": 1000,
             "preclude_last_level_data_seconds": 0,
             "preserve_internal_time_seconds": 0,
             "remote_compaction_worker_threads": 0,
@@ -1796,6 +1798,49 @@ class DBCrashTestTest(unittest.TestCase):
         )
         # Rejected by DB::Open() with FIFO.
         self.assertEqual(0, finalized["open_files_async"])
+
+    def test_finalize_keeps_time_based_compaction_with_open_files_limit(self):
+        # Leveled and universal compaction take file ages from the MANIFEST, so
+        # they do not need every table reader open.
+        db_crashtest = self.load_db_crashtest()
+        for compaction_style in (0, 1):
+            with self.subTest(compaction_style=compaction_style):
+                params = self.build_params(
+                    db_crashtest.default_params,
+                    {
+                        "compaction_style": compaction_style,
+                        "open_files": 100,
+                        "compaction_ttl": 100,
+                        "periodic_compaction_seconds": 10,
+                    },
+                )
+
+                finalized = db_crashtest.finalize_and_sanitize(params)
+
+                self.assertEqual(100, finalized["compaction_ttl"])
+                self.assertEqual(10, finalized["periodic_compaction_seconds"])
+
+    def test_finalize_keeps_universal_ttl_long_with_full_external_table(self):
+        # Universal compaction uses ttl as a periodic compaction period, which
+        # the full external table profile keeps at 1000 seconds or more.
+        # Leveled compaction does not, so it keeps a short ttl.
+        db_crashtest = self.load_db_crashtest()
+        for compaction_style, expected_ttl in ((0, 10), (1, 1000)):
+            with self.subTest(compaction_style=compaction_style):
+                params = self.build_params(
+                    db_crashtest.default_params,
+                    {
+                        **db_crashtest.full_external_table_params,
+                        "compaction_style": compaction_style,
+                        "compaction_ttl": 10,
+                    },
+                )
+
+                finalized = db_crashtest.finalize_and_sanitize(params)
+
+                self.assertEqual(expected_ttl, finalized["compaction_ttl"])
+                self.assertEqual(1000, finalized["periodic_compaction_seconds"])
+                self.assertEqual("", finalized["daily_offpeak_time_utc"])
 
     def test_finalize_disables_atomic_replace_ingestion_when_incompatible(self):
         db_crashtest = self.load_db_crashtest()
