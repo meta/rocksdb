@@ -1681,6 +1681,8 @@ struct DBOptions {
   // Use it if you're latency-sensitive.
   // If set to true, takes precedence over
   // ReadOptions::background_purge_on_iterator_cleanup.
+  // Also, closing the DB does not wait to delete obsolete files; files still
+  // waiting for deletion stay on disk until the next DB::Open() deletes them.
   bool avoid_unnecessary_blocking_io = false;
 
   // The DB unique ID can be saved in the DB manifest (preferred, this option)
