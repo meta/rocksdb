@@ -111,6 +111,11 @@ class MissingBlobRepairIterator : public InternalIterator {
     return input_->write_unix_time();
   }
 
+  bool IsCurrentEntryFromCache() const override {
+    assert(Valid());
+    return input_->IsCurrentEntryFromCache();
+  }
+
   Status status() const override { return status_; }
 
   bool PrepareValue() override {

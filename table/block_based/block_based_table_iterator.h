@@ -135,6 +135,12 @@ class BlockBasedTableIterator : public InternalIteratorBase<Slice> {
     return seqno_to_time_mapping.GetProximalTimeBeforeSeqno(seqno);
   }
 
+  bool IsCurrentEntryFromCache() const override {
+    assert(Valid());
+    return !is_at_first_key_from_index_ && block_iter_points_to_real_block_ &&
+           block_iter_.cache_handle() != nullptr;
+  }
+
   Slice value() const override {
     // PrepareValue() must have been called.
     assert(!is_at_first_key_from_index_);

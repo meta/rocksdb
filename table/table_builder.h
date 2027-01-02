@@ -240,6 +240,8 @@ inline const char* TableBuilderNewTableReasonToString(
 struct TableBuilderAddContext {
   TableBuilderNewTableReason new_table_reason =
       TableBuilderNewTableReason::kNone;
+  // Best-effort input block cache hint for the current entry.
+  bool is_warm = false;
 };
 
 // TableBuilder provides the interface used to build a Table

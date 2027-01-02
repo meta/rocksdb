@@ -1298,6 +1298,11 @@ class LevelIterator final : public InternalIterator {
     return file_iter_.write_unix_time();
   }
 
+  bool IsCurrentEntryFromCache() const override {
+    assert(Valid());
+    return !to_return_sentinel_ && file_iter_.IsCurrentEntryFromCache();
+  }
+
   Status status() const override {
     return file_iter_.iter() ? file_iter_.status() : Status::OK();
   }

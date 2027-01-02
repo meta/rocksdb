@@ -86,6 +86,11 @@ class HistoryTrimmingIterator : public InternalIterator {
     return input_->IsDeleteRangeSentinelKey();
   }
 
+  bool IsCurrentEntryFromCache() const override {
+    assert(Valid());
+    return input_->IsCurrentEntryFromCache();
+  }
+
  private:
   InternalIterator* input_;
   const std::string filter_ts_;

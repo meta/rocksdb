@@ -87,6 +87,11 @@ class IteratorWrapperBase {
     return iter_->write_unix_time();
   }
 
+  bool IsCurrentEntryFromCache() const {
+    assert(Valid());
+    return iter_->IsCurrentEntryFromCache();
+  }
+
   TValue value() const {
     assert(Valid());
     return iter_->value();

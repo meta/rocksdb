@@ -140,6 +140,8 @@ class BlockBasedTableBuilder : public TableBuilder {
  private:
   bool ok() const;
 
+  void AddImpl(const Slice& key, const Slice& value, bool is_warm);
+
   // Transition state from buffered to unbuffered if the conditions are met. See
   // `Rep::State` API comment for details of the states.
   // REQUIRES: `rep_->state == kBuffered`
@@ -149,10 +151,11 @@ class BlockBasedTableBuilder : public TableBuilder {
   // locality for non-parallel case
   void EmitBlock(std::string& uncompressed,
                  const Slice& last_key_in_current_block,
-                 const Slice* first_key_in_next_block);
+                 const Slice* first_key_in_next_block, bool is_warm_data_block);
   void EmitBlockForParallel(std::string& uncompressed,
                             const Slice& last_key_in_current_block,
-                            const Slice* first_key_in_next_block);
+                            const Slice* first_key_in_next_block,
+                            bool is_warm_data_block);
 
   // Compress and write block content to the file, from a single-threaded
   // context
@@ -160,18 +163,21 @@ class BlockBasedTableBuilder : public TableBuilder {
   //     caller would know whether the index entry of this data block should
   //     skip delta encoding or not
   void WriteBlock(const Slice& block_contents, BlockHandle* handle,
-                  BlockType block_type, bool* skip_delta_encoding = nullptr);
+                  BlockType block_type, bool* skip_delta_encoding = nullptr,
+                  bool is_warm_data_block = false);
   // Directly write data to the file.
   void WriteMaybeCompressedBlock(
       const Slice& block_contents, CompressionType, BlockHandle* handle,
       BlockType block_type, const Slice* uncompressed_block_data = nullptr,
       bool* skip_delta_encoding = nullptr,
-      const uint32_t* precomputed_block_contents_crc32c = nullptr);
+      const uint32_t* precomputed_block_contents_crc32c = nullptr,
+      bool is_warm_data_block = false);
   IOStatus WriteMaybeCompressedBlockImpl(
       const Slice& block_contents, CompressionType, BlockHandle* handle,
       BlockType block_type, const Slice* uncompressed_block_data = nullptr,
       bool* skip_delta_encoding = nullptr,
-      const uint32_t* precomputed_block_contents_crc32c = nullptr);
+      const uint32_t* precomputed_block_contents_crc32c = nullptr,
+      bool is_warm_data_block = false);
 
   void SetupCacheKeyPrefix(const TableBuilderOptions& tbo);
 

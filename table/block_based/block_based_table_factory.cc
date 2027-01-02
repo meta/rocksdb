@@ -259,7 +259,10 @@ static std::unordered_map<std::string,
         {"kFlushOnly",
          BlockBasedTableOptions::PrepopulateBlockCache::kFlushOnly},
         {"kFlushAndCompaction",
-         BlockBasedTableOptions::PrepopulateBlockCache::kFlushAndCompaction}};
+         BlockBasedTableOptions::PrepopulateBlockCache::kFlushAndCompaction},
+        {"kFlushAndWarmCompaction",
+         BlockBasedTableOptions::PrepopulateBlockCache::
+             kFlushAndWarmCompaction}};
 
 namespace {
 

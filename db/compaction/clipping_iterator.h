@@ -197,6 +197,11 @@ class ClippingIterator : public InternalIterator {
     return iter_->IsDeleteRangeSentinelKey();
   }
 
+  bool IsCurrentEntryFromCache() const override {
+    assert(valid_);
+    return iter_->IsCurrentEntryFromCache();
+  }
+
  private:
   void UpdateValid() {
     assert(!iter_->Valid() || iter_->status().ok());

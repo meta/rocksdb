@@ -134,6 +134,11 @@ class BlobCountingIterator : public InternalIterator {
     return iter_->IsDeleteRangeSentinelKey();
   }
 
+  bool IsCurrentEntryFromCache() const override {
+    assert(Valid());
+    return iter_->IsCurrentEntryFromCache();
+  }
+
   const BlobGarbageMeter& GetCurrentKeyInflow() const {
     assert(current_key_inflow_.has_value());
     return *current_key_inflow_;
