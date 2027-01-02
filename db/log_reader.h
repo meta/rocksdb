@@ -200,10 +200,10 @@ class Reader {
   // Extend record types with the following special values
   enum : uint8_t {
     kEof = kMaxRecordType + 1,
-    // Returned whenever we find an invalid physical record.
-    // Currently there are three situations in which this happens:
-    // * The record has an invalid CRC (ReadPhysicalRecord reports a drop)
+    // Returned whenever we find an invalid physical record, for example:
     // * The record is a 0-length record (No drop is reported)
+    // * The record has a recyclable type, but the log did not start with a
+    //   recyclable record (ReadPhysicalRecord reports a drop)
     kBadRecord = kMaxRecordType + 2,
     // Returned when we fail to read a valid header.
     kBadHeader = kMaxRecordType + 3,

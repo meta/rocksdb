@@ -57,6 +57,7 @@
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
 #include "util/cast_util.h"
+#include "util/coding.h"
 #include "util/random.h"
 #include "util/string_util.h"
 
@@ -748,6 +749,28 @@ TEST_F(CorruptionTest, CorruptedDescriptor) {
   std::string v;
   ASSERT_OK(db_->Get(ReadOptions(), "foo", &v));
   ASSERT_EQ("hello", v);
+}
+
+TEST_F(CorruptionTest, ManifestRecyclableRecordType) {
+  // A MANIFEST is never recycled, so a record type that only a recycled log
+  // can contain is corruption. Reading one after the first record used to
+  // loop forever.
+  ASSERT_OK(db_->Put(WriteOptions(), "foo", "hello"));
+  ASSERT_OK(dbfull()->TEST_FlushMemTable());
+  const std::string fname =
+      DescriptorFileName(dbname_, dbfull()->TEST_Current_Manifest_FileNo());
+  CloseDb();
+
+  std::string contents;
+  ASSERT_OK(ReadFileToString(env_.get(), fname, &contents));
+  // The second record follows the header and payload of the first one
+  const size_t second = log::kHeaderSize + DecodeFixed16(contents.data() + 4);
+  ASSERT_LT(second + log::kHeaderSize, contents.size());
+  // Type is stored in header[6]
+  contents[second + 6] = static_cast<char>(log::kRecyclableFullType);
+  ASSERT_OK(WriteStringToFile(env_.get(), contents, fname));
+  Status s = TryReopen();
+  ASSERT_TRUE(s.IsCorruption()) << s.ToString();
 }
 
 TEST_F(CorruptionTest, CompactionInputError) {
