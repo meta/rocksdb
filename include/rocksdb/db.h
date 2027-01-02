@@ -789,6 +789,7 @@ class DB {
   // The following options are currently not supported:
   // - unordered_write
   // - enable_pipelined_write
+  // Column families with user-defined timestamps are also not supported.
   virtual Status IngestWriteBatchWithIndex(
       const WriteOptions& /*options*/,
       std::shared_ptr<WriteBatchWithIndex> /*wbwi*/) {
