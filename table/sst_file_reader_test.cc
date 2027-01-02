@@ -1626,6 +1626,42 @@ TEST_F(SstFileReaderTimestampNotPersistedTest, IncompatibleTimestampFormat) {
                   .IsInvalidArgument());
 }
 
+TEST_F(SstFileReaderTest, NumDataBlocksWithCompressionDictionary) {
+  if (!ZSTD_Supported()) {
+    ROCKSDB_GTEST_SKIP("Test requires ZSTD support");
+    return;
+  }
+  BlockBasedTableOptions bbto;
+  bbto.block_size = 1024;
+  options_.table_factory.reset(NewBlockBasedTableFactory(bbto));
+  options_.compression = kZSTD;
+
+  // Data blocks are cut by their uncompressed size, so the number of data
+  // blocks does not depend on the compression
+  auto num_data_blocks = [&](uint32_t max_dict_bytes,
+                             uint64_t max_dict_buffer_bytes) {
+    options_.compression_opts.max_dict_bytes = max_dict_bytes;
+    options_.compression_opts.max_dict_buffer_bytes = max_dict_buffer_bytes;
+    SstFileWriter writer(soptions_, options_);
+    EXPECT_OK(writer.Open(sst_name_));
+    for (uint64_t i = 0; i < 1000; i++) {
+      EXPECT_OK(writer.Put(EncodeAsString(i), "value" + std::to_string(i)));
+    }
+    EXPECT_OK(writer.Finish());
+    SstFileReader reader(options_);
+    EXPECT_OK(reader.Open(sst_name_));
+    return reader.GetTableProperties()->num_data_blocks;
+  };
+
+  const uint64_t expected = num_data_blocks(0, 0);
+  ASSERT_GT(expected, 10);
+  // An SstFileWriter has no target file size, so without a buffer limit all
+  // the data blocks are buffered to sample the dictionary from
+  ASSERT_EQ(expected, num_data_blocks(4096, 0));
+  // The first blocks are buffered, the rest are written as they are finalized
+  ASSERT_EQ(expected, num_data_blocks(4096, 4096));
+}
+
 TEST_F(SstFileReaderTest, VerifyNumEntriesBasic) {
   std::vector<std::string> keys;
   keys.reserve(kNumKeys);
