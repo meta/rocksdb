@@ -1781,6 +1781,10 @@ def finalize_and_sanitize(src_params):
     # incompatible, so force blob-related toggles off even if they came from
     # command-line overrides or another preset.
     if dest_params.get("best_efforts_recovery") == 1:
+        # Set before the disable_wal rules below, so that they also apply when
+        # disable_wal is not already 1, e.g. --best_efforts_recovery=1 without
+        # the preset.
+        dest_params["disable_wal"] = 1
         dest_params["enable_blob_files"] = 0
         dest_params["enable_blob_garbage_collection"] = 0
         dest_params["allow_setting_blob_options_dynamically"] = 0
@@ -1956,7 +1960,6 @@ def finalize_and_sanitize(src_params):
     if dest_params.get("two_write_queues") == 1:
         dest_params["enable_pipelined_write"] = 0
     if dest_params.get("best_efforts_recovery") == 1:
-        dest_params["disable_wal"] = 1
         dest_params["enable_compaction_filter"] = 0
         dest_params["sync"] = 0
         dest_params["write_fault_one_in"] = 0
