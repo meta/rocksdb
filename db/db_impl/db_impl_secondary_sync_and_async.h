@@ -56,16 +56,35 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImplSecondary::GetImpl)
 
   const Comparator* ucmp = get_impl_options.column_family->GetComparator();
   assert(ucmp);
-  // For a batched lazy read (MultiGetEntityLazy) use the sequence number the
-  // batch fixed (see GetImplOptions::lazy_columns_shared_sv); otherwise this
-  // instance's last sequence.
-  SequenceNumber snapshot = get_impl_options.lazy_columns_shared_sv != nullptr
-                                ? get_impl_options.lazy_columns_snapshot_seq
-                                : versions_->LastSequence();
-  GetWithTimestampReadCallback read_cb(snapshot);
   auto cfh = static_cast_with_check<ColumnFamilyHandleImpl>(
       get_impl_options.column_family);
   auto cfd = cfh->cfd();
+
+  // For a batched lazy read (MultiGetEntityLazy), use the sequence number and
+  // SuperVersion fixed by the batch. Otherwise, acquire both from the same
+  // published secondary read view. TryCatchUpWithPrimary() updates the latest
+  // sequence and installs SuperVersions under its mutex, then publishes them
+  // as one view. Reading LastSequence() before GetAndRefSuperVersion() could
+  // otherwise pair an old sequence with a new SuperVersion and return a stale
+  // or missing value.
+  const bool own_super_version =
+      get_impl_options.lazy_columns_shared_sv == nullptr;
+  SequenceNumber snapshot;
+  std::shared_ptr<const SecondaryReadView> read_view;
+  SuperVersion* super_version;
+  bool super_version_from_read_view = false;
+  if (own_super_version) {
+    read_view = AtomicSharedPtrLoad(&secondary_read_view_,
+                                    std::memory_order_acquire);
+    if (read_view == nullptr) {
+      CO_RETURN Status::InvalidArgument(
+          "Secondary read view is not initialized");
+    }
+    snapshot = read_view->sequence;
+  } else {
+    snapshot = get_impl_options.lazy_columns_snapshot_seq;
+  }
+  GetWithTimestampReadCallback read_cb(snapshot);
   bool is_blob_index = false;
   bool* is_blob_ptr = get_impl_options.is_blob_index;
   std::string timestamp_storage;
@@ -90,18 +109,30 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImplSecondary::GetImpl)
   MergeContext merge_context;
   PrepareGetMergeOperands(get_impl_options, &merge_context);
 
-  // Acquire SuperVersion, or use the batch's shared one for a batched lazy read
-  // (see GetImplOptions::lazy_columns_shared_sv), skipping the per-key
-  // reference and its release.
-  const bool own_super_version =
-      get_impl_options.lazy_columns_shared_sv == nullptr;
-  SuperVersion* super_version;
+  TEST_SYNC_POINT("DBImplSecondary::GetImpl:BeforeGetSuperVersion");
+  TEST_SYNC_POINT("DBImplSecondary::GetImpl:AllowGetSuperVersion");
+
   if (own_super_version) {
+    const SecondaryReadView::SuperVersions::const_iterator sv_iter =
+        read_view->super_versions.find(cfh->GetID());
+    if (sv_iter != read_view->super_versions.end()) {
+      super_version = sv_iter->second->Ref();
+      super_version_from_read_view = true;
+    } else if (cfd->IsDropped()) {
+      // A retained handle remains readable after its column family is dropped.
+      // Dropped column families are intentionally absent from the published
+      // view so that the view does not keep them alive indefinitely.
 #if defined(WITH_COROUTINES)
-    super_version = cfd->GetReferencedSuperVersion(this);
+      super_version = cfd->GetReferencedSuperVersion(this);
 #else
-    super_version = GetAndRefSuperVersion(cfd);
+      super_version = GetAndRefSuperVersion(cfd);
 #endif
+    } else {
+      ReleaseSecondaryReadView(&read_view);
+      CO_RETURN Status::InvalidArgument(
+          "Column family is not part of the secondary read view");
+    }
+    ReleaseSecondaryReadView(&read_view);
   } else {
     super_version = get_impl_options.lazy_columns_shared_sv;
   }
@@ -113,7 +144,11 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImplSecondary::GetImpl)
 #if defined(WITH_COROUTINES)
         CleanupSuperVersion(super_version);
 #else
-        ReturnAndCleanupSuperVersion(cfd, super_version);
+        if (super_version_from_read_view) {
+          CleanupSuperVersion(super_version);
+        } else {
+          ReturnAndCleanupSuperVersion(cfd, super_version);
+        }
 #endif
       }
       CO_RETURN s;
@@ -196,7 +231,11 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImplSecondary::GetImpl)
 #if defined(WITH_COROUTINES)
       CleanupSuperVersion(super_version);
 #else
-      ReturnAndCleanupSuperVersion(cfd, super_version);
+      if (super_version_from_read_view) {
+        CleanupSuperVersion(super_version);
+      } else {
+        ReturnAndCleanupSuperVersion(cfd, super_version);
+      }
 #endif
     }
     CO_RETURN s;
@@ -259,7 +298,11 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImplSecondary::GetImpl)
 #if defined(WITH_COROUTINES)
       CleanupSuperVersion(super_version);
 #else
-      ReturnAndCleanupSuperVersion(cfd, super_version);
+      if (super_version_from_read_view) {
+        CleanupSuperVersion(super_version);
+      } else {
+        ReturnAndCleanupSuperVersion(cfd, super_version);
+      }
 #endif
     }
   }

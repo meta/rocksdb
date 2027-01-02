@@ -484,8 +484,11 @@ Status DBWithTTLImpl::SanityCheckTimestamp(const Slice& str) {
   }
   // Checks that TS is not lesser than kMinTimestamp
   // Gaurds against corruption & normal database opened incorrectly in ttl mode
-  int32_t timestamp_value = DecodeFixed32(str.data() + str.size() - kTSLength);
-  if (timestamp_value < kMinTimestamp) {
+  // The on-disk timestamp is an unsigned 32-bit Unix time. Reading it as a
+  // signed value rejects valid timestamps after 2038-01-19 (2^31 seconds).
+  uint32_t timestamp_value =
+      DecodeFixed32(str.data() + str.size() - kTSLength);
+  if (timestamp_value < static_cast<uint32_t>(kMinTimestamp)) {
     return Status::Corruption("Error: Timestamp < ttl feature release time!\n");
   }
   return Status::OK();
