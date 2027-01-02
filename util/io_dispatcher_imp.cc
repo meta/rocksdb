@@ -374,8 +374,8 @@ ReadSet::~ReadSet() {
   // Abort all pending IO operations before deleting handles
   if (!pending_handles.empty() && fs_) {
     // AbortIO cancels pending requests and waits for completions
-    IOStatus s = fs_->AbortIO(pending_handles);
-    (void)s;  // Ignore errors in destructor
+    // A destructor has no way to report the error
+    fs_->AbortIO(pending_handles).PermitUncheckedError();
   }
 
   // Now safe to delete the handles

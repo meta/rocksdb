@@ -1,6 +1,11 @@
 name: meta/rocksdb/pr-jobs
 on: [push, pull_request]
 permissions: {}
+concurrency:
+  # A new revision of a pull request cancels the run for the old revision.
+  # Each push gets its own group, so pushes are never cancelled or queued.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   # Set to a job name to run only that job (on any repo), or leave empty for
   # normal behavior (all jobs on meta/rocksdb repo only).
@@ -10,9 +15,31 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       only_job: ${{ steps.set.outputs.only_job }}
+      run_ci: ${{ steps.set.outputs.run_ci }}
+      export_pr: ${{ steps.set.outputs.export_pr }}
     steps:
     - id: set
-      run: echo "only_job=$ONLY_JOB" >> "$GITHUB_OUTPUT"
+      env:
+        SAME_REPO_PR: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+      run: |-
+        echo "only_job=$ONLY_JOB" >> "$GITHUB_OUTPUT"
+        # Branch pushes other than main and release branches are covered by
+        # their pull_request runs.
+        run_ci=true
+        case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
+          push:refs/heads/main|push:refs/heads/*.fb) ;;
+          push:refs/heads/*) run_ci=false ;;
+        esac
+        echo "run_ci=$run_ci" >> "$GITHUB_OUTPUT"
+        # Diffs exported from Phabricator (export-D* branches in this repo)
+        # run the main Linux jobs in internal diff-time CI before they land,
+        # so here they run only the jobs that have no internal equivalent and
+        # still catch real failures. main runs every job after the diff lands.
+        export_pr=false
+        if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$SAME_REPO_PR" = true ]; then
+          case "$GITHUB_HEAD_REF" in export-D*) export_pr=true ;; esac
+        fi
+        echo "export_pr=$export_pr" >> "$GITHUB_OUTPUT"
   # NOTE: multiple workflows would be recommended, but the current GHA UI in
   # PRs doesn't make it clear when there's an overall error with a workflow,
   # making it easy to overlook something broken. Grouping everything into one
@@ -45,8 +72,9 @@ jobs:
 
   # ======================== Fast Initial Checks ====================== #
   check-format-and-targets:
-    if: needs.config.outputs.only_job == 'check-format-and-targets' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'check-format-and-targets' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true')
     needs: config
+    timeout-minutes: 120
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v4.1.0
@@ -86,8 +114,9 @@ jobs:
         SANITY_CHECK=1 LONG_TEST=1 tools/check_format_compatible.sh
   # ========================= Linux With Tests ======================== #
   build-linux:
-    if: needs.config.outputs.only_job == 'build-linux' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 16-core-ubuntu
     container:
@@ -103,8 +132,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-cmake-mingw:
-    if: needs.config.outputs.only_job == 'build-linux-cmake-mingw' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-cmake-mingw' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 4-core-ubuntu
     container:
@@ -127,8 +157,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-make-with-folly:
-    if: needs.config.outputs.only_job == 'build-linux-make-with-folly' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-make-with-folly' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 32-core-ubuntu
     container:
@@ -151,8 +182,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-make-with-folly-lite-no-test:
-    if: needs.config.outputs.only_job == 'build-linux-make-with-folly-lite-no-test' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-make-with-folly-lite-no-test' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 16-core-ubuntu
     container:
@@ -170,8 +202,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-cmake-with-folly-coroutines:
-    if: needs.config.outputs.only_job == 'build-linux-cmake-with-folly-coroutines' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-cmake-with-folly-coroutines' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 32-core-ubuntu
     container:
@@ -194,8 +227,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-cmake-with-benchmark-no-thread-status:
-    if: needs.config.outputs.only_job == 'build-linux-cmake-with-benchmark-no-thread-status' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-cmake-with-benchmark-no-thread-status' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 16-core-ubuntu
     strategy:
@@ -218,8 +252,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-encrypted_env-no_compression:
-    if: needs.config.outputs.only_job == 'build-linux-encrypted_env-no_compression' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-encrypted_env-no_compression' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 16-core-ubuntu
     container:
@@ -231,14 +266,14 @@ jobs:
     - uses: "./.github/actions/setup-ccache"
       with:
         cache-key-prefix: encrypted-env-no-compression
-    - run: ENCRYPTED_ENV=1 ROCKSDB_DISABLE_SNAPPY=1 ROCKSDB_DISABLE_ZLIB=1 ROCKSDB_DISABLE_BZIP=1 ROCKSDB_DISABLE_LZ4=1 ROCKSDB_DISABLE_ZSTD=1 make V=1 J=32 -j32 check
-    - run: "./sst_dump --help | grep -E -q 'Supported built-in compression types: kNoCompression$' # Verify no compiled in compression\n"
+    - run: make V=1 J=32 -j32 encrypted_env_no_compression_check
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   # ======================== Linux No Test Runs ======================= #
   build-linux-release:
-    if: needs.config.outputs.only_job == 'build-linux-release' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-release' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 16-core-ubuntu
     container:
@@ -268,8 +303,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-clang-13-no_test_run:
-    if: needs.config.outputs.only_job == 'build-linux-clang-13-no_test_run' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-clang-13-no_test_run' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 8-core-ubuntu
     container:
@@ -289,8 +325,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-clang-21-no_test_run:
-    if: needs.config.outputs.only_job == 'build-linux-clang-21-no_test_run' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-clang-21-no_test_run' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 16-core-ubuntu
     container:
@@ -355,8 +392,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-gcc-14-no_test_run:
-    if: needs.config.outputs.only_job == 'build-linux-gcc-14-no_test_run' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-gcc-14-no_test_run' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 16-core-ubuntu
     container:
@@ -375,8 +413,9 @@ jobs:
   # ======================== Linux Other Checks ======================= #
 
   build-linux-unity-and-headers:
-    if: needs.config.outputs.only_job == 'build-linux-unity-and-headers' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-unity-and-headers' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 4-core-ubuntu
     container:
@@ -394,8 +433,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-mini-crashtest:
-    if: needs.config.outputs.only_job == 'build-linux-mini-crashtest' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-mini-crashtest' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 4-core-ubuntu
     strategy:
@@ -430,8 +470,9 @@ jobs:
       if: always()
   # ======================= Linux with Sanitizers ===================== #
   build-linux-clang21-asan-ubsan:
-    if: needs.config.outputs.only_job == 'build-linux-clang21-asan-ubsan' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-clang21-asan-ubsan' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 32-core-ubuntu
     strategy:
@@ -454,8 +495,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-clang21-mini-tsan:
-    if: needs.config.outputs.only_job == 'build-linux-clang21-mini-tsan' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-clang21-mini-tsan' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 32-core-ubuntu
     strategy:
@@ -488,8 +530,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-static_lib-alt_namespace-status_checked:
-    if: needs.config.outputs.only_job == 'build-linux-static_lib-alt_namespace-status_checked' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-static_lib-alt_namespace-status_checked' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 16-core-ubuntu
     container:
@@ -501,14 +544,15 @@ jobs:
     - uses: "./.github/actions/setup-ccache"
       with:
         cache-key-prefix: static-alt-namespace
-    - run: ASSERT_STATUS_CHECKED=1 TEST_UINT128_COMPAT=1 ROCKSDB_MODIFY_NPHASH=1 LIB_MODE=static OPT="-DROCKSDB_USE_STD_SEMAPHORES -DROCKSDB_NAMESPACE=alternative_rocksdb_ns" make V=1 -j24 check
+    - run: make V=1 -j24 status_checked_alt_namespace_check
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   # ========================= MacOS build only ======================== #
   # NOTE: build-macos-cmake (with tests) is in "nightly" to save resources
   build-macos:
-    if: needs.config.outputs.only_job == 'build-macos' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-macos' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on: macos-15-xlarge
     env:
       ROCKSDB_DISABLE_JEMALLOC: 1
@@ -530,8 +574,9 @@ jobs:
   # ======================== Windows with Tests ======================= #
   # NOTE: some windows jobs are in "nightly" to save resources
   build-windows-msvc:
-    if: needs.config.outputs.only_job == 'build-windows-msvc' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-windows-msvc' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true')
     needs: config
+    timeout-minutes: 120
     runs-on: windows-8-core
     strategy:
       fail-fast: false
@@ -556,8 +601,9 @@ jobs:
         run-java: ${{ matrix.run_java }}
   # ============================ Java Jobs ============================ #
   build-linux-java:
-    if: needs.config.outputs.only_job == 'build-linux-java' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-java' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 4-core-ubuntu
     container:
@@ -579,8 +625,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-java-static:
-    if: needs.config.outputs.only_job == 'build-linux-java-static' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-java-static' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 4-core-ubuntu
     container:
@@ -602,8 +649,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-macos-java:
-    if: needs.config.outputs.only_job == 'build-macos-java' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-macos-java' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on: macos-15-xlarge
     env:
       ROCKSDB_DISABLE_JEMALLOC: 1
@@ -629,8 +677,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-macos-java-static:
-    if: needs.config.outputs.only_job == 'build-macos-java-static' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-macos-java-static' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on: macos-15-xlarge
     steps:
     - uses: actions/checkout@v4.1.0
@@ -654,8 +703,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-macos-java-static-universal:
-    if: needs.config.outputs.only_job == 'build-macos-java-static-universal' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-macos-java-static-universal' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on: macos-15-xlarge
     steps:
     - uses: actions/checkout@v4.1.0
@@ -679,8 +729,9 @@ jobs:
     - uses: "./.github/actions/teardown-ccache"
       if: always()
   build-linux-java-pmd:
-    if: needs.config.outputs.only_job == 'build-linux-java-pmd' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-java-pmd' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 4-core-ubuntu
     container:
@@ -706,8 +757,9 @@ jobs:
         name: maven-site
         path: "${{ github.workspace }}/java/target/site"
   build-linux-arm:
-    if: needs.config.outputs.only_job == 'build-linux-arm' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta')
+    if: needs.config.outputs.only_job == 'build-linux-arm' || (needs.config.outputs.only_job == '' && github.repository_owner == 'meta' && needs.config.outputs.run_ci == 'true' && needs.config.outputs.export_pr != 'true')
     needs: config
+    timeout-minutes: 120
     runs-on:
       labels: 4-core-ubuntu-arm
     steps:

@@ -1302,6 +1302,22 @@ asan_check: clean
 	COMPILE_WITH_ASAN=1 $(MAKE) check -j32
 	$(MAKE) clean
 
+# The next two targets are shared by GitHub Actions and internal CI.
+# Parallelism comes from the caller's -j and J.
+encrypted_env_no_compression_check: clean
+	ENCRYPTED_ENV=1 ROCKSDB_DISABLE_SNAPPY=1 ROCKSDB_DISABLE_ZLIB=1 \
+	  ROCKSDB_DISABLE_BZIP=1 ROCKSDB_DISABLE_LZ4=1 ROCKSDB_DISABLE_ZSTD=1 \
+	  $(MAKE) check
+	./sst_dump --help | grep -E -q 'Supported built-in compression types: kNoCompression$$'
+	$(MAKE) clean
+
+status_checked_alt_namespace_check: clean
+	ASSERT_STATUS_CHECKED=1 TEST_UINT128_COMPAT=1 ROCKSDB_MODIFY_NPHASH=1 \
+	  LIB_MODE=static \
+	  OPT="-DROCKSDB_USE_STD_SEMAPHORES -DROCKSDB_NAMESPACE=alternative_rocksdb_ns" \
+	  $(MAKE) check
+	$(MAKE) clean
+
 asan_crash_test: clean
 	COMPILE_WITH_ASAN=1 $(MAKE) crash_test
 	$(MAKE) clean
@@ -2555,6 +2571,7 @@ BUILD_SIG_NONBUILD_GOALS := \
 BUILD_SIG_NONBUILD_GOALS += \
 	release coverage build_size analyze analyze_incremental \
 	asan_check asan_crash_test asan_crash_test_with_atomic_flush \
+	encrypted_env_no_compression_check status_checked_alt_namespace_check \
 	asan_crash_test_with_txn asan_crash_test_with_best_efforts_recovery \
 	whitebox_asan_crash_test blackbox_asan_crash_test \
 	ubsan_check ubsan_crash_test ubsan_crash_test_with_atomic_flush \

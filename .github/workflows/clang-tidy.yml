@@ -7,7 +7,13 @@ permissions: {}
 
 jobs:
   clang-tidy:
-    if: github.repository_owner == 'meta'
+    # Skip diffs exported from Phabricator (export-D* branches in this repo),
+    # which internal lint covers, and their branch pushes.
+    if: >-
+      github.repository_owner == 'meta' &&
+      !startsWith(github.ref_name, 'export-D') &&
+      !(startsWith(github.head_ref, 'export-D') &&
+        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on:
       labels: 4-core-ubuntu
     container:
