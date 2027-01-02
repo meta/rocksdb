@@ -15,8 +15,10 @@ int main() {
 }
 #else
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <ctime>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -30,8 +32,10 @@ int main() {
 #include "table/block_based/filter_policy_internal.h"
 #include "test_util/testharness.h"
 #include "test_util/testutil.h"
+#include "util/bloom_impl.h"
 #include "util/gflags_compat.h"
 #include "util/hash.h"
+#include "util/random.h"
 
 using GFLAGS_NAMESPACE::ParseCommandLineFlags;
 
@@ -70,6 +74,92 @@ static int NextLength(int length) {
     length += 1000;
   }
   return length;
+}
+
+class BloomProbeTest : public testing::Test {
+ protected:
+  static bool Reference(uint32_t hash, int probes, const char* data) {
+    for (int probe = 0; probe < probes; ++probe) {
+      const uint32_t position = hash >> 23;
+      if ((lossless_cast<const uint8_t*>(data)[position >> 3] &
+           (1U << (position & 7))) == 0) {
+        return false;
+      }
+      hash *= uint32_t{0x9e3779b9};
+    }
+    return true;
+  }
+
+  static void Check(uint32_t hash, int probes, const char* data) {
+    ASSERT_EQ(Reference(hash, probes, data),
+              FastLocalBloomImpl::HashMayMatchPrepared(hash, probes, data));
+  }
+};
+
+TEST_F(BloomProbeTest, RvvPreparedBoundaries) {
+  std::array<char, 128> storage;
+  for (size_t offset = 0; offset < 64; ++offset) {
+    SCOPED_TRACE(offset);
+    char* data = storage.data() + offset;
+    for (int probes = 0; probes <= 30; ++probes) {
+      SCOPED_TRACE(probes);
+      for (uint32_t hash : {uint32_t{0}, uint32_t{1}, uint32_t{0x80000000},
+                            uint32_t{0xffffffff}}) {
+        SCOPED_TRACE(hash);
+        for (char value : {char{0}, '\xff'}) {
+          std::fill_n(data, 64, value);
+          Check(hash, probes, data);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(BloomProbeTest, RvvPreparedInsertedAndMissing) {
+  std::array<char, 65> storage;
+  char* data = storage.data() + 1;
+  for (int probes = 1; probes <= 30; ++probes) {
+    SCOPED_TRACE(probes);
+    for (uint32_t hash : {uint32_t{0}, uint32_t{1}, uint32_t{0x80000000},
+                          uint32_t{0x9e3779b9}, uint32_t{0xffffffff}}) {
+      SCOPED_TRACE(hash);
+      std::fill_n(data, 64, char{0});
+      FastLocalBloomImpl::AddHashPrepared(hash, probes, data);
+      ASSERT_TRUE(Reference(hash, probes, data));
+      Check(hash, probes, data);
+      uint32_t state = hash;
+      for (int probe = 0; probe < probes; ++probe) {
+        SCOPED_TRACE(probe);
+        const uint32_t position = state >> 23;
+        const char saved = data[position >> 3];
+        data[position >> 3] &= ~(1U << (position & 7));
+        ASSERT_FALSE(Reference(hash, probes, data));
+        Check(hash, probes, data);
+        data[position >> 3] = saved;
+        state *= uint32_t{0x9e3779b9};
+      }
+    }
+  }
+}
+
+TEST_F(BloomProbeTest, RvvPreparedRandomized) {
+  const uint32_t seed = static_cast<uint32_t>(std::time(nullptr));
+  SCOPED_TRACE("seed=" + std::to_string(seed));
+  Random random(seed);
+  std::array<char, 128> storage;
+  for (size_t trial = 0; trial < 100000; ++trial) {
+    SCOPED_TRACE(trial);
+    char* data = storage.data() + random.Uniform(64);
+    for (size_t index = 0; index < 64; ++index) {
+      data[index] = static_cast<char>(random.Next());
+    }
+    const uint32_t hash = random.Next() ^ (random.Next() << 1);
+    const int probes = 1 + random.Uniform(30);
+    Check(hash, probes, data);
+    FastLocalBloomImpl::AddHashPrepared(hash, probes, data);
+    Check(hash, probes, data);
+    ASSERT_TRUE(Reference(hash, probes, data));
+  }
 }
 
 class FullBloomTest : public testing::TestWithParam<std::string> {

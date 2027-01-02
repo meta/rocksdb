@@ -12,8 +12,14 @@
 #include <cstddef>
 #include <cstdint>
 
+#if defined(__riscv_vector) && defined(ROCKSDB_ENABLE_RVV_BLOOM_PROBE) && \
+    !defined(ROCKSDB_DISABLE_RVV_BLOOM_PROBE)
+#include <riscv_vector.h>
+#endif
+
 #include "port/port.h"  // for PREFETCH
 #include "rocksdb/slice.h"
+#include "util/cast_util.h"
 #include "util/hash.h"
 
 #ifdef __AVX2__
@@ -230,7 +236,43 @@ class FastLocalBloomImpl {
   static inline bool HashMayMatchPrepared(uint32_t h2, int num_probes,
                                           const char* data_at_cache_line) {
     uint32_t h = h2;
-#ifdef __AVX2__
+#if defined(__riscv_vector) && defined(ROCKSDB_ENABLE_RVV_BLOOM_PROBE) && \
+    !defined(ROCKSDB_DISABLE_RVV_BLOOM_PROBE)
+    for (int probe = 0; probe < 2 && num_probes > 0; ++probe, --num_probes) {
+      const uint32_t position = h >> 23;
+      if ((lossless_cast<const uint8_t*>(data_at_cache_line)[position >> 3] &
+           (1U << (position & 7))) == 0) {
+        return false;
+      }
+      h *= uint32_t{0x9e3779b9};
+    }
+    static constexpr uint32_t powers[] = {0x00000001, 0x9e3779b9, 0xe35e67b1,
+                                          0x734297e9, 0x35fbe861, 0xdeb7c719,
+                                          0x0448b211, 0x3459b749, 0xab25f4c1};
+    size_t remaining = num_probes > 0 ? num_probes : 0;
+    while (remaining > 0) {
+      const size_t count = __riscv_vsetvl_e32m2(remaining < 8 ? remaining : 8);
+      const vuint32m2_t factors = __riscv_vle32_v_u32m2(powers, count);
+      const vuint32m2_t hashes = __riscv_vmul_vx_u32m2(factors, h, count);
+      const vuint32m2_t addresses = __riscv_vsrl_vx_u32m2(hashes, 26, count);
+      const vuint8mf2_t bytes = __riscv_vluxei32_v_u8mf2(
+          lossless_cast<const uint8_t*>(data_at_cache_line), addresses, count);
+      const vuint16m1_t positions16 = __riscv_vnsrl_wx_u16m1(hashes, 23, count);
+      const vuint8mf2_t positions8 =
+          __riscv_vnsrl_wx_u8mf2(positions16, 0, count);
+      const vuint8mf2_t shifts = __riscv_vand_vx_u8mf2(positions8, 7, count);
+      const vuint8mf2_t masks =
+          __riscv_vsll_vv_u8mf2(__riscv_vmv_v_x_u8mf2(1, count), shifts, count);
+      const vuint8mf2_t matches = __riscv_vand_vv_u8mf2(bytes, masks, count);
+      const vbool16_t missing = __riscv_vmseq_vx_u8mf2_b16(matches, 0, count);
+      if (__riscv_vfirst_m_b16(missing, count) >= 0) {
+        return false;
+      }
+      h *= powers[count];
+      remaining -= count;
+    }
+    return true;
+#elif defined(__AVX2__)
     int rem_probes = num_probes;
 
     // NOTE: For better performance for num_probes in {1, 2, 9, 10, 17, 18,
