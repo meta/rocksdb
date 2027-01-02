@@ -112,6 +112,8 @@ GenericRateLimiter::GenericRateLimiter(
                                      : rate_bytes_per_sec),
       refill_bytes_per_period_(
           CalculateRefillBytesPerPeriodLocked(rate_bytes_per_sec_)),
+      effective_refill_period_us_(
+          CalculateEffectiveRefillPeriodUsLocked(rate_bytes_per_sec_)),
       raw_single_burst_bytes_(single_burst_bytes),
       clock_(clock),
       stop_(false),
@@ -162,6 +164,8 @@ void GenericRateLimiter::SetBytesPerSecondLocked(int64_t bytes_per_second) {
   refill_bytes_per_period_.store(
       CalculateRefillBytesPerPeriodLocked(bytes_per_second),
       std::memory_order_relaxed);
+  effective_refill_period_us_ =
+      CalculateEffectiveRefillPeriodUsLocked(bytes_per_second);
 }
 
 Status GenericRateLimiter::SetSingleBurstBytes(int64_t single_burst_bytes) {
@@ -211,7 +215,8 @@ void GenericRateLimiter::RequestImpl(int64_t bytes, const Env::IOPriority pri,
       static const int kRefillsPerTune = 100;
       std::chrono::microseconds now(NowMicrosMonotonicLocked());
       if (now - tuned_time_ >=
-          kRefillsPerTune * std::chrono::microseconds(refill_period_us_)) {
+          kRefillsPerTune *
+              std::chrono::microseconds(effective_refill_period_us_)) {
         Status s = TuneLocked();
         s.PermitUncheckedError();  //**TODO: What to do on error?
       }
@@ -377,7 +382,7 @@ GenericRateLimiter::GeneratePriorityIterationOrderLocked() {
 void GenericRateLimiter::RefillBytesAndGrantRequestsLocked() {
   TEST_SYNC_POINT_CALLBACK(
       "GenericRateLimiter::RefillBytesAndGrantRequestsLocked", &request_mutex_);
-  next_refill_us_ = NowMicrosMonotonicLocked() + refill_period_us_;
+  next_refill_us_ = NowMicrosMonotonicLocked() + effective_refill_period_us_;
   // Carry over the left over quota from the last period
   auto refill_bytes_per_period =
       refill_bytes_per_period_.load(std::memory_order_relaxed);
@@ -424,8 +429,23 @@ int64_t GenericRateLimiter::CalculateRefillBytesPerPeriodLocked(
     // inaccurate but is a number that is large enough.
     return std::numeric_limits<int64_t>::max() / kMicrosecondsPerSecond;
   } else {
-    return rate_bytes_per_sec * refill_period_us_ / kMicrosecondsPerSecond;
+    // Avoid truncating to 0 bytes/period, which would stall requests forever.
+    // CalculateEffectiveRefillPeriodUsLocked() widens the refill interval so
+    // the average rate still matches rate_bytes_per_sec.
+    return std::max<int64_t>(
+        1, rate_bytes_per_sec * refill_period_us_ / kMicrosecondsPerSecond);
   }
+}
+
+int64_t GenericRateLimiter::CalculateEffectiveRefillPeriodUsLocked(
+    int64_t rate_bytes_per_sec) const {
+  if (rate_bytes_per_sec <= 0 ||
+      std::numeric_limits<int64_t>::max() / rate_bytes_per_sec <
+          refill_period_us_ ||
+      rate_bytes_per_sec * refill_period_us_ >= kMicrosecondsPerSecond) {
+    return refill_period_us_;
+  }
+  return (kMicrosecondsPerSecond + rate_bytes_per_sec - 1) / rate_bytes_per_sec;
 }
 
 Status GenericRateLimiter::TuneLocked() {
@@ -439,10 +459,11 @@ Status GenericRateLimiter::TuneLocked() {
   std::chrono::microseconds prev_tuned_time = tuned_time_;
   tuned_time_ = std::chrono::microseconds(NowMicrosMonotonicLocked());
 
-  int64_t elapsed_intervals = (tuned_time_ - prev_tuned_time +
-                               std::chrono::microseconds(refill_period_us_) -
-                               std::chrono::microseconds(1)) /
-                              std::chrono::microseconds(refill_period_us_);
+  int64_t elapsed_intervals =
+      (tuned_time_ - prev_tuned_time +
+       std::chrono::microseconds(effective_refill_period_us_) -
+       std::chrono::microseconds(1)) /
+      std::chrono::microseconds(effective_refill_period_us_);
   // We tune every kRefillsPerTune intervals, so the overflow and division-by-
   // zero conditions should never happen.
   assert(num_drains_ <= std::numeric_limits<int64_t>::max() / 100);
