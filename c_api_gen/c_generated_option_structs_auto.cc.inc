@@ -1231,6 +1231,16 @@ int rocksdb_options_get_verify_output_flags(rocksdb_options_t* opt) {
   return static_cast<int>(opt->rep.verify_output_flags);
 }
 
+void rocksdb_options_set_verify_output_fill_cache(rocksdb_options_t* opt,
+                                                  unsigned char v) {
+  opt->rep.verify_output_fill_cache = v;
+}
+
+unsigned char rocksdb_options_get_verify_output_fill_cache(
+    rocksdb_options_t* opt) {
+  return opt->rep.verify_output_fill_cache;
+}
+
 void rocksdb_options_set_force_consistency_checks(rocksdb_options_t* opt,
                                                   unsigned char v) {
   opt->rep.force_consistency_checks = v;

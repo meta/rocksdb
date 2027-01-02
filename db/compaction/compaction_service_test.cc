@@ -2393,6 +2393,100 @@ TEST_F(CompactionServiceTest, NullTableFactoryOverrideUnknownTableOption) {
   }
 }
 
+TEST_F(CompactionServiceTest, OptionsFileFromBuildWithOtherCFOptions) {
+  // Background: during a rolling upgrade, the primary and the worker can be
+  // different builds, and one of them may lack a new column family option such
+  // as verify_output_fill_cache. The primary writes every option it knows to
+  // the OPTIONS file, also at its default value, and the worker loads that
+  // file. This test runs one build, so it edits the copy of the OPTIONS file
+  // that the worker loads:
+  // - An option name that this build does not know stands for a new option that
+  //   the worker lacks. The worker ignores it only if a newer release wrote
+  //   the file. If the file has the worker's own release, the job fails.
+  // - A file without verify_output_fill_cache stands for a primary that lacks
+  //   the option. The worker then loads the default value.
+  enum class Edit { kNone, kUnknownNewer, kUnknownSameRelease, kRemoved };
+  const std::string key_line = "  verify_output_fill_cache=false\n";
+  for (Edit edit : {Edit::kNone, Edit::kUnknownNewer, Edit::kUnknownSameRelease,
+                    Edit::kRemoved}) {
+    SCOPED_TRACE("edit=" + std::to_string(static_cast<int>(edit)));
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.verify_output_fill_cache = false;
+    ReopenWithCompactionService(&options);
+    MyTestCompactionService* cs = GetCompactionService();
+    cs->ReturnIncompleteAsFailure(true);
+
+    std::string copy_name;
+    SyncPoint::GetInstance()->SetCallBack(
+        "DBImplSecondary::OpenAndCompact::BeforeLoadingOptions:0",
+        [&](void* arg) {
+          uint64_t* options_file_number = static_cast<uint64_t*>(arg);
+          std::string contents;
+          ASSERT_OK(ReadFileToString(
+              env_, OptionsFileName(dbname_, *options_file_number), &contents));
+          const size_t key_pos = contents.find(key_line);
+          ASSERT_NE(key_pos, std::string::npos);
+          if (edit == Edit::kRemoved) {
+            contents.erase(key_pos, key_line.size());
+          } else if (edit != Edit::kNone) {
+            contents.insert(key_pos, "  unknown_cf_option=1\n");
+          }
+          if (edit == Edit::kUnknownNewer) {
+            const std::string version_key = "rocksdb_version=";
+            const size_t version_pos = contents.find(version_key);
+            ASSERT_NE(version_pos, std::string::npos);
+            const size_t version_end = contents.find('\n', version_pos);
+            contents.replace(
+                version_pos, version_end - version_pos,
+                version_key + std::to_string(ROCKSDB_MAJOR + 1) + ".0.0");
+          }
+          *options_file_number += 1000;
+          copy_name = OptionsFileName(dbname_, *options_file_number);
+          ASSERT_OK(WriteStringToFile(env_, contents, copy_name));
+        });
+    SyncPoint::GetInstance()->EnableProcessing();
+
+    for (int file = 0; file < 2; file++) {
+      for (int i = 0; i < 100; i++) {
+        ASSERT_OK(Put(Key(i), "value" + std::to_string(file)));
+      }
+      ASSERT_OK(Flush());
+    }
+    CompactRangeOptions cro;
+    cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+    const Status s = db_->CompactRange(cro, nullptr, nullptr);
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+
+    ASSERT_GT(cs->GetCompactionNum(), 0);
+    ASSERT_FALSE(copy_name.empty());
+    // Load the edited file as the worker does, with unknown options ignored
+    // when the parser allows it.
+    ConfigOptions config_options;
+    config_options.env = env_;
+    config_options.ignore_unknown_options = true;
+    DBOptions loaded_db_options;
+    std::vector<ColumnFamilyDescriptor> loaded_cfs;
+    const Status load_status = LoadOptionsFromFile(
+        config_options, copy_name, &loaded_db_options, &loaded_cfs);
+    if (edit == Edit::kUnknownSameRelease) {
+      ASSERT_EQ(s.code(), Status::kIncomplete) << s.ToString();
+      ASSERT_EQ(load_status.code(), Status::kInvalidArgument)
+          << load_status.ToString();
+    } else {
+      ASSERT_OK(s);
+      ASSERT_OK(dbfull()->TEST_GetBGError());
+      ASSERT_OK(load_status);
+      ASSERT_FALSE(loaded_cfs.empty());
+      ASSERT_EQ(edit == Edit::kRemoved,
+                loaded_cfs[0].options.verify_output_fill_cache);
+    }
+    ASSERT_OK(env_->DeleteFile(copy_name));
+    ASSERT_EQ(Get(Key(0)), "value1");
+  }
+}
+
 TEST_F(CompactionServiceTest, ManualCompaction) {
   Options options = CurrentOptions();
   options.disable_auto_compactions = true;

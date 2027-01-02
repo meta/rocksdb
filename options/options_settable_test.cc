@@ -805,7 +805,8 @@ TEST_F(OptionsSettableTest, ColumnFamilyOptionsAllFieldsSettable) {
       "range_tombstone_conversion_cache_invalidation_threshold=4294967295;"
       "cf_allow_ingest_behind=1;"
       "memtable_batch_lookup_optimization=1;"
-      "verify_output_flags=2053;",
+      "verify_output_flags=2053;"
+      "verify_output_fill_cache=false;",
       new_options));
 
   ASSERT_NE(new_options->blob_cache.get(), nullptr);

@@ -381,6 +381,12 @@ extern ROCKSDB_LIBRARY_API void rocksdb_options_set_verify_output_flags(
 extern ROCKSDB_LIBRARY_API int rocksdb_options_get_verify_output_flags(
     rocksdb_options_t* opt);
 
+extern ROCKSDB_LIBRARY_API void rocksdb_options_set_verify_output_fill_cache(
+    rocksdb_options_t* opt, unsigned char v);
+
+extern ROCKSDB_LIBRARY_API unsigned char
+rocksdb_options_get_verify_output_fill_cache(rocksdb_options_t* opt);
+
 extern ROCKSDB_LIBRARY_API void rocksdb_options_set_force_consistency_checks(
     rocksdb_options_t* opt, unsigned char v);
 
