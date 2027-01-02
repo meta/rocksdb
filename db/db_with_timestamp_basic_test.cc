@@ -464,6 +464,51 @@ TEST_F(DBBasicTestWithTimestamp, UpdateFullHistoryTsLow) {
   Close();
 }
 
+TEST_F(DBBasicTestWithTimestamp, CompactRangeRejectsInvalidTsLowSize) {
+  Options options = CurrentOptions();
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+  DestroyAndReopen(options);
+
+  CompactRangeOptions comp_opts;
+  const std::string wrong_size = EncodeAsUint64(1) + EncodeAsUint64(0);
+  Slice ts_low(wrong_size);
+  comp_opts.full_history_ts_low = &ts_low;
+  ASSERT_EQ(Status::kInvalidArgument,
+            db_->CompactRange(comp_opts, nullptr, nullptr).code());
+
+  std::string result_ts_low;
+  ASSERT_OK(db_->GetFullHistoryTsLow(nullptr, &result_ts_low));
+  ASSERT_TRUE(result_ts_low.empty());
+
+  const std::string valid_size = EncodeAsUint64(2);
+  ts_low = valid_size;
+  ASSERT_OK(db_->CompactRange(comp_opts, nullptr, nullptr));
+  ASSERT_OK(db_->GetFullHistoryTsLow(nullptr, &result_ts_low));
+  ASSERT_EQ(valid_size, result_ts_low);
+
+  const std::string short_size(1, 'a');
+  ts_low = short_size;
+  ASSERT_EQ(Status::kInvalidArgument,
+            db_->CompactRange(comp_opts, nullptr, nullptr).code());
+
+  Reopen(options);
+  ASSERT_OK(db_->GetFullHistoryTsLow(nullptr, &result_ts_low));
+  ASSERT_EQ(valid_size, result_ts_low);
+
+  options.comparator = BytewiseComparator();
+  DestroyAndReopen(options);
+  ts_low = valid_size;
+  ASSERT_EQ(Status::kInvalidArgument,
+            db_->CompactRange(comp_opts, nullptr, nullptr).code());
+
+  // A null or empty timestamp still means no history cutoff.
+  comp_opts.full_history_ts_low = nullptr;
+  ASSERT_OK(db_->CompactRange(comp_opts, nullptr, nullptr));
+  ts_low = Slice();
+  comp_opts.full_history_ts_low = &ts_low;
+  ASSERT_OK(db_->CompactRange(comp_opts, nullptr, nullptr));
+}
+
 TEST_F(DBBasicTestWithTimestamp, UpdateFullHistoryTsLowWithPublicAPI) {
   Options options = CurrentOptions();
   options.env = env_;
