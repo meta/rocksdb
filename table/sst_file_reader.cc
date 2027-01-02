@@ -88,6 +88,15 @@ Status SstFileReader::Open(const std::string& file_path) {
     s = r->options.table_factory->NewTableReader(t_opt, std::move(file_reader),
                                                  file_size, &r->table_reader);
   }
+#if USE_COROUTINES
+  // Check on every Open() whether the new file supports the late I/O handoff of
+  // SstPointLookup, because the answer depends on the file. The reader itself
+  // answers (TableReader::AsLateHandoffTable()), so a factory that returns
+  // another reader type gets the CoroDB::CoGet() path when the reader has a
+  // read executor and read_tier is not kBlockCacheTier.
+  r->late_handoff_table =
+      s.ok() ? r->table_reader->AsLateHandoffTable() : nullptr;
+#endif  // USE_COROUTINES
   return s;
 }
 
