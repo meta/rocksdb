@@ -31,7 +31,12 @@ We have chosen CMake as a widely accepted build system to build the Windows port
 
 At the same time it generates Visual Studio projects that are both usable from a command line and IDE.
 
-The top-level CMakeLists.txt file contains description of all targets and build rules. It also provides brief instructions on how to build the software for Windows. One more build related file is thirdparty.inc that also resides on the top level. This file must be edited to point to actual third party libraries location.
+For optional dependencies, pass their installation prefixes to CMake instead of setting per-library include and `.lib` paths. For example, to use Snappy installed in `C:\deps`:
+
+```bat
+cmake -S . -B build -DWITH_SNAPPY=ON -DCMAKE_PREFIX_PATH=C:\deps
+```
+
 We think that it would be beneficial to merge the existing make-based build system and the new cmake-based build system into a single one to use on all platforms.
 
 All building and testing was done for 64-bit. We have not conducted any testing for 32-bit and early reports indicate that it will not run on 32-bit.

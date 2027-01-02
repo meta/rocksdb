@@ -8,12 +8,11 @@
 #
 # To build Rocksdb for Windows is as easy as 1-2-3-4-5:
 #
-# 1. Update paths to third-party libraries in thirdparty.inc file
+# 1. Install optional dependencies and add their install prefixes to CMAKE_PREFIX_PATH.
 # 2. Create a new directory for build artifacts
 #        mkdir build
 #        cd build
 # 3. Run cmake to generate project files for Windows, add more options to enable required third-party libraries.
-#    See thirdparty.inc for more information.
 #        sample command: cmake -G "Visual Studio 16 2019" -DCMAKE_BUILD_TYPE=Release -DWITH_GFLAGS=1 -DWITH_SNAPPY=1 -DWITH_JEMALLOC=1 -DWITH_JNI=1 ..
 # 4. Then build the project in debug mode (you may want to add /m[:<N>] flag to run msbuild in <N> parallel threads
 #                                          or simply /m to use all avail cores)
@@ -112,14 +111,30 @@ endif()
 include(CMakeDependentOption)
 
 if(MSVC)
-  option(WITH_GFLAGS "build with GFlags" OFF)
   option(WITH_XPRESS "build with windows built in compression" OFF)
-  option(ROCKSDB_SKIP_THIRDPARTY "skip thirdparty.inc" OFF)
+  option(ROCKSDB_SKIP_THIRDPARTY "skip third-party dependency discovery" OFF)
+endif()
 
-  if(NOT ROCKSDB_SKIP_THIRDPARTY)
-    include(${CMAKE_CURRENT_SOURCE_DIR}/thirdparty.inc)
-  endif()
+if(MINGW OR MSVC)
+  option(WITH_GFLAGS "build with GFlags" OFF)
 else()
+  option(WITH_GFLAGS "build with GFlags" ON)
+endif()
+
+if(NOT MSVC OR NOT ROCKSDB_SKIP_THIRDPARTY)
+  if(MSVC)
+    # Accept the original Windows option names, e.g. -DSNAPPY=1.
+    foreach(dep GFLAGS SNAPPY LZ4 ZLIB ZSTD JEMALLOC XPRESS)
+      if(${dep})
+        set(WITH_${dep} ON)
+      endif()
+    endforeach()
+    if(WITH_XPRESS)
+      add_definitions(-DXPRESS)
+      list(APPEND SYSTEM_LIBS Cabinet.lib)
+    endif()
+  endif()
+
   if(CMAKE_SYSTEM_NAME MATCHES "FreeBSD" AND NOT CMAKE_SYSTEM_NAME MATCHES "kFreeBSD")
     # FreeBSD has jemalloc as default malloc
     # but it does not have all the jemalloc files in include/...
@@ -127,23 +142,23 @@ else()
   else()
     if(WITH_JEMALLOC)
       find_package(JeMalloc REQUIRED)
-      add_definitions(-DROCKSDB_JEMALLOC -DJEMALLOC_NO_DEMANGLE)
+      if(MSVC)
+        add_definitions(-DROCKSDB_JEMALLOC -DJEMALLOC_EXPORT= -DJEMALLOC_NO_RENAME)
+        set(ARTIFACT_SUFFIX "_je")
+      else()
+        add_definitions(-DROCKSDB_JEMALLOC -DJEMALLOC_NO_DEMANGLE)
+      endif()
       list(APPEND THIRDPARTY_LIBS JeMalloc::JeMalloc)
     endif()
   endif()
 
-  if(MINGW)
-    option(WITH_GFLAGS "build with GFlags" OFF)
-  else()
-    option(WITH_GFLAGS "build with GFlags" ON)
-  endif()
   set(GFLAGS_LIB)
   # Skip all gflags detection and setup when USE_FOLLY or USE_COROUTINES is enabled
   # since Folly provides its own gflags (USE_COROUTINES automatically sets USE_FOLLY)
   if(WITH_GFLAGS AND NOT USE_FOLLY AND NOT USE_COROUTINES)
     # Config with namespace available since gflags 2.2.2
     option(GFLAGS_USE_TARGET_NAMESPACE "Use gflags import target with namespace." ON)
-    find_package(gflags CONFIG)
+    find_package(gflags CONFIG QUIET)
     if(gflags_FOUND)
       if(TARGET ${GFLAGS_TARGET})
         # Config with GFLAGS_TARGET available since gflags 2.2.0
@@ -165,7 +180,7 @@ else()
   endif()
 
   if(WITH_SNAPPY)
-    find_package(Snappy CONFIG)
+    find_package(Snappy CONFIG QUIET)
     if(NOT Snappy_FOUND)
       find_package(Snappy REQUIRED)
     endif()
@@ -188,7 +203,7 @@ else()
     else()
       include_directories(${BZIP2_INCLUDE_DIR})
     endif()
-    list(APPEND THIRDPARTY_LIBS ${BZIP2_LIBRARIES})
+    list(APPEND THIRDPARTY_LIBS BZip2::BZip2)
   endif()
 
   if(WITH_LZ4)
@@ -200,8 +215,12 @@ else()
   if(WITH_ZSTD)
     find_package(zstd REQUIRED)
     add_definitions(-DZSTD)
+    if(MSVC)
+      add_definitions(-DZSTD_STATIC_LINKING_ONLY)
+    endif()
     include_directories(${ZSTD_INCLUDE_DIRS})
-    list(APPEND THIRDPARTY_LIBS zstd::zstd)
+    # Findzstd.cmake and zstd's package config use different target names.
+    list(APPEND THIRDPARTY_LIBS "$<IF:$<TARGET_EXISTS:zstd::zstd>,zstd::zstd,zstd::libzstd>")
   endif()
 endif()
 

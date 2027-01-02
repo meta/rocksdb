@@ -10,7 +10,7 @@ find_path(ZSTD_INCLUDE_DIRS
   HINTS ${zstd_ROOT_DIR}/include)
 
 find_library(ZSTD_LIBRARIES
-  NAMES zstd
+  NAMES zstd libzstd_static
   HINTS ${zstd_ROOT_DIR}/lib)
 
 include(FindPackageHandleStandardArgs)
