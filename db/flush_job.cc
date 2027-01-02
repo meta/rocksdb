@@ -411,8 +411,10 @@ Status FlushJob::Run(LogsWithPrepTracker* prep_tracker, FileMetaData* file_meta,
 
 void FlushJob::Cancel() {
   db_mutex_->AssertHeld();
-  assert(base_ != nullptr);
-  base_->Unref();
+  // PickMemTable() takes the reference only when it picks a memtable.
+  if (base_ != nullptr) {
+    base_->Unref();
+  }
 }
 
 Status FlushJob::MemPurge() {
