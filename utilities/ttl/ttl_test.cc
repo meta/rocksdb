@@ -1093,6 +1093,21 @@ TEST_F(TtlOptionsTest, LoadTtlMergeOperator) {
   ASSERT_STREQ(mo->Name(), TtlMergeOperator::kClassName());
   ASSERT_NOK(mo->ValidateOptions(DBOptions(), ColumnFamilyOptions()));
 }
+TEST_F(TtlTest, ShortValueDoesNotUnderreadInIsStaleOrCompactionFilter) {
+  SystemClock* clock = SystemClock::Default().get();
+  // Values shorter than kTSLength (4 bytes) must not under-read before
+  // value.data() in IsStale() or TtlCompactionFilter::Filter().
+  for (const std::string& short_val : {"", "a", "ab", "abc"}) {
+    ASSERT_FALSE(DBWithTTLImpl::IsStale(Slice(short_val), /*ttl=*/10, clock));
+
+    TtlCompactionFilter filter(/*ttl=*/10, clock, nullptr);
+    std::string new_val;
+    bool value_changed = false;
+    ASSERT_FALSE(filter.Filter(/*level=*/0, Slice("k"), Slice(short_val),
+                               &new_val, &value_changed));
+    ASSERT_FALSE(value_changed);
+  }
+}
 }  // namespace ROCKSDB_NAMESPACE
 
 // A black-box test for the ttl wrapper around rocksdb
