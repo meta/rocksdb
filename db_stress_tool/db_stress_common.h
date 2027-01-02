@@ -263,6 +263,7 @@ DECLARE_int32(ingest_external_file_width);
 DECLARE_int32(ingest_external_file_prepare_commit_one_in);
 DECLARE_int32(ingest_external_file_use_file_info_one_in);
 DECLARE_int32(ingest_external_file_atomic_replace_one_in);
+DECLARE_int32(ingest_external_file_whole_cf_one_in);
 DECLARE_bool(ingest_external_file_with_embedded_blobs);
 DECLARE_int32(compact_files_one_in);
 DECLARE_int32(compact_range_one_in);

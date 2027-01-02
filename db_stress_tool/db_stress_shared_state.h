@@ -411,18 +411,28 @@ class SharedState {
     return &key_locks_[cf][key >> log2_keys_per_lock_];
   }
 
-  // Acquires locks for all keys in `cf`.
+  // Acquires locks for all keys in `cf`. This includes the last lock, which
+  // covers fewer keys when max_key is not a multiple of the keys per lock.
+  // MaybeClearOneColumnFamily() deletes the column family handle under these
+  // locks, so an operation that holds only that last lock must not run then.
   void LockColumnFamily(int cf) {
-    for (int i = 0; i < max_key_ >> log2_keys_per_lock_; ++i) {
+    for (int64_t i = 0; i < NumKeyLocks(); ++i) {
       key_locks_[cf][i].Lock();
     }
   }
 
   // Releases locks for all keys in `cf`.
   void UnlockColumnFamily(int cf) {
-    for (int i = 0; i < max_key_ >> log2_keys_per_lock_; ++i) {
+    for (int64_t i = 0; i < NumKeyLocks(); ++i) {
       key_locks_[cf][i].Unlock();
     }
+  }
+
+  // The number of key locks per column family, the same count that the
+  // constructor allocates.
+  int64_t NumKeyLocks() const {
+    return (max_key_ + (int64_t{1} << log2_keys_per_lock_) - 1) >>
+           log2_keys_per_lock_;
   }
 
   // Returns a collection of mutex locks covering the key range [start, end) in

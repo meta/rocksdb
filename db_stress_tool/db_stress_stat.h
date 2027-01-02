@@ -42,6 +42,27 @@ class Stats {
   long iterations_ = 0;
   long range_deletions_ = 0;
   long covered_by_range_deletions_ = 0;
+  // These counters track whole-CF replacements that keep the old data for
+  // older snapshots (--ingest_external_file_whole_cf_one_in): successful calls,
+  // calls with more than one column family, column families replaced, calls
+  // given up after retryable errors, and attempts skipped before the call (a
+  // pending key, new data with no key for a column family, or a check before
+  // the call that failed or was skipped).
+  long whole_cf_calls_ = 0;
+  long whole_cf_group_calls_ = 0;
+  long whole_cf_replaced_cfs_ = 0;
+  long whole_cf_gave_up_ = 0;
+  long whole_cf_skipped_ = 0;
+  // These counters track snapshot checks in MaybeReleaseSnapshots() of
+  // snapshots taken before a whole-CF replacement of the column family they
+  // check, and how many of them also compared the full key set of the default
+  // column family, when the default column family was also replaced after the
+  // snapshot. Both counts are approximate. They can miss a snapshot taken
+  // during a call, after the call's own snapshot but before the commit, which
+  // also reads the old data. They can also count a check that no replacement
+  // affected.
+  long whole_cf_snapshot_checks_ = 0;
+  long whole_cf_key_set_checks_ = 0;
   long errors_ = 0;
   long verified_errors_ = 0;
   long num_compact_files_succeed_ = 0;
@@ -75,6 +96,13 @@ class Stats {
     iterations_ = 0;
     range_deletions_ = 0;
     covered_by_range_deletions_ = 0;
+    whole_cf_calls_ = 0;
+    whole_cf_group_calls_ = 0;
+    whole_cf_replaced_cfs_ = 0;
+    whole_cf_gave_up_ = 0;
+    whole_cf_skipped_ = 0;
+    whole_cf_snapshot_checks_ = 0;
+    whole_cf_key_set_checks_ = 0;
     errors_ = 0;
     verified_errors_ = 0;
     bytes_ = 0;
@@ -102,6 +130,13 @@ class Stats {
     iterations_ += other.iterations_;
     range_deletions_ += other.range_deletions_;
     covered_by_range_deletions_ = other.covered_by_range_deletions_;
+    whole_cf_calls_ += other.whole_cf_calls_;
+    whole_cf_group_calls_ += other.whole_cf_group_calls_;
+    whole_cf_replaced_cfs_ += other.whole_cf_replaced_cfs_;
+    whole_cf_gave_up_ += other.whole_cf_gave_up_;
+    whole_cf_skipped_ += other.whole_cf_skipped_;
+    whole_cf_snapshot_checks_ += other.whole_cf_snapshot_checks_;
+    whole_cf_key_set_checks_ += other.whole_cf_key_set_checks_;
     errors_ += other.errors_;
     verified_errors_ += other.verified_errors_;
     bytes_ += other.bytes_;
@@ -185,6 +220,26 @@ class Stats {
 
   void AddCoveredByRangeDeletions(long n) { covered_by_range_deletions_ += n; }
 
+  void AddWholeCfReplacement(size_t num_cfs) {
+    ++whole_cf_calls_;
+    if (num_cfs > 1) {
+      ++whole_cf_group_calls_;
+    }
+    whole_cf_replaced_cfs_ += static_cast<long>(num_cfs);
+  }
+
+  void AddWholeCfGaveUp() { ++whole_cf_gave_up_; }
+
+  void AddWholeCfSkipped() { ++whole_cf_skipped_; }
+
+  // Returns the number of such checks of this thread so far.
+  long AddWholeCfSnapshotCheck(bool key_set) {
+    if (key_set) {
+      ++whole_cf_key_set_checks_;
+    }
+    return ++whole_cf_snapshot_checks_;
+  }
+
   void AddErrors(long n) { errors_ += n; }
 
   void AddVerifiedErrors(long n) { verified_errors_ += n; }
@@ -238,6 +293,19 @@ class Stats {
     fprintf(stdout, "%-12s: Deleted %ld key-ranges\n", "", range_deletions_);
     fprintf(stdout, "%-12s: Range deletions covered %ld keys\n", "",
             covered_by_range_deletions_);
+    // Only runs with whole-CF replacement calls print these lines, so the
+    // report of other runs keeps its format.
+    if (whole_cf_calls_ > 0 || whole_cf_gave_up_ > 0 || whole_cf_skipped_ > 0) {
+      fprintf(stdout,
+              "%-12s: Whole-CF replacements: %ld calls, %ld multi-CF calls, "
+              "%ld column families, %ld given up, %ld skipped\n",
+              "", whole_cf_calls_, whole_cf_group_calls_,
+              whole_cf_replaced_cfs_, whole_cf_gave_up_, whole_cf_skipped_);
+      fprintf(stdout,
+              "%-12s: Snapshots checked across a whole-CF replacement: %ld, "
+              "with the full key set: %ld\n",
+              "", whole_cf_snapshot_checks_, whole_cf_key_set_checks_);
+    }
 
     fprintf(stdout, "%-12s: Got errors %ld times\n", "", errors_);
     fprintf(stdout, "%-12s: %ld CompactFiles() succeed\n", "",

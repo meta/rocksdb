@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <future>
 #include <memory>
@@ -2563,7 +2564,7 @@ Status ReplaceKeepHistory(DBImpl* db, ColumnFamilyHandle* cfh,
   arg.column_family = cfh;
   arg.external_files = {path};
   arg.atomic_replace_range = {{nullptr, nullptr}};
-  return db->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  return db->TEST_ReplaceColumnFamilyFilesKeepHistory({arg});
 }
 
 size_t NumReplacedVersions(DBImpl* db, ColumnFamilyHandle* cfh) {
@@ -2621,16 +2622,13 @@ TEST_F(ExternalSSTFileBasicTest, ReplaceKeepHistoryGetRoutesBySnapshot) {
   ASSERT_OK(
       WriteSstFile(options, replacement, {{"b", "new-b"}, {"c", "new-c"}}));
 
-  // The public API still rejects snapshot_consistency for a replacement.
+  // The public API with the default snapshot_consistency = true.
   IngestExternalFileArg arg;
   arg.column_family = handles_[0];
   arg.external_files = {replacement};
   arg.atomic_replace_range = {{nullptr, nullptr}};
   ASSERT_TRUE(arg.options.snapshot_consistency);
-  Status s = db_->IngestExternalFiles({arg});
-  ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
-
-  ASSERT_OK(ReplaceKeepHistory(dbfull(), handles_[0], replacement));
+  ASSERT_OK(db_->IngestExternalFiles({arg}));
   ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
   // The cutoff C is the first sequence number after s1. The replacement
   // reserves it; the file keeps the base sequence number 0. A snapshot taken
@@ -2916,17 +2914,17 @@ TEST_F(ExternalSSTFileBasicTest, ReplaceKeepHistoryRejectsUnsupported) {
   arg.column_family = db_->DefaultColumnFamily();
   arg.external_files = {replacement};
   arg.atomic_replace_range = {{"a", "z"}};
-  Status s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  Status s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory({arg});
   ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
 
   arg.atomic_replace_range = {{nullptr, nullptr}};
   arg.options.snapshot_consistency = false;
-  s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory({arg});
   ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
 
   arg.options.snapshot_consistency = true;
   arg.options.allow_db_generated_files = true;
-  s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory({arg});
   ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
   arg.options.allow_db_generated_files = false;
 
@@ -2936,7 +2934,7 @@ TEST_F(ExternalSSTFileBasicTest, ReplaceKeepHistoryRejectsUnsupported) {
   ColumnFamilyHandle* udt_cf = nullptr;
   ASSERT_OK(db_->CreateColumnFamily(udt_options, "udt", &udt_cf));
   arg.column_family = udt_cf;
-  s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory({arg});
   ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
   ASSERT_OK(db_->DropColumnFamily(udt_cf));
   ASSERT_OK(db_->DestroyColumnFamilyHandle(udt_cf));
@@ -2947,7 +2945,7 @@ TEST_F(ExternalSSTFileBasicTest, ReplaceKeepHistoryRejectsUnsupported) {
   ColumnFamilyHandle* fifo_cf = nullptr;
   ASSERT_OK(db_->CreateColumnFamily(fifo_options, "fifo", &fifo_cf));
   arg.column_family = fifo_cf;
-  s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory({arg});
   ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
   ASSERT_OK(db_->DropColumnFamily(fifo_cf));
   ASSERT_OK(db_->DestroyColumnFamilyHandle(fifo_cf));
@@ -2955,7 +2953,7 @@ TEST_F(ExternalSSTFileBasicTest, ReplaceKeepHistoryRejectsUnsupported) {
 
   // ingest_behind.
   arg.options.ingest_behind = true;
-  s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+  s = dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory({arg});
   ASSERT_EQ(Status::Code::kInvalidArgument, s.code()) << s.ToString();
   arg.options.ingest_behind = false;
 
@@ -2970,7 +2968,7 @@ TEST_F(ExternalSSTFileBasicTest, ReplaceKeepHistoryRejectsUnsupported) {
   ASSERT_OK(TransactionDB::Open(options, txn_db_options, dbname_, &txn_db));
   arg.column_family = txn_db->DefaultColumnFamily();
   s = static_cast_with_check<DBImpl>(txn_db->GetRootDB())
-          ->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+          ->TEST_ReplaceColumnFamilyFilesKeepHistory({arg});
   ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
   delete txn_db;
 
@@ -2981,10 +2979,11 @@ TEST_F(ExternalSSTFileBasicTest, ReplaceKeepHistoryRejectsUnsupported) {
   std::string current_before;
   ASSERT_OK(ReadFileToString(env_, CurrentFileName(dbname_), &current_before));
   s = static_cast_with_check<DBImpl>(ro_db.get())
-          ->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+          ->TEST_ReplaceColumnFamilyFilesKeepHistory({arg});
   ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
-  // The entry point rejects it (not a later step), before anything is
-  // written to the primary's directory.
+  // OpenForReadOnly() returns a CompactedDBImpl here. It has no
+  // PrepareFileIngestion() override, so CheckReplaceKeepHistory() rejects the
+  // request before anything is written.
   ASSERT_NE(std::string::npos, s.ToString().find("read-only or secondary"))
       << s.ToString();
   std::string current_after;
@@ -2998,10 +2997,9 @@ TEST_F(ExternalSSTFileBasicTest, ReplaceKeepHistoryRejectsUnsupported) {
                                 dbname_ + "_secondary", &secondary_db));
   arg.column_family = secondary_db->DefaultColumnFamily();
   s = static_cast_with_check<DBImpl>(secondary_db.get())
-          ->TEST_ReplaceColumnFamilyFilesKeepHistory(arg);
+          ->TEST_ReplaceColumnFamilyFilesKeepHistory({arg});
+  // A secondary instance rejects every ingestion.
   ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
-  ASSERT_NE(std::string::npos, s.ToString().find("read-only or secondary"))
-      << s.ToString();
   secondary_db.reset();
 }
 
@@ -4385,6 +4383,328 @@ TEST_F(ExternalSSTFileReplaceKeepHistoryTest, LazyPinOutlivesSnapshot) {
   }
 }
 
+// Every read of a replaced Version builds its own view. These tests check which
+// thread deletes the view when an option asks for a background purge (see
+// SuperVersion::DeletesOnlyView()). Purge jobs run in the HIGH priority pool,
+// like flushes. The pool has one thread here.
+class ExternalSSTFileReplaceKeepHistoryPurgeTest
+    : public ExternalSSTFileReplaceKeepHistoryTest {
+ protected:
+  // Runs the pending purge work, then blocks the only thread of the pool. Purge
+  // jobs that are scheduled later stay in the queue of the pool, where a test
+  // can count them.
+  void BlockPurgeJobs() {
+    ASSERT_EQ(1, env_->GetBackgroundThreads(Env::Priority::HIGH));
+    dbfull()->TEST_DeleteObsoleteFiles();
+    ASSERT_OK(dbfull()->TEST_WaitForPurge());
+    blocker_.Reset();
+    env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask, &blocker_,
+                   Env::Priority::HIGH);
+    blocker_.WaitUntilSleeping();
+    ASSERT_EQ(0U, NumQueuedPurgeJobs());
+  }
+
+  unsigned int NumQueuedPurgeJobs() const {
+    return env_->GetThreadPoolQueueLen(Env::Priority::HIGH);
+  }
+
+  void UnblockPurgeJobs() {
+    blocker_.WakeUp();
+    blocker_.WaitUntilDone();
+    ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  }
+
+  test::SleepingBackgroundTask blocker_;
+};
+
+// A flush starts while another thread keeps reading at s1_, the snapshot from
+// before the replacement. A purge job deletes SuperVersions until its queue is
+// empty, so it would keep the only thread of the pool if the reads put their
+// views into that queue.
+//
+// The test fixes the order. A purge job for one SuperVersion that is not a view
+// starts first, and the flush waits behind it. Before the job deletes a
+// SuperVersion, it waits until the flush is queued and the reader has finished
+// a read that started after the job took the SuperVersion from its queue. So if
+// that read had queued its view, the job would find the view and continue. The
+// reader stops when the flush starts. If the flush does not start, the reader
+// stops after kMaxDeletes deletions, and the test fails.
+TEST_F(ExternalSSTFileReplaceKeepHistoryPurgeTest, FlushStartsDuringReads) {
+  Options options = CurrentOptions();
+  options.avoid_unnecessary_blocking_io = true;
+  Prepare(options);
+  Replace();
+  ASSERT_EQ(1, env_->GetBackgroundThreads(Env::Priority::HIGH));
+  // After the flush, only `iter` holds the SuperVersion that it reads.
+  std::unique_ptr<Iterator> iter(db_->NewIterator(ReadOptions(), handles_[0]));
+  ASSERT_OK(iter->status());
+  ASSERT_OK(Put(0, "d", "post-d"));
+  ASSERT_OK(Flush(0));
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+
+  // Ends the reads when the job does not end, so that the test fails instead of
+  // running forever. The job has only a few SuperVersions to delete before the
+  // flush starts, so 100 deletions mean that it does not end.
+  constexpr int kMaxDeletes = 100;
+  std::mutex mutex;
+  std::condition_variable cv;
+  int num_reads = 0;
+  int num_deletes = 0;
+  int num_deletes_before_flush = 0;
+  bool flush_queued = false;
+  bool stop_reads = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundCallPurge:BeforeDeleteSuperVersion", [&](void*) {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (++num_deletes == kMaxDeletes) {
+          stop_reads = true;
+          cv.notify_all();
+        }
+        // The next read to finish can have started before the job took this
+        // SuperVersion. The read after it started later, so wait for two reads.
+        const int target = num_reads + 2;
+        cv.wait(lock, [&]() {
+          return stop_reads || (flush_queued && num_reads >= target);
+        });
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::MaybeScheduleFlushOrCompaction:AfterSchedule:0", [&](void*) {
+        std::lock_guard<std::mutex> lock(mutex);
+        flush_queued = true;
+        cv.notify_all();
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundCallFlush:start", [&](void*) {
+        std::lock_guard<std::mutex> lock(mutex);
+        num_deletes_before_flush = num_deletes;
+        stop_reads = true;
+        cv.notify_all();
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  // Starts the purge job.
+  iter.reset();
+  port::Thread reader([&]() {
+    bool stop = false;
+    while (!stop) {
+      EXPECT_EQ("old-a", Get(0, "a", s1_));
+      std::lock_guard<std::mutex> lock(mutex);
+      ++num_reads;
+      stop = stop_reads;
+      cv.notify_all();
+    }
+  });
+  EXPECT_OK(Put(0, "e", "post-e"));
+  EXPECT_OK(Flush(0));
+  {
+    // Also ends the reads if the flush failed before it started.
+    std::lock_guard<std::mutex> lock(mutex);
+    stop_reads = true;
+    cv.notify_all();
+  }
+  reader.join();
+  ASSERT_OK(dbfull()->TEST_WaitForPurge());
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  ASSERT_GT(num_deletes_before_flush, 0);
+  ASSERT_LT(num_deletes_before_flush, kMaxDeletes);
+  db_->ReleaseSnapshot(s1_);
+}
+
+// No read type schedules a purge job in this test, because the reading thread
+// deletes its view itself. PurgeJobDeletesViewBase tests the exception: a view
+// that holds the last reference to its base, the SuperVersion it was built
+// from. The first round sets avoid_unnecessary_blocking_io. The second round
+// sets only background_purge_on_iterator_cleanup, which applies to iterators.
+TEST_F(ExternalSSTFileReplaceKeepHistoryPurgeTest, ReadsScheduleNoPurge) {
+  for (bool avoid_blocking_io : {true, false}) {
+    SCOPED_TRACE(avoid_blocking_io ? "avoid_unnecessary_blocking_io"
+                                   : "background_purge_on_iterator_cleanup");
+    Options options = CurrentOptions();
+    options.avoid_unnecessary_blocking_io = avoid_blocking_io;
+    // GetEntityLazy() and MultiGetEntityLazy() need max_open_files = -1.
+    options.max_open_files = -1;
+    DestroyAndReopen(options);
+    Prepare(options);
+    // A large GetMergeOperands() result, here one operand of 64 KB, holds the
+    // view until the caller frees the result (see
+    // DBImpl::ShouldReferenceSuperVersion()).
+    const std::string large(64 << 10, 'l');
+    ASSERT_OK(Put(0, "l", large));
+    db_->ReleaseSnapshot(s1_);
+    s1_ = db_->GetSnapshot();
+    Replace();
+
+    ReadOptions latest;
+    latest.background_purge_on_iterator_cleanup = !avoid_blocking_io;
+    ReadOptions ro = latest;
+    ro.snapshot = s1_;
+    std::array<ColumnFamilyHandle*, 2> cfs{handles_[0], handles_[1]};
+    const std::array<Slice, 2> keys{Slice("a"), Slice("x")};
+    auto check_first = [](Iterator* iter, const std::string& value) {
+      iter->SeekToFirst();
+      ASSERT_OK(iter->status());
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ(value, iter->value());
+    };
+    const std::vector<std::pair<std::string, std::function<void()>>> reads = {
+        {"Get", [&]() { ASSERT_EQ("old-a", Get(0, "a", s1_)); }},
+        {"MultiGet, two column families",
+         [&]() {
+           std::array<PinnableSlice, 2> values;
+           std::array<Status, 2> statuses;
+           db_->MultiGet(ro, keys.size(), cfs.data(), keys.data(),
+                         values.data(), statuses.data());
+           ASSERT_OK(statuses[0]);
+           ASSERT_OK(statuses[1]);
+           ASSERT_EQ("old-a", values[0]);
+           ASSERT_EQ("other-x", values[1]);
+         }},
+        {"MultiGetEntity, one column family",
+         [&]() {
+           PinnableWideColumns entity;
+           Status s;
+           db_->MultiGetEntity(ro, handles_[0], 1, keys.data(), &entity, &s);
+           ASSERT_OK(s);
+           ASSERT_EQ(WideColumns({{kDefaultWideColumnName, "old-a"}}),
+                     entity.columns());
+         }},
+        {"GetMergeOperands, large result",
+         [&]() {
+           PinnableSlice operand;
+           GetMergeOperandsOptions merge_options;
+           merge_options.expected_max_number_of_operands = 1;
+           int num_operands = 0;
+           ASSERT_OK(db_->GetMergeOperands(ro, handles_[0], "l", &operand,
+                                           &merge_options, &num_operands));
+           ASSERT_EQ(1, num_operands);
+           ASSERT_EQ(large, operand);
+         }},
+        {"GetEntityLazy",
+         [&]() {
+           LazyWideColumns entity;
+           ASSERT_OK(db_->GetEntityLazy(ro, handles_[0], "a", &entity));
+           ASSERT_EQ("old-a", entity[0].inline_value()->ToString());
+         }},
+        {"MultiGetEntityLazy",
+         [&]() {
+           LazyWideColumnsBatch batch;
+           Status s;
+           db_->MultiGetEntityLazy(ro, handles_[0], 1, keys.data(), &batch, &s);
+           ASSERT_OK(s);
+           ASSERT_EQ("old-a", batch[0][0].inline_value()->ToString());
+         }},
+        {"iterator",
+         [&]() {
+           std::unique_ptr<Iterator> iter(db_->NewIterator(ro, handles_[0]));
+           ASSERT_NO_FATAL_FAILURE(check_first(iter.get(), "old-a"));
+         }},
+        {"iterator without a seek",
+         [&]() {
+           std::unique_ptr<Iterator> iter(db_->NewIterator(ro, handles_[0]));
+           ASSERT_OK(iter->status());
+         }},
+        {"NewIterators",
+         [&]() {
+           std::vector<Iterator*> iters;
+           ASSERT_OK(db_->NewIterators(ro, {handles_[0], handles_[1]}, &iters));
+           std::unique_ptr<Iterator> iter0(iters[0]);
+           std::unique_ptr<Iterator> iter1(iters[1]);
+           ASSERT_NO_FATAL_FAILURE(check_first(iter0.get(), "old-a"));
+           ASSERT_NO_FATAL_FAILURE(check_first(iter1.get(), "other-x"));
+         }},
+        {"Refresh",
+         [&]() {
+           std::unique_ptr<Iterator> iter(
+               db_->NewIterator(latest, handles_[0]));
+           ASSERT_NO_FATAL_FAILURE(check_first(iter.get(), "new-b"));
+           ASSERT_OK(iter->Refresh(s1_));
+           ASSERT_NO_FATAL_FAILURE(check_first(iter.get(), "old-a"));
+           // Releases the view of the first Refresh().
+           ASSERT_OK(iter->Refresh(s1_));
+           ASSERT_NO_FATAL_FAILURE(check_first(iter.get(), "old-a"));
+         }},
+    };
+
+    ASSERT_NO_FATAL_FAILURE(BlockPurgeJobs());
+    for (const auto& [name, read] : reads) {
+      SCOPED_TRACE(name);
+      for (int i = 0; i < 10; ++i) {
+        ASSERT_NO_FATAL_FAILURE(read());
+      }
+      ASSERT_EQ(0U, NumQueuedPurgeJobs());
+    }
+    ASSERT_NO_FATAL_FAILURE(UnblockPurgeJobs());
+    db_->ReleaseSnapshot(s1_);
+  }
+}
+
+// A view holds a reference on its base, the SuperVersion it was built from.
+// After a flush installs a new SuperVersion, the view can hold the last
+// reference to its base. Deleting the view then also deletes the base and its
+// memtable, so a purge job must delete the view.
+TEST_F(ExternalSSTFileReplaceKeepHistoryPurgeTest, PurgeJobDeletesViewBase) {
+  Options options = CurrentOptions();
+  options.avoid_unnecessary_blocking_io = true;
+  Prepare(options);
+  Replace();
+  // One entry for each SuperVersion that a purge job deletes. The entry is true
+  // for a view that also deletes its base.
+  std::vector<bool> deletes;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::BackgroundCallPurge:BeforeDeleteSuperVersion", [&](void* arg) {
+        const SuperVersion* sv = static_cast<SuperVersion*>(arg);
+        deletes.push_back(sv->is_replaced_version_view &&
+                          sv->view_base_to_delete != nullptr);
+      });
+  // Runs while a view is alive. After the flush, only views hold the base,
+  // whose memtable has the new key.
+  auto flush_and_block = [&]() {
+    ASSERT_OK(Put(0, "d", "post-d"));
+    ASSERT_OK(Flush(0));
+    ASSERT_NO_FATAL_FAILURE(BlockPurgeJobs());
+    deletes.clear();
+  };
+  // Runs after the view was released.
+  auto check_purge = [&]() {
+    ASSERT_EQ(1U, NumQueuedPurgeJobs());
+    ASSERT_NO_FATAL_FAILURE(UnblockPurgeJobs());
+    ASSERT_EQ(std::vector<bool>{true}, deletes);
+  };
+
+  // The views of two iterators have the same base. The first iterator that
+  // releases its view does not hold the last reference to the base, so it
+  // schedules no purge job.
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::unique_ptr<Iterator> iter1(db_->NewIterator(AtS1(), handles_[0]));
+  std::unique_ptr<Iterator> iter2(db_->NewIterator(AtS1(), handles_[0]));
+  ASSERT_EQ(kOldScan, Scan(iter1.get()));
+  ASSERT_EQ(kOldScan, Scan(iter2.get()));
+  ASSERT_NO_FATAL_FAILURE(flush_and_block());
+  iter1.reset();
+  ASSERT_EQ(0U, NumQueuedPurgeJobs());
+  iter2.reset();
+  ASSERT_NO_FATAL_FAILURE(check_purge());
+
+  // A Get() releases the view. The flush runs in the middle of the Get(), after
+  // the Get() has built its view.
+  bool flushed = false;
+  SyncPoint::GetInstance()->SetCallBack("DBImpl::GetImpl:3", [&](void*) {
+    if (!flushed) {
+      flushed = true;
+      ASSERT_NO_FATAL_FAILURE(flush_and_block());
+    }
+  });
+  ASSERT_EQ("old-a", Get(0, "a", s1_));
+  ASSERT_TRUE(flushed);
+  ASSERT_NO_FATAL_FAILURE(check_purge());
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  db_->ReleaseSnapshot(s1_);
+}
+
 // The replacement files keep the base sequence number assignment, so
 // allow_global_seqno = false works for files that do not overlap each other.
 TEST_F(ExternalSSTFileReplaceKeepHistoryTest, NoGlobalSeqnoWorks) {
@@ -4394,7 +4714,7 @@ TEST_F(ExternalSSTFileReplaceKeepHistoryTest, NoGlobalSeqnoWorks) {
   arg.external_files = {replacement_};
   arg.atomic_replace_range = {{nullptr, nullptr}};
   arg.options.allow_global_seqno = false;
-  ASSERT_OK(dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg));
+  ASSERT_OK(dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory({arg}));
   ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
   ASSERT_EQ("NOT_FOUND", Get(0, "a"));
   ASSERT_EQ("new-c", Get(0, "c"));
@@ -4420,7 +4740,7 @@ TEST_F(ExternalSSTFileReplaceKeepHistoryTest, OverlappingReplacementFiles) {
   arg.column_family = handles_[0];
   arg.external_files = {file1, file2};
   arg.atomic_replace_range = {{nullptr, nullptr}};
-  ASSERT_OK(dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg));
+  ASSERT_OK(dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory({arg}));
   std::vector<LiveFileMetaData> live;
   db_->GetLiveFilesMetaData(&live);
   SequenceNumber max_file_seqno = 0;
@@ -4476,7 +4796,7 @@ TEST_F(ExternalSSTFileReplaceKeepHistoryTest, OverlapLastSequenceAfterCrash) {
     arg.external_files = {file1, file2};
     if (mode == 0) {
       arg.atomic_replace_range = {{nullptr, nullptr}};
-      ASSERT_OK(dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory(arg));
+      ASSERT_OK(dbfull()->TEST_ReplaceColumnFamilyFilesKeepHistory({arg}));
     } else {
       if (mode == 1) {
         arg.atomic_replace_range = {{nullptr, nullptr}};
@@ -6171,6 +6491,596 @@ TEST_F(ExternalSSTFileReplaceKeepHistoryTest, WriteQueueOptions) {
     db_->ReleaseSnapshot(s1_);
     ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
     ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  }
+}
+
+// Fixture for whole-CF replacements of several column families in one
+// IngestExternalFiles() call (a group). Every arg uses the public path:
+// atomic_replace_range = {nullptr, nullptr} and snapshot_consistency = true.
+// PrepareGroup() builds two column families in this state:
+//   default before: a=old-a, b=old-b, m=old-m (m unflushed)
+//   other before:   x=other-x, y=other-y (both unflushed)
+//   default after:  b=new-b, c=new-c
+//   other after:    z=new-z
+class ExternalSSTFileReplaceGroupTest
+    : public ExternalSSTFileReplaceKeepHistoryCrashTest {
+ protected:
+  void PrepareGroup(const Options& options) {
+    PrepareCrash(options);
+    db_->ReleaseSnapshot(s1_);
+    s1_ = db_->GetSnapshot();
+    other_replacement_ = sst_files_dir_ + "other_replacement.sst";
+    DeleteIfExists(other_replacement_);
+    ASSERT_OK(WriteSstFile(options, other_replacement_, {{"z", "new-z"}}));
+  }
+
+  std::vector<IngestExternalFileArg> GroupArgs() {
+    std::vector<IngestExternalFileArg> args(2);
+    args[0].column_family = handles_[0];
+    args[0].external_files = {replacement_};
+    args[1].column_family = handles_[1];
+    args[1].external_files = {other_replacement_};
+    for (auto& arg : args) {
+      arg.atomic_replace_range = {{nullptr, nullptr}};
+      EXPECT_TRUE(arg.options.snapshot_consistency);
+    }
+    return args;
+  }
+
+  // Reads both column families at `snap` and returns "old", "new" or a
+  // description of a mixed state.
+  std::string GroupState(const Snapshot* snap) {
+    const std::string old_state =
+        "old-a,old-b,NOT_FOUND,old-m|other-x,other-y,NOT_FOUND";
+    const std::string new_state =
+        "NOT_FOUND,new-b,new-c,NOT_FOUND|NOT_FOUND,NOT_FOUND,new-z";
+    std::string seen = Get(0, "a", snap) + "," + Get(0, "b", snap) + "," +
+                       Get(0, "c", snap) + "," + Get(0, "m", snap) + "|" +
+                       Get(1, "x", snap) + "," + Get(1, "y", snap) + "," +
+                       Get(1, "z", snap);
+    if (seen == old_state) {
+      return "old";
+    }
+    if (seen == new_state) {
+      return "new";
+    }
+    return seen;
+  }
+
+  // FaultInjectionTestEnv refuses to create a file that already exists.
+  void DeleteIfExists(const std::string& path) {
+    Status s = env_->FileExists(path);
+    if (s.ok()) {
+      ASSERT_OK(env_->DeleteFile(path));
+    } else {
+      ASSERT_EQ(Status::Code::kNotFound, s.code()) << s.ToString();
+    }
+  }
+
+  SequenceNumber Cutoff(int cf) {
+    InstrumentedMutexLock l(dbfull()->mutex());
+    return static_cast_with_check<ColumnFamilyHandleImpl>(handles_[cf])
+        ->cfd()
+        ->MaxReplacedCutoff();
+  }
+
+  std::string other_replacement_;
+};
+
+// One group: a snapshot before the call, a snapshot taken while the group's
+// MANIFEST write releases the DB mutex, and a snapshot after the call. The
+// first two read the old state of both column families, the last one the new
+// state of both. Both column families get the same cutoff. MultiGet and
+// NewIterators across the two column families read one state.
+TEST_F(ExternalSSTFileReplaceGroupTest, Snapshots) {
+  Options options = CrashOptions();
+  DestroyAndReopen(options);
+  PrepareGroup(options);
+  const Snapshot* in_window = nullptr;
+  // A read in the window, at the snapshot taken there, with newer-version
+  // metadata: because the group is not published yet, the read reports no
+  // newer version, as for any write that is not published.
+  Status window_status;
+  std::string window_value;
+  bool window_newer = true;
+  bool armed = false;
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::IngestExternalFiles:BeforeLogAndApply",
+      [&](void*) { armed = true; });
+  SyncPoint::GetInstance()->SetCallBack(
+      "VersionSet::LogAndApply:WriteManifest", [&](void*) {
+        if (armed) {
+          armed = false;
+          in_window = db_->GetSnapshot();
+          ReadOptions ro;
+          ro.snapshot = in_window;
+          OutputMetadata md;
+          md.WantNewerVersionPresent();
+          window_status =
+              db_->GetWithMetadata(ro, handles_[0], "b", &window_value, &md);
+          window_newer = md.newer_version_present.value();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+  ASSERT_OK(db_->IngestExternalFiles(GroupArgs()));
+  Disarm();
+  ASSERT_NE(nullptr, in_window);
+  ASSERT_OK(window_status);
+  ASSERT_EQ("old-b", window_value);
+  ASSERT_FALSE(window_newer);
+  const Snapshot* after = db_->GetSnapshot();
+
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[1]));
+  ASSERT_EQ(s1_->GetSequenceNumber() + 1, Cutoff(0));
+  ASSERT_EQ(Cutoff(0), Cutoff(1));
+  ASSERT_EQ("old", GroupState(s1_));
+  ASSERT_EQ("old", GroupState(in_window));
+  ASSERT_EQ("new", GroupState(after));
+  ASSERT_EQ("new", GroupState(nullptr));
+
+  std::vector<ColumnFamilyHandle*> cfs = {handles_[1], handles_[0], handles_[1],
+                                          handles_[0]};
+  std::vector<Slice> keys = {"x", "b", "z", "c"};
+  for (const Snapshot* snap : {s1_, after}) {
+    SCOPED_TRACE(snap == s1_ ? "s1" : "after");
+    ReadOptions ro;
+    ro.snapshot = snap;
+    std::vector<std::string> values;
+    std::vector<Status> statuses = db_->MultiGet(ro, cfs, keys, &values);
+    std::string seen;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      seen += (statuses[i].IsNotFound() ? "NOT_FOUND" : values[i]) + ";";
+    }
+    ASSERT_EQ(snap == s1_ ? "other-x;old-b;NOT_FOUND;NOT_FOUND;"
+                          : "NOT_FOUND;new-b;new-z;new-c;",
+              seen);
+    std::vector<Iterator*> iters;
+    ASSERT_OK(db_->NewIterators(ro, {handles_[1], handles_[0]}, &iters));
+    ASSERT_EQ(snap == s1_ ? "x=other-x;y=other-y;" : "z=new-z;",
+              Scan(iters[0]));
+    ASSERT_EQ(snap == s1_ ? kOldScan + "m=old-m;" : kNewScan, Scan(iters[1]));
+    for (Iterator* iter : iters) {
+      delete iter;
+    }
+  }
+  db_->ReleaseSnapshot(after);
+  db_->ReleaseSnapshot(in_window);
+  db_->ReleaseSnapshot(s1_);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[1]));
+}
+
+// The first column family of the group gets two replacement files that
+// overlap each other, so they get sequence numbers after the shared cutoff,
+// and the second column family gets one file. The call publishes the largest
+// of these sequence numbers: the keys read their new values at latest and at a
+// snapshot taken after the call, and again after reopen, and later writes to
+// both column families win over the replacement files.
+TEST_F(ExternalSSTFileReplaceGroupTest, OverlappingFilesInFirstMember) {
+  Options options = CrashOptions();
+  DestroyAndReopen(options);
+  PrepareGroup(options);
+  const std::string overlap = sst_files_dir_ + "overlap.sst";
+  DeleteIfExists(overlap);
+  ASSERT_OK(WriteSstFile(options, overlap, {{"b", "newer-b"}, {"d", "new-d"}}));
+  std::vector<IngestExternalFileArg> args = GroupArgs();
+  args[0].external_files.push_back(overlap);
+  ASSERT_OK(db_->IngestExternalFiles(args));
+  const SequenceNumber cutoff = Cutoff(0);
+  ASSERT_EQ(cutoff, Cutoff(1));
+  ASSERT_LT(cutoff, db_->GetLatestSequenceNumber());
+  const Snapshot* after = db_->GetSnapshot();
+  auto check_new = [&](const Snapshot* snap) {
+    ASSERT_EQ("NOT_FOUND", Get(0, "a", snap));
+    ASSERT_EQ("newer-b", Get(0, "b", snap));
+    ASSERT_EQ("new-c", Get(0, "c", snap));
+    ASSERT_EQ("new-d", Get(0, "d", snap));
+    ASSERT_EQ("NOT_FOUND", Get(0, "m", snap));
+    ASSERT_EQ("NOT_FOUND", Get(1, "x", snap));
+    ASSERT_EQ("new-z", Get(1, "z", snap));
+  };
+  ASSERT_NO_FATAL_FAILURE(check_new(nullptr));
+  ASSERT_NO_FATAL_FAILURE(check_new(after));
+  ASSERT_EQ("old", GroupState(s1_));
+  db_->ReleaseSnapshot(after);
+  db_->ReleaseSnapshot(s1_);
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+  ASSERT_NO_FATAL_FAILURE(check_new(nullptr));
+  ASSERT_OK(Put(0, "b", "w-b"));
+  ASSERT_OK(Put(1, "z", "w-z"));
+  ASSERT_EQ("w-b", Get(0, "b"));
+  ASSERT_EQ("w-z", Get(1, "z"));
+  ReopenWithColumnFamilies({kDefaultColumnFamilyName, "other"}, options);
+  ASSERT_EQ("w-b", Get(0, "b"));
+  ASSERT_EQ("w-z", Get(1, "z"));
+  ASSERT_EQ("new-d", Get(0, "d"));
+}
+
+// A pessimistic transaction whose snapshot predates the group gets Busy for
+// keys of both column families.
+TEST_F(ExternalSSTFileReplaceGroupTest, Transaction) {
+  Options options = CurrentOptions();
+  options.create_if_missing = true;
+  DestroyAndReopen(options);
+  PrepareGroup(options);
+  db_->ReleaseSnapshot(s1_);
+  s1_ = nullptr;
+  // The column family handles are set again after the reopen below.
+  std::vector<IngestExternalFileArg> args = GroupArgs();
+  Close();
+  TransactionDB* txn_db = nullptr;
+  std::vector<ColumnFamilyDescriptor> cf_descs = {
+      {kDefaultColumnFamilyName, options}, {"other", options}};
+  std::vector<ColumnFamilyHandle*> txn_handles;
+  ASSERT_OK(TransactionDB::Open(options, TransactionDBOptions(), dbname_,
+                                cf_descs, &txn_handles, &txn_db));
+  std::unique_ptr<TransactionDB> owner(txn_db);
+  // Destroys the handles before `owner` deletes the DB, also when an ASSERT
+  // returns early.
+  Defer destroy_handles([&] {
+    for (auto* h : txn_handles) {
+      EXPECT_OK(txn_db->DestroyColumnFamilyHandle(h));
+    }
+  });
+  TransactionOptions txn_options;
+  txn_options.set_snapshot = true;
+  std::unique_ptr<Transaction> old_txn(
+      txn_db->BeginTransaction(WriteOptions(), txn_options));
+  args[0].column_family = txn_handles[0];
+  args[1].column_family = txn_handles[1];
+  ASSERT_OK(txn_db->IngestExternalFiles(args));
+  ReadOptions ro;
+  ro.snapshot = old_txn->GetSnapshot();
+  std::string value;
+  Status s = old_txn->GetForUpdate(ro, txn_handles[0], "b", &value);
+  ASSERT_EQ(Status::Code::kBusy, s.code()) << s.ToString();
+  s = old_txn->GetForUpdate(ro, txn_handles[1], "x", &value);
+  ASSERT_EQ(Status::Code::kBusy, s.code()) << s.ToString();
+  old_txn.reset();
+  std::unique_ptr<Transaction> new_txn(
+      txn_db->BeginTransaction(WriteOptions(), txn_options));
+  ro.snapshot = new_txn->GetSnapshot();
+  ASSERT_OK(new_txn->GetForUpdate(ro, txn_handles[1], "z", &value));
+  ASSERT_EQ("new-z", value);
+  ASSERT_OK(new_txn->Put(txn_handles[1], "z", "txn-z"));
+  ASSERT_OK(new_txn->Commit());
+  new_txn.reset();
+}
+
+// A failed MANIFEST append of the group (no crash) removes the
+// replaced-Version entries of both column families, and both keep the old
+// state. FaultInjectionTestEnv fails the append with Corruption, not IOError,
+// so no background error is set. A retry then succeeds for both.
+TEST_F(ExternalSSTFileReplaceGroupTest, ManifestWriteFails) {
+  Options options = CrashOptions();
+  DestroyAndReopen(options);
+  PrepareGroup(options);
+  ArmCrash("VersionSet::ProcessManifestWrites:AddRecord", true);
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImpl::AddFile:MutexUnlock",
+      [&](void*) { fault_injection_test_env_->SetFilesystemActive(true); });
+  Status s = db_->IngestExternalFiles(GroupArgs());
+  Disarm();
+  ASSERT_TRUE(crashed_);
+  ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+  fault_injection_test_env_->SetFilesystemActive(true);
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[1]));
+  ASSERT_EQ("old", GroupState(s1_));
+  ASSERT_EQ("old", GroupState(nullptr));
+  ASSERT_OK(dbfull()->TEST_GetBGError());
+  ASSERT_OK(db_->IngestExternalFiles(GroupArgs()));
+  ASSERT_EQ("old", GroupState(s1_));
+  ASSERT_EQ("new", GroupState(nullptr));
+  db_->ReleaseSnapshot(s1_);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[1]));
+}
+
+// A crash at each point of the group reopens to the old state of both column
+// families or the new state of both, never a mix. The points are before the
+// flush, before the MANIFEST write, before the first record of the group is
+// written, between the two records of the group (the first one is not synced
+// yet, so the crash drops it), and after the records are synced. So the
+// MANIFEST holds none of the group or all of it; recovery of a MANIFEST that
+// ends inside an atomic group is covered by VersionSetAtomicGroupTest
+// (db/version_set_test.cc).
+TEST_F(ExternalSSTFileReplaceGroupTest, CrashPoints) {
+  struct CrashPoint {
+    const char* name;
+    bool only_in_commit;
+    bool expect_new;
+  };
+  const std::vector<CrashPoint> points = {
+      {"DBImpl::AddFile:MutexLock", false, false},
+      {"DBImpl::IngestExternalFiles:BeforeLogAndApply", false, false},
+      {"VersionSet::ProcessManifestWrites:AddRecord", true, false},
+      {"VersionSet::ProcessManifestWrites:BeforeWriteLastVersionEdit:0", true,
+       false},
+      {"VersionSet::LogAndApply:WriteManifestDone", true, true},
+  };
+  for (const CrashPoint& point : points) {
+    SCOPED_TRACE(point.name);
+    Options options = CrashOptions();
+    DestroyAndReopen(options);
+    PrepareGroup(options);
+    const SequenceNumber cutoff = db_->GetLatestSequenceNumber() + 1;
+    ArmCrash(point.name, point.only_in_commit);
+    const Status s = db_->IngestExternalFiles(GroupArgs());
+    Disarm();
+    ASSERT_TRUE(crashed_);
+    if (!point.expect_new) {
+      // The inactive file system fails writes with Corruption.
+      ASSERT_EQ(Status::Code::kCorruption, s.code()) << s.ToString();
+      ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+      ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[1]));
+    } else {
+      // The MANIFEST records were written and synced before the file system
+      // turned off. The rest of the commit runs in memory and cannot fail.
+      ASSERT_OK(s);
+      ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+      ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[1]));
+    }
+    db_->ReleaseSnapshot(s1_);
+    s1_ = nullptr;
+    CrashAndReopen(options);
+    ASSERT_EQ(point.expect_new ? "new" : "old", GroupState(nullptr));
+    if (point.expect_new) {
+      ASSERT_GE(db_->GetLatestSequenceNumber(), cutoff);
+    }
+    ASSERT_NO_FATAL_FAILURE(AssertNoUnreferencedSst(db_.get(), env_, dbname_));
+    ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+    ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[1]));
+  }
+}
+
+// After the group, dropping one member column family does not change the
+// other: snapshot reads of both keep working, and the release drops both
+// entries.
+TEST_F(ExternalSSTFileReplaceGroupTest, DropOneMember) {
+  Options options = CrashOptions();
+  DestroyAndReopen(options);
+  PrepareGroup(options);
+  ASSERT_OK(db_->IngestExternalFiles(GroupArgs()));
+  ASSERT_OK(db_->DropColumnFamily(handles_[1]));
+  ASSERT_EQ("old", GroupState(s1_));
+  ASSERT_EQ("new", GroupState(nullptr));
+  db_->ReleaseSnapshot(s1_);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[1]));
+  ASSERT_EQ("new", GroupState(nullptr));
+}
+
+// With atomic_flush, the flush before the group covers the unflushed writes
+// of both column families, and the old snapshot still reads them.
+TEST_F(ExternalSSTFileReplaceGroupTest, AtomicFlush) {
+  Options options = CrashOptions();
+  options.atomic_flush = true;
+  DestroyAndReopen(options);
+  PrepareGroup(options);
+  ASSERT_OK(db_->IngestExternalFiles(GroupArgs()));
+  ASSERT_EQ("old", GroupState(s1_));
+  ASSERT_EQ("new", GroupState(nullptr));
+  db_->ReleaseSnapshot(s1_);
+}
+
+// Requests that a group does not support, and invalid requests that an
+// earlier check rejects with its own status.
+TEST_F(ExternalSSTFileReplaceGroupTest, Rejections) {
+  Options options = CrashOptions();
+  DestroyAndReopen(options);
+  PrepareGroup(options);
+  const std::string plain = sst_files_dir_ + "plain.sst";
+  DeleteIfExists(plain);
+  ASSERT_OK(WriteSstFile(options, plain, {{"p", "plain-p"}}));
+  auto expect = [&](Status::Code code,
+                    const std::vector<IngestExternalFileArg>& args,
+                    const char* what, const char* message) {
+    SCOPED_TRACE(what);
+    Status s = db_->IngestExternalFiles(args);
+    ASSERT_EQ(code, s.code()) << s.ToString();
+    if (message != nullptr) {
+      ASSERT_NE(std::string::npos, s.ToString().find(message)) << s.ToString();
+    }
+    ASSERT_EQ("old", GroupState(nullptr));
+    ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+    ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[1]));
+  };
+  {
+    std::vector<IngestExternalFileArg> args = GroupArgs();
+    args[1].atomic_replace_range.reset();
+    args[1].external_files = {plain};
+    expect(Status::Code::kNotSupported, args, "with a plain ingestion",
+           "cannot be combined");
+  }
+  {
+    std::vector<IngestExternalFileArg> args = GroupArgs();
+    args[1].options.snapshot_consistency = false;
+    expect(Status::Code::kNotSupported, args,
+           "with a replacement without snapshot_consistency",
+           "cannot be combined");
+  }
+  {
+    std::vector<IngestExternalFileArg> args = GroupArgs();
+    args[1].column_family = handles_[0];
+    expect(Status::Code::kInvalidArgument, args, "duplicate column family",
+           nullptr);
+  }
+  // An invalid mixed request gets the InvalidArgument of the request-level
+  // check that runs first.
+  {
+    std::vector<IngestExternalFileArg> args = GroupArgs();
+    args[1].atomic_replace_range.reset();
+    args[1].external_files.clear();
+    expect(Status::Code::kInvalidArgument, args,
+           "mixed request with an empty file list", nullptr);
+  }
+  {
+    std::vector<IngestExternalFileArg> args = GroupArgs();
+    args[1].atomic_replace_range.reset();
+    args[1].column_family = handles_[0];
+    expect(Status::Code::kInvalidArgument, args,
+           "mixed request with a duplicate column family", nullptr);
+  }
+  {
+    std::vector<IngestExternalFileArg> args = GroupArgs();
+    args[1].options.allow_db_generated_files = true;
+    expect(Status::Code::kNotSupported, args, "allow_db_generated_files",
+           nullptr);
+  }
+  {
+    std::vector<IngestExternalFileArg> args = GroupArgs();
+    args.pop_back();
+    args[0].atomic_replace_range = {{"a", "z"}};
+    expect(Status::Code::kNotSupported, args,
+           "bounded range with snapshot_consistency", nullptr);
+  }
+  // Without snapshot_consistency, the group runs as an ordinary replacement
+  // and keeps no history: the old snapshot reads the new files.
+  std::vector<IngestExternalFileArg> args = GroupArgs();
+  for (auto& arg : args) {
+    arg.options.snapshot_consistency = false;
+  }
+  ASSERT_OK(db_->IngestExternalFiles(args));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[1]));
+  ASSERT_EQ("new", GroupState(nullptr));
+  ASSERT_EQ("new-c", Get(0, "c", s1_));
+  db_->ReleaseSnapshot(s1_);
+}
+
+// The two-phase API: a prepared group commits with history. A handle of a
+// group cannot commit together with a handle of a plain ingestion; the
+// rejected handles roll back when they are destroyed. Abort() of a prepared
+// group handle leaves the old state. A snapshot taken between the prepare
+// and the commit, after a write made there, reads the old state including
+// that write, because the cutoff is chosen at commit time. Two group handles,
+// one per column family, commit together as one group.
+TEST_F(ExternalSSTFileReplaceGroupTest, TwoPhase) {
+  Options options = CrashOptions();
+  DestroyAndReopen(options);
+  PrepareGroup(options);
+  const std::string plain = sst_files_dir_ + "plain.sst";
+  DeleteIfExists(plain);
+  ASSERT_OK(WriteSstFile(options, plain, {{"p", "plain-p"}}));
+
+  std::vector<IngestExternalFileArg> group = GroupArgs();
+  // A rejected commit destroys its handles, which delete their staged files,
+  // so the DB directory holds only live SST files afterwards.
+  std::unique_ptr<FileIngestionHandle> keep_handle;
+  ASSERT_OK(db_->PrepareFileIngestion({group[0]}, &keep_handle));
+  IngestExternalFileArg plain_arg;
+  plain_arg.column_family = handles_[1];
+  plain_arg.external_files = {plain};
+  std::unique_ptr<FileIngestionHandle> plain_handle;
+  ASSERT_OK(db_->PrepareFileIngestion({plain_arg}, &plain_handle));
+  std::vector<std::unique_ptr<FileIngestionHandle>> handles;
+  handles.push_back(std::move(keep_handle));
+  handles.push_back(std::move(plain_handle));
+  Status s = db_->CommitFileIngestionHandles(std::move(handles));
+  ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
+  ASSERT_EQ("old", GroupState(nullptr));
+  ASSERT_EQ("NOT_FOUND", Get(1, "p"));
+  ASSERT_NO_FATAL_FAILURE(AssertNoUnreferencedSst(db_.get(), env_, dbname_));
+  // The same with the plain handle first.
+  ASSERT_OK(db_->PrepareFileIngestion({group[0]}, &keep_handle));
+  ASSERT_OK(db_->PrepareFileIngestion({plain_arg}, &plain_handle));
+  handles.clear();
+  handles.push_back(std::move(plain_handle));
+  handles.push_back(std::move(keep_handle));
+  s = db_->CommitFileIngestionHandles(std::move(handles));
+  ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
+  ASSERT_EQ("old", GroupState(nullptr));
+  ASSERT_EQ("NOT_FOUND", Get(1, "p"));
+  ASSERT_NO_FATAL_FAILURE(AssertNoUnreferencedSst(db_.get(), env_, dbname_));
+
+  {
+    std::unique_ptr<FileIngestionHandle> aborted;
+    ASSERT_OK(db_->PrepareFileIngestion(group, &aborted));
+    ASSERT_OK(aborted->Abort());
+    ASSERT_EQ("old", GroupState(nullptr));
+    ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[0]));
+    ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[1]));
+  }
+
+  // One handle per column family, committed together.
+  std::unique_ptr<FileIngestionHandle> handle0;
+  std::unique_ptr<FileIngestionHandle> handle1;
+  ASSERT_OK(db_->PrepareFileIngestion({group[0]}, &handle0));
+  ASSERT_OK(db_->PrepareFileIngestion({group[1]}, &handle1));
+  ASSERT_OK(Put(1, "q", "q-before-commit"));
+  const Snapshot* between = db_->GetSnapshot();
+  std::vector<std::unique_ptr<FileIngestionHandle>> group_handles;
+  group_handles.push_back(std::move(handle0));
+  group_handles.push_back(std::move(handle1));
+  ASSERT_OK(db_->CommitFileIngestionHandles(std::move(group_handles)));
+  ASSERT_EQ("old", GroupState(s1_));
+  ASSERT_EQ("old", GroupState(between));
+  ASSERT_EQ("q-before-commit", Get(1, "q", between));
+  ASSERT_EQ("NOT_FOUND", Get(1, "q", s1_));
+  ASSERT_EQ("NOT_FOUND", Get(1, "q"));
+  ASSERT_EQ("new", GroupState(nullptr));
+  ASSERT_EQ(Cutoff(0), Cutoff(1));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[0]));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[1]));
+  db_->ReleaseSnapshot(between);
+  db_->ReleaseSnapshot(s1_);
+}
+
+// A group with a member column family that is empty before the call, and a
+// member that already keeps a replaced Version from an earlier replacement.
+// A snapshot before the first replacement, a snapshot between the two calls
+// and a read after the group each see one consistent state across all
+// members.
+TEST_F(ExternalSSTFileReplaceGroupTest, EmptyAndRepeatedMembers) {
+  Options options = CrashOptions();
+  DestroyAndReopen(options);
+  PrepareGroup(options);
+  CreateColumnFamilies({"empty"}, options);
+  ASSERT_EQ(3U, handles_.size());
+  // First replacement: "other" alone. s1 keeps its old state.
+  const std::string first = sst_files_dir_ + "first.sst";
+  DeleteIfExists(first);
+  ASSERT_OK(WriteSstFile(options, first, {{"w", "first-w"}}));
+  ASSERT_OK(ReplaceKeepHistory(dbfull(), handles_[1], first));
+  const Snapshot* between = db_->GetSnapshot();
+  // The group: default, "other" (already has an entry) and "empty".
+  const std::string fill = sst_files_dir_ + "fill.sst";
+  DeleteIfExists(fill);
+  ASSERT_OK(WriteSstFile(options, fill, {{"e", "new-e"}}));
+  std::vector<IngestExternalFileArg> args = GroupArgs();
+  args.emplace_back();
+  args.back().column_family = handles_[2];
+  args.back().external_files = {fill};
+  args.back().atomic_replace_range = {{nullptr, nullptr}};
+  ASSERT_OK(db_->IngestExternalFiles(args));
+  ASSERT_EQ(Cutoff(0), Cutoff(1));
+  ASSERT_EQ(Cutoff(0), Cutoff(2));
+  ASSERT_EQ(2U, NumReplacedVersions(dbfull(), handles_[1]));
+  ASSERT_EQ(1U, NumReplacedVersions(dbfull(), handles_[2]));
+
+  ASSERT_EQ("old", GroupState(s1_));
+  ASSERT_EQ("NOT_FOUND", Get(1, "w", s1_));
+  ASSERT_EQ("NOT_FOUND", Get(2, "e", s1_));
+  // Between the calls: default old, "other" after the first replacement,
+  // "empty" still empty.
+  ASSERT_EQ("old-a", Get(0, "a", between));
+  ASSERT_EQ("first-w", Get(1, "w", between));
+  ASSERT_EQ("NOT_FOUND", Get(1, "x", between));
+  ASSERT_EQ("NOT_FOUND", Get(2, "e", between));
+  // Latest: the group.
+  ASSERT_EQ("new", GroupState(nullptr));
+  ASSERT_EQ("NOT_FOUND", Get(1, "w"));
+  ASSERT_EQ("new-e", Get(2, "e"));
+  db_->ReleaseSnapshot(between);
+  db_->ReleaseSnapshot(s1_);
+  ASSERT_NO_FATAL_FAILURE(DropAfterRelease(dbfull()));
+  for (int cf = 0; cf < 3; ++cf) {
+    ASSERT_EQ(0U, NumReplacedVersions(dbfull(), handles_[cf]));
   }
 }
 

@@ -2678,9 +2678,622 @@ class NonBatchedOpsStressTest : public StressTest {
     return s;
   }
 
+  // Result of VerifyWholeCfReads(). kSkipped: a read returned a remote IO
+  // error that the run tolerates (see IsTolerableNonInjectedRemoteIOError()),
+  // so the rest of the check was skipped, as the other db_stress readers do.
+  enum class WholeCfCheck { kOk, kSkipped, kFailed };
+
+  // One sample key of a whole-CF replacement check: its position in the
+  // group, and its expected state before and after the replacement.
+  struct WholeCfSample {
+    size_t cf_pos = 0;
+    int64_t key = 0;
+    bool old_exists = false;
+    uint32_t old_value_base = 0;
+    bool new_exists = false;
+    uint32_t new_value_base = 0;
+  };
+
+  // Whole column family replacement that keeps the old data for older
+  // snapshots, once every --ingest_external_file_whole_cf_one_in ingestion
+  // operations.
+  //
+  // Background: IngestExternalFiles() with atomic_replace_range = {nullptr,
+  // nullptr} and snapshot_consistency = true in every arg replaces all SST
+  // files of each column family in the request as one atomic group. A
+  // snapshot taken before the call keeps reading the old data of every column
+  // family of the group. Newer snapshots and reads without a snapshot read
+  // the new data.
+  //
+  // Steps:
+  // 1. Pick one column family, or, half of the time when the DB has more than
+  //    one, a group of 2 to 4 column families. Lock every key of each, in
+  //    ascending column family order. MaybeClearOneColumnFamily() locks all
+  //    keys of one column family in ascending key order, and other operations
+  //    lock keys of one column family in ascending order, so these locks
+  //    cannot deadlock.
+  // 2. Take the snapshot `pre_snapshot` and pick some sample keys. No other
+  //    thread can write these keys now, so step 3 records their exact
+  //    expected state before and after the replacement.
+  // 3. Write the new data of each column family. Keys in a random window of
+  //    up to kWholeCfWindow keys get new values, but one in four of them is
+  //    left out, so the window also has keys that the replacement deletes.
+  //    Existing keys that do not allow overwrite keep their values. All other
+  //    keys are left out, so the replacement deletes them. The expected state
+  //    of every changed key is updated as pending.
+  // 4. Ingest, sometimes through PrepareFileIngestion() and
+  //    CommitFileIngestionHandles(). A whole-CF replacement fails with a
+  //    retryable error while a compaction of the column family runs, so the
+  //    call is retried, on both paths. A call that does not commit must leave
+  //    the old state, so reads without a snapshot are checked against it.
+  // 5. Check that `pre_snapshot` reads the old state of every sample key in
+  //    every column family of the group, in one MultiGet() over all of them,
+  //    in Get(), and in iterators from one NewIterators() call. Check that
+  //    reads without a snapshot read the new state. Snapshots from
+  //    TestAcquireSnapshot() that live across the replacement are checked
+  //    again when MaybeReleaseSnapshots() releases them.
+  void TestIngestWholeColumnFamilies(ThreadState* thread) {
+    // kWholeCfWindow (100000 keys) bounds the number of keys that get new
+    // values. Existing keys that do not allow overwrite keep their values and
+    // are written wherever they are. The crash test runs this mode only with
+    // max_key at most 100000, so there the window covers the whole key space.
+    // Both the expected state update and the key locks still cover every key
+    // of the column family, which is why the flag requires max_key <= 1000000.
+    constexpr int64_t kWholeCfWindow = 100000;
+    // Sample keys per column family: kWholeCfRandomSamples keys anywhere and
+    // kWholeCfWindowSamples keys in the window, where most values change. Up
+    // to 64 sample keys per column family, each read through MultiGet(), Get()
+    // and an iterator, keep a call cheap, while a read of the wrong side fails
+    // on the first sample whose value changed.
+    constexpr int kWholeCfRandomSamples = 32;
+    constexpr int kWholeCfWindowSamples = 32;
+    // We estimate that a compaction usually ends within a second, so 20 tries
+    // 50 ms apart wait up to about one second before the call is given up.
+    constexpr int kWholeCfMaxTries = 20;
+    constexpr uint64_t kWholeCfRetryWaitMicros = 50000;
+
+    SharedState* shared = thread->shared;
+    const int64_t max_key = shared->GetMaxKey();
+    if (max_key < 1) {
+      return;
+    }
+
+    // Step 1: pick and lock the column families.
+    const int num_cfs = FLAGS_column_families;
+    size_t group_size = 1;
+    if (num_cfs > 1 && thread->rand.OneIn(2)) {
+      group_size = 2 + thread->rand.Uniform(std::min(num_cfs, 4) - 1);
+    }
+    std::vector<int> cfs(num_cfs);
+    for (int i = 0; i < num_cfs; ++i) {
+      cfs[i] = i;
+    }
+    for (size_t i = 0; i < group_size; ++i) {
+      const size_t j = i + thread->rand.Uniform(static_cast<int>(num_cfs - i));
+      std::swap(cfs[i], cfs[j]);
+    }
+    cfs.resize(group_size);
+    std::sort(cfs.begin(), cfs.end());
+    std::vector<std::vector<std::unique_ptr<MutexLock>>> cf_locks;
+    cf_locks.reserve(group_size);
+    for (int cf : cfs) {
+      cf_locks.push_back(shared->GetLocksForKeyRange(cf, 0, max_key));
+    }
+    std::vector<ColumnFamilyHandle*> handles;
+    handles.reserve(group_size);
+    for (int cf : cfs) {
+      handles.push_back(column_families_[cf]);
+    }
+
+    // Step 2: take the snapshot and pick the sample keys.
+    const Snapshot* pre_snapshot = db_->GetSnapshot();
+    const int64_t window_width = std::min(max_key, kWholeCfWindow);
+    const int64_t window_begin =
+        max_key == window_width
+            ? 0
+            : static_cast<int64_t>(
+                  thread->rand.Next() %
+                  static_cast<uint64_t>(max_key - window_width + 1));
+    const int64_t window_end = window_begin + window_width;
+    std::vector<WholeCfSample> samples;
+    for (size_t pos = 0; pos < group_size; ++pos) {
+      std::set<int64_t> keys;
+      for (int i = 0; i < kWholeCfRandomSamples; ++i) {
+        keys.insert(static_cast<int64_t>(thread->rand.Next() %
+                                         static_cast<uint64_t>(max_key)));
+      }
+      for (int i = 0; i < kWholeCfWindowSamples; ++i) {
+        keys.insert(window_begin +
+                    static_cast<int64_t>(thread->rand.Next() %
+                                         static_cast<uint64_t>(window_width)));
+      }
+      for (int64_t key : keys) {
+        WholeCfSample sample;
+        sample.cf_pos = pos;
+        sample.key = key;
+        samples.push_back(sample);
+      }
+    }
+
+    // Step 3: write the new files and update the expected state.
+    std::vector<PendingExpectedValue> pending_expected_values;
+    std::vector<std::vector<std::string>> files_per_cf(group_size);
+    std::vector<std::unique_ptr<SstFileWriter>> writers;
+    size_t keys_written = 0;
+    size_t keys_deleted = 0;
+    bool skip = false;
+    Status s;
+    size_t next_sample = 0;
+    for (size_t pos = 0; s.ok() && !skip && pos < group_size; ++pos) {
+      const int cf = cfs[pos];
+      const size_t file_count = 1 + thread->rand.Uniform(3);
+      // With two or three files, round robin makes the files overlap each
+      // other, so they get sequence numbers above the one that the call
+      // reserves for the replacement. Otherwise each file holds one part of
+      // the key space.
+      const bool round_robin = thread->rand.OneIn(2);
+      writers.clear();
+      writers.resize(file_count);
+      size_t entries = 0;
+      for (int64_t key = 0; s.ok() && key < max_key; ++key) {
+        const ExpectedValue current = shared->Get(cf, key);
+        if (current.PendingWrite() || current.PendingDelete()) {
+          // Left by a crash of an earlier run; the DB may hold either value.
+          skip = true;
+          break;
+        }
+        bool new_exists = current.Exists();
+        uint32_t new_value_base = current.GetValueBase();
+        bool write = false;
+        if (!shared->AllowsOverwrite(key)) {
+          write = new_exists;
+        } else if (key >= window_begin && key < window_end &&
+                   !thread->rand.OneIn(4)) {
+          PendingExpectedValue pending = shared->PreparePut(cf, key);
+          new_exists = true;
+          new_value_base = pending.GetFinalValueBase();
+          pending_expected_values.push_back(pending);
+          write = true;
+        } else {
+          if (new_exists) {
+            pending_expected_values.push_back(shared->PrepareDelete(cf, key));
+            ++keys_deleted;
+          }
+          new_exists = false;
+        }
+        while (next_sample < samples.size() &&
+               samples[next_sample].cf_pos == pos &&
+               samples[next_sample].key == key) {
+          WholeCfSample& sample = samples[next_sample];
+          sample.old_exists = current.Exists();
+          sample.old_value_base = current.GetValueBase();
+          sample.new_exists = new_exists;
+          sample.new_value_base = new_value_base;
+          ++next_sample;
+        }
+        if (!write) {
+          continue;
+        }
+        const size_t file_idx = round_robin
+                                    ? entries % file_count
+                                    : static_cast<size_t>(key) * file_count /
+                                          static_cast<size_t>(max_key);
+        if (writers[file_idx] == nullptr) {
+          const std::string filename =
+              GetDbPath() + "/." + std::to_string(thread->tid) + "_wholecf_" +
+              std::to_string(pos) + "_" + std::to_string(file_idx) + ".sst";
+          const Status exists = raw_env->FileExists(filename);
+          if (exists.ok()) {
+            // Left by a run that stopped before the end of a call, or by a
+            // failed delete at the end of a call. If an earlier call with
+            // move_files committed and its delete of this name failed, or a
+            // crash came first, this name is still a hard link to a live SST
+            // of the DB. SstFileWriter::Open() truncates an existing file, so
+            // delete the name first. If the delete fails, the call stops, and
+            // the run fails unless IsErrorInjectedAndRetryable() accepts the
+            // error. raw_env does not inject errors, so only a tolerated remote
+            // IO error (--tolerate_non_injected_io_errors_for_remote_dbs) is
+            // accepted.
+            s = raw_env->DeleteFile(filename);
+            if (!s.ok()) {
+              break;
+            }
+          } else if (!exists.IsNotFound()) {
+            // The name can exist, so it is not opened. The call stops as for
+            // a failed delete.
+            s = exists;
+            break;
+          }
+          writers[file_idx].reset(
+              new SstFileWriter(EnvOptions(options_), options_));
+          s = writers[file_idx]->Open(filename);
+          if (!s.ok()) {
+            break;
+          }
+          files_per_cf[pos].push_back(filename);
+        }
+        char value[100];
+        const size_t value_len =
+            GenerateValue(new_value_base, value, sizeof(value));
+        const Slice v(value, value_len);
+        const std::string key_str = Key(key);
+        if (FLAGS_use_put_entity_one_in > 0 &&
+            (new_value_base % FLAGS_use_put_entity_one_in) == 0) {
+          s = writers[file_idx]->PutEntity(
+              key_str, GenerateWideColumns(new_value_base, v));
+        } else {
+          s = writers[file_idx]->Put(key_str, v);
+        }
+        ++entries;
+        ++keys_written;
+      }
+      if (s.ok() && !skip && entries == 0) {
+        // No key of this column family is written (every key would be
+        // deleted), so there is no file to ingest.
+        skip = true;
+      }
+      for (size_t i = 0; s.ok() && !skip && i < writers.size(); ++i) {
+        if (writers[i] != nullptr) {
+          s = writers[i]->Finish();
+        }
+      }
+    }
+    writers.clear();
+    assert(skip || !s.ok() || next_sample == samples.size());
+
+    if (s.ok() && !skip) {
+      // The same check before the replacement. A mismatch here still fails the
+      // run, but this call did not cause it: it can come from an earlier
+      // replacement or from other code.
+      ScopedReadErrorInjectionOff read_errors_off(db_fault_injection_fs_.get());
+      if (VerifyWholeCfReads(thread, pre_snapshot, cfs, handles, samples,
+                             /*expect_old=*/true,
+                             "before replacement") != WholeCfCheck::kOk) {
+        skip = true;
+      }
+    }
+
+    if (s.ok() && skip) {
+      thread->stats.AddWholeCfSkipped();
+    }
+
+    // Step 4: ingest.
+    bool committed = false;
+    bool dropped_without_commit = false;
+    bool retryable = false;
+    int tries = 0;
+    std::ostringstream ingest_options_oss;
+    if (s.ok() && !skip) {
+      IngestExternalFileOptions ingest_options;
+      ingest_options.move_files = thread->rand.OneInOpt(2);
+      ingest_options.verify_checksums_before_ingest = thread->rand.OneInOpt(2);
+      ingest_options.fill_cache = thread->rand.OneInOpt(4);
+      ingest_options.file_opening_threads = 1 + thread->rand.Uniform(4);
+      ingest_options.snapshot_consistency = true;
+      ingest_options.allow_global_seqno = true;
+      std::vector<IngestExternalFileArg> args(group_size);
+      for (size_t pos = 0; pos < group_size; ++pos) {
+        args[pos].column_family = handles[pos];
+        args[pos].external_files = files_per_cf[pos];
+        args[pos].options = ingest_options;
+        args[pos].atomic_replace_range.emplace();
+      }
+      const bool use_prepare_commit = thread->rand.OneInOpt(
+          FLAGS_ingest_external_file_prepare_commit_one_in);
+      ingest_options_oss << "num_cfs: " << group_size
+                         << ", move_files: " << ingest_options.move_files
+                         << ", verify_checksums_before_ingest: "
+                         << ingest_options.verify_checksums_before_ingest
+                         << ", use_prepare_commit: " << use_prepare_commit;
+      // A retry reuses the same files. A failed call deletes only its own
+      // links or copies of them; RocksDB deletes the files themselves only
+      // after a successful call with move_files.
+      for (tries = 1;; ++tries) {
+        if (use_prepare_commit) {
+          std::unique_ptr<FileIngestionHandle> handle;
+          s = db_->PrepareFileIngestion(args, &handle);
+          if (s.ok()) {
+            if (thread->rand.OneIn(4)) {
+              // Cancel instead of committing, through Abort() or the
+              // destructor.
+              if (thread->rand.OneIn(2)) {
+                s = handle->Abort();
+              }
+              handle.reset();
+              dropped_without_commit = true;
+            } else {
+              std::vector<std::unique_ptr<FileIngestionHandle>> handle_vec;
+              handle_vec.push_back(std::move(handle));
+              s = db_->CommitFileIngestionHandles(std::move(handle_vec));
+            }
+          }
+        } else {
+          s = db_->IngestExternalFiles(args);
+        }
+        retryable =
+            !s.ok() && !dropped_without_commit && IsRetryableWholeCfError(s);
+        if (!retryable || tries >= kWholeCfMaxTries) {
+          break;
+        }
+        clock_->SleepForMicroseconds(kWholeCfRetryWaitMicros);
+      }
+      committed = s.ok() && !dropped_without_commit;
+    }
+
+    // Step 5: check the reads. A call that did not commit must leave the old
+    // state in every column family of the group.
+    WholeCfCheck check = WholeCfCheck::kOk;
+    if (committed) {
+      ScopedReadErrorInjectionOff read_errors_off(db_fault_injection_fs_.get());
+      check = VerifyWholeCfReads(thread, pre_snapshot, cfs, handles, samples,
+                                 /*expect_old=*/true, "pre_snapshot");
+      // A skipped pre_snapshot check does not skip the latest check.
+      if (check != WholeCfCheck::kFailed) {
+        const WholeCfCheck latest =
+            VerifyWholeCfReads(thread, nullptr, cfs, handles, samples,
+                               /*expect_old=*/false, "latest");
+        if (latest != WholeCfCheck::kOk) {
+          check = latest;
+        }
+      }
+    } else if (tries > 0) {
+      ScopedReadErrorInjectionOff read_errors_off(db_fault_injection_fs_.get());
+      check = VerifyWholeCfReads(thread, nullptr, cfs, handles, samples,
+                                 /*expect_old=*/true, "after failed call");
+      // This line shows in the output that the read-back ran, and whether it
+      // completed.
+      fprintf(
+          stdout,
+          "[whole-cf] thread %u %s the old state after a call that did not "
+          "commit (try %d): %s\n",
+          thread->tid,
+          check == WholeCfCheck::kOk        ? "checked"
+          : check == WholeCfCheck::kSkipped ? "skipped part of the check of"
+                                            : "found a mismatch in",
+          tries,
+          dropped_without_commit ? "aborted or dropped" : s.ToString().c_str());
+    }
+    if (check == WholeCfCheck::kFailed) {
+      fprintf(stderr,
+              "whole-CF replacement check failed under options: %s, "
+              "window [%" PRIi64 ", %" PRIi64 ")\n",
+              ingest_options_oss.str().c_str(), window_begin, window_end);
+    }
+
+    if (committed) {
+      for (PendingExpectedValue& pending : pending_expected_values) {
+        pending.Commit();
+      }
+      thread->stats.AddWholeCfReplacement(group_size);
+      for (int cf : cfs) {
+        // Every snapshot at or below this one was taken before the
+        // replacement, see `whole_cf_before_seq_`.
+        std::atomic<uint64_t>& before_seq = whole_cf_before_seq_[cf];
+        uint64_t seen = before_seq.load(std::memory_order_relaxed);
+        while (seen < pre_snapshot->GetSequenceNumber() &&
+               !before_seq.compare_exchange_weak(
+                   seen, pre_snapshot->GetSequenceNumber(),
+                   std::memory_order_relaxed)) {
+        }
+      }
+      std::ostringstream cf_list;
+      for (size_t pos = 0; pos < group_size; ++pos) {
+        cf_list << (pos == 0 ? "" : ",") << cfs[pos];
+      }
+      // After a failed check the run fails anyway, so print no success line.
+      if (check != WholeCfCheck::kFailed) {
+        const std::string checked =
+            check == WholeCfCheck::kOk
+                ? std::to_string(samples.size()) + " samples checked"
+                : std::string("check skipped after a remote IO error");
+        fprintf(stdout,
+                "[whole-cf] thread %u replaced cf {%s} in one call (try %d): "
+                "%zu keys written, %zu keys deleted, %s, pre_snapshot seq "
+                "%" PRIu64 "\n",
+                thread->tid, cf_list.str().c_str(), tries, keys_written,
+                keys_deleted, checked.c_str(),
+                pre_snapshot->GetSequenceNumber());
+      }
+    } else {
+      for (PendingExpectedValue& pending : pending_expected_values) {
+        pending.Rollback();
+      }
+      if (!s.ok() && retryable) {
+        thread->stats.AddWholeCfGaveUp();
+        fprintf(stdout, "[whole-cf] thread %u gave up after %d tries: %s\n",
+                thread->tid, tries, s.ToString().c_str());
+      } else if (!s.ok() && !IsErrorInjectedAndRetryable(s)) {
+        fprintf(stderr, "whole-CF replacement error: %s under options: %s\n",
+                s.ToString().c_str(), ingest_options_oss.str().c_str());
+        thread->shared->SafeTerminate();
+      }
+    }
+
+    // Delete the external files of this call. Each file can hold a whole
+    // column family. RocksDB keeps them after a successful call without
+    // move_files, and a failed or skipped call keeps them too.
+    for (const std::vector<std::string>& files : files_per_cf) {
+      for (const std::string& filename : files) {
+        Status delete_status = raw_env->FileExists(filename);
+        if (delete_status.ok()) {
+          delete_status = raw_env->DeleteFile(filename);
+        } else if (delete_status.IsNotFound()) {
+          delete_status = Status::OK();
+        }
+        if (!delete_status.ok()) {
+          // Not fatal: the next call of this thread with the same file name
+          // checks it again and deletes it first. Printed to stdout, because
+          // db_crashtest.py fails a run with any stderr output.
+          fprintf(stdout, "[whole-cf] could not delete %s: %s\n",
+                  filename.c_str(), delete_status.ToString().c_str());
+        }
+      }
+    }
+
+    db_->ReleaseSnapshot(pre_snapshot);
+    // `cf_locks` unlocks the keys when it goes out of scope.
+  }
+
+  static bool IsRetryableWholeCfError(const Status& status) {
+    // TryAgain: treated as retryable, as in IsRetryableAtomicReplaceError().
+    // InvalidArgument: a compaction holds the column family or one of its
+    // files. A whole-CF job returns "Atomic replace range (full) overlaps with
+    // pending compaction" while a compaction of the column family runs, and
+    // "Atomic replace range overlaps with pending compaction" when one of its
+    // files is already marked as being compacted. So the match is looser than
+    // in IsRetryableAtomicReplaceError().
+    return status.IsTryAgain() ||
+           (status.IsInvalidArgument() &&
+            status.ToString().find("overlaps with pending compaction") !=
+                std::string::npos);
+  }
+
+  // Reads every sample key at `snapshot` (nullptr: no snapshot) through
+  // MultiGet() over all column families of the group, Get(), and iterators
+  // from NewIterators(), and compares with the old or new expected state.
+  // Returns kFailed after VerificationAbort() on the first mismatch or read
+  // error, and kSkipped after a tolerated remote IO error.
+  WholeCfCheck VerifyWholeCfReads(
+      ThreadState* thread, const Snapshot* snapshot,
+      const std::vector<int>& cfs,
+      const std::vector<ColumnFamilyHandle*>& handles,
+      const std::vector<WholeCfSample>& samples, bool expect_old,
+      const char* label) {
+    SharedState* shared = thread->shared;
+    ReadOptions ropt;
+    ropt.snapshot = snapshot;
+    ropt.total_order_seek = true;
+    const size_t n = samples.size();
+
+    // Compares one read with the expected state. `found` and `value` are the
+    // read result; `path` names the read API.
+    auto check = [&](const WholeCfSample& sample, bool found,
+                     const Slice& value, const char* path) {
+      const bool exp_exists =
+          expect_old ? sample.old_exists : sample.new_exists;
+      const uint32_t exp_base =
+          expect_old ? sample.old_value_base : sample.new_value_base;
+      // Compares the whole value with the generated value, as
+      // VerifyOrSyncValue() does.
+      char exp_value[kValueMaxLen];
+      const size_t exp_size =
+          exp_exists ? GenerateValue(exp_base, exp_value, sizeof(exp_value))
+                     : 0;
+      if (found == exp_exists &&
+          (!found || value == Slice(exp_value, exp_size))) {
+        return true;
+      }
+      std::ostringstream oss;
+      oss << "whole-CF " << label << " " << path << " mismatch in cf "
+          << cfs[sample.cf_pos] << ": expected "
+          << (exp_exists ? "value base " + std::to_string(exp_base)
+                         : std::string("not found"))
+          << ", got "
+          << (!found ? std::string("not found")
+              : value.size() < sizeof(uint32_t)
+                  ? "a value of " + std::to_string(value.size()) + " bytes"
+                  : "value base " + std::to_string(GetValueBase(value)) + " (" +
+                        std::to_string(value.size()) + " bytes)")
+          << " (old: "
+          << (sample.old_exists ? std::to_string(sample.old_value_base)
+                                : std::string("not found"))
+          << ", new: "
+          << (sample.new_exists ? std::to_string(sample.new_value_base)
+                                : std::string("not found"))
+          << ")";
+      VerificationAbort(shared, oss.str(), cfs[sample.cf_pos], sample.key);
+      return false;
+    };
+
+    // Handles a read error: a tolerated remote IO error skips the rest of the
+    // check, and any other error fails it. `sample` is nullptr for an error
+    // that belongs to no key.
+    auto read_error = [&](const Status& error, const char* path,
+                          const WholeCfSample* sample) {
+      if (IsTolerableNonInjectedRemoteIOError(error)) {
+        fprintf(stdout,
+                "[whole-cf] thread %u skipped the %s check after a remote IO "
+                "error in %s: %s\n",
+                thread->tid, label, path, error.ToString().c_str());
+        return WholeCfCheck::kSkipped;
+      }
+      const std::string msg = std::string("whole-CF ") + label + " " + path +
+                              " error: " + error.ToString();
+      if (sample == nullptr) {
+        VerificationAbort(shared, msg);
+      } else {
+        VerificationAbort(shared, msg, cfs[sample->cf_pos], sample->key);
+      }
+      return WholeCfCheck::kFailed;
+    };
+
+    // MultiGet over all column families of the group in one call.
+    std::vector<std::string> key_strs(n);
+    std::vector<Slice> key_slices(n);
+    std::vector<ColumnFamilyHandle*> key_cfs(n);
+    for (size_t i = 0; i < n; ++i) {
+      key_strs[i] = Key(samples[i].key);
+      key_slices[i] = key_strs[i];
+      key_cfs[i] = handles[samples[i].cf_pos];
+    }
+    std::vector<PinnableSlice> values(n);
+    std::vector<Status> statuses(n);
+    db_->MultiGet(ropt, n, key_cfs.data(), key_slices.data(), values.data(),
+                  statuses.data());
+    for (size_t i = 0; i < n; ++i) {
+      if (!statuses[i].ok() && !statuses[i].IsNotFound()) {
+        return read_error(statuses[i], "MultiGet", &samples[i]);
+      }
+      if (!check(samples[i], statuses[i].ok(), values[i], "MultiGet")) {
+        return WholeCfCheck::kFailed;
+      }
+    }
+
+    // Get, one key at a time.
+    for (size_t i = 0; i < n; ++i) {
+      PinnableSlice value;
+      Status s = db_->Get(ropt, key_cfs[i], key_slices[i], &value);
+      if (!s.ok() && !s.IsNotFound()) {
+        return read_error(s, "Get", &samples[i]);
+      }
+      if (!check(samples[i], s.ok(), value, "Get")) {
+        return WholeCfCheck::kFailed;
+      }
+    }
+
+    // Iterators over all column families from one NewIterators() call.
+    std::vector<Iterator*> raw_iters;
+    Status s = db_->NewIterators(ropt, handles, &raw_iters);
+    if (!s.ok()) {
+      return read_error(s, "NewIterators", nullptr);
+    }
+    std::vector<std::unique_ptr<Iterator>> iters;
+    iters.reserve(raw_iters.size());
+    for (Iterator* iter : raw_iters) {
+      iters.emplace_back(iter);
+    }
+    for (size_t i = 0; i < n; ++i) {
+      Iterator* iter = iters[samples[i].cf_pos].get();
+      iter->Seek(key_slices[i]);
+      if (!iter->status().ok()) {
+        return read_error(iter->status(), "iterator", &samples[i]);
+      }
+      const bool found = iter->Valid() && iter->key() == key_slices[i];
+      if (!check(samples[i], found, found ? iter->value() : Slice(),
+                 "Iterator")) {
+        return WholeCfCheck::kFailed;
+      }
+    }
+    return WholeCfCheck::kOk;
+  }
+
   void TestIngestExternalFile(ThreadState* thread,
                               const std::vector<int>& rand_column_families,
                               const std::vector<int64_t>& rand_keys) override {
+    if (thread->rand.OneInOpt(FLAGS_ingest_external_file_whole_cf_one_in)) {
+      TestIngestWholeColumnFamilies(thread);
+      return;
+    }
     // When true, we create two sst files, the first one with regular puts for
     // a continuous range of keys, the second one with a standalone range
     // deletion for all the keys. This is to exercise the standalone range
