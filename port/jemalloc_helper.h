@@ -21,7 +21,6 @@
 #ifdef ROCKSDB_JEMALLOC
 #ifdef __FreeBSD__
 #include <malloc_np.h>
-#define JEMALLOC_USABLE_SIZE_CONST const
 #else
 #define JEMALLOC_MANGLE
 #include <jemalloc/jemalloc.h>
@@ -31,10 +30,11 @@
 #define JEMALLOC_CXX_THROW
 #endif
 
-#if defined(OS_WIN) && defined(_MSC_VER)
+#if (defined(OS_WIN) && defined(_MSC_VER)) || defined(__FreeBSD__)
 
-// MSVC does not have weak symbol support. As long as ROCKSDB_JEMALLOC is
-// defined, Jemalloc memory allocator is used.
+// MSVC does not have weak symbol support. FreeBSD's libc malloc is jemalloc,
+// and malloc_np.h already declares the non-standard APIs below. In both cases,
+// as long as ROCKSDB_JEMALLOC is defined, Jemalloc memory allocator is used.
 static inline bool HasJemalloc() { return true; }
 
 #else
