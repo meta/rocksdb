@@ -1,0 +1,1 @@
+Fixed a bug where `DB::CreateColumnFamilyWithImport()` could return an error but leave the new column family behind, when writing the OPTIONS file failed after the column family was created. The column family is now dropped, so it is not present on error return and the import can be retried under the same name.
