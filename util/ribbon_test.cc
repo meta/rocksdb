@@ -967,6 +967,57 @@ TYPED_TEST(RibbonTypeParamTest, Extremes) {
   ASSERT_EQ(isoln2.ExpectedFpRate(), 1.0);
 }
 
+// Checks that the configuration for large numbers of slots is monotonic,
+// consistent between GetNumToAdd and GetNumSlots, and matches the overhead
+// derived from the Markov chain model at 2^30 slots.
+template <ConstructionFailureChance kCfc, uint64_t kCoeffBits, bool kUseSmash>
+void CheckLargeRibbonConfig(double expected_overhead_at_2_30) {
+  using H = ROCKSDB_NAMESPACE::ribbon::BandingConfigHelper1<
+      kCfc, kCoeffBits, kUseSmash, /*kHomogeneous*/ false>;
+  const double max_step = kCoeffBits == 128 ? 0.005 : 0.010;
+  const double min_step = kCoeffBits == 128 ? 0.002 : 0.006;
+  double prev = 1.0 * (uint32_t{1} << 17) / H::GetNumToAdd(uint32_t{1} << 17);
+  for (uint32_t k = 18; k < 32; ++k) {
+    uint32_t num_slots = uint32_t{1} << k;
+    uint32_t num_to_add = H::GetNumToAdd(num_slots);
+    double factor = 1.0 * num_slots / num_to_add;
+    EXPECT_GT(factor - prev, min_step) << "k=" << k;
+    EXPECT_LT(factor - prev, max_step) << "k=" << k;
+    prev = factor;
+
+    uint32_t mid_slots = num_slots + num_slots / 2;
+    double mid_factor = 1.0 * mid_slots / H::GetNumToAdd(mid_slots);
+    EXPECT_GT(mid_factor, factor) << "k=" << k;
+    EXPECT_LT(mid_factor - factor, max_step) << "k=" << k;
+
+    if (k < 31) {
+      EXPECT_NEAR(1.0 * H::GetNumSlots(num_to_add), 1.0 * num_slots, 2.0)
+          << "k=" << k;
+    }
+  }
+  uint32_t big = uint32_t{1} << 30;
+  EXPECT_NEAR(1.0 * big / H::GetNumToAdd(big) - 1.0, expected_overhead_at_2_30,
+              1e-5);
+}
+
+template <ConstructionFailureChance kCfc, uint64_t kCoeffBits>
+void CheckLargeRibbonConfigs(double expected_overhead_at_2_30) {
+  CheckLargeRibbonConfig<kCfc, kCoeffBits, false>(expected_overhead_at_2_30);
+  CheckLargeRibbonConfig<kCfc, kCoeffBits, true>(expected_overhead_at_2_30);
+}
+
+TEST(RibbonTest, LargeConfig) {
+  using ROCKSDB_NAMESPACE::ribbon::kOneIn1000;
+  using ROCKSDB_NAMESPACE::ribbon::kOneIn2;
+  using ROCKSDB_NAMESPACE::ribbon::kOneIn20;
+  CheckLargeRibbonConfigs<kOneIn2, 128U>(0.069319);
+  CheckLargeRibbonConfigs<kOneIn20, 128U>(0.082349);
+  CheckLargeRibbonConfigs<kOneIn1000, 128U>(0.102033);
+  CheckLargeRibbonConfigs<kOneIn2, 64U>(0.167357);
+  CheckLargeRibbonConfigs<kOneIn20, 64U>(0.197807);
+  CheckLargeRibbonConfigs<kOneIn1000, 64U>(0.245395);
+}
+
 TEST(RibbonTest, AllowZeroStarts) {
   IMPORT_RIBBON_TYPES_AND_SETTINGS(TypesAndSettings_AllowZeroStarts);
   IMPORT_RIBBON_IMPL_TYPES(TypesAndSettings_AllowZeroStarts);

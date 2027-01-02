@@ -7,6 +7,16 @@
 
 namespace ROCKSDB_NAMESPACE::ribbon::detail {
 
+// Overhead factors (slots over number to add) for powers of two from 2^18
+// to 2^32 slots, beyond the measured kKnownToAddByPow2 tables. These are
+// derived from a Markov chain over the number of pending rows during
+// banding, which is too expensive to evaluate at run time. The effect of
+// kUseSmash is negligible at these sizes, so both settings share one table.
+template <ConstructionFailureChance kCfc, uint64_t kCoeffBits>
+struct BandingConfigLargeData {
+  static const std::array<double, 15> kFactorByPow2;
+};
+
 // Each instantiation of this struct is sufficiently unique for configuration
 // purposes, and is only instantiated for settings where we support the
 // configuration API. An application might only reference one instantiation,
@@ -24,22 +34,6 @@ struct BandingConfigHelperData {
   // that more accurate.)
   static const std::array<double, kKnownSize> kKnownToAddByPow2;
 
-  // For sufficiently large number of slots, doubling the number of
-  // slots will increase the expected overhead (slots over number added)
-  // by approximately this constant.
-  // (This is roughly constant regardless of ConstructionFailureChance and
-  // smash setting.)
-  // (Would be a constant if we had partial template specialization for
-  // static const members.)
-  static inline double GetFactorPerPow2() {
-    if (kCoeffBits == 128U) {
-      return 0.0038;
-    } else {
-      assert(kCoeffBits == 64U);
-      return 0.0083;
-    }
-  }
-
   // Overhead factor for 2^(kKnownSize-1) slots
   // (Would be a constant if we had partial template specialization for
   // static const members.)
@@ -48,17 +42,24 @@ struct BandingConfigHelperData {
            kKnownToAddByPow2[kKnownSize - 1];
   }
 
-  // GetFinalKnownFactor() - (kKnownSize-1) * GetFactorPerPow2()
-  // (Would be a constant if we had partial template specialization for
-  // static const members.)
-  static inline double GetBaseFactor() {
-    return GetFinalKnownFactor() - (kKnownSize - 1) * GetFactorPerPow2();
+  // Overhead factor (slots over number to add) for a power of two number
+  // of slots at least 2^(kKnownSize-1)
+  static inline double GetFactorForPow2(uint32_t log2_num_slots) {
+    assert(log2_num_slots >= kKnownSize - 1 && log2_num_slots <= 32);
+    if (log2_num_slots < kKnownSize) {
+      return GetFinalKnownFactor();
+    }
+    using Large = BandingConfigLargeData<kCfc, kCoeffBits>;
+    return Large::kFactorByPow2[log2_num_slots - kKnownSize];
   }
 
   // Get overhead factor (slots over number to add) for sufficiently large
   // number of slots (by log base 2)
   static inline double GetFactorForLarge(double log2_num_slots) {
-    return GetBaseFactor() + log2_num_slots * GetFactorPerPow2();
+    uint32_t floor_log2 = static_cast<uint32_t>(log2_num_slots);
+    double lower = GetFactorForPow2(floor_log2);
+    double upper = GetFactorForPow2(floor_log2 + 1);
+    return lower + (log2_num_slots - floor_log2) * (upper - lower);
   }
 
   // For a given power of two number of slots (specified by whole number
@@ -70,7 +71,7 @@ struct BandingConfigHelperData {
       return kKnownToAddByPow2[log2_num_slots];
     } else {
       return 1.0 * (uint64_t{1} << log2_num_slots) /
-             GetFactorForLarge(1.0 * log2_num_slots);
+             GetFactorForPow2(log2_num_slots);
     }
   }
 };
@@ -352,6 +353,51 @@ const std::array<double, 18>
             57838.8,
             114932,
         }};
+
+// Overhead factors for 2^18 through 2^32 slots, computed offline from a
+// (kCoeffBits + 1)-state Markov chain model of Ribbon construction with
+// 8 result bits and kUseSmash == false.
+template <>
+const std::array<double, 15>
+    BandingConfigLargeData<kOneIn2, 128U>::kFactorByPow2{
+        {1.0257002, 1.0295980, 1.0334335, 1.0372024, 1.0409103, 1.0445662,
+         1.0481788, 1.0517564, 1.0553056, 1.0588321, 1.0623407, 1.0658352,
+         1.0693189, 1.0727943, 1.0762638}};
+
+template <>
+const std::array<double, 15>
+    BandingConfigLargeData<kOneIn2, 64U>::kFactorByPow2{
+        {1.0715774, 1.0797517, 1.0878396, 1.0958590, 1.1038282, 1.1117640,
+         1.1196807, 1.1275908, 1.1355047, 1.1434310, 1.1513775, 1.1593507,
+         1.1673566, 1.1754004, 1.1834871}};
+
+template <>
+const std::array<double, 15>
+    BandingConfigLargeData<kOneIn20, 128U>::kFactorByPow2{
+        {1.0400757, 1.0437082, 1.0473148, 1.0508932, 1.0544456, 1.0579757,
+         1.0614877, 1.0649850, 1.0684709, 1.0719481, 1.0754188, 1.0788851,
+         1.0823487, 1.0858111, 1.0892736}};
+
+template <>
+const std::array<double, 15>
+    BandingConfigLargeData<kOneIn20, 64U>::kFactorByPow2{
+        {1.1019144, 1.1098431, 1.1177572, 1.1256653, 1.1335762, 1.1414983,
+         1.1494390, 1.1574051, 1.1654025, 1.1734366, 1.1815123, 1.1896344,
+         1.1978071, 1.2060347, 1.2143215}};
+
+template <>
+const std::array<double, 15>
+    BandingConfigLargeData<kOneIn1000, 128U>::kFactorByPow2{
+        {1.0604020, 1.0638836, 1.0673638, 1.0708394, 1.0743101, 1.0777768,
+         1.0812408, 1.0847032, 1.0881655, 1.0916286, 1.0950935, 1.0985615,
+         1.1020331, 1.1055091, 1.1089898}};
+
+template <>
+const std::array<double, 15>
+    BandingConfigLargeData<kOneIn1000, 64U>::kFactorByPow2{
+        {1.1469055, 1.1548566, 1.1628409, 1.1708617, 1.1789232, 1.1870298,
+         1.1951858, 1.2033954, 1.2116628, 1.2199921, 1.2283875, 1.2368539,
+         1.2453951, 1.2540168, 1.2627240}};
 
 // We hide these implementation details from the .h file with explicit
 // instantiations below these partial specializations.
