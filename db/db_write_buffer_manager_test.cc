@@ -2850,6 +2850,71 @@ TEST_F(DBWriteBufferManagerTest, ReadOnlyRecoveryWithEnforceWBMDoesNotAssert) {
   }
 }
 
+// Regression test for https://github.com/meta/rocksdb/issues/15999.
+// Two DBs share a WriteBufferManager with allow_stall=true and the default
+// flush policy. The other DB writes one batch that takes memory over the
+// limit and then receives no writes. The next write to db_ stalls, and only a
+// flush of the idle DB can free enough memory to end the stall.
+TEST_F(DBWriteBufferManagerTest, StallEndsWhenIdlePeerDBHoldsMemory) {
+  constexpr size_t kWbmLimit = 1 << 20;  // 1MB
+  auto wbm = std::make_shared<WriteBufferManager>(
+      kWbmLimit, nullptr /* cache */, true /* allow_stall */);
+
+  Options options = CurrentOptions();
+  options.write_buffer_manager = wbm;
+  options.write_buffer_size = 256 << 10;  // 256KB
+  DestroyAndReopen(options);
+
+  // The other DB's own limit is high, so only the shared manager can make it
+  // flush.
+  Options other_options = options;
+  other_options.write_buffer_size = 8 << 20;  // 8MB
+  std::string other_dbname = test::PerThreadDBPath("wbm_idle_peer");
+  ASSERT_OK(DestroyDB(other_dbname, other_options));
+  std::unique_ptr<DB> other_db;
+  ASSERT_OK(DB::Open(other_options, other_dbname, &other_db));
+
+  const std::string value(100, 'v');
+  for (int i = 0; i < 100; i++) {
+    ASSERT_OK(Put(Key(i), value));
+  }
+  ASSERT_LT(wbm->memory_usage(), kWbmLimit);
+
+  // The limit is checked before a write, not during it, so this batch is
+  // accepted and leaves usage above the limit. The other DB then goes idle.
+  WriteBatch batch;
+  for (int i = 0; i < 12000; i++) {
+    ASSERT_OK(batch.Put(Key(i), value));
+  }
+  ASSERT_OK(other_db->Write(WriteOptions(), &batch));
+  ASSERT_GT(wbm->memory_usage(), kWbmLimit);
+
+  std::atomic<bool> done{false};
+  port::Thread writer([&] {
+    ASSERT_OK(Put(Key(100), value));
+    done.store(true);
+  });
+
+  const uint64_t deadline = env_->NowMicros() + 10 * 1000 * 1000;  // 10s
+  while (!done.load() && env_->NowMicros() < deadline) {
+    env_->SleepForMicroseconds(10 * 1000);
+  }
+  EXPECT_TRUE(done.load())
+      << "write to db_ still stalled; memory usage " << wbm->memory_usage()
+      << " of " << kWbmLimit;
+
+  // If the write is stuck, flush the idle DB by hand so the writer thread
+  // can return and the test can clean up instead of hanging.
+  if (!done.load()) {
+    ASSERT_OK(other_db->Flush(FlushOptions()));
+  }
+  writer.join();
+
+  ASSERT_OK(other_db->Close());
+  other_db.reset();
+  ASSERT_OK(DestroyDB(other_dbname, other_options));
+}
+
 INSTANTIATE_TEST_CASE_P(DBWriteBufferManagerTest, DBWriteBufferManagerTest,
                         testing::Bool());
 
