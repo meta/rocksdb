@@ -203,6 +203,16 @@ class GetContext {
   // Do we need to fetch the SequenceNumber for this key?
   bool NeedToReadSequence() const { return (seq_ != nullptr); }
 
+  // The row cache logs only visible entries, without their sequence numbers.
+  // A callback with additional visibility rules can share a row only when
+  // every sequence in this file passes IsVisible() unconditionally.
+  bool CanUseRowCache(SequenceNumber largest_seqno) const {
+    return !NeedToReadSequence() &&
+           (callback_ == nullptr || callback_->CanCacheBySnapshot() ||
+            (largest_seqno < callback_->min_uncommitted() &&
+             largest_seqno <= callback_->max_visible_seq()));
+  }
+
   // Do we need to track point versions skipped by the read visibility
   // callback?
   bool NeedToTrackNewerVersions() const {

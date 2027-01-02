@@ -559,18 +559,15 @@ uint64_t TableCache::CreateRowCacheKeyPrefix(const ReadOptions& options,
   // reads, we append a sequence number (incremented by 1 to
   // distinguish from 0) other than internal_key seq no
   // to determine row cache entry visibility.
-  // If the snapshot is larger than the largest seqno in the file,
-  // all data should be exposed to the snapshot, so we treat it
-  // the same as there is no snapshot. The exception is that if
-  // a seq-checking callback is registered, some internal keys
-  // may still be filtered out.
+  // Callbacks that cannot cache by snapshot only reach here for fully
+  // visible files. Replay at zero since the snapshot sequence itself may
+  // belong to an invisible version in another file.
   uint64_t cache_entry_seq_no = 0;
-
-  // Maybe we can include the whole file ifsnapshot == fd.largest_seqno.
   if (options.snapshot != nullptr &&
-      (get_context->has_callback() ||
-       static_cast_with_check<const SnapshotImpl>(options.snapshot)
-               ->GetSequenceNumber() <= fd.largest_seqno)) {
+      (get_context->has_callback()
+           ? get_context->read_callback()->CanCacheBySnapshot()
+           : static_cast_with_check<const SnapshotImpl>(options.snapshot)
+                     ->GetSequenceNumber() <= fd.largest_seqno)) {
     // We should consider to use options.snapshot->GetSequenceNumber()
     // instead of GetInternalKeySeqno(k), which will make the code
     // easier to understand.
@@ -712,7 +709,8 @@ Status TableCache::MultiGetFilter(
       }
     }
   }
-  if (ioptions_.row_cache && !first_key.get_context->NeedToReadSequence() &&
+  if (ioptions_.row_cache &&
+      first_key.get_context->CanUseRowCache(file_meta.fd.largest_seqno) &&
       !track_newer_versions) {
     return Status::NotSupported();
   }

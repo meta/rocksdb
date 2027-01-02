@@ -1,0 +1,1 @@
+Fixed incorrect reads with `DBOptions::row_cache` and `WRITE_PREPARED` or `WRITE_UNPREPARED` transactions, including stale or missing values and reads of uncommitted writes from other transactions. Also fixed a false `NotFound` from timestamped `MultiGet` after `Get` cached the same row.

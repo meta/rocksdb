@@ -2004,6 +2004,18 @@ TEST_F(DBBasicTestWithTimestamp, GetWithRowCache) {
     ASSERT_EQ(read_ts, ts_early);
     ASSERT_EQ(read_value, "bar");
 
+    // MultiGet must also accept a row cached by Get at this timestamp.
+    const Slice key("foo");
+    PinnableSlice value;
+    std::string ts;
+    db_->MultiGet(read_opts, db_->DefaultColumnFamily(), 1, &key, &value, &ts,
+                  &s);
+    ASSERT_OK(s);
+    ASSERT_EQ(value.ToString(), "bar");
+    ASSERT_EQ(ts, ts_early);
+    ASSERT_EQ(TestGetTickerCount(options, ROW_CACHE_HIT), ++expected_hit_count);
+    ASSERT_EQ(TestGetTickerCount(options, ROW_CACHE_MISS), expected_miss_count);
+
     // Test repeated get on cache entry
     for (int i = 0; i < 3; i++) {
       s = db_->Get(read_opts, "foo", &read_value, &read_ts);

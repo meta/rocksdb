@@ -25,7 +25,7 @@ DEFINE_SYNC_AND_ASYNC(Status, TableCache::Get)
   // Check row cache if enabled.
   // Reuse row_cache_key sequence number when row cache hits.
   Status s;
-  if (ioptions_.row_cache && !get_context->NeedToReadSequence() &&
+  if (ioptions_.row_cache && get_context->CanUseRowCache(fd.largest_seqno) &&
       !get_context->NeedToTrackNewerVersions()) {
     auto user_key = ExtractUserKey(k);
     uint64_t cache_entry_seq_no =
@@ -148,9 +148,10 @@ DEFINE_SYNC_AND_ASYNC(Status, TableCache::MultiGet)
       }
     }
   }
-  bool lookup_row_cache = ioptions_.row_cache &&
-                          !first_key.get_context->NeedToReadSequence() &&
-                          !track_newer_versions;
+  bool lookup_row_cache =
+      ioptions_.row_cache &&
+      first_key.get_context->CanUseRowCache(fd.largest_seqno) &&
+      !track_newer_versions;
 
   // Check row cache if enabled. Since row cache does not currently store
   // sequence numbers, we cannot use it if we need to fetch the sequence.
@@ -159,7 +160,7 @@ DEFINE_SYNC_AND_ASYNC(Status, TableCache::MultiGet)
     const SequenceNumber row_cache_entry_seq_no = CreateRowCacheKeyPrefix(
         options, fd, first_key.ikey, first_context, row_cache_key);
     const SequenceNumber replay_seq_no =
-        is_metadata_read ? row_cache_entry_seq_no : kMaxSequenceNumber;
+        callback != nullptr ? row_cache_entry_seq_no : kMaxSequenceNumber;
     row_cache_key_prefix_size = row_cache_key.Size();
 
     for (auto miter = table_range.begin(); miter != table_range.end();

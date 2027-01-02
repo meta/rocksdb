@@ -4838,6 +4838,7 @@ class GetWithTimestampReadCallback : public ReadCallback {
  public:
   explicit GetWithTimestampReadCallback(SequenceNumber seq)
       : ReadCallback(seq) {}
+  bool CanCacheBySnapshot() const override { return true; }
   // A null result is used by MultiGet, whose per-key results live in
   // KeyContext/GetContext.
   void EnableNewerVersionTracking(SequenceNumber read_snapshot_seq,

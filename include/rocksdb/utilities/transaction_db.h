@@ -48,10 +48,7 @@ enum TxnDBWritePolicy {
   // - The batch reads all keys at one implicit snapshot, so it returns one
   //   point-in-time view, except in the cases below.
   // - With DBOptions::row_cache, the batch reads each key at its own sequence
-  //   number instead, so it is not point-in-time. Setting
-  //   ReadOptions::snapshot does not fix this: while an older transaction is
-  //   still prepared, a read with a snapshot that hits the row cache can
-  //   return NotFound or an older value.
+  //   number instead, so it is not point-in-time.
   // - If an external file ingestion installs files while the batch reads, the
   //   batch reads again at a new snapshot. If an attempt must read again and
   //   a key has a hard error, such as Corruption, the batch stops: each key
