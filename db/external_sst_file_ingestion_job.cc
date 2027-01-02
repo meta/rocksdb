@@ -730,14 +730,11 @@ Status ExternalSstFileIngestionJob::NeedsFlush(bool* flush_needed,
                                                SuperVersion* super_version) {
   Status status;
   if (atomic_replace_range_.has_value() && atomic_replace_range_->unset()) {
-    // For replacing whole CF, we can simply check whether memtable is empty
-    *flush_needed = !super_version->mem->IsEmpty();
-    if (keep_replaced_version_) {
-      // The replaced Version must hold every write of this column family
-      // below the cutoff, and no flush of older data may install into the
-      // new Version later. So data in immutable memtables needs a flush too.
-      *flush_needed |= super_version->imm->NumNotFlushed() > 0;
-    }
+    // Replacing the whole CF only removes files. So all older data must be in
+    // files first, also the data of immutable memtables, whose flush can still
+    // be running. Otherwise the older data would hide the ingested files.
+    *flush_needed = !super_version->mem->IsEmpty() ||
+                    super_version->imm->NumNotFlushed() > 0;
   } else {
     autovector<UserKeyRange> ranges;
     if (atomic_replace_range_.has_value()) {
@@ -785,12 +782,8 @@ Status ExternalSstFileIngestionJob::Run() {
   // If column family is flushed after Prepare and before Run, we should have a
   // specific state of Memtables. The mutable Memtable should be empty, and the
   // immutable Memtable list should be empty.
-  // A replacement that keeps the replaced Version needs empty memtables here
-  // even when no flush ran: the replaced Version must hold every write of
-  // this column family below the cutoff (see NeedsFlush()).
-  if ((flushed_before_run_ || keep_replaced_version_) &&
-      (super_version->imm->NumNotFlushed() != 0 ||
-       !super_version->mem->IsEmpty())) {
+  if (flushed_before_run_ && (super_version->imm->NumNotFlushed() != 0 ||
+                              !super_version->mem->IsEmpty())) {
     return Status::TryAgain(
         "Inconsistent memtable state detected when flushed before run.");
   }
