@@ -66,7 +66,8 @@ class CachableEntry {
       : value_(rhs.value_),
         cache_(rhs.cache_),
         cache_handle_(rhs.cache_handle_),
-        own_value_(rhs.own_value_) {
+        own_value_(rhs.own_value_),
+        useful_(rhs.useful_) {
     assert(value_ != nullptr ||
            (cache_ == nullptr && cache_handle_ == nullptr && !own_value_));
     assert(!!cache_ == !!cache_handle_);
@@ -86,6 +87,7 @@ class CachableEntry {
     cache_ = rhs.cache_;
     cache_handle_ = rhs.cache_handle_;
     own_value_ = rhs.own_value_;
+    useful_ = rhs.useful_;
 
     assert(value_ != nullptr ||
            (cache_ == nullptr && cache_handle_ == nullptr && !own_value_));
@@ -129,7 +131,9 @@ class CachableEntry {
     if (cleanable) {
       if (cache_handle_ != nullptr) {
         assert(cache_ != nullptr);
-        cleanable->RegisterCleanup(&ReleaseCacheHandle, cache_, cache_handle_);
+        cleanable->RegisterCleanup(
+            useful_ ? &ReleaseCacheHandle : &ReleaseCacheHandleNotUseful,
+            cache_, cache_handle_);
       } else if (own_value_) {
         cleanable->RegisterCleanup(&DeleteValue, value_, nullptr);
       }
@@ -166,12 +170,14 @@ class CachableEntry {
     assert(!own_value_);
   }
 
-  void SetCachedValue(T* value, Cache* cache, Cache::Handle* cache_handle) {
+  void SetCachedValue(T* value, Cache* cache, Cache::Handle* cache_handle,
+                      bool useful = true) {
     assert(cache != nullptr);
     assert(cache_handle != nullptr);
 
     if (UNLIKELY(value_ == value && cache_ == cache &&
                  cache_handle_ == cache_handle && !own_value_)) {
+      useful_ = useful_ || useful;
       return;
     }
 
@@ -180,8 +186,11 @@ class CachableEntry {
     value_ = value;
     cache_ = cache;
     cache_handle_ = cache_handle;
+    useful_ = useful;
     assert(!own_value_);
   }
+
+  void SetUseful(bool useful) { useful_ = useful; }
 
   // Since this class is essentially an elaborate pointer, it's sometimes
   // useful to be able to upcast or downcast the base type of the pointer,
@@ -210,7 +219,7 @@ class CachableEntry {
   void ReleaseResource(bool erase_if_last_ref) noexcept {
     if (LIKELY(cache_handle_ != nullptr)) {
       assert(cache_ != nullptr);
-      cache_->Release(cache_handle_, erase_if_last_ref);
+      cache_->Release(cache_handle_, useful_, erase_if_last_ref);
     } else if (own_value_) {
       delete value_;
     }
@@ -221,6 +230,7 @@ class CachableEntry {
     cache_ = nullptr;
     cache_handle_ = nullptr;
     own_value_ = false;
+    useful_ = true;
   }
 
   static void ReleaseCacheHandle(void* arg1, void* arg2) {
@@ -231,6 +241,17 @@ class CachableEntry {
     assert(cache_handle);
 
     cache->Release(cache_handle);
+  }
+
+  static void ReleaseCacheHandleNotUseful(void* arg1, void* arg2) {
+    Cache* const cache = static_cast<Cache*>(arg1);
+    assert(cache);
+
+    Cache::Handle* const cache_handle = static_cast<Cache::Handle*>(arg2);
+    assert(cache_handle);
+
+    cache->Release(cache_handle, /*useful=*/false,
+                   /*erase_if_last_ref=*/false);
   }
 
   static void DeleteValue(void* arg1, void* /* arg2 */) {
@@ -246,6 +267,7 @@ class CachableEntry {
   Cache* cache_ = nullptr;
   Cache::Handle* cache_handle_ = nullptr;
   bool own_value_ = false;
+  bool useful_ = true;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

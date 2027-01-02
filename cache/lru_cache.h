@@ -83,6 +83,10 @@ struct LRUHandle : public Cache::Handle {
     M_IN_HIGH_PRI_POOL = (1 << 2),
     // Whether this entry is in low-pri pool.
     M_IN_LOW_PRI_POOL = (1 << 3),
+    // Whether this entry has previously been inserted into the LRU list.
+    M_WAS_IN_LRU = (1 << 4),
+    // Whether any useful Release() has occurred during the current pin cycle.
+    M_USEFUL_RELEASE = (1 << 5),
   };
 
   // "Immutable" flags - only set in single-threaded context and then
@@ -128,6 +132,8 @@ struct LRUHandle : public Cache::Handle {
   bool IsLowPri() const { return im_flags & IM_IS_LOW_PRI; }
   bool InLowPriPool() const { return m_flags & M_IN_LOW_PRI_POOL; }
   bool HasHit() const { return m_flags & M_HAS_HIT; }
+  bool WasInLRU() const { return m_flags & M_WAS_IN_LRU; }
+  bool UsefulRelease() const { return m_flags & M_USEFUL_RELEASE; }
   bool IsStandalone() const { return im_flags & IM_IS_STANDALONE; }
 
   void SetInCache(bool in_cache) {
@@ -168,6 +174,16 @@ struct LRUHandle : public Cache::Handle {
   }
 
   void SetHit() { m_flags |= M_HAS_HIT; }
+
+  void SetWasInLRU() { m_flags |= M_WAS_IN_LRU; }
+
+  void SetUsefulRelease(bool useful_release) {
+    if (useful_release) {
+      m_flags |= M_USEFUL_RELEASE;
+    } else {
+      m_flags &= ~M_USEFUL_RELEASE;
+    }
+  }
 
   void SetIsStandalone(bool is_standalone) {
     if (is_standalone) {
@@ -376,6 +392,7 @@ class ALIGN_AS(CACHE_LINE_SIZE) LRUCacheShard final : public CacheShardBase {
 
   void LRU_Remove(LRUHandle* e);
   void LRU_Insert(LRUHandle* e);
+  void LRU_InsertAtTail(LRUHandle* e);
 
   // Overflow the last entry in high-pri pool to low-pri pool until size of
   // high-pri pool is no larger than the size specify by high_pri_pool_pct.

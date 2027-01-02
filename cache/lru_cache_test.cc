@@ -86,17 +86,19 @@ class LRUCacheTest : public testing::Test {
     Insert(std::string(1, key), priority);
   }
 
-  bool Lookup(const std::string& key) {
+  bool Lookup(const std::string& key, bool useful = true) {
     auto handle = cache_->Lookup(key, 0 /*hash*/, nullptr, nullptr,
                                  Cache::Priority::LOW, nullptr);
     if (handle) {
-      cache_->Release(handle, true /*useful*/, false /*erase*/);
+      cache_->Release(handle, useful, false /*erase*/);
       return true;
     }
     return false;
   }
 
-  bool Lookup(char key) { return Lookup(std::string(1, key)); }
+  bool Lookup(char key, bool useful = true) {
+    return Lookup(std::string(1, key), useful);
+  }
 
   void Erase(const std::string& key) { cache_->Erase(key, 0 /*hash*/); }
 
@@ -388,6 +390,57 @@ TEST_F(LRUCacheTest, EntriesWithPriority) {
   // Bottom-pri entries will be inserted to head of high-pri pool after lookup.
   ASSERT_TRUE(Lookup("m"));
   ValidateLRUList({"x", "y", "g", "z", "d", "m"}, 2, 2, 2);
+}
+
+TEST_F(LRUCacheTest, UsefulFalseNoPromote) {
+  // 3 pools of capacity 2 each: bottom-pri, low-pri, high-pri.
+  NewCache(6, 1.0 / 3, 1.0 / 3);
+
+  Insert("b1", Cache::Priority::BOTTOM);
+  Insert("b2", Cache::Priority::BOTTOM);
+  Insert("l1", Cache::Priority::LOW);
+  Insert("l2", Cache::Priority::LOW);
+  Insert("h1", Cache::Priority::HIGH);
+  Insert("h2", Cache::Priority::HIGH);
+  ValidateLRUList({"b1", "b2", "l1", "l2", "h1", "h2"}, 2, 2, 2);
+
+  // Non-useful lookup on bottom-pri entry keeps it in bottom-pri at the tail.
+  ASSERT_TRUE(Lookup("b2", /*useful=*/false));
+  ValidateLRUList({"b2", "b1", "l1", "l2", "h1", "h2"}, 2, 2, 2);
+
+  // Non-useful lookup on low-pri entry keeps it in low-pri at the tail.
+  ASSERT_TRUE(Lookup("l2", /*useful=*/false));
+  ValidateLRUList({"b2", "b1", "l2", "l1", "h1", "h2"}, 2, 2, 2);
+
+  // Non-useful lookup on high-pri entry keeps it in high-pri at the tail,
+  // behind hotter high-pri entries.
+  ASSERT_TRUE(Lookup("h2", /*useful=*/false));
+  ValidateLRUList({"b2", "b1", "l2", "l1", "h2", "h1"}, 2, 2, 2);
+
+  // Overlapping useful=true and useful=false lookups still promote the entry.
+  auto* ref1 = cache_->Lookup("b2", 0 /*hash*/, nullptr, nullptr,
+                              Cache::Priority::LOW, nullptr);
+  auto* ref2 = cache_->Lookup("b2", 0 /*hash*/, nullptr, nullptr,
+                              Cache::Priority::LOW, nullptr);
+  ASSERT_NE(ref1, nullptr);
+  ASSERT_NE(ref2, nullptr);
+  cache_->Release(ref1, /*useful=*/true, /*erase_if_last_ref=*/false);
+  cache_->Release(ref2, /*useful=*/false, /*erase_if_last_ref=*/false);
+  ValidateLRUList({"b1", "l2", "l1", "h2", "h1", "b2"}, 2, 2, 2);
+
+  // Single-pool cache (no high/low pri pools): useful=false puts entry at
+  // oldest end rather than MRU head.
+  NewCache(3, 0.0, 0.0);
+  Insert("a", Cache::Priority::LOW);
+  Insert("b", Cache::Priority::LOW);
+  Insert("c", Cache::Priority::LOW);
+  ValidateLRUList({"a", "b", "c"}, 0, 0, 3);
+
+  ASSERT_TRUE(Lookup("c", /*useful=*/false));
+  ValidateLRUList({"c", "a", "b"}, 0, 0, 3);
+
+  ASSERT_TRUE(Lookup("c", /*useful=*/true));
+  ValidateLRUList({"a", "b", "c"}, 0, 0, 3);
 }
 
 namespace clock_cache {
