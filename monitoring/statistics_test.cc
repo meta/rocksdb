@@ -807,6 +807,7 @@ TEST_F(SlowMutexTest, StoppedContextDropsDeferredRecords) {
     Hold(&mutex, 200000);
     {
       SlowMutexLoggingPause pause(context);
+      ASSERT_NE(context, nullptr);
       context->stopped.store(true);
     }
   }
