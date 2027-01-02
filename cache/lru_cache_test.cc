@@ -9,8 +9,11 @@
 #include <array>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -408,6 +411,7 @@ class ClockCacheTest : public testing::Test {
       port::cacheline_aligned_free(shard_);
       shard_ = nullptr;
     }
+    eviction_callback_ = {};
   }
 
   void NewShard(size_t capacity, bool strict_capacity_limit = true,
@@ -479,6 +483,12 @@ class ClockCacheTest : public testing::Test {
     return {static_cast<uint64_t>(i) * uint64_t{0x85EBCA77C2B2AE63},
             static_cast<uint64_t>(i) * uint64_t{0xC2B2AE3D27D4EB4F}};
   }
+
+  void SetEvictionCallback(Cache::EvictionCallback cb) {
+    eviction_callback_ = std::move(cb);
+  }
+
+  uint32_t hash_seed() const { return hash_seed_; }
 
   Shard* shard_ = nullptr;
 
@@ -1037,6 +1047,226 @@ TYPED_TEST(ClockCacheTest, TableSizesTest) {
         EXPECT_LE(
             cache->GetTableAddressCount(),
             est_count_after_meta / FixedHyperClockTable::kLoadFactor * 2.0);
+      }
+    }
+  }
+}
+
+TYPED_TEST(ClockCacheTest, EvictionCallbackWasHit) {
+  using ShardType = typename ClockCacheTest<TypeParam>::Shard;
+
+  // Case 1: Fast-path hits (single and repeated), unhit entries, and table
+  // growth before eviction.
+  {
+    this->NewShard(16, /*strict_capacity_limit=*/false);
+    std::mutex mu;
+    std::unordered_map<std::string, bool> evicted_was_hit;
+    this->SetEvictionCallback([&](const Slice& key, Cache::Handle* /*h*/,
+                                  bool was_hit) {
+      std::lock_guard<std::mutex> lock(mu);
+      bool inserted = evicted_was_hit.emplace(key.ToString(), was_hit).second;
+      EXPECT_TRUE(inserted);
+      return false;
+    });
+
+    constexpr size_t kInitialEntries = 16;
+    std::vector<UniqueId64x2> hkeys(kInitialEntries);
+    std::vector<std::string> raw_keys(kInitialEntries);
+    for (size_t i = 0; i < kInitialEntries; ++i) {
+      hkeys[i] = this->CheapHash(i + 1);
+      UniqueId64x2 unhashed;
+      Slice key_slice =
+          ShardType::ReverseHash(hkeys[i], &unhashed, this->hash_seed());
+      raw_keys[i].assign(key_slice.data(), key_slice.size());
+      ASSERT_OK(this->shard_->Insert(raw_keys[i], hkeys[i], /*value=*/nullptr,
+                                     &kNoopCacheItemHelper, /*charge=*/1,
+                                     /*handle=*/nullptr, Cache::Priority::LOW));
+    }
+
+    for (size_t i = 0; i < kInitialEntries; i += 2) {
+      const int hits = (i % 4 == 0) ? 3 : 1;
+      for (int rep = 0; rep < hits; ++rep) {
+        ASSERT_TRUE(this->Lookup(raw_keys[i], hkeys[i]));
+      }
+    }
+
+    // Insert enough HIGH-priority entries to grow AutoHyperClockTable and
+    // evict all initial entries.
+    for (size_t i = 0; i < 128; ++i) {
+      UniqueId64x2 filler_hkey = this->CheapHash(1000 + i);
+      UniqueId64x2 unhashed;
+      Slice filler_key =
+          ShardType::ReverseHash(filler_hkey, &unhashed, this->hash_seed());
+      ASSERT_OK(this->shard_->Insert(
+          filler_key, filler_hkey, /*value=*/nullptr, &kNoopCacheItemHelper,
+          /*charge=*/1, /*handle=*/nullptr, Cache::Priority::HIGH));
+    }
+
+    for (size_t i = 0; i < kInitialEntries; ++i) {
+      SCOPED_TRACE("entry i = " + std::to_string(i));
+      ASSERT_FALSE(this->Lookup(raw_keys[i], hkeys[i], /*useful=*/false));
+      const auto it = evicted_was_hit.find(raw_keys[i]);
+      ASSERT_NE(it, evicted_was_hit.end());
+      EXPECT_EQ(it->second, (i % 2 == 0));
+    }
+  }
+
+  // Case 2: Deep collision chain (> 10 entries sharing home index in
+  // AutoHyperClockTable) exercising both the < 10 fast path and >= 10 slow
+  // fallback lookup path.
+  {
+    this->NewShard(16, /*strict_capacity_limit=*/false);
+    std::mutex mu;
+    std::unordered_map<std::string, bool> evicted_was_hit;
+    this->SetEvictionCallback([&](const Slice& key, Cache::Handle* /*h*/,
+                                  bool was_hit) {
+      std::lock_guard<std::mutex> lock(mu);
+      bool inserted = evicted_was_hit.emplace(key.ToString(), was_hit).second;
+      EXPECT_TRUE(inserted);
+      return false;
+    });
+
+    constexpr size_t kChainLen = 14;
+    std::vector<UniqueId64x2> hkeys(kChainLen);
+    std::vector<std::string> raw_keys(kChainLen);
+    for (size_t i = 0; i < kChainLen; ++i) {
+      hkeys[i] = this->TestHashedKey(static_cast<char>('a' + i));
+      UniqueId64x2 unhashed;
+      Slice key_slice =
+          ShardType::ReverseHash(hkeys[i], &unhashed, this->hash_seed());
+      raw_keys[i].assign(key_slice.data(), key_slice.size());
+      ASSERT_OK(this->shard_->Insert(raw_keys[i], hkeys[i], /*value=*/nullptr,
+                                     &kNoopCacheItemHelper, /*charge=*/1,
+                                     /*handle=*/nullptr, Cache::Priority::LOW));
+    }
+
+    for (size_t i = 0; i < kChainLen; i += 2) {
+      ASSERT_TRUE(this->Lookup(raw_keys[i], hkeys[i]));
+    }
+
+    for (size_t i = 0; i < 128; ++i) {
+      UniqueId64x2 filler_hkey = this->CheapHash(2000 + i);
+      UniqueId64x2 unhashed;
+      Slice filler_key =
+          ShardType::ReverseHash(filler_hkey, &unhashed, this->hash_seed());
+      ASSERT_OK(this->shard_->Insert(
+          filler_key, filler_hkey, /*value=*/nullptr, &kNoopCacheItemHelper,
+          /*charge=*/1, /*handle=*/nullptr, Cache::Priority::HIGH));
+    }
+
+    for (size_t i = 0; i < kChainLen; ++i) {
+      SCOPED_TRACE("chain i = " + std::to_string(i));
+      ASSERT_FALSE(this->Lookup(raw_keys[i], hkeys[i], /*useful=*/false));
+      const auto it = evicted_was_hit.find(raw_keys[i]);
+      ASSERT_NE(it, evicted_was_hit.end());
+      EXPECT_EQ(it->second, (i % 2 == 0));
+    }
+  }
+
+  // Case 3: Multi-threaded concurrent lookups and evictions via the public
+  // Cache interface.
+  {
+    this->DeleteShard();
+    constexpr size_t kEstCharge =
+        std::is_same_v<TypeParam, FixedHyperClockCache> ? 1 : 0;
+    HyperClockCacheOptions opts(/*_capacity=*/64, kEstCharge,
+                                /*_num_shard_bits=*/1,
+                                /*_strict_capacity_limit=*/false,
+                                /*_memory_allocator=*/nullptr,
+                                kDontChargeCacheMetadata);
+    opts.min_avg_entry_charge = 1;
+    std::shared_ptr<Cache> cache = opts.MakeSharedCache();
+
+    std::mutex mu;
+    std::unordered_map<uint64_t, bool> evicted_was_hit;
+    cache->SetEvictionCallback(
+        [&](const Slice& key, Cache::Handle* /*h*/, bool was_hit) {
+          if (key.size() == 16U) {
+            uint64_t id = DecodeFixed64(key.data());
+            std::lock_guard<std::mutex> lock(mu);
+            evicted_was_hit[id] = was_hit;
+          }
+          return false;
+        });
+
+    const auto make_key = [](uint64_t id) {
+      char buf[16];
+      EncodeFixed64(buf, id);
+      EncodeFixed64(buf + 8, id ^ uint64_t{0x9E3779B97F4A7C15});
+      return std::string(buf, sizeof(buf));
+    };
+
+    // Pre-populate 32 entries: even IDs are looked up, odd IDs are never
+    // looked up by any thread.
+    for (uint64_t id = 0; id < 32; ++id) {
+      std::string key = make_key(id);
+      ASSERT_OK(cache->Insert(key, /*obj=*/nullptr, &kNoopCacheItemHelper,
+                              /*charge=*/1, /*handle=*/nullptr,
+                              Cache::Priority::LOW));
+      if ((id & 1U) == 0U) {
+        Cache::Handle* h = cache->Lookup(key);
+        ASSERT_NE(h, nullptr);
+        cache->Release(h);
+      }
+    }
+
+    // Concurrently look up even IDs while inserting new keys (even and odd)
+    // to force concurrent evictions across threads. Never look up any odd ID.
+    constexpr int kThreads = 4;
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+      threads.emplace_back([&, t]() {
+        for (uint64_t step = 0; step < 120; ++step) {
+          uint64_t probe_even = ((step + static_cast<uint64_t>(t)) % 16U) * 2U;
+          Cache::Handle* h = cache->Lookup(make_key(probe_even));
+          if (h != nullptr) {
+            cache->Release(h);
+          }
+
+          uint64_t new_id = 100U + static_cast<uint64_t>(t) * 200U + step;
+          std::string new_key = make_key(new_id);
+          EXPECT_OK(cache->Insert(new_key, /*obj=*/nullptr,
+                                  &kNoopCacheItemHelper, /*charge=*/1,
+                                  /*handle=*/nullptr, Cache::Priority::LOW));
+          if ((new_id & 1U) == 0U) {
+            Cache::Handle* nh = cache->Lookup(new_key);
+            if (nh != nullptr) {
+              cache->Release(nh);
+            }
+          }
+        }
+      });
+    }
+    for (std::thread& th : threads) {
+      th.join();
+    }
+
+    // Flush out all remaining initial entries 0..31.
+    for (uint64_t id = 2000; id < 2512; ++id) {
+      // Keep odd so no odd key is ever looked up.
+      uint64_t filler_id = id * 2U + 1U;
+      ASSERT_OK(cache->Insert(make_key(filler_id), /*obj=*/nullptr,
+                              &kNoopCacheItemHelper, /*charge=*/1,
+                              /*handle=*/nullptr, Cache::Priority::HIGH));
+    }
+
+    for (uint64_t id = 0; id < 32; ++id) {
+      SCOPED_TRACE("initial id = " + std::to_string(id));
+      Cache::Handle* h = cache->Lookup(make_key(id));
+      if (h != nullptr) {
+        cache->Release(h, /*useful=*/false, /*erase_if_last_ref=*/false);
+      }
+      ASSERT_EQ(h, nullptr);
+      const auto it = evicted_was_hit.find(id);
+      ASSERT_NE(it, evicted_was_hit.end());
+      EXPECT_EQ(it->second, (id & 1U) == 0U);
+    }
+
+    // No odd ID anywhere was ever looked up, so none may report was_hit.
+    for (const auto& [id, was_hit] : evicted_was_hit) {
+      if ((id & 1U) == 1U) {
+        EXPECT_FALSE(was_hit) << "Odd unhit key id=" << id;
       }
     }
   }

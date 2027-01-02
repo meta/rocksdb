@@ -1061,14 +1061,14 @@ class CompressedSecCacheTestWithTiered
     : public testing::Test,
       public WithCacheType,
       public testing::WithParamInterface<
-          std::tuple<PrimaryCacheType, TieredAdmissionPolicy>> {
+          std::tuple<PrimaryCacheType, TieredAdmissionPolicy, size_t>> {
  public:
   using secondary_cache_test_util::WithCacheType::TestItem;
   CompressedSecCacheTestWithTiered() {
     LRUCacheOptions lru_opts;
     HyperClockCacheOptions hcc_opts(
         /*_capacity=*/0,
-        /*_estimated_entry_charge=*/256 << 10,
+        /*_estimated_entry_charge=*/std::get<2>(GetParam()),
         /*_num_shard_bits=*/0);
     // eviction_effort_cap setting simply to avoid churn in existing test
     hcc_opts.eviction_effort_cap = 100;
@@ -1097,6 +1097,8 @@ class CompressedSecCacheTestWithTiered
   const std::string& Type() const override {
     if (std::get<0>(GetParam()) == PrimaryCacheType::kCacheTypeLRU) {
       return lru_str;
+    } else if (std::get<2>(GetParam()) == 0) {
+      return auto_hcc_str;
     } else {
       return hcc_str;
     }
@@ -1128,11 +1130,14 @@ class CompressedSecCacheTestWithTiered
   std::shared_ptr<CacheReservationManager> cache_res_mgr_;
   static std::string lru_str;
   static std::string hcc_str;
+  static std::string auto_hcc_str;
 };
 
 std::string CompressedSecCacheTestWithTiered::lru_str(WithCacheType::kLRU);
 std::string CompressedSecCacheTestWithTiered::hcc_str(
     WithCacheType::kFixedHyperClock);
+std::string CompressedSecCacheTestWithTiered::auto_hcc_str(
+    WithCacheType::kAutoHyperClock);
 
 bool CacheUsageWithinBounds(size_t val1, size_t val2, size_t error) {
   return ((val1 < (val2 + error)) && (val1 > (val2 - error)));
@@ -1229,6 +1234,21 @@ TEST_P(CompressedSecCacheTestWithTiered, AdmissionPolicy) {
     ASSERT_OK(tiered_cache->Insert(keys[i].AsSlice(), item, GetHelper(),
                                    vals[i].length()));
   }
+  if (std::get<0>(GetParam()) == PrimaryCacheType::kCacheTypeHCC) {
+    // Hit entries in HyperClockCache have a higher clock countdown than newly
+    // inserted LOW-priority entries, so additional unhit insertions are needed
+    // to evict keys 0 and 1 from the primary cache into the secondary cache.
+    std::string filler_val = rnd.RandomString(item_size);
+    for (int j = 0; j < 21; ++j) {
+      CacheKey filler_key = CacheKey::CreateUniqueForCacheLifetime(cache);
+      TestItem* item = new TestItem(filler_val.data(), filler_val.length());
+      ASSERT_OK(tiered_cache->Insert(filler_key.AsSlice(), item, GetHelper(),
+                                     filler_val.length()));
+    }
+  }
+  ASSERT_EQ(cache->Lookup(keys[0].AsSlice()), nullptr);
+  ASSERT_EQ(cache->Lookup(keys[1].AsSlice()), nullptr);
+
   // keys 0 and 1 should be found as they had the hit bit set
   handle1 = tiered_cache->Lookup(keys[0].AsSlice(), GetHelper(),
                                  /*context*/ this, Cache::Priority::LOW);
@@ -1444,9 +1464,14 @@ INSTANTIATE_TEST_CASE_P(
     CompressedSecCacheTests, CompressedSecCacheTestWithTiered,
     ::testing::Values(
         std::make_tuple(PrimaryCacheType::kCacheTypeLRU,
-                        TieredAdmissionPolicy::kAdmPolicyAllowCacheHits),
+                        TieredAdmissionPolicy::kAdmPolicyAllowCacheHits,
+                        size_t{0}),
         std::make_tuple(PrimaryCacheType::kCacheTypeHCC,
-                        TieredAdmissionPolicy::kAdmPolicyAllowCacheHits)));
+                        TieredAdmissionPolicy::kAdmPolicyAllowCacheHits,
+                        size_t{256 << 10}),
+        std::make_tuple(PrimaryCacheType::kCacheTypeHCC,
+                        TieredAdmissionPolicy::kAdmPolicyAllowCacheHits,
+                        size_t{0})));
 
 }  // namespace ROCKSDB_NAMESPACE
 
