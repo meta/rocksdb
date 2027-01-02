@@ -3,6 +3,15 @@
 // COPYING file in the root directory) and Apache 2.0 License
 // (found in the LICENSE.Apache file in the root directory).
 
+#ifdef OS_LINUX
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cinttypes>
+#endif
+
 #include "test_util/sync_point.h"
 #include "test_util/testharness.h"
 #include "util/random.h"
@@ -293,6 +302,111 @@ TEST_F(PosixWritableFileTest, SeekAfterExtend) {
   ASSERT_EQ(size, 16384);
   ASSERT_OK(fs->DeleteFile(path, IOOptions(), nullptr));
 }
+
+#ifdef OS_LINUX
+namespace {
+enum ShortWriteResult : int { kOk = 0, kSetupFailed = 1, kWrongFileSize = 2 };
+
+// Appends `head`, then `torn` under a soft RLIMIT_FSIZE that lets only its
+// first `landed` bytes into the file, then `tail`, and closes the file. The
+// limit and the SIGXFSZ disposition are per process, so this runs in a child
+// process.
+int AppendAcrossShortWrite(const std::string& path, const std::string& head,
+                           const std::string& torn, size_t landed,
+                           const std::string& tail) {
+  // write() then fails with EFBIG instead of the process getting killed
+  struct sigaction ignore{};
+  ignore.sa_handler = SIG_IGN;
+  sigemptyset(&ignore.sa_mask);
+  struct rlimit limit{};
+  if (sigaction(SIGXFSZ, &ignore, nullptr) != 0 ||
+      getrlimit(RLIMIT_FSIZE, &limit) != 0) {
+    return kSetupFailed;
+  }
+  const rlim_t max_limit = limit.rlim_max;
+  limit.rlim_cur = max_limit;
+  if (setrlimit(RLIMIT_FSIZE, &limit) != 0) {
+    return kSetupFailed;
+  }
+
+  std::unique_ptr<FSWritableFile> file;
+  if (!FileSystem::Default()
+           ->NewWritableFile(path, FileOptions(), &file, nullptr)
+           .ok()) {
+    return kSetupFailed;
+  }
+  // With space preallocated, Close() truncates the file to its size
+  file->SetPreallocationBlockSize(65536);
+  file->PrepareWrite(0, head.size(), IOOptions(), nullptr);
+  if (!file->Append(head, IOOptions(), nullptr).ok()) {
+    return kSetupFailed;
+  }
+
+  limit.rlim_cur = head.size() + landed;
+  if (setrlimit(RLIMIT_FSIZE, &limit) != 0) {
+    return kSetupFailed;
+  }
+  const IOStatus s = file->Append(torn, IOOptions(), nullptr);
+  limit.rlim_cur = max_limit;
+  if (setrlimit(RLIMIT_FSIZE, &limit) != 0 || s.ok()) {
+    return kSetupFailed;
+  }
+  const uint64_t size = file->GetFileSize(IOOptions(), nullptr);
+
+  // A caller may carry on appending after the error, as a DB does with its WAL
+  // when paranoid_checks is false
+  if (!file->Append(tail, IOOptions(), nullptr).ok() ||
+      !file->Sync(IOOptions(), nullptr).ok() ||
+      !file->Close(IOOptions(), nullptr).ok()) {
+    return kSetupFailed;
+  }
+  if (size != head.size() + landed) {
+    fprintf(stderr, "GetFileSize() after the failed Append(): %" PRIu64 "\n",
+            size);
+    return kWrongFileSize;
+  }
+  return kOk;
+}
+}  // namespace
+
+TEST_F(PosixWritableFileTest, AppendAfterShortWrite) {
+  // write() can write part of a request and then fail, as it does when the
+  // file system fills up part-way through. RLIMIT_FSIZE makes it do the same
+  // at a chosen offset.
+  struct rlimit limit{};
+  ASSERT_EQ(0, getrlimit(RLIMIT_FSIZE, &limit));
+  if (limit.rlim_max != RLIM_INFINITY && limit.rlim_max < (1 << 20)) {
+    ROCKSDB_GTEST_SKIP("RLIMIT_FSIZE hard limit is too low");
+    return;
+  }
+  const std::string path =
+      test::PerThreadDBPath("PosixWritableFileTest_AppendAfterShortWrite");
+  Random rnd(300);
+  const std::string head = rnd.RandomString(4096);
+  const std::string torn = rnd.RandomString(1000);
+  const std::string tail = rnd.RandomString(2048);
+  const size_t landed = 100;
+
+  const pid_t pid = fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    _exit(AppendAcrossShortWrite(path, head, torn, landed, tail));
+  }
+  int status = 0;
+  ASSERT_EQ(pid, waitpid(pid, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status)) << status;
+  ASSERT_NE(kSetupFailed, WEXITSTATUS(status));
+
+  // Close() must not cut off what was appended and synced after the error
+  std::string contents;
+  ASSERT_OK(ReadFileToString(FileSystem::Default().get(), path, &contents));
+  ASSERT_EQ(head.size() + landed + tail.size(), contents.size());
+  ASSERT_EQ(head + torn.substr(0, landed) + tail, contents);
+  // GetFileSize() must count what was written before the error
+  ASSERT_EQ(kOk, WEXITSTATUS(status));
+  ASSERT_OK(FileSystem::Default()->DeleteFile(path, IOOptions(), nullptr));
+}
+#endif  // OS_LINUX
 
 #ifdef OS_LINUX
 class PosixDirectoryTest : public testing::Test {};
