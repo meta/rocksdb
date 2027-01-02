@@ -290,22 +290,14 @@ void BlockBasedTableIterator::SeekForPrev(const Slice& target) {
   is_index_at_curr_block_ = true;
 
   if (!index_iter_->Valid()) {
-    auto seek_status = index_iter_->status();
-    // Check for IO error
-    if (!seek_status.IsNotFound() && !seek_status.ok()) {
+    // Only an ordinary index seek past the end needs SeekToLast(). An
+    // empty reverse MultiScan range must not seek into another range.
+    if (!index_iter_->status().ok() || IsReverseMultiScan()) {
       ResetDataIter();
       return;
     }
 
-    // With prefix index, Seek() returns NotFound if the prefix doesn't exist
-    if (seek_status.IsNotFound()) {
-      // Any key less than the target is fine for prefix seek
-      ResetDataIter();
-      return;
-    } else {
-      index_iter_->SeekToLast();
-    }
-    // Check for IO error
+    index_iter_->SeekToLast();
     if (!index_iter_->Valid()) {
       ResetDataIter();
       return;

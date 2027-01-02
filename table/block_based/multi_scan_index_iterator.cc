@@ -449,10 +449,22 @@ void MultiScanIndexIterator::SeekForPrev(const Slice& target) {
     const int cmp_start = user_comparator_.CompareWithoutTimestamp(
         user_seek_target, /*a_has_ts=*/true, range.start.value(),
         /*b_has_ts=*/false);
-    if (cmp_start >= 0) {
-      scan_idx = candidate;
-      break;
+    if (cmp_start < 0) {
+      continue;
     }
+    scan_idx = candidate;
+    // A reverse scan seeks to its exclusive limit. At a shared boundary
+    // that seek belongs to the preceding range, even if it has no blocks.
+    if (cmp_start == 0 && candidate > 0) {
+      const auto& prev_limit = scan_ranges[candidate - 1].range.limit;
+      if (prev_limit.has_value() &&
+          user_comparator_.CompareWithoutTimestamp(
+              user_seek_target, /*a_has_ts=*/true, *prev_limit,
+              /*b_has_ts=*/false) == 0) {
+        --scan_idx;
+      }
+    }
+    break;
   }
 
   if (scan_idx == scan_ranges.size()) {
@@ -475,7 +487,7 @@ void MultiScanIndexIterator::SeekForPrev(const Slice& target) {
   while (block_idx + 1 < cur_scan_end_idx &&
          user_comparator_.CompareWithoutTimestamp(
              user_seek_target, /*a_has_ts=*/true,
-             data_block_separators_[block_idx], /*b_has_ts=*/false) > 0) {
+             data_block_separators_[block_idx], /*b_has_ts=*/true) > 0) {
     ++block_idx;
   }
 
