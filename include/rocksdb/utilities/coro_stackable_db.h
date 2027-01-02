@@ -18,7 +18,8 @@
 namespace ROCKSDB_NAMESPACE {
 
 // Using this interface requires Folly to be available and RocksDB to be built
-// with USE_COROUTINES=1.
+// with USE_COROUTINES=1. Hooks run under the scheduling and lifetime
+// rules for the read's executor documented in rocksdb/coro_db.h.
 template <typename Base>
 class CoroStackableDBBase : public Base, public CoroDB {
  public:

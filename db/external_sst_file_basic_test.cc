@@ -5268,9 +5268,10 @@ TEST_F(ExternalSSTFileReplaceKeepHistoryTest, ReleaseUnderDbMutexInRefit) {
 // MultiGet, GetReferencedSuperVersion() for Get), so routing frees each
 // reference with CleanupSuperVersion(). The test also reads through the
 // DBTestBase helpers with use_coroutine, which call CoroDB::CoGet() and
-// CoMultiGet(). Those run the coroutine reads on the file system's read
-// executor, and fall back to the synchronous reads when there is none. Only
-// a coroutine build (USE_COROUTINES) has this path.
+// CoMultiGet(). Those start the coroutine reads on the awaiting thread and
+// send their file reads to the file system's read executor, and fall back to
+// the synchronous reads when there is none. Only a coroutine build
+// (USE_COROUTINES) has this path.
 TEST_F(ExternalSSTFileReplaceKeepHistoryTest, MultiGetCoroutine) {
 #if USE_COROUTINES
   Prepare(CurrentOptions());

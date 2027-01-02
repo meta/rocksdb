@@ -49,7 +49,6 @@
 #include "folly/io/async/EventBase.h"
 #include "folly/io/async/EventBaseManager.h"
 #include "folly/io/async/IoUringBackend.h"
-#include "util/async_read_util.h"
 #endif  // USE_COROUTINES && FOLLY_HAS_LIBURING
 
 #if defined(OS_LINUX) && !defined(F_SET_RW_HINT)
@@ -688,12 +687,7 @@ struct PosixSubmitReadAsyncState final : public folly::IoSqeBase {
   void Complete(IOStatus status) {
     req->status = std::move(status);
     req->result = req->status.ok() ? Slice(req->scratch, total) : Slice();
-    // Lets a coroutine waiting for this read resume directly in this callback.
-    folly::EventBase* const outer_read_event_base =
-        CurrentThreadReadEventBase();
-    CurrentThreadReadEventBase() = event_base.get();
     cb(*req);
-    CurrentThreadReadEventBase() = outer_read_event_base;
     delete this;
   }
 
@@ -763,18 +757,21 @@ bool PosixRandomAccessFile::SubmitReadAsync(
   }
   assert(req.len == 0 || req.scratch != nullptr);
 
-  // Workers using the default EventBase backend read synchronously.
-  if (!IsCurrentThreadReadIOUringBackendAvailable()) {
+  // Read synchronously unless the thread runs an io_uring EventBase of this
+  // FileSystem in its loop. Threads of another executor run none, and a
+  // stopping read thread past its EventBase's loop would never complete the
+  // read.
+  assert(read_event_base_manager_);
+  folly::EventBase* event_base =
+      IsCurrentThreadReadIOUringBackendAvailable()
+          ? read_event_base_manager_->getExistingEventBase()
+          : nullptr;
+  if (event_base == nullptr || !event_base->inRunningEventBaseThread()) {
     req.status =
         Read(req.offset, req.len, opts, &(req.result), req.scratch, dbg);
     cb(req);
     return false;
   }
-
-  assert(read_event_base_manager_);
-  folly::EventBase* event_base =
-      read_event_base_manager_->getExistingEventBase();
-  assert(event_base != nullptr && event_base->inRunningEventBaseThread());
 
   auto* state = new PosixSubmitReadAsyncState(
       fd_, &req, std::move(cb), event_base,

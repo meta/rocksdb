@@ -86,6 +86,7 @@
 #include "test_util/testutil.h"
 #include "test_util/transaction_test_util.h"
 #include "tools/simulated_hybrid_file_system.h"
+#include "util/async_read_util.h"
 #include "util/atomic.h"
 #include "util/cast_util.h"
 #include "util/compression.h"
@@ -117,6 +118,7 @@
 #if USE_COROUTINES
 #include "folly/coro/Nothrow.h"
 #include "folly/coro/Task.h"
+#include "folly/executors/CPUThreadPoolExecutor.h"
 #include "folly/executors/IOExecutor.h"
 #include "folly/futures/Future.h"
 #include "folly/io/async/EventBase.h"
@@ -2154,10 +2156,14 @@ DEFINE_int64(multiread_stride, 0,
 DEFINE_bool(multiread_batched, false, "Use the new MultiGet API");
 DEFINE_int32(coro_jobs_per_thread, 1,
              "For readrandomcoroutine and multireadrandomcoroutine: number of "
-             "concurrent coroutine jobs per executor thread. Each job does the "
-             "same work as one benchmark thread; the executor has -threads "
-             "threads. Values > 1 over-subscribe so a job whose IO is in "
-             "flight yields its thread to another job.");
+             "concurrent coroutine jobs per read executor thread (-threads). "
+             "Each job does the same work as one benchmark thread. Values > 1 "
+             "over-subscribe so a job whose IO is in flight yields its thread "
+             "to another job.");
+DEFINE_int32(coro_caller_executor_threads, 0,
+             "For readrandomcoroutine and multireadrandomcoroutine: when "
+             "positive, run the coroutine jobs on a CPU thread pool with this "
+             "many threads instead of on the read executor's EventBases.");
 
 DEFINE_string(memtablerep, "skip_list", "");
 DEFINE_int64(hash_bucket_count, 1024 * 1024, "hash bucket count");
@@ -4943,7 +4949,7 @@ class Benchmark {
         fprintf(stderr, "read executor pool size (threads) = %d\n",
                 FLAGS_threads > 0 ? FLAGS_threads : 1);
         // A single db_bench driver thread starts concurrent GetCoroutine tasks
-        // on the configured read executor.
+        // on the read executor, or on the -coro_caller_executor_threads pool.
         num_threads = 1;
         method = &Benchmark::ReadRandomCoroutine;
       } else if (name == "readrandomfast") {
@@ -4958,7 +4964,8 @@ class Benchmark {
         fprintf(stderr, "read executor pool size (threads) = %d\n",
                 FLAGS_threads > 0 ? FLAGS_threads : 1);
         // A single db_bench driver thread starts concurrent MultiGetCoroutine
-        // tasks on the configured read executor.
+        // tasks on the read executor, or on the -coro_caller_executor_threads
+        // pool.
         num_threads = 1;
         method = &Benchmark::MultiReadRandomCoroutine;
       } else if (name == "readrandomentity") {
@@ -8679,18 +8686,15 @@ class Benchmark {
   }
 
 #if USE_COROUTINES
-  template <typename IOExecutor>
-  static folly::Executor::KeepAlive<folly::EventBase>
-  GetEventBaseKeepAliveForCoroutineBenchmark(IOExecutor* executor) {
-    // Public builds can pin Folly before the owning acquisition API.
-    constexpr auto kHasEBKA = requires(IOExecutor& io_executor) {
-      io_executor.getEventBaseKeepAlive();
-    };
-    if constexpr (kHasEBKA) {
-      return executor->getEventBaseKeepAlive();
-    } else {
-      return folly::getKeepAliveToken(executor->getEventBase());
+  // The executor that runs coroutine jobs: `caller_executor` if any, otherwise
+  // an EventBase of `read_executor`.
+  static folly::Executor::KeepAlive<> GetCoroutineJobExecutor(
+      folly::IOExecutor* read_executor,
+      folly::CPUThreadPoolExecutor* caller_executor) {
+    if (caller_executor != nullptr) {
+      return folly::getKeepAliveToken(caller_executor);
     }
+    return PickReadEventBase(read_executor);
   }
 
   folly::IOExecutor* GetReadExecutorForCoroutineBenchmark(
@@ -8882,7 +8886,8 @@ class Benchmark {
 
   // Coroutine variant of ReadRandom. A single db_bench driver thread launches
   // (-coro_jobs_per_thread * -threads) GetCoroutine jobs onto the FileSystem
-  // read executor and waits for them all.
+  // read executor, or onto the -coro_caller_executor_threads pool, and waits
+  // for them all.
   void ReadRandomCoroutine(ThreadState* thread) {
 #if USE_COROUTINES
     const int pool_threads = FLAGS_threads > 0 ? FLAGS_threads : 1;
@@ -8899,6 +8904,11 @@ class Benchmark {
     assert(!db_choices.empty());
     auto* read_executor = GetReadExecutorForCoroutineBenchmark(
         db, "readrandomcoroutine", pool_threads);
+    std::unique_ptr<folly::CPUThreadPoolExecutor> caller_executor;
+    if (FLAGS_coro_caller_executor_threads > 0) {
+      caller_executor = std::make_unique<folly::CPUThreadPoolExecutor>(
+          FLAGS_coro_caller_executor_threads);
+    }
 
     std::atomic<int64_t> total_ops{0};
     std::atomic<int64_t> total_found{0};
@@ -8927,7 +8937,7 @@ class Benchmark {
     for (int j = 0; j < num_jobs; ++j) {
       futures.push_back(
           folly::coro::co_withExecutor(
-              GetEventBaseKeepAliveForCoroutineBenchmark(read_executor),
+              GetCoroutineJobExecutor(read_executor, caller_executor.get()),
               ReadRandomCoroutineJob(db_choices, thread->rand.Next(), ops,
                                      &total_ops, &total_found, &total_bytes, j,
                                      job_perf_contexts_ptr))
@@ -8957,9 +8967,9 @@ class Benchmark {
 
   // Coroutine variant of MultiReadRandom. A single db_bench driver thread
   // launches (-coro_jobs_per_thread * -threads) MultiGetCoroutine jobs onto the
-  // FileSystem read executor and waits for them all. Because each job suspends
-  // while its IO is in flight, jobs over-subscribe the executor and keep its
-  // threads busy.
+  // FileSystem read executor, or onto the -coro_caller_executor_threads pool,
+  // and waits for them all. Because each job suspends while its IO is in
+  // flight, jobs over-subscribe the executor and keep its threads busy.
   void MultiReadRandomCoroutine(ThreadState* thread) {
 #if USE_COROUTINES
     const int pool_threads = FLAGS_threads > 0 ? FLAGS_threads : 1;
@@ -8969,6 +8979,11 @@ class Benchmark {
     DB* db = SelectDB(thread);
     auto* read_executor = GetReadExecutorForCoroutineBenchmark(
         db, "multireadrandomcoroutine", pool_threads);
+    std::unique_ptr<folly::CPUThreadPoolExecutor> caller_executor;
+    if (FLAGS_coro_caller_executor_threads > 0) {
+      caller_executor = std::make_unique<folly::CPUThreadPoolExecutor>(
+          FLAGS_coro_caller_executor_threads);
+    }
     CoroDB* coro_db = db->GetCoroDB();
     if (coro_db == nullptr) {
       fprintf(stderr,
@@ -9009,7 +9024,7 @@ class Benchmark {
     for (int j = 0; j < num_jobs; ++j) {
       futures.push_back(
           folly::coro::co_withExecutor(
-              GetEventBaseKeepAliveForCoroutineBenchmark(read_executor),
+              GetCoroutineJobExecutor(read_executor, caller_executor.get()),
               MultiGetCoroutineJob(db, cfh, thread->rand.Next(), ops,
                                    &total_ops, &total_found, &total_bytes, j,
                                    job_perf_contexts_ptr))

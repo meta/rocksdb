@@ -13,6 +13,7 @@
 #include <cassert>
 #include <coroutine>
 #include <memory>
+#include <optional>
 
 #include "folly/Executor.h"
 #include "folly/coro/Coroutine.h"
@@ -36,10 +37,15 @@ namespace ROCKSDB_NAMESPACE {
 //    that completes during submission cannot resume the coroutine before it
 //    suspends. If every read completed by then, it does not suspend.
 // 2. The last completion resumes the coroutine with its request context:
-//    directly in the default FileSystem's completion callback when that runs
-//    on the coroutine's executor EventBase (CurrentThreadReadEventBase()),
-//    without a trip through the EventBase loop, and otherwise through that
-//    executor.
+//    directly when it runs on the thread whose own read EventBase is the
+//    coroutine's executor (CurrentThreadOwnReadEventBase()), without a trip
+//    through the EventBase loop, and otherwise through that executor.
+//    SubmitReadAsync() lets its callback run the rest of the query.
+// In a CallerExecutorRead, a thread that does not run the step's read
+// EventBase leaves the submission to the CallerExecutorRead, which submits on
+// that EventBase when the step ends. Without a read EventBase, the thread
+// submits the reads itself, and the default FileSystem reads synchronously, as
+// it does on any thread that runs none of its EventBases in their loop.
 // It must be awaited in a folly::coro::Task, whose co_await supplies the
 // executor through viaIfAsync() and the async stack frame through
 // co_withAsyncStack.
@@ -104,13 +110,35 @@ class SubmitMultiReadAsync {
     // set above to the last completion, which reads them in OnReadDone().
     pending_.store(num_fs_reqs_ + 1, std::memory_order_relaxed);
     folly::deactivateAsyncStackFrame(*async_frame_);
-    for (size_t i = 0; i < num_fs_reqs_; ++i) {
-      if (!file_->SubmitReadAsync(
-              fs_reqs_[i], opts_,
-              [this](FSReadRequest& /*req*/) { OnReadDone(); }, dbg_)) {
-        RecordTick(stats_, FILE_SUBMIT_ASYNC_READ_FALLBACK, 1);
-      }
+    // Only this read's own steps defer. A step can start another read, such as
+    // a DB::GetAsync() from a hook, which submits its own file reads.
+    CallerExecutorRead* caller_executor_read = CallerExecutorRead::Current();
+    folly::EventBase* read_event_base =
+        caller_executor_read != nullptr &&
+                executor_.get() == caller_executor_read
+            ? caller_executor_read->ReadEventBase()
+            : nullptr;
+    if (read_event_base != nullptr &&
+        !read_event_base->inRunningEventBaseThread()) {
+      // The default FileSystem submits reads only on a read EventBase. The
+      // coroutine resumes in a later step of the read.
+      caller_executor_read->DeferSubmit([this] {
+        // Submit in the request context the reads were awaited in, which a
+        // hook can set, rather than the one current when the step ended.
+        // Switching contexts costs atomic operations, so switch only if they
+        // differ.
+        std::optional<folly::RequestContextScopeGuard> context_guard;
+        if (folly::RequestContext::try_get() != context_.get()) {
+          context_guard.emplace(context_);
+        }
+        TEST_SYNC_POINT("SubmitMultiReadAsync::BeforeDeferredSubmit");
+        Submit();
+        context_guard.reset();
+        OnReadDone();
+      });
+      return true;
     }
+    Submit();
     if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
       // Every read completed during submission.
       folly::activateAsyncStackFrame(*stack_root, *async_frame_);
@@ -122,6 +150,16 @@ class SubmitMultiReadAsync {
   void await_resume() const noexcept {}
 
  private:
+  void Submit() {
+    for (size_t i = 0; i < num_fs_reqs_; ++i) {
+      if (!file_->SubmitReadAsync(
+              fs_reqs_[i], opts_,
+              [this](FSReadRequest& /*req*/) { OnReadDone(); }, dbg_)) {
+        RecordTick(stats_, FILE_SUBMIT_ASYNC_READ_FALLBACK, 1);
+      }
+    }
+  }
+
   void OnReadDone() {
     if (pending_.fetch_sub(1, std::memory_order_acq_rel) != 1) {
       return;
@@ -131,8 +169,7 @@ class SubmitMultiReadAsync {
     std::shared_ptr<folly::RequestContext> context = std::move(context_);
     std::coroutine_handle<> continuation = continuation_;
     folly::AsyncStackFrame* async_frame = async_frame_;
-    folly::EventBase* read_event_base = CurrentThreadReadEventBase();
-    if (read_event_base != nullptr && read_event_base == executor.get()) {
+    if (CurrentThreadOwnReadEventBase().event_base == executor.get()) {
       folly::RequestContextScopeGuard context_guard(std::move(context));
       folly::resumeCoroutineWithNewAsyncStackRoot(continuation, *async_frame);
       return;
