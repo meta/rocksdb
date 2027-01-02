@@ -441,6 +441,12 @@ class ReadOnlyMemTable {
 
   void SetFileNumber(uint64_t file_num) { file_number_ = file_num; }
 
+  uint64_t GetFlushEpochNumber() const { return flush_epoch_number_; }
+
+  void SetFlushEpochNumber(uint64_t epoch_number) {
+    flush_epoch_number_ = epoch_number;
+  }
+
   void SetFlushInProgress(bool in_progress) {
     flush_in_progress_ = in_progress;
   }
@@ -579,6 +585,11 @@ class ReadOnlyMemTable {
   // The MemTableList::LastFlushPick() of the flush that last picked it
   uint64_t flush_pick_{0};
   uint64_t file_number_{0};
+  // Assigned when a flush picks this memtable for the first time, and kept if
+  // that flush fails. So a newer memtable always has a larger number, also when
+  // it was picked before the retry. A flush output file gets the number of its
+  // newest memtable.
+  uint64_t flush_epoch_number_{kUnknownEpochNumber};
 
   // The updates to be applied to the transaction log when this
   // memtable is flushed to storage.

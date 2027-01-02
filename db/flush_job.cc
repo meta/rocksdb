@@ -222,7 +222,13 @@ void FlushJob::PickMemTable() {
 
   // path 0 for level 0 file.
   meta_.fd = FileDescriptor(versions_->NewFileNumber(), 0, 0);
-  meta_.epoch_number = cfd_->NewEpochNumber();
+  for (ReadOnlyMemTable* mem : mems_) {
+    if (mem->GetFlushEpochNumber() == kUnknownEpochNumber) {
+      mem->SetFlushEpochNumber(cfd_->NewEpochNumber());
+    }
+    assert(mem->GetFlushEpochNumber() > meta_.epoch_number);
+    meta_.epoch_number = mem->GetFlushEpochNumber();
+  }
 
   base_ = cfd_->current();
   base_->Ref();  // it is likely that we do not need this reference

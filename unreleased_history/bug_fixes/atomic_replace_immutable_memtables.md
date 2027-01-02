@@ -1,0 +1,1 @@
+Fixed a bug where `IngestExternalFiles()` with `atomic_replace_range` set to the whole column family could keep replaced data, or hide the ingested data. It could happen when recent writes were in an immutable memtable that was not flushed yet. The ingestion now flushes such memtables first, or fails with `InvalidArgument` if `allow_blocking_flush=false`.

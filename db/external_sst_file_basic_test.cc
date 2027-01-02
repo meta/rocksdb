@@ -2536,6 +2536,126 @@ TEST_F(ExternalSSTFileBasicTest,
   ASSERT_OK(dbfull()->TEST_GetBGError());
 }
 
+// Replacing a whole column family must also remove the data of an immutable
+// memtable, whether its flush runs already or has not started.
+TEST_F(ExternalSSTFileBasicTest, AtomicReplaceFlushesImmutableMemtables) {
+  for (bool atomic_flush : {false, true}) {
+    for (bool flush_started : {false, true}) {
+      SCOPED_TRACE("atomic_flush=" + std::to_string(atomic_flush) +
+                   " flush_started=" + std::to_string(flush_started));
+      Options options = CurrentOptions();
+      options.atomic_flush = atomic_flush;
+      options.disable_auto_compactions = true;
+      options.max_write_buffer_number = 8;
+      options.max_background_flushes = 1;
+      DestroyAndReopen(options);
+      ASSERT_OK(Put("in_file", "old"));
+      ASSERT_OK(Flush());
+
+      // Holds the only flush thread.
+      test::SleepingBackgroundTask sleeping_task;
+      std::promise<void> flush_held;
+      std::promise<void> flush_release;
+      std::atomic<int> num_table_writes{0};
+      std::atomic<bool> released{false};
+      const auto release_flush = [&]() {
+        if (!released.exchange(true)) {
+          flush_release.set_value();
+          if (!flush_started) {
+            sleeping_task.WakeUp();
+          }
+        }
+      };
+      if (flush_started) {
+        SyncPoint::GetInstance()->SetCallBack(
+            "FlushJob::WriteLevel0Table:s", [&](void*) {
+              if (++num_table_writes == 1) {
+                flush_held.set_value();
+                flush_release.get_future().wait();
+              }
+            });
+      } else {
+        env_->Schedule(&test::SleepingBackgroundTask::DoSleepTask,
+                       &sleeping_task, Env::Priority::HIGH);
+        sleeping_task.WaitUntilSleeping();
+      }
+      SyncPoint::GetInstance()->EnableProcessing();
+      // Lets the flush thread continue if the test fails early.
+      Defer cleanup([&]() {
+        release_flush();
+        if (!flush_started) {
+          sleeping_task.WaitUntilDone();
+        }
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+      });
+
+      ASSERT_OK(Put("a", "old"));
+      ASSERT_OK(Put("b", "old"));
+      ASSERT_OK(Delete("c"));
+      FlushOptions flush_options;
+      flush_options.wait = false;
+      flush_options.allow_write_stall = true;
+      ASSERT_OK(db_->Flush(flush_options));
+      if (flush_started) {
+        flush_held.get_future().wait();
+      }
+
+      const std::string file = sst_files_dir_ + "replacement.sst";
+      SstFileWriter sst_file_writer(EnvOptions(), options);
+      ASSERT_OK(sst_file_writer.Open(file));
+      ASSERT_OK(sst_file_writer.Put("a", "new"));
+      ASSERT_OK(sst_file_writer.Put("c", "new"));
+      ASSERT_OK(sst_file_writer.Finish());
+      IngestExternalFileArg arg;
+      arg.column_family = db_->DefaultColumnFamily();
+      arg.external_files = {file};
+      arg.options.snapshot_consistency = false;
+      arg.atomic_replace_range = {{nullptr, nullptr}};
+
+      // Without a blocking flush, the ingestion fails and changes nothing.
+      arg.options.allow_blocking_flush = false;
+      const Status no_flush_status = db_->IngestExternalFiles({arg});
+      const std::string a_after_failure = Get("a");
+      const std::string in_file_after_failure = Get("in_file");
+
+      // With a blocking flush, the ingestion waits for the flush. The callback
+      // lets the flush continue only then.
+      arg.options.allow_blocking_flush = true;
+      SyncPoint::GetInstance()->SetCallBack(
+          "DBImpl::IngestExternalFile:NeedFlush", [&](void* need_flush) {
+            if (*static_cast<bool*>(need_flush)) {
+              release_flush();
+            }
+          });
+      const Status status = db_->IngestExternalFiles({arg});
+      release_flush();
+      if (!flush_started) {
+        sleeping_task.WaitUntilDone();
+      }
+      ASSERT_OK(dbfull()->TEST_WaitForBackgroundWork());
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+
+      EXPECT_EQ(no_flush_status.code(), Status::Code::kInvalidArgument)
+          << no_flush_status.ToString();
+      EXPECT_EQ(a_after_failure, "old");
+      EXPECT_EQ(in_file_after_failure, "old");
+      EXPECT_OK(status);
+      for (bool reopen : {false, true}) {
+        SCOPED_TRACE("reopen=" + std::to_string(reopen));
+        if (reopen) {
+          Reopen(options);
+        }
+        EXPECT_EQ(Get("a"), "new");
+        EXPECT_EQ(Get("b"), "NOT_FOUND");
+        EXPECT_EQ(Get("c"), "new");
+        EXPECT_EQ(Get("in_file"), "NOT_FOUND");
+      }
+    }
+  }
+}
+
 namespace {
 using KVs = std::vector<std::pair<std::string, std::string>>;
 
