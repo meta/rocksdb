@@ -3368,7 +3368,7 @@ TEST_P(DBBlobBasicIOErrorTest, CompactionFilterReadBlobIOError) {
   options.enable_blob_files = true;
   options.min_blob_size = 0;
   options.create_if_missing = true;
-  std::unique_ptr<CompactionFilter> compaction_filter_guard(
+  std::unique_ptr<ReadBlobCompactionFilter> compaction_filter_guard(
       new ReadBlobCompactionFilter);
   options.compaction_filter = compaction_filter_guard.get();
 

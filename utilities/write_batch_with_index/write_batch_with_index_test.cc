@@ -329,7 +329,7 @@ void AssertIter(Iterator* iter, const std::string& key,
   ASSERT_EQ(value, iter->value().ToString());
 }
 
-void AssertItersMatch(Iterator* iter1, Iterator* iter2) {
+void AssertItersMatch(Iterator* iter1, KVIter* iter2) {
   ASSERT_EQ(iter1->Valid(), iter2->Valid());
   if (iter1->Valid()) {
     ASSERT_EQ(iter1->key().ToString(), iter2->key().ToString());
@@ -1159,7 +1159,7 @@ TEST_P(WriteBatchWithIndexTest, TestRandomIteraratorWithBase) {
 
     std::unique_ptr<Iterator> iter(
         batch_->NewIteratorWithBase(&cf1, new KVIter(&map)));
-    std::unique_ptr<Iterator> result_iter(new KVIter(&merged_map));
+    std::unique_ptr<KVIter> result_iter(new KVIter(&merged_map));
 
     bool is_valid = false;
     for (int i = 0; i < 128; i++) {
