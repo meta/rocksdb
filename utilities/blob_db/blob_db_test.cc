@@ -44,6 +44,7 @@
 #include "rocksdb/metadata.h"
 #include "rocksdb/snapshot.h"
 #include "rocksdb/sst_file_manager.h"
+#include "rocksdb/sst_file_writer.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/system_clock.h"
 #include "rocksdb/types.h"
@@ -2098,6 +2099,43 @@ TEST_F(BlobDBTest, SyncBlobFileBeforeClose) {
 
   ASSERT_OK(blob_db_impl()->TEST_CloseBlobFile(blob_files[0]));
   ASSERT_EQ(options.statistics->getTickerCount(BLOB_DB_BLOB_FILE_SYNCED), 1);
+}
+
+// The stacked BlobDB rejects a whole-CF replacement with snapshot_consistency,
+// because its iterator does not support reading the replaced data at an older
+// snapshot. The same replacement with snapshot_consistency = false works.
+TEST_F(BlobDBTest, RejectWholeColumnFamilyReplaceWithSnapshotConsistency) {
+  Options options;
+  BlobDBOptions blob_options;
+  blob_options.disable_background_tasks = true;
+  Open(blob_options, options);
+  ASSERT_OK(Put("foo", "bar"));
+
+  const std::string file = dbname_ + "_replacement.sst";
+  {
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(file));
+    ASSERT_OK(writer.Put("baz", "qux"));
+    ASSERT_OK(writer.Finish());
+  }
+  IngestExternalFileArg arg;
+  arg.column_family = blob_db_->DefaultColumnFamily();
+  arg.external_files = {file};
+  arg.atomic_replace_range = {{nullptr, nullptr}};
+  ASSERT_TRUE(arg.options.snapshot_consistency);
+  Status s = blob_db_->IngestExternalFiles({arg});
+  ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
+  std::unique_ptr<FileIngestionHandle> handle;
+  s = blob_db_->PrepareFileIngestion({arg}, &handle);
+  ASSERT_EQ(Status::Code::kNotSupported, s.code()) << s.ToString();
+  ASSERT_EQ(nullptr, handle);
+
+  arg.options.snapshot_consistency = false;
+  ASSERT_OK(blob_db_->IngestExternalFiles({arg}));
+  std::string value;
+  ASSERT_OK(blob_db_->Get(ReadOptions(), "baz", &value));
+  ASSERT_EQ("qux", value);
+  ASSERT_OK(Env::Default()->DeleteFile(file));
 }
 
 TEST_F(BlobDBTest, SyncBlobFileBeforeCloseIOError) {
