@@ -108,8 +108,9 @@ GenericRateLimiter::GenericRateLimiter(
     bool auto_tuned, int64_t single_burst_bytes)
     : RateLimiter(mode),
       refill_period_us_(refill_period_us),
-      rate_bytes_per_sec_(auto_tuned ? rate_bytes_per_sec / 2
-                                     : rate_bytes_per_sec),
+      rate_bytes_per_sec_(auto_tuned
+                              ? std::max<int64_t>(1, rate_bytes_per_sec / 2)
+                              : rate_bytes_per_sec),
       refill_bytes_per_period_(
           CalculateRefillBytesPerPeriodLocked(rate_bytes_per_sec_)),
       raw_single_burst_bytes_(single_burst_bytes),
@@ -451,14 +452,16 @@ Status GenericRateLimiter::TuneLocked() {
 
   int64_t prev_bytes_per_sec = GetBytesPerSecond();
   int64_t new_bytes_per_sec;
+  const int64_t min_bytes_per_sec =
+      std::max<int64_t>(1, max_bytes_per_sec_ / kAllowedRangeFactor);
   if (drained_pct == 0) {
-    new_bytes_per_sec = max_bytes_per_sec_ / kAllowedRangeFactor;
+    new_bytes_per_sec = min_bytes_per_sec;
   } else if (drained_pct < kLowWatermarkPct) {
     // sanitize to prevent overflow
     int64_t sanitized_prev_bytes_per_sec =
         std::min(prev_bytes_per_sec, std::numeric_limits<int64_t>::max() / 100);
     new_bytes_per_sec =
-        std::max(max_bytes_per_sec_ / kAllowedRangeFactor,
+        std::max(min_bytes_per_sec,
                  sanitized_prev_bytes_per_sec * 100 / (100 + kAdjustFactorPct));
   } else if (drained_pct > kHighWatermarkPct) {
     // sanitize to prevent overflow
