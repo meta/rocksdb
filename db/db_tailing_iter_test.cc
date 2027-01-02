@@ -14,6 +14,7 @@
 #include "db/db_test_util.h"
 #include "db/forward_iterator.h"
 #include "port/stack_trace.h"
+#include "utilities/merge_operators.h"
 
 namespace {
 static bool enable_io_uring = true;
@@ -53,6 +54,107 @@ TEST_P(DBTestTailingIterator, TailingIteratorSingle) {
   iter->Next();
   ASSERT_TRUE(!iter->Valid());
   ASSERT_OK(iter->status());
+}
+
+TEST_P(DBTestTailingIterator, MergeAcrossSuperVersionChange) {
+  Options options = CurrentOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  ReadOptions read_options;
+  read_options.tailing = true;
+  read_options.async_io = GetParam();
+
+  for (bool flush_base : {false, true}) {
+    for (bool compact : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << "flush_base=" << flush_base << ", compact=" << compact);
+      DestroyAndReopen(options);
+      ASSERT_OK(Put("k2", "base"));
+      if (flush_base) {
+        ASSERT_OK(Flush());
+      }
+      ASSERT_OK(Merge("k1", "a1"));
+      ASSERT_OK(Merge("k1", "a2"));
+      ASSERT_OK(Merge("k2", "m1"));
+      ASSERT_OK(Merge("k2", "m2"));
+      ASSERT_OK(Put("k3", "v3"));
+
+      // Merging k1 reads ahead to the first operand of k2.
+      std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+      iter->SeekToFirst();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ("k1", iter->key().ToString());
+      ASSERT_EQ("a1,a2", iter->value().ToString());
+
+      // The same operands may now be stored as one value or a partial merge.
+      if (compact) {
+        CompactRangeOptions cro;
+        cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+        ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+      } else {
+        ASSERT_OK(Flush());
+      }
+      ASSERT_EQ("base,m1,m2", Get("k2"));
+      iter->Next();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ("k2", iter->key().ToString());
+      EXPECT_EQ("base,m1,m2", iter->value().ToString());
+      iter->Next();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ("k3", iter->key().ToString());
+      ASSERT_EQ("v3", iter->value().ToString());
+      iter->Next();
+      ASSERT_FALSE(iter->Valid());
+      ASSERT_OK(iter->status());
+    }
+  }
+}
+
+TEST_P(DBTestTailingIterator, MergeAcrossFlushWithoutBase) {
+  Options options = CurrentOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  ReadOptions read_options;
+  read_options.tailing = true;
+  read_options.async_io = GetParam();
+  read_options.pin_data = true;
+  const Slice upper_bound("e");
+  read_options.iterate_upper_bound = &upper_bound;
+
+  for (bool has_successor : {false, true}) {
+    SCOPED_TRACE(has_successor);
+    DestroyAndReopen(options);
+    ASSERT_OK(Merge("a", "first"));
+    ASSERT_OK(Merge("b", "one"));
+    ASSERT_OK(Merge("b", "two"));
+    if (has_successor) {
+      ASSERT_OK(Merge("d", "last"));
+    }
+
+    std::unique_ptr<Iterator> iter(db_->NewIterator(read_options));
+    iter->SeekToFirst();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("a", iter->key().ToString());
+    ASSERT_OK(Flush());
+    // Renewal must still pick up c, even if b ended the previous view.
+    ASSERT_OK(Merge("c", "new"));
+    ASSERT_OK(Merge("e", "past bound"));
+
+    iter->Next();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("b", iter->key().ToString());
+    EXPECT_EQ("one,two", iter->value().ToString());
+    iter->Next();
+    ASSERT_TRUE(iter->Valid());
+    ASSERT_EQ("c", iter->key().ToString());
+    ASSERT_EQ("new", iter->value().ToString());
+    if (has_successor) {
+      iter->Next();
+      ASSERT_TRUE(iter->Valid());
+      ASSERT_EQ("d", iter->key().ToString());
+    }
+    iter->Next();
+    ASSERT_FALSE(iter->Valid());
+    ASSERT_OK(iter->status());
+  }
 }
 
 TEST_P(DBTestTailingIterator, TailingIteratorKeepAdding) {

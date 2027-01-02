@@ -538,9 +538,37 @@ void ForwardIterator::SeekInternal(const Slice& internal_key,
 
 void ForwardIterator::Next() {
   assert(valid_);
+  const bool renew =
+      sv_ == nullptr || sv_->version_number != cfd_->GetSuperVersionNumber();
+  if (renew && sv_ != nullptr && ExtractValueType(key()) == kTypeMerge) {
+    // DBIter may already have consumed this operand. A flush or compaction
+    // can combine it with older entries, so finish the key in the old view.
+    IterKey previous;
+    previous.SetInternalKey(key(), /*copy=*/!IsKeyPinned());
+    NextInternal(/*renew=*/false);
+    if (status().ok() &&
+        (!Valid() || !user_comparator_->EqualWithoutTimestamp(
+                         previous.GetUserKey(), ExtractUserKey(key())))) {
+      // Resume past the entire user key, including when it was the last key
+      // in the old view. Seeking to the next old key could skip new keys.
+      if (previous.IsKeyPinned()) {
+        previous.SetInternalKey(previous.GetInternalKey());
+      }
+      const std::string zeros(user_comparator_->timestamp_size(), '\0');
+      const Slice min_ts(zeros);
+      previous.UpdateInternalKey(0, kTypeDeletion, &min_ts);
+      Seek(previous.GetInternalKey());
+    }
+  } else {
+    NextInternal(renew);
+  }
+  TEST_SYNC_POINT_CALLBACK("ForwardIterator::Next:Return", this);
+}
+
+void ForwardIterator::NextInternal(bool renew) {
   bool update_prev_key = false;
 
-  if (sv_ == nullptr || sv_->version_number != cfd_->GetSuperVersionNumber()) {
+  if (renew) {
     std::string current_key = key().ToString();
     Slice old_key(current_key.data(), current_key.size());
 
@@ -595,7 +623,6 @@ void ForwardIterator::Next() {
     }
   }
   UpdateCurrent();
-  TEST_SYNC_POINT_CALLBACK("ForwardIterator::Next:Return", this);
 }
 
 Slice ForwardIterator::key() const {
