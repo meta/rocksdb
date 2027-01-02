@@ -1149,6 +1149,13 @@ XXPH3_len_0to16_64b(const xxh_u8* input, size_t len, const xxh_u8* secret, XXPH6
 #define XXPH_SECRET_CONSUME_RATE 8   /* nb of secret bytes consumed at each accumulation */
 #define ACC_NB (STRIPE_LEN / sizeof(xxh_u64))
 
+#if defined(__riscv_vector) && __riscv_v_min_vlen >= 128 && \
+    __riscv_v_elen >= 64 && !defined(ROCKSDB_DISABLE_RVV_XXPH3) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#include <riscv_vector.h>
+#define ROCKSDB_RVV_XXPH3
+#endif
+
 typedef enum { XXPH3_acc_64bits, XXPH3_acc_128bits } XXPH3_accWidth_e;
 
 XXPH_FORCE_INLINE void
@@ -1322,6 +1329,27 @@ XXPH3_accumulate_512(      void* XXPH_RESTRICT acc,
         }
     }
 
+#elif defined(ROCKSDB_RVV_XXPH3) && XXPH_VECTOR == XXPH_SCALAR
+
+    size_t const lanes = __riscv_vsetvl_e64m4(8);
+    vuint64m4_t const data = __riscv_vreinterpret_v_u8m4_u64m4(
+        __riscv_vle8_v_u8m4((const unsigned char*)input, 64));
+    vuint64m4_t const key = __riscv_vreinterpret_v_u8m4_u64m4(
+        __riscv_vle8_v_u8m4((const unsigned char*)secret, 64));
+    vuint64m4_t const mixed = __riscv_vxor_vv_u64m4(data, key, lanes);
+    vuint64m4_t const low = __riscv_vand_vx_u64m4(mixed, 0xffffffffU, lanes);
+    vuint64m4_t const high = __riscv_vsrl_vx_u64m4(mixed, 32, lanes);
+    vuint64m4_t const indices = __riscv_vxor_vx_u64m4(
+        __riscv_vid_v_u64m4(lanes), 1, lanes);
+    vuint64m4_t const swapped = __riscv_vrgather_vv_u64m4(data, indices, lanes);
+    vuint64m4_t const added = accWidth == XXPH3_acc_64bits ? data : swapped;
+    vuint64m4_t state = __riscv_vreinterpret_v_u8m4_u64m4(
+        __riscv_vle8_v_u8m4((const unsigned char*)acc, 64));
+    state = __riscv_vadd_vv_u64m4(state, added, lanes);
+    state = __riscv_vmacc_vv_u64m4(state, low, high, lanes);
+    __riscv_vse8_v_u8m4((unsigned char*)acc,
+        __riscv_vreinterpret_v_u64m4_u8m4(state), 64);
+
 #else   /* scalar variant of Accumulator - universal */
 
     XXPH_ALIGN(XXPH_ACC_ALIGN) xxh_u64* const xacc = (xxh_u64*) acc;    /* presumed aligned on 32-bytes boundaries, little hint for the auto-vectorizer */
@@ -1463,6 +1491,20 @@ XXPH3_scrambleAcc(void* XXPH_RESTRICT acc, const void* XXPH_RESTRICT secret)
         U64x2 const prod_odd  = XXPH_vec_mulo((U32x4)data_key, prime);
         xacc[i] = prod_odd + (prod_even << v32);
     }
+
+#elif defined(ROCKSDB_RVV_XXPH3) && XXPH_VECTOR == XXPH_SCALAR
+
+    size_t const lanes = __riscv_vsetvl_e64m4(8);
+    vuint64m4_t state = __riscv_vreinterpret_v_u8m4_u64m4(
+        __riscv_vle8_v_u8m4((const unsigned char*)acc, 64));
+    vuint64m4_t const key = __riscv_vreinterpret_v_u8m4_u64m4(
+        __riscv_vle8_v_u8m4((const unsigned char*)secret, 64));
+    state = __riscv_vxor_vv_u64m4(
+        state, __riscv_vsrl_vx_u64m4(state, 47, lanes), lanes);
+    state = __riscv_vxor_vv_u64m4(state, key, lanes);
+    state = __riscv_vmul_vx_u64m4(state, PRIME32_1, lanes);
+    __riscv_vse8_v_u8m4((unsigned char*)acc,
+        __riscv_vreinterpret_v_u64m4_u8m4(state), 64);
 
 #else   /* scalar variant of Scrambler - universal */
 

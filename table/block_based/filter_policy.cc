@@ -54,6 +54,14 @@
 #include "util/ribbon_impl.h"
 #include "util/string_util.h"
 
+#if defined(ROCKSDB_ENABLE_RVV_SHORT_HASH) && defined(__riscv_vector) && \
+    __riscv_v_min_vlen >= 128 && \
+    __riscv_v_elen >= 64 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && \
+    !defined(ROCKSDB_DISABLE_RVV_SHORT_HASH) && \
+    !defined(ROCKSDB_DISABLE_RVV_XXPH3)
+#define ROCKSDB_RVV_BATCH_FILTER_HASH
+#endif
+
 namespace ROCKSDB_NAMESPACE {
 
 namespace {
@@ -628,6 +636,19 @@ class FastLocalBloomBitsReader : public BuiltinFilterBitsReader {
   }
 
   void MayMatch(int num_keys, Slice** keys, bool* may_match) override {
+#ifdef ROCKSDB_RVV_BATCH_FILTER_HASH
+    if (num_keys >= 8) {
+      const size_t length = keys[0]->size();
+      bool use_batch_hash = length >= 1 && length <= 16;
+      for (int index = 1; index < num_keys && use_batch_hash; ++index) {
+        use_batch_hash = keys[index]->size() == length;
+      }
+      if (use_batch_hash) {
+        MayMatchBatch(num_keys, keys, may_match);
+        return;
+      }
+    }
+#endif
     std::array<uint32_t, MultiGetContext::MAX_BATCH_SIZE> hashes;
     std::array<uint32_t, MultiGetContext::MAX_BATCH_SIZE> byte_offsets;
     for (int i = 0; i < num_keys; ++i) {
@@ -648,6 +669,27 @@ class FastLocalBloomBitsReader : public BuiltinFilterBitsReader {
   }
 
  private:
+#ifdef ROCKSDB_RVV_BATCH_FILTER_HASH
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  void MayMatchBatch(int num_keys, Slice** keys, bool* may_match) {
+    std::array<uint64_t, MultiGetContext::MAX_BATCH_SIZE> full_hashes;
+    std::array<uint32_t, MultiGetContext::MAX_BATCH_SIZE> hashes;
+    std::array<uint32_t, MultiGetContext::MAX_BATCH_SIZE> byte_offsets;
+    GetSliceHashes64(lossless_cast<size_t>(num_keys), keys, full_hashes.data());
+    for (int index = 0; index < num_keys; ++index) {
+      const uint64_t hash = full_hashes[index];
+      FastLocalBloomImpl::PrepareHash(Lower32of64(hash), len_bytes_, data_,
+                                      &byte_offsets[index]);
+      hashes[index] = Upper32of64(hash);
+    }
+    for (int index = 0; index < num_keys; ++index) {
+      may_match[index] = FastLocalBloomImpl::HashMayMatchPrepared(
+          hashes[index], num_probes_, data_ + byte_offsets[index]);
+    }
+  }
+#endif
   const char* data_;
   const int num_probes_;
   const uint32_t len_bytes_;

@@ -9,6 +9,7 @@
 
 #include "util/hash.h"
 
+#include <array>
 #include <cassert>
 #include <string>
 
@@ -88,6 +89,75 @@ uint64_t Hash64(const char* data, size_t n, uint64_t seed) {
 uint64_t Hash64(const char* data, size_t n) {
   // Same as seed = 0
   return XXPH3_64bits(data, n);
+}
+
+void GetSliceHashes64(size_t count, const Slice* const* keys,
+                      uint64_t* hashes) {
+  size_t offset = 0;
+#if defined(ROCKSDB_RVV_XXPH3) && !defined(ROCKSDB_DISABLE_RVV_SHORT_HASH)
+  while (count - offset >= 8) {
+    const size_t length = keys[offset]->size();
+    bool uniform = length >= 1 && length <= 16;
+    for (size_t lane = 1; lane < 8 && uniform; ++lane) {
+      uniform = keys[offset + lane]->size() == length;
+    }
+    if (!uniform) {
+      hashes[offset] = GetSliceHash64(*keys[offset]);
+      ++offset;
+      continue;
+    }
+    std::array<uint64_t, 8> lower;
+    std::array<uint64_t, 8> upper;
+    for (size_t lane = 0; lane < 8; ++lane) {
+      const char* data = keys[offset + lane]->data();
+      if (length > 8) {
+        lower[lane] = DecodeFixed64(data) ^ XXPH_readLE64(kSecret);
+        upper[lane] =
+            DecodeFixed64(data + length - 8) ^ XXPH_readLE64(kSecret + 8);
+      } else if (length >= 4) {
+        lower[lane] = (uint64_t{DecodeFixed32(data + length - 4)} << 32) |
+                      DecodeFixed32(data);
+      } else {
+        const unsigned char* bytes = lossless_cast<const unsigned char*>(data);
+        lower[lane] = uint64_t{bytes[0]} | (uint64_t{bytes[length >> 1]} << 8) |
+                      (uint64_t{bytes[length - 1]} << 16) | (length << 24);
+      }
+    }
+    const size_t lanes = __riscv_vsetvl_e64m4(8);
+    vuint64m4_t result = __riscv_vle64_v_u64m4(lower.data(), lanes);
+    if (length > 8) {
+      const vuint64m4_t high = __riscv_vle64_v_u64m4(upper.data(), lanes);
+      const vuint64m4_t product = __riscv_vxor_vv_u64m4(
+          __riscv_vmul_vv_u64m4(result, high, lanes),
+          __riscv_vmulhu_vv_u64m4(result, high, lanes), lanes);
+      result = __riscv_vadd_vv_u64m4(result, high, lanes);
+      result = __riscv_vadd_vv_u64m4(result, product, lanes);
+      result = __riscv_vadd_vx_u64m4(result, length, lanes);
+    } else if (length >= 4) {
+      result = __riscv_vxor_vx_u64m4(result, XXPH_readLE64(kSecret), lanes);
+      result = __riscv_vxor_vv_u64m4(
+          result, __riscv_vsrl_vx_u64m4(result, 51, lanes), lanes);
+      result = __riscv_vmul_vx_u64m4(result, PRIME32_1, lanes);
+      result = __riscv_vadd_vx_u64m4(result, length, lanes);
+      result = __riscv_vxor_vv_u64m4(
+          result, __riscv_vsrl_vx_u64m4(result, 47, lanes), lanes);
+      result = __riscv_vmul_vx_u64m4(result, PRIME64_2, lanes);
+    } else {
+      result = __riscv_vxor_vx_u64m4(result, XXPH_readLE32(kSecret), lanes);
+      result = __riscv_vmul_vx_u64m4(result, PRIME64_1, lanes);
+    }
+    result = __riscv_vxor_vv_u64m4(
+        result, __riscv_vsrl_vx_u64m4(result, 37, lanes), lanes);
+    result = __riscv_vmul_vx_u64m4(result, PRIME64_3, lanes);
+    result = __riscv_vxor_vv_u64m4(
+        result, __riscv_vsrl_vx_u64m4(result, 32, lanes), lanes);
+    __riscv_vse64_v_u64m4(hashes + offset, result, lanes);
+    offset += 8;
+  }
+#endif
+  for (; offset < count; ++offset) {
+    hashes[offset] = GetSliceHash64(*keys[offset]);
+  }
 }
 
 uint64_t GetSlicePartsNPHash64(const SliceParts& data, uint64_t seed) {
