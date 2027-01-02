@@ -95,23 +95,34 @@ class EnabledCoroutineStatsRequestData final : public folly::RequestData {
   bool hasCallback() noexcept override { return true; }
 
   // RequestContext may be restored on downstream workers, but these stats are
-  // owned by the thread that created this object.
+  // owned by one thread at a time: the thread that created this object, or the
+  // last thread that called Acquire().
   void onSet() override {
-    if (!IsActiveOnThisThread()) {
-      return;
+    if (IsActiveOnThisThread()) {
+      Load();
     }
-    LoadThreadLocalStats();
-    InstallCoroutineStatsConfigToTLS(stats_config_);
-    StartGetCpuTimer();
   }
 
   void onUnset() override {
-    if (!IsActiveOnThisThread()) {
-      return;
+    if (IsActiveOnThisThread()) {
+      Unload();
     }
-    StopGetCpuTimer();
-    SaveThreadLocalStats();
-    DisableCoroutineStatsInTLS();
+  }
+
+  // Called on the owner thread before another thread continues the request.
+  // The request has no owner until that thread calls Acquire().
+  void Release() {
+    if (IsActiveOnThisThread()) {
+      Unload();
+      owner_thread_id_.Store(std::thread::id{});
+    }
+  }
+
+  void Acquire() {
+    if (!ended_.Load()) {
+      owner_thread_id_.Store(std::this_thread::get_id());
+      Load();
+    }
   }
 
   bool PerfLevelAtLeast(PerfLevel perf_level) const {
@@ -152,6 +163,28 @@ class EnabledCoroutineStatsRequestData final : public folly::RequestData {
   }
 
  private:
+  // Move the counters between this object and TLS. onSet() and onUnset() call
+  // them on the owner thread, and Release() and Acquire() (LeaveThread() and
+  // EnterThread()) when another thread continues the read. Both are
+  // idempotent.
+  void Load() {
+    if (!loaded_) {
+      LoadThreadLocalStats();
+      InstallCoroutineStatsConfigToTLS(stats_config_);
+      StartGetCpuTimer();
+      loaded_ = true;
+    }
+  }
+
+  void Unload() {
+    if (loaded_) {
+      StopGetCpuTimer();
+      SaveThreadLocalStats();
+      DisableCoroutineStatsInTLS();
+      loaded_ = false;
+    }
+  }
+
   void LoadThreadLocalStats() {
 #ifndef NPERF_CONTEXT
     if (PerfContextEnabled()) {
@@ -179,7 +212,8 @@ class EnabledCoroutineStatsRequestData final : public folly::RequestData {
   }
 
   bool IsActiveOnThisThread() const {
-    return !ended_.Load() && std::this_thread::get_id() == owner_thread_id_;
+    return !ended_.Load() &&
+           std::this_thread::get_id() == owner_thread_id_.Load();
   }
 
   bool GetCpuTimeEnabled() const {
@@ -207,7 +241,10 @@ class EnabledCoroutineStatsRequestData final : public folly::RequestData {
 #ifndef NIOSTATS_CONTEXT
   IOStatsContext iostats_context_;
 #endif
-  const std::thread::id owner_thread_id_ = std::this_thread::get_id();
+  Atomic<std::thread::id> owner_thread_id_{std::this_thread::get_id()};
+  // Whether the owner's TLS holds the counters. Only the owner, or a thread
+  // that the hand-off from Release() to Acquire() orders after it, uses it.
+  bool loaded_ = false;
   Atomic<bool> ended_{false};
 };
 
@@ -323,6 +360,22 @@ CoroutineStatsContextScope::~CoroutineStatsContextScope() {
   }
 #endif
   DisableCoroutineStatsInTLS();
+}
+
+void CoroutineStatsContextScope::LeaveThread() {
+  if (request_data_ != nullptr) {
+    static_cast<EnabledCoroutineStatsRequestData*>(request_data_)->Release();
+  } else {
+    DisableCoroutineStatsInTLS();
+  }
+}
+
+void CoroutineStatsContextScope::EnterThread() {
+  if (request_data_ != nullptr) {
+    static_cast<EnabledCoroutineStatsRequestData*>(request_data_)->Acquire();
+  } else {
+    DisableCoroutineStatsInTLS();
+  }
 }
 
 }  // namespace ROCKSDB_NAMESPACE
