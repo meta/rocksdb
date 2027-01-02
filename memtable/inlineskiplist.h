@@ -273,15 +273,21 @@ class InlineSkipList {
   bool KeyIsAfterNode(const char* key, Node* n) const;
   bool KeyIsAfterNode(const DecodedKey& key, Node* n) const;
 
-  // Returns the earliest node with a key >= key.
-  // Returns OK, if no corruption is found.
-  // node is set to the found node, or to nullptr if no node is found.
-  // Returns Corruption if a corruption is found.
-  Status FindGreaterOrEqual(const char* key, Node** node,
-                            bool detect_key_out_of_order,
-                            bool allow_data_in_errors,
-                            const std::function<Status(const char*, bool)>&
-                                key_validation_callback) const;
+  // Returns the first node with a key >= key, or nullptr if there is none.
+  Node* FindGreaterOrEqual(const char* key) const {
+    Node* node = nullptr;
+    Status s = FindGreaterOrEqualImpl<false>(key, &node, false, false, nullptr);
+    assert(s.ok());
+    return node;
+  }
+
+  // Keep the order and callback checks out of the ordinary search loop.
+  template <bool validate>
+  Status FindGreaterOrEqualImpl(const char* key, Node** node,
+                                bool allow_data_in_errors,
+                                bool detect_key_out_of_order,
+                                const std::function<Status(const char*, bool)>&
+                                    key_validation_callback) const;
 
   // Like FindGreaterOrEqual, but uses a Splice as a "finger" to accelerate
   // lookups when keys are searched in sorted order. On the first call
@@ -518,19 +524,17 @@ inline Status InlineSkipList<Comparator>::Iterator::PrevAndValidate(
 
 template <class Comparator>
 inline void InlineSkipList<Comparator>::Iterator::Seek(const char* target) {
-  auto status =
-      list_->FindGreaterOrEqual(target, &node_, false, false, nullptr);
-  assert(status.ok());
+  node_ = list_->FindGreaterOrEqual(target);
 }
 
 template <class Comparator>
 inline Status InlineSkipList<Comparator>::Iterator::SeekAndValidate(
     const char* target, const bool allow_data_in_errors,
-    bool check_key_out_of_order,
+    bool detect_key_out_of_order,
     const std::function<Status(const char*, bool)>& key_validation_callback) {
-  return list_->FindGreaterOrEqual(target, &node_, allow_data_in_errors,
-                                   check_key_out_of_order,
-                                   key_validation_callback);
+  return list_->FindGreaterOrEqualImpl<true>(
+      target, &node_, allow_data_in_errors, detect_key_out_of_order,
+      key_validation_callback);
 }
 
 template <class Comparator>
@@ -597,7 +601,8 @@ bool InlineSkipList<Comparator>::KeyIsAfterNode(const DecodedKey& key,
 }
 
 template <class Comparator>
-Status InlineSkipList<Comparator>::FindGreaterOrEqual(
+template <bool validate>
+Status InlineSkipList<Comparator>::FindGreaterOrEqualImpl(
     const char* key, Node** node, bool allow_data_in_errors,
     bool detect_key_out_of_order,
     const std::function<Status(const char*, bool)>& key_validation_callback)
@@ -616,15 +621,17 @@ Status InlineSkipList<Comparator>::FindGreaterOrEqual(
     Node* next = x->Next(level);
     if (next != nullptr) {
       PREFETCH(next->Next(level), 0, 1);
-      if (detect_key_out_of_order && x != head_ &&
-          compare_(x->Key(), next->Key()) >= 0) {
-        return Corruption(x, next, allow_data_in_errors);
-      }
-      if (key_validation_callback != nullptr) {
-        auto status =
-            key_validation_callback(next->Key(), allow_data_in_errors);
-        if (!status.ok()) {
-          return status;
+      if constexpr (validate) {
+        if (detect_key_out_of_order && x != head_ &&
+            compare_(x->Key(), next->Key()) >= 0) {
+          return Corruption(x, next, allow_data_in_errors);
+        }
+        if (key_validation_callback != nullptr) {
+          Status status =
+              key_validation_callback(next->Key(), allow_data_in_errors);
+          if (!status.ok()) {
+            return status;
+          }
         }
       }
     }
@@ -1369,14 +1376,8 @@ Status InlineSkipList<Comparator>::MultiGet(
 
 template <class Comparator>
 bool InlineSkipList<Comparator>::Contains(const char* key) const {
-  Node* x = nullptr;
-  auto status = FindGreaterOrEqual(key, &x, false, false, nullptr);
-  assert(status.ok());
-  if (x != nullptr && Equal(key, x->Key())) {
-    return true;
-  } else {
-    return false;
-  }
+  Node* x = FindGreaterOrEqual(key);
+  return x != nullptr && Equal(key, x->Key());
 }
 
 template <class Comparator>
