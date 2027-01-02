@@ -2348,7 +2348,9 @@ void DBIter::SeekForPrev(const Slice& target) {
     auto const& limit = range.range.limit;
     assert(limit.has_value());
     if (!limit.has_value() ||
-        user_comparator_.CompareWithoutTimestamp(target, *limit) != 0) {
+        user_comparator_.CompareWithoutTimestamp(target, /*a_has_ts=*/false,
+                                                 *limit,
+                                                 /*b_has_ts=*/false) != 0) {
       status_ = Status::InvalidArgument(
           "SeekForPrev target does not match the limit of the next prepared "
           "range at index " +
@@ -2360,8 +2362,9 @@ void DBIter::SeekForPrev(const Slice& target) {
     auto const& start = range.range.start;
     assert(start.has_value());
     if (iterate_lower_bound_ == nullptr ||
-        user_comparator_.CompareWithoutTimestamp(start.value(),
-                                                 *iterate_lower_bound_) != 0) {
+        user_comparator_.CompareWithoutTimestamp(
+            *start, /*a_has_ts=*/false, *iterate_lower_bound_,
+            /*b_has_ts=*/false) != 0) {
       status_ = Status::InvalidArgument(
           "Lower bound is not set to the same start value of the next "
           "prepared range at index " +
@@ -2370,8 +2373,9 @@ void DBIter::SeekForPrev(const Slice& target) {
       return;
     }
     if (iterate_upper_bound_ == nullptr ||
-        user_comparator_.CompareWithoutTimestamp(limit.value(),
-                                                 *iterate_upper_bound_) != 0) {
+        user_comparator_.CompareWithoutTimestamp(
+            *limit, /*a_has_ts=*/false, *iterate_upper_bound_,
+            /*b_has_ts=*/false) != 0) {
       status_ = Status::InvalidArgument(
           "Upper bound is not set to the same limit value of the next "
           "prepared range at index " +

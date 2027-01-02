@@ -6676,6 +6676,53 @@ class DBMultiScanIteratorTest : public DBTestBase,
  public:
   DBMultiScanIteratorTest()
       : DBTestBase("db_multi_scan_iterator_test", /*env_do_fsync=*/true) {}
+
+  void CheckReverseRanges(
+      const MultiScanArgs& args,
+      const std::vector<std::vector<std::string>>& expected,
+      const Slice* timestamp) {
+    ReadOptions ro;
+    ro.fill_cache = GetParam();
+    ro.timestamp = timestamp;
+    std::vector<std::vector<std::string>> actual;
+
+    try {
+      std::unique_ptr<MultiScan> scan =
+          dbfull()->NewMultiScan(ro, db_->DefaultColumnFamily(), args);
+      ASSERT_NE(nullptr, scan);
+      for (auto& range : *scan) {
+        actual.emplace_back();
+        for (const auto& row : range) {
+          actual.back().push_back(row.first.ToString());
+        }
+      }
+    } catch (MultiScanException& ex) {
+      FAIL() << ex.status().ToString();
+    }
+    ASSERT_EQ(expected, actual);
+
+    // Keep the bound objects alive and update them in preparation order.
+    Slice lower = *args.GetScanRanges().front().range.start;
+    Slice upper = *args.GetScanRanges().front().range.limit;
+    ro.iterate_lower_bound = &lower;
+    ro.iterate_upper_bound = &upper;
+
+    std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+    it->Prepare(args);
+    ASSERT_OK(it->status());
+
+    actual.clear();
+    for (const auto& opt : args.GetScanRanges()) {
+      lower = *opt.range.start;
+      upper = *opt.range.limit;
+      actual.emplace_back();
+      for (it->SeekForPrev(upper); it->Valid(); it->Prev()) {
+        actual.back().push_back(it->key().ToString());
+      }
+      ASSERT_OK(it->status());
+    }
+    ASSERT_EQ(expected, actual);
+  }
 };
 
 // Param 0: ReadOptions::fill_cache
@@ -7407,6 +7454,170 @@ TEST_P(DBMultiScanIteratorTest, AsyncPrefetchAcrossMultipleFiles) {
   }
 
   iter.reset();
+}
+
+TEST_P(DBMultiScanIteratorTest, ReverseAdjacentRanges) {
+  MultiScanArgs args(BytewiseComparator());
+  args.reverse = true;
+  args.insert("a", "f");
+  args.insert("f", "i");
+  args.insert("i", "q");
+
+  for (bool first_key : {false, true}) {
+    SCOPED_TRACE(first_key);
+    Options options = CurrentOptions();
+    options.disable_auto_compactions = true;
+    options.compression = kNoCompression;
+    options.statistics = CreateDBStatistics();
+
+    BlockBasedTableOptions table;
+    // Two entries per block. In one SST, e and f share a block and
+    // i starts a new one.
+    table.block_size = 256;
+    table.block_size_deviation = 0;
+    if (first_key) {
+      table.index_type = BlockBasedTableOptions::kBinarySearchWithFirstKey;
+    }
+    options.table_factory.reset(NewBlockBasedTableFactory(table));
+
+    for (int files : {1, 2}) {
+      SCOPED_TRACE(files);
+      DestroyAndReopen(options);
+
+      // With two SSTs, interleave their keys so both files participate
+      // in each range.
+      for (int file = 0; file < files; ++file) {
+        for (char c = 'a'; c <= 'p'; ++c) {
+          if ((c - 'a') % files == file) {
+            ASSERT_OK(Put(std::string(1, c), std::string(128, 'v')));
+          }
+        }
+        ASSERT_OK(Flush());
+      }
+      ASSERT_EQ(files, NumTableFilesAtLevel(0));
+
+      ASSERT_NO_FATAL_FAILURE(CheckReverseRanges(
+          args,
+          {{"e", "d", "c", "b", "a"},
+           {"h", "g", "f"},
+           {"p", "o", "n", "m", "l", "k", "j", "i"}},
+          nullptr));
+
+      ASSERT_EQ(0U, options.statistics->getTickerCount(
+                        MULTISCAN_PREFETCH_BLOCKS_WASTED));
+    }
+  }
+}
+
+TEST_P(DBMultiScanIteratorTest, ReverseEmptyRangeInSst) {
+  Options options = CurrentOptions();
+  options.disable_auto_compactions = true;
+
+  BlockBasedTableOptions table;
+  table.index_type = BlockBasedTableOptions::kBinarySearchWithFirstKey;
+  table.flush_block_policy_factory =
+      std::make_shared<FlushBlockEveryKeyPolicyFactory>();
+  options.table_factory.reset(NewBlockBasedTableFactory(table));
+  DestroyAndReopen(options);
+
+  // The SST has no block for [a, d), but four blocks for [m, q).
+  for (const char* key : {"m", "n", "o", "p"}) {
+    ASSERT_OK(Put(key, "v"));
+  }
+  ASSERT_OK(Flush());
+
+  MultiScanArgs args(BytewiseComparator());
+  args.reverse = true;
+  args.insert("a", "d");
+  args.insert("m", "q");
+
+  // The first range is globally empty.
+  ASSERT_NO_FATAL_FAILURE(
+      CheckReverseRanges(args, {{}, {"p", "o", "n", "m"}}, nullptr));
+
+  // Only the memtable contributes to the first range.
+  ASSERT_OK(Put("a", "v"));
+  ASSERT_OK(Put("c", "v"));
+  CheckReverseRanges(args, {{"c", "a"}, {"p", "o", "n", "m"}}, nullptr);
+}
+
+TEST_P(DBMultiScanIteratorTest, ReversePreparedSeekStatus) {
+  Options options = CurrentOptions();
+  BlockBasedTableOptions table;
+  table.index_type = BlockBasedTableOptions::kBinarySearchWithFirstKey;
+  options.table_factory.reset(NewBlockBasedTableFactory(table));
+  DestroyAndReopen(options);
+
+  ASSERT_OK(Put("p", "v"));
+  ASSERT_OK(Flush());
+
+  MultiScanArgs args(BytewiseComparator());
+  args.reverse = true;
+  args.insert("m", "p");
+  args.insert("p", "t");
+  args.insert("v", "x");
+
+  Slice lower("m");
+  Slice upper("p");
+  ReadOptions ro;
+  ro.fill_cache = GetParam();
+  ro.iterate_lower_bound = &lower;
+  ro.iterate_upper_bound = &upper;
+
+  // Only the first prepared limit, p, is currently legal.
+  for (const char* target : {"a", "m", "n", "t", "u", "v", "z"}) {
+    SCOPED_TRACE(target);
+    std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+    it->Prepare(args);
+    ASSERT_OK(it->status());
+
+    it->SeekForPrev(target);
+    ASSERT_FALSE(it->Valid());
+    ASSERT_EQ(Status::kInvalidArgument, it->status().code());
+  }
+
+  // The first range is empty. The second has a block outside the budget.
+  args.max_prefetch_size = 1;
+  std::unique_ptr<Iterator> it(db_->NewIterator(ro));
+  it->Prepare(args);
+  ASSERT_OK(it->status());
+
+  it->SeekForPrev(upper);
+  ASSERT_FALSE(it->Valid());
+  ASSERT_OK(it->status());
+
+  lower = "p";
+  upper = "t";
+  it->SeekForPrev(upper);
+  ASSERT_FALSE(it->Valid());
+  ASSERT_TRUE(it->status().IsPrefetchLimitReached());
+}
+
+TEST_P(DBMultiScanIteratorTest, ReverseAdjacentRangesWithTimestamps) {
+  Options options = CurrentOptions();
+  options.comparator = test::BytewiseComparatorWithU64TsWrapper();
+
+  BlockBasedTableOptions table;
+  table.flush_block_policy_factory =
+      std::make_shared<FlushBlockEveryKeyPolicyFactory>();
+  options.table_factory.reset(NewBlockBasedTableFactory(table));
+  DestroyAndReopen(options);
+
+  // The timestamp byte on "a" sorts after 'c' if treated as key data.
+  std::string storage;
+  PutFixed64(&storage, 127);
+  const Slice ts(storage);
+  for (const char* key : {"a", "ab", "ac", "ad"}) {
+    ASSERT_OK(db_->Put(WriteOptions(), key, ts, "v"));
+  }
+  ASSERT_OK(Flush());
+
+  MultiScanArgs args(options.comparator);
+  args.reverse = true;
+  args.insert("a", "ac");
+  args.insert("ac", "ae");
+
+  CheckReverseRanges(args, {{"ab", "a"}, {"ad", "ac"}}, &ts);
 }
 
 TEST_P(DBMultiScanIteratorTest, ReversePrefetchAcrossMultipleRanges) {
