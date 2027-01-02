@@ -1954,7 +1954,6 @@ Status WriteBatch::VerifyChecksum() const {
   Slice xid;
   char tag = 0;
   uint32_t column_family = 0;  // default
-  Status s;
   size_t prot_info_idx = 0;
   bool checksum_protected = true;
   while (!input.empty() && prot_info_idx < prot_info_->entries_.size()) {
@@ -1962,8 +1961,9 @@ Status WriteBatch::VerifyChecksum() const {
     // ReadRecordFromWriteBatch
     key.clear();
     value.clear();
-    s = ReadRecordFromWriteBatch(&input, &tag, &column_family, &key, &value,
-                                 &blob, &xid, /*write_unix_time=*/nullptr);
+    Status s = ReadRecordFromWriteBatch(&input, &tag, &column_family, &key,
+                                        &value, &blob, &xid,
+                                        /*write_unix_time=*/nullptr);
     if (!s.ok()) {
       return s;
     }

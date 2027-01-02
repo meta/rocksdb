@@ -1152,7 +1152,8 @@ Status DBImpl::WriteImpl(
       auto last_sequence = w.write_group->last_sequence;
       for (auto* tmp_w : *(w.write_group)) {
         assert(tmp_w);
-        if (tmp_w->post_memtable_callback) {
+        // A writer whose callback failed wrote nothing.
+        if (tmp_w->post_memtable_callback && !tmp_w->CallbackFailed()) {
           Status tmp_s =
               (*tmp_w->post_memtable_callback)(last_sequence, disable_memtable);
           // TODO: propagate the execution status of post_memtable_callback to
@@ -1233,6 +1234,8 @@ Status DBImpl::WriteImpl(
   // Set when the group's WAL record was written, but a later step failed
   // before the memtable insert. See the use below.
   bool wal_written_without_memtable_insert = false;
+  // Set when the write callbacks of the group already ran.
+  bool callbacks_checked = false;
   if (status.ok()) {
     if (deferred_put_entities != nullptr) {
       my_batch->Clear();
@@ -1264,8 +1267,17 @@ Status DBImpl::WriteImpl(
       // the transformed blob index.
       transformed_write_group_batches.emplace();
       transformed_write_group_batches->reserve(write_group.size);
+      // Run all callbacks first, so that no blob is written for a writer whose
+      // callback fails. If the group fails before the memtable insert, all of
+      // its writers fail, and all blobs become garbage (see the end of this
+      // function). This thread leads the write thread, so no other write runs
+      // between the callbacks and the memtable insert.
       for (auto* writer : write_group) {
         assert(writer != nullptr);
+        writer->CheckCallback(this);
+      }
+      callbacks_checked = true;
+      for (auto* writer : write_group) {
         if (!writer->ShouldWriteToMemtable()) {
           continue;
         }
@@ -1306,7 +1318,8 @@ Status DBImpl::WriteImpl(
     size_t pre_release_callback_cnt = 0;
     for (auto* writer : write_group) {
       assert(writer);
-      if (writer->CheckCallback(this)) {
+      if (callbacks_checked ? !writer->CallbackFailed()
+                            : writer->CheckCallback(this)) {
         valid_batches += writer->batch_cnt;
         if (writer->ShouldWriteToMemtable()) {
           total_count += WriteBatchInternal::Count(writer->batch);
@@ -1593,7 +1606,8 @@ Status DBImpl::WriteImpl(
     if (status.ok()) {
       for (auto* tmp_w : write_group) {
         assert(tmp_w);
-        if (tmp_w->post_memtable_callback) {
+        // A writer whose callback failed wrote nothing.
+        if (tmp_w->post_memtable_callback && !tmp_w->CallbackFailed()) {
           Status tmp_s =
               (*tmp_w->post_memtable_callback)(last_sequence, disable_memtable);
           // TODO: propagate the execution status of post_memtable_callback to
@@ -1635,10 +1649,17 @@ Status DBImpl::WriteImpl(
     write_thread_.ExitAsBatchGroupLeader(write_group, status);
   }
 
+  // The leader wrote the blobs of the whole group, so the result of the group
+  // decides if they stay live, and not the result of the leader's own callback.
+  // Here, w.status is the result of the memtable insert, which the leader does
+  // for the whole group.
+  if (status.ok() && w.status.ok() && blob_write_rollback_guard.has_value()) {
+    blob_write_rollback_guard->Dismiss();
+  }
   if (status.ok()) {
     status = w.FinalStatus();
   }
-  return finish_write(status);
+  return status;
 }
 
 Status DBImpl::PipelinedWriteImpl(const WriteOptions& write_options,
@@ -2084,9 +2105,9 @@ Status DBImpl::WriteImplWALOnly(
   }
   PERF_TIMER_START(write_pre_and_post_process_time);
 
-  if (!w.CallbackFailed()) {
-    WriteStatusCheck(status);
-  }
+  // `status` is the result of the whole group, so check it also when the
+  // leader's own callback failed.
+  WriteStatusCheck(status);
   if (status.ok()) {
     size_t index = 0;
     for (auto* writer : write_group) {
@@ -2537,9 +2558,13 @@ IOStatus DBImpl::WriteGroupToWAL(const WriteThread::WriteGroup& write_group,
 
   if (merged_batch == write_group.leader->batch) {
     write_group.leader->wal_used = cur_wal_number_;
-  } else if (write_with_wal > 1) {
+  } else {
+    // Also needed when only one writer of the group was not rejected, for
+    // example a Prepare().
     for (auto writer : write_group) {
-      writer->wal_used = cur_wal_number_;
+      if (!writer->CallbackFailed()) {
+        writer->wal_used = cur_wal_number_;
+      }
     }
   }
 
@@ -2669,9 +2694,13 @@ IOStatus DBImpl::ConcurrentWriteGroupToWAL(
   wal_write_mutex_.Lock();
   if (merged_batch == write_group.leader->batch) {
     write_group.leader->wal_used = cur_wal_number_;
-  } else if (write_with_wal > 1) {
+  } else {
+    // Also needed when only one writer of the group was not rejected, for
+    // example a Prepare().
     for (auto writer : write_group) {
-      writer->wal_used = cur_wal_number_;
+      if (!writer->CallbackFailed()) {
+        writer->wal_used = cur_wal_number_;
+      }
     }
   }
   *last_sequence = versions_->FetchAddLastAllocatedSequence(seq_inc);
