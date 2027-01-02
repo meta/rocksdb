@@ -144,6 +144,32 @@ Status DBImpl::TEST_SwitchMemtable(ColumnFamilyData* cfd) {
   return s;
 }
 
+Status DBImpl::TEST_RetireFenceGroupsThrough(uint64_t fence_ordinal) {
+  JobContext job_context(next_job_id_.fetch_add(1));
+  size_t num_cfs = 0;
+  {
+    InstrumentedMutexLock l(&mutex_);
+    num_cfs = versions_->GetColumnFamilySet()->NumberOfColumnFamilies();
+  }
+  // Create the SuperVersions before the retire takes the mutex.
+  for (size_t i = 0; i < num_cfs; ++i) {
+    job_context.superversion_contexts.emplace_back(
+        true /* create_superversion */);
+  }
+  Status s;
+  {
+    InstrumentedMutexLock l(&mutex_);
+    s = RetireFenceGroupsThrough(fence_ordinal, &job_context);
+  }
+  job_context.Clean();
+  return s;
+}
+
+std::vector<DBImpl::FenceGroup> DBImpl::TEST_GetFenceGroups() {
+  InstrumentedMutexLock l(&mutex_);
+  return {fence_groups_.begin(), fence_groups_.end()};
+}
+
 size_t DBImpl::TEST_GetWBMFlushableMemUsage() {
   InstrumentedMutexLock l(&mutex_);
   assert(wbm_flush_initiator_ != nullptr);
