@@ -83,6 +83,9 @@ struct LRUHandle : public Cache::Handle {
     M_IN_HIGH_PRI_POOL = (1 << 2),
     // Whether this entry is in low-pri pool.
     M_IN_LOW_PRI_POOL = (1 << 3),
+    // The current pin lifetime began with a non-promoting lookup and has
+    // had no regular lookup.
+    M_NO_PROMOTION = (1 << 4),
   };
 
   // "Immutable" flags - only set in single-threaded context and then
@@ -128,6 +131,14 @@ struct LRUHandle : public Cache::Handle {
   bool IsLowPri() const { return im_flags & IM_IS_LOW_PRI; }
   bool InLowPriPool() const { return m_flags & M_IN_LOW_PRI_POOL; }
   bool HasHit() const { return m_flags & M_HAS_HIT; }
+  bool NoPromotion() const { return m_flags & M_NO_PROMOTION; }
+  void SetNoPromotion(bool no_promotion) {
+    if (no_promotion) {
+      m_flags |= M_NO_PROMOTION;
+    } else {
+      m_flags &= ~M_NO_PROMOTION;
+    }
+  }
   bool IsStandalone() const { return im_flags & IM_IS_STANDALONE; }
 
   void SetInCache(bool in_cache) {
@@ -329,6 +340,7 @@ class ALIGN_AS(CACHE_LINE_SIZE) LRUCacheShard final : public CacheShardBase {
                     const Cache::CacheItemHelper* helper,
                     Cache::CreateContext* create_context,
                     Cache::Priority priority, Statistics* stats);
+  LRUHandle* Lookup(const Slice& key, uint32_t hash, bool promote);
 
   bool Release(LRUHandle* handle, bool useful, bool erase_if_last_ref);
   bool Ref(LRUHandle* handle);
@@ -376,6 +388,7 @@ class ALIGN_AS(CACHE_LINE_SIZE) LRUCacheShard final : public CacheShardBase {
 
   void LRU_Remove(LRUHandle* e);
   void LRU_Insert(LRUHandle* e);
+  void LRU_InsertAtOldestInPool(LRUHandle* e);
 
   // Overflow the last entry in high-pri pool to low-pri pool until size of
   // high-pri pool is no larger than the size specify by high_pri_pool_pct.
@@ -465,7 +478,10 @@ class LRUCache
     : public ShardedCache<LRUCacheShard> {
  public:
   explicit LRUCache(const LRUCacheOptions& opts);
-  const char* Name() const override { return "LRUCache"; }
+  static const char* kClassName() { return "LRUCache"; }
+  const char* Name() const override { return kClassName(); }
+  // A background hit can use a pinned value without promoting it on release.
+  Handle* LookupWithoutPromotion(const Slice& key);
   ObjectPtr Value(Handle* handle) override;
   size_t GetCharge(Handle* handle) const override;
   const CacheItemHelper* GetCacheItemHelper(Handle* handle) const override;

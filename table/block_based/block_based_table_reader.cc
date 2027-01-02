@@ -22,6 +22,7 @@
 #include "block_cache.h"
 #include "cache/cache_entry_roles.h"
 #include "cache/cache_key.h"
+#include "cache/lru_cache.h"
 #include "db/blob/blob_gen2_format.h"
 #include "db/blob/blob_index.h"
 #include "db/blob/blob_source.h"
@@ -2178,7 +2179,7 @@ template <typename TBlocklike>
 WithBlocklikeCheck<Status, TBlocklike> BlockBasedTable::GetDataBlockFromCache(
     const Slice& cache_key, BlockCacheInterface<TBlocklike> block_cache,
     CachableEntry<TBlocklike>* out_parsed_block, GetContext* get_context,
-    UnownedPtr<Decompressor> decomp) const {
+    UnownedPtr<Decompressor> decomp, bool no_promotion) const {
   assert(out_parsed_block);
   assert(out_parsed_block->IsEmpty());
 
@@ -2189,7 +2190,15 @@ WithBlocklikeCheck<Status, TBlocklike> BlockBasedTable::GetDataBlockFromCache(
   if (block_cache) {
     assert(!cache_key.empty());
     typename BlockCacheInterface<TBlocklike>::TypedHandle* cache_handle;
-    if (decomp.get() != rep_->decompressor.get() && decomp) {
+    LRUCache* lru =
+        no_promotion ? block_cache.get()->CheckedCast<LRUCache>() : nullptr;
+    // Use the concrete path only for a direct LRU cache. Wrapped caches must
+    // keep their own lookup and handle-management behavior.
+    if (lru == block_cache.get()) {
+      cache_handle =
+          static_cast<typename BlockCacheInterface<TBlocklike>::TypedHandle*>(
+              lru->LookupWithoutPromotion(cache_key));
+    } else if (decomp.get() != rep_->decompressor.get() && decomp) {
       // `decomp` must be a dictionary-aware decompressor, which is only
       // available in the block cache (so that dictionaries can be evicted
       // from memory) and can't live in the table reader.

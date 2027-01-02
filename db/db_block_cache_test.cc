@@ -387,6 +387,53 @@ TEST_F(DBBlockCacheTest, FillCacheAndIterateDB) {
   iter = nullptr;
 }
 
+TEST_F(DBBlockCacheTest, CompactionInputHitsDoNotPromoteLRUBlocks) {
+  BlockBasedTableOptions table_options;
+  table_options.block_cache =
+      NewLRUCache(LRUCacheOptions(96 << 10, 0, false, 0.5));
+  table_options.block_size = 1024;
+  Options options = GetOptions(table_options);
+  options.disable_auto_compactions = true;
+  options.compression = kNoCompression;
+  options.uncache_aggressiveness = 0;
+  Reopen(options);
+
+  auto write_and_flush = [&](int begin, int end, char byte) {
+    for (int i = begin; i < end; ++i) {
+      ASSERT_OK(Put(Key(i), std::string(100, byte)));
+    }
+    ASSERT_OK(Flush());
+  };
+  auto read = [&](int begin, int end) {
+    std::string value;
+    for (int i = begin; i < end; ++i) {
+      ASSERT_OK(db_->Get(ReadOptions(), Key(i), &value));
+    }
+  };
+
+  ASSERT_NO_FATAL_FAILURE(write_and_flush(0, 2000, 'a'));
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_NO_FATAL_FAILURE(write_and_flush(5000, 7000, 'a'));
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_NO_FATAL_FAILURE(read(5000, 5400));
+  ASSERT_NO_FATAL_FAILURE(read(0, 200));
+
+  ReadOptions cache_only;
+  cache_only.read_tier = kBlockCacheTier;
+  std::string value;
+  ASSERT_OK(db_->Get(cache_only, Key(50), &value));
+
+  ASSERT_NO_FATAL_FAILURE(write_and_flush(5000, 5400, 'b'));
+  const uint64_t hits = TestGetTickerCount(options, BLOCK_CACHE_DATA_HIT);
+  const uint64_t adds = TestGetTickerCount(options, BLOCK_CACHE_DATA_ADD);
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+  ASSERT_GT(TestGetTickerCount(options, BLOCK_CACHE_DATA_HIT), hits);
+  ASSERT_EQ(TestGetTickerCount(options, BLOCK_CACHE_DATA_ADD), adds);
+  ASSERT_NO_FATAL_FAILURE(read(5400, 6000));
+  ASSERT_OK(db_->Get(cache_only, Key(50), &value));
+  ASSERT_EQ(std::string(100, 'a'), value);
+}
+
 TEST_F(DBBlockCacheTest, IndexAndFilterBlocksStats) {
   Options options = CurrentOptions();
   options.create_if_missing = true;
