@@ -189,10 +189,36 @@ void GenericRateLimiter::Request(int64_t bytes, const Env::IOPriority pri,
   RequestImpl(bytes, pri, stats, op_type);
 }
 
+size_t GenericRateLimiter::RequestToken(size_t bytes, size_t alignment,
+                                        Env::IOPriority io_priority,
+                                        Statistics* stats,
+                                        RateLimiter::OpType op_type) {
+  if (io_priority < Env::IO_TOTAL && IsRateLimited(op_type)) {
+    bytes = std::min(bytes, static_cast<size_t>(GetSingleBurstBytes()));
+    bool aligned_exceeds_burst = false;
+    if (alignment > 0) {
+      // Direct I/O cannot read/write less than one page at a time, so an
+      // aligned request may exceed GetSingleBurstBytes() and wait across
+      // multiple refill periods.
+      size_t aligned_bytes =
+          std::max(alignment, TruncateToPageBoundary(alignment, bytes));
+      aligned_exceeds_burst =
+          aligned_bytes > static_cast<size_t>(GetSingleBurstBytes());
+      bytes = aligned_bytes;
+    }
+    RequestImpl(static_cast<int64_t>(bytes), io_priority, stats, op_type,
+                /*enforce_burst_limit=*/!aligned_exceeds_burst);
+  }
+  return bytes;
+}
+
 void GenericRateLimiter::RequestImpl(int64_t bytes, const Env::IOPriority pri,
                                      Statistics* stats,
-                                     RateLimiter::OpType op_type) {
-  assert(bytes <= GetSingleBurstBytes());
+                                     RateLimiter::OpType op_type,
+                                     bool enforce_burst_limit) {
+  if (enforce_burst_limit) {
+    assert(bytes <= GetSingleBurstBytes());
+  }
   bytes = std::max(static_cast<int64_t>(0), bytes);
   const int64_t requested_bytes = bytes;
   TEST_SYNC_POINT("GenericRateLimiter::Request");

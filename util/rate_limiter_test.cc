@@ -666,6 +666,25 @@ TEST_F(RateLimiterTest, RuntimeSingleBurstBytesChange) {
             mock_clock->NowMicros());
 }
 
+TEST_F(RateLimiterTest, RequestTokenAlignmentExceedsBurst) {
+  auto mock_clock =
+      std::make_shared<MockSystemClock>(Env::Default()->GetSystemClock());
+  // rate=20,000 B/s, refill=100ms -> GetSingleBurstBytes() == 2,000 < 4,096.
+  std::unique_ptr<RateLimiter> limiter(new GenericRateLimiter(
+      20000 /* rate_bytes_per_sec */, 100000 /* refill_period_us */,
+      10 /* fairness */, RateLimiter::Mode::kWritesOnly, mock_clock,
+      false /* auto_tuned */, 0 /* single_burst_bytes */));
+  ASSERT_EQ(2000, limiter->GetSingleBurstBytes());
+
+  size_t granted = limiter->RequestToken(8192, 4096 /* alignment */,
+                                         Env::IO_HIGH, nullptr /* stats */,
+                                         RateLimiter::OpType::kWrite);
+  ASSERT_EQ(4096u, granted);
+  ASSERT_EQ(4096, limiter->GetTotalBytesThrough());
+  // 4,096 bytes at 2,000 bytes per 100ms refill requires 3 refills (2 waits).
+  ASSERT_EQ(2 * 100000u, mock_clock->NowMicros());
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {
